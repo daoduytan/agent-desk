@@ -1,8 +1,9 @@
 import {
   MAX_GROUP_NAME_CHARS,
   type AcceptedResponse,
-  type AgentModelCatalog,
   type AgentType,
+  type CodingAgentsSettingsResponse,
+  type RefreshModelsResponse,
   type AskQuestionAnswer,
   type AutoApproveResponse,
   type AutoApproveScope,
@@ -265,10 +266,34 @@ export function getSkills(workspacePath?: string): Promise<SkillsResponse> {
   return requestJson<SkillsResponse>(qs ? `/api/skills?${qs}` : "/api/skills");
 }
 
-export function refreshModels(): Promise<AgentModelCatalog> {
-  return requestJson<AgentModelCatalog>("/api/models/refresh", {
+export function refreshModels(
+  agentType?: string
+): Promise<RefreshModelsResponse> {
+  const clean = agentType?.trim();
+  return requestJson<RefreshModelsResponse>("/api/models/refresh", {
     method: "POST",
+    body: clean ? JSON.stringify({ agentType: clean }) : undefined,
   });
+}
+
+export function getCodingAgentSettings(): Promise<CodingAgentsSettingsResponse> {
+  return requestJson<CodingAgentsSettingsResponse>(
+    "/api/settings/coding-agents"
+  );
+}
+
+export function updateCodingAgentSettings(patch: {
+  defaultAgent?: string;
+  agentEnabled?: { agentType: string; enabled: boolean };
+  defaultModel?: { agentType: string; modelId: string | null };
+}): Promise<CodingAgentsSettingsResponse> {
+  return requestJson<CodingAgentsSettingsResponse>(
+    "/api/settings/coding-agents",
+    {
+      method: "POST",
+      body: JSON.stringify(patch),
+    }
+  );
 }
 
 export function createSession(params: {

@@ -5,6 +5,7 @@ use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
 use agent_desk_core::agent_store::agent_type_from_session_id;
 use agent_desk_core::auto_approve::AutoApproveConfig;
+use agent_desk_core::coding_agents::{AgentDiscoveryStatus, CodingAgentSettings};
 use agent_desk_core::model_catalog::AgentModelCatalog;
 use agent_desk_core::models::{
     AgentType, ProjectCloneJob, PromptAttachment, Session, SessionLifecycleState, SessionStatus,
@@ -45,6 +46,8 @@ pub enum WsServerMessage {
         available_models: Vec<AgentModelInfo>,
         default_model_id: Option<String>,
         models_catalog: Box<AgentModelCatalog>,
+        coding_agent_settings: CodingAgentSettings,
+        agent_discovery_statuses: Vec<AgentDiscoveryStatus>,
         session_errors: HashMap<String, String>,
         keep_awake: bool,
         remote_intercept: bool,
@@ -52,7 +55,13 @@ pub enum WsServerMessage {
     },
     ModelsCatalogUpdated {
         models_catalog: AgentModelCatalog,
+        #[serde(default)]
+        agent_discovery_statuses: Vec<AgentDiscoveryStatus>,
         available_models: Vec<AgentModelInfo>,
+        default_model_id: Option<String>,
+    },
+    CodingAgentSettingsUpdated {
+        coding_agent_settings: CodingAgentSettings,
         default_model_id: Option<String>,
     },
     AcpEvent {
@@ -89,22 +98,20 @@ pub struct ServerLiveState {
     pub available_models: Vec<AgentModelInfo>,
     pub default_model_id: Option<String>,
     pub models_catalog: AgentModelCatalog,
+    pub coding_agent_settings: CodingAgentSettings,
+    pub agent_discovery_statuses: Vec<AgentDiscoveryStatus>,
     pub session_errors: HashMap<String, String>,
     pub stopped_subagents: HashMap<String, i64>,
     pub last_completed_outputs: HashMap<String, String>,
 }
 
 impl ServerLiveState {
-    /// Replaces the cached per-agent model catalog and mirrors Antigravity's slice
-    /// into legacy `available_models` / `default_model_id` fields.
-    pub fn apply_models_catalog(&mut self, catalog: AgentModelCatalog) {
-        self.models_catalog = catalog;
-        self.available_models = self.models_catalog.antigravity.clone();
-        if let Some(default_id) = self
-            .models_catalog
-            .default_model_id_for(&AgentType::Antigravity)
+    fn recompute_default_model_id(&mut self) {
+        if let Some(effective) = self
+            .coding_agent_settings
+            .resolve_effective_default_model(&self.models_catalog, &AgentType::Antigravity)
         {
-            self.default_model_id = Some(default_id);
+            self.default_model_id = Some(effective);
         } else if self
             .default_model_id
             .as_deref()
@@ -112,6 +119,30 @@ impl ServerLiveState {
         {
             self.default_model_id = None;
         }
+    }
+
+    /// Replaces user coding agent settings and recomputes effective Antigravity default model.
+    pub fn apply_coding_agent_settings(&mut self, settings: CodingAgentSettings) {
+        self.coding_agent_settings = settings;
+        self.recompute_default_model_id();
+    }
+
+    /// Replaces the cached per-agent model catalog and mirrors Antigravity's slice
+    /// into legacy `available_models` / `default_model_id` fields (respecting user overrides).
+    pub fn apply_models_catalog(&mut self, catalog: AgentModelCatalog) {
+        self.models_catalog = catalog;
+        self.available_models = self.models_catalog.antigravity.clone();
+        self.recompute_default_model_id();
+    }
+
+    /// Replaces both the model catalog and per-agent discovery statuses.
+    pub fn apply_models_catalog_with_statuses(
+        &mut self,
+        catalog: AgentModelCatalog,
+        statuses: Vec<AgentDiscoveryStatus>,
+    ) {
+        self.agent_discovery_statuses = statuses;
+        self.apply_models_catalog(catalog);
     }
 
     /// Applies one [`AcpEvent`] from `AcpManager` into the in-memory overlay.
@@ -280,7 +311,12 @@ impl ServerLiveState {
                         self.available_models = self.models_catalog.antigravity.clone();
                     }
                     if session_id.is_none() || !models.is_empty() {
-                        if let Some(cur) = normalized_current {
+                        if let Some(user_override) = self
+                            .coding_agent_settings
+                            .default_model_for(&AgentType::Antigravity)
+                        {
+                            self.default_model_id = Some(user_override.to_string());
+                        } else if let Some(cur) = normalized_current {
                             self.default_model_id = Some(cur);
                         } else if let Some(default_id) = self
                             .available_models
@@ -420,6 +456,8 @@ impl ServerLiveState {
             available_models: self.available_models.clone(),
             default_model_id: self.default_model_id.clone(),
             models_catalog: Box::new(self.models_catalog.clone()),
+            coding_agent_settings: self.coding_agent_settings.clone(),
+            agent_discovery_statuses: self.agent_discovery_statuses.clone(),
             session_errors: self.session_errors.clone(),
             keep_awake,
             remote_intercept,

@@ -30,6 +30,9 @@ use agent_desk_core::automation::{
     AutomationRun, MAX_AUTOMATION_RUNS_IN_STATE,
 };
 use agent_desk_core::branch::{build_branch_handoff_prompt, filter_messages_up_to_step};
+use agent_desk_core::coding_agents::{
+    AgentDiscoveryStatus, CodingAgentSettings, INTEGRATED_CODING_AGENTS,
+};
 use agent_desk_core::editors::{EditorError, EditorManager};
 use agent_desk_core::extensions::{ExtensionsManager, ExtensionsSummary};
 use agent_desk_core::gitdiff::{
@@ -133,12 +136,21 @@ pub enum ServerUiEvent {
     ServerStatusUpdated(ServerRuntimeStatus),
     AutoApproveChanged(AutoApproveConfig),
     HookPermissionRequested(PendingPermissionInfo),
-    HookPermissionResolved { perm_id: String, session_id: String },
-    ModelsCatalogUpdated(AgentModelCatalog),
+    HookPermissionResolved {
+        perm_id: String,
+        session_id: String,
+    },
+    ModelsCatalogUpdated {
+        catalog: AgentModelCatalog,
+        statuses: Vec<AgentDiscoveryStatus>,
+    },
+    CodingAgentSettingsUpdated(CodingAgentSettings),
     ProjectCloneJobsUpdated(Vec<ProjectCloneJob>),
     EditorsUpdated(EditorsSnapshot),
     GitForgeUpdated,
-    ExtensionsUpdated { skills_changed: bool },
+    ExtensionsUpdated {
+        skills_changed: bool,
+    },
     WorkspaceMetadataChanged,
 }
 
@@ -298,6 +310,10 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
         .route("/api/groups/{id}/sessions", put(set_group_sessions_handler))
         .route("/api/skills", get(get_skills))
         .route("/api/models/refresh", post(refresh_models_handler))
+        .route(
+            "/api/settings/coding-agents",
+            get(get_coding_agent_settings_handler).post(update_coding_agent_settings_handler),
+        )
         .route("/api/settings/keep-awake", post(set_keep_awake))
         .route("/api/settings/remote-intercept", post(set_remote_intercept))
         .route("/api/settings/auto-approve", post(set_auto_approve))
@@ -965,6 +981,8 @@ struct StateResponse {
     available_models: Vec<AgentModelInfo>,
     default_model_id: Option<String>,
     models_catalog: AgentModelCatalog,
+    coding_agent_settings: CodingAgentSettings,
+    agent_discovery_statuses: Vec<AgentDiscoveryStatus>,
     session_errors: HashMap<String, String>,
     warnings: Vec<String>,
     keep_awake: bool,
@@ -1033,6 +1051,8 @@ async fn get_state(
         available_models,
         default_model_id,
         models_catalog,
+        coding_agent_settings,
+        agent_discovery_statuses,
         session_errors,
     ) = {
         let mut live = write_unpoisoned(&state.live);
@@ -1055,6 +1075,8 @@ async fn get_state(
         let available_models = live.available_models.clone();
         let default_model_id = live.default_model_id.clone();
         let models_catalog = live.models_catalog.clone();
+        let coding_agent_settings = live.coding_agent_settings.clone();
+        let agent_discovery_statuses = live.agent_discovery_statuses.clone();
         let session_errors = live.session_errors.clone();
         (
             sessions,
@@ -1063,6 +1085,8 @@ async fn get_state(
             available_models,
             default_model_id,
             models_catalog,
+            coding_agent_settings,
+            agent_discovery_statuses,
             session_errors,
         )
     };
@@ -1170,6 +1194,8 @@ async fn get_state(
         available_models,
         default_model_id,
         models_catalog,
+        coding_agent_settings,
+        agent_discovery_statuses,
         session_errors,
         warnings: snapshot.warnings,
         keep_awake,
@@ -1192,10 +1218,23 @@ async fn get_state(
     }))
 }
 
-async fn refresh_models_handler(
-    State(state): State<Arc<AppServerState>>,
-) -> Result<Json<AgentModelCatalog>, ApiError> {
-    let probe_workspace = load_workspace_snapshot_with_aliases_blocking(
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RefreshModelsRequest {
+    #[serde(default)]
+    agent_type: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RefreshModelsResponse {
+    #[serde(flatten)]
+    catalog: AgentModelCatalog,
+    statuses: Vec<AgentDiscoveryStatus>,
+}
+
+async fn resolve_probe_workspace(state: &AppServerState) -> Option<String> {
+    let from_project = load_workspace_snapshot_with_aliases_blocking(
         state.paths.clone(),
         state.settings_store.clone(),
         now_epoch_ms(),
@@ -1209,15 +1248,78 @@ async fn refresh_models_handler(
             .map(|p| p.path.trim().to_string())
             .find(|p| !p.is_empty())
     });
+    if from_project.is_some() {
+        return from_project;
+    }
+    if let Some(store) = state.settings_store.as_deref()
+        && let Some(dir) = store.get_default_workspace_dir().ok().flatten()
+        && !dir.trim().is_empty()
+    {
+        return Some(dir);
+    }
+    state
+        .config
+        .home_dir
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+}
+
+async fn refresh_models_handler(
+    State(state): State<Arc<AppServerState>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<RefreshModelsResponse>, ApiError> {
+    let req: RefreshModelsRequest = match body {
+        Ok(bytes) if !bytes.iter().all(u8::is_ascii_whitespace) => {
+            serde_json::from_slice(&bytes).map_err(|err| ApiError::bad_request(err.to_string()))?
+        }
+        Ok(_) => RefreshModelsRequest::default(),
+        Err(err) => return Err(ApiError::bad_request(err.body_text())),
+    };
+    let target_agent = match req
+        .agent_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(raw) => {
+            let parsed = AgentType::from_non_empty_str(raw)
+                .ok_or_else(|| ApiError::bad_request(format!("unsupported agentType: {raw}")))?;
+            if !INTEGRATED_CODING_AGENTS.contains(&parsed) {
+                return Err(ApiError::with_code(
+                    StatusCode::BAD_REQUEST,
+                    "unsupported_agent",
+                    format!("Agent '{raw}' is not supported"),
+                ));
+            }
+            Some(parsed)
+        }
+    };
+
+    let probe_workspace = resolve_probe_workspace(&state).await;
+    let enabled_agents: HashSet<AgentType> = {
+        let live = read_unpoisoned(&state.live);
+        INTEGRATED_CODING_AGENTS
+            .iter()
+            .filter(|agent| live.coding_agent_settings.is_enabled(agent))
+            .cloned()
+            .collect()
+    };
 
     let acp = Arc::clone(&state.acp);
-    let catalog =
-        tokio::task::spawn_blocking(move || acp.refresh_models(probe_workspace.as_deref()))
-            .await
-            .map_err(|err| ApiError::internal(format!("refresh models task failed: {err}")))?;
+    let result = tokio::task::spawn_blocking(move || {
+        acp.refresh_models_with_options(
+            probe_workspace.as_deref(),
+            target_agent.as_ref(),
+            Some(&enabled_agents),
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("refresh models task failed: {err}")))?;
 
     if let Some(store) = state.settings_store.clone() {
-        let to_save = catalog.clone();
+        let to_save = result.catalog.clone();
         if let Ok(Err(err)) =
             tokio::task::spawn_blocking(move || save_cached_model_catalog(&store, &to_save)).await
         {
@@ -1227,16 +1329,246 @@ async fn refresh_models_handler(
 
     let (available_models, default_model_id) = {
         let mut live = write_unpoisoned(&state.live);
-        live.apply_models_catalog(catalog.clone());
+        live.apply_models_catalog_with_statuses(result.catalog.clone(), result.statuses.clone());
         (live.available_models.clone(), live.default_model_id.clone())
     };
     let _ = state.ws_tx.send(WsServerMessage::ModelsCatalogUpdated {
-        models_catalog: catalog.clone(),
+        models_catalog: result.catalog.clone(),
+        agent_discovery_statuses: result.statuses.clone(),
         available_models,
         default_model_id,
     });
-    state.emit_ui_event(ServerUiEvent::ModelsCatalogUpdated(catalog.clone()));
-    Ok(Json(catalog))
+    state.emit_ui_event(ServerUiEvent::ModelsCatalogUpdated {
+        catalog: result.catalog.clone(),
+        statuses: result.statuses.clone(),
+    });
+    Ok(Json(RefreshModelsResponse {
+        catalog: result.catalog,
+        statuses: result.statuses,
+    }))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CodingAgentsSettingsResponse {
+    settings: CodingAgentSettings,
+    statuses: Vec<AgentDiscoveryStatus>,
+    active_session_counts: HashMap<String, usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodingAgentEnabledPatch {
+    agent_type: String,
+    enabled: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodingAgentDefaultModelPatch {
+    agent_type: String,
+    #[serde(default)]
+    model_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateCodingAgentsSettingsRequest {
+    #[serde(default)]
+    default_agent: Option<String>,
+    #[serde(default)]
+    agent_enabled: Option<CodingAgentEnabledPatch>,
+    #[serde(default)]
+    default_model: Option<CodingAgentDefaultModelPatch>,
+}
+
+async fn compute_active_session_counts_by_agent(state: &AppServerState) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = INTEGRATED_CODING_AGENTS
+        .iter()
+        .map(|a| (a.as_str().to_string(), 0))
+        .collect();
+    let now_ms = now_epoch_ms();
+    if let Ok((meta, overrides, project_aliases)) = load_workspace_snapshot_with_aliases_blocking(
+        state.paths.clone(),
+        state.settings_store.clone(),
+        now_ms,
+    )
+    .await
+    {
+        let valid_label_ids: HashSet<String> =
+            meta.snapshot.labels.iter().map(|l| l.id.clone()).collect();
+        let sessions = {
+            let live = read_unpoisoned(&state.live);
+            merge_live_sessions_with_overrides_aligned(
+                &live,
+                meta.snapshot.sessions,
+                &meta.base_statuses,
+                &meta.waiting_subagents_hints,
+                &overrides,
+                &valid_label_ids,
+                &meta.snapshot.groups,
+                &meta.snapshot.projects,
+                &project_aliases,
+                now_ms,
+            )
+        };
+        for sess in sessions {
+            if matches!(
+                sess.status,
+                SessionStatus::Running | SessionStatus::WaitingPermission
+            ) && INTEGRATED_CODING_AGENTS.contains(&sess.agent_type)
+            {
+                *counts
+                    .entry(sess.agent_type.as_str().to_string())
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+
+    if let Some(engine) = state.workflow_engine.clone()
+        && let Ok(Ok(runs)) =
+            tokio::task::spawn_blocking(move || engine.list_runs(None, None, None)).await
+    {
+        let active_wf = runs.iter().filter(|r| r.status.is_active()).count();
+        if active_wf > 0 {
+            *counts
+                .entry(AgentType::Antigravity.as_str().to_string())
+                .or_insert(0) += active_wf;
+        }
+    }
+
+    if let Some(engine) = state.automation_engine.clone()
+        && let Ok(Ok(runs)) =
+            tokio::task::spawn_blocking(move || engine.list_runs(None, None)).await
+    {
+        let active_auto = runs
+            .iter()
+            .filter(|r| r.status == agent_desk_core::automation::AutomationRunStatus::Dispatching)
+            .count();
+        if active_auto > 0 {
+            *counts
+                .entry(AgentType::Antigravity.as_str().to_string())
+                .or_insert(0) += active_auto;
+        }
+    }
+
+    counts
+}
+
+async fn get_coding_agent_settings_handler(
+    State(state): State<Arc<AppServerState>>,
+) -> Result<Json<CodingAgentsSettingsResponse>, ApiError> {
+    let active_session_counts = compute_active_session_counts_by_agent(&state).await;
+    let (settings, statuses) = {
+        let live = read_unpoisoned(&state.live);
+        (
+            live.coding_agent_settings.clone(),
+            live.agent_discovery_statuses.clone(),
+        )
+    };
+    Ok(Json(CodingAgentsSettingsResponse {
+        settings,
+        statuses,
+        active_session_counts,
+    }))
+}
+
+async fn update_coding_agent_settings_handler(
+    State(state): State<Arc<AppServerState>>,
+    payload: Result<Json<UpdateCodingAgentsSettingsRequest>, JsonRejection>,
+) -> Result<Json<CodingAgentsSettingsResponse>, ApiError> {
+    let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let active_session_counts = compute_active_session_counts_by_agent(&state).await;
+
+    let mut next = read_unpoisoned(&state.live).coding_agent_settings.clone();
+
+    if let Some(raw_default) = body.default_agent.as_deref() {
+        let parsed = AgentType::from_non_empty_str(raw_default).ok_or_else(|| {
+            ApiError::with_code(
+                StatusCode::BAD_REQUEST,
+                "unsupported_agent",
+                format!("Agent '{raw_default}' is not supported"),
+            )
+        })?;
+        next.set_default_agent(parsed).map_err(|err| {
+            let status = match err {
+                agent_desk_core::coding_agents::CodingAgentSettingError::InvalidAgent(_) => {
+                    StatusCode::BAD_REQUEST
+                }
+                _ => StatusCode::CONFLICT,
+            };
+            ApiError::with_code(status, err.code(), err.to_string())
+        })?;
+    }
+
+    if let Some(toggle) = body.agent_enabled {
+        let parsed = AgentType::from_non_empty_str(&toggle.agent_type).ok_or_else(|| {
+            ApiError::with_code(
+                StatusCode::BAD_REQUEST,
+                "unsupported_agent",
+                format!("Agent '{}' is not supported", toggle.agent_type),
+            )
+        })?;
+        let active = active_session_counts
+            .get(parsed.as_str())
+            .copied()
+            .unwrap_or(0);
+        next.set_agent_enabled(parsed, toggle.enabled, active)
+            .map_err(|err| {
+                let status = match err {
+                    agent_desk_core::coding_agents::CodingAgentSettingError::InvalidAgent(_) => {
+                        StatusCode::BAD_REQUEST
+                    }
+                    _ => StatusCode::CONFLICT,
+                };
+                ApiError::with_code(status, err.code(), err.to_string())
+            })?;
+    }
+
+    if let Some(model_patch) = body.default_model {
+        let parsed = AgentType::from_non_empty_str(&model_patch.agent_type).ok_or_else(|| {
+            ApiError::with_code(
+                StatusCode::BAD_REQUEST,
+                "unsupported_agent",
+                format!("Agent '{}' is not supported", model_patch.agent_type),
+            )
+        })?;
+        next.set_default_model(&parsed, model_patch.model_id.as_deref())
+            .map_err(|err| {
+                ApiError::with_code(StatusCode::BAD_REQUEST, err.code(), err.to_string())
+            })?;
+    }
+
+    next.normalize();
+    if let Some(store) = state.settings_store.clone() {
+        let to_save = next.clone();
+        tokio::task::spawn_blocking(move || store.set_coding_agent_settings(&to_save))
+            .await
+            .map_err(|err| ApiError::internal(format!("save coding agent settings failed: {err}")))?
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+    }
+
+    let (statuses, default_model_id) = {
+        let mut live = write_unpoisoned(&state.live);
+        live.apply_coding_agent_settings(next.clone());
+        (
+            live.agent_discovery_statuses.clone(),
+            live.default_model_id.clone(),
+        )
+    };
+    let _ = state
+        .ws_tx
+        .send(WsServerMessage::CodingAgentSettingsUpdated {
+            coding_agent_settings: next.clone(),
+            default_model_id,
+        });
+    state.emit_ui_event(ServerUiEvent::CodingAgentSettingsUpdated(next.clone()));
+
+    Ok(Json(CodingAgentsSettingsResponse {
+        settings: next,
+        statuses,
+        active_session_counts,
+    }))
 }
 
 #[derive(Serialize)]
@@ -1960,13 +2292,27 @@ async fn create_session(
         return Err(ApiError::bad_request("prompt must not be empty"));
     }
 
+    let clean_branch_from = body
+        .branch_from_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let has_parent = body
+        .parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
+    let coding_settings = read_unpoisoned(&state.live).coding_agent_settings.clone();
     let agent = match body
         .agent_type
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        None => AgentType::Antigravity,
+        None if clean_branch_from.is_some() || has_parent => AgentType::Antigravity,
+        None => coding_settings.effective_default_agent(),
         Some(raw) if raw.eq_ignore_ascii_case("antigravity") => AgentType::Antigravity,
         Some(raw) if raw.eq_ignore_ascii_case("cline") => AgentType::Cline,
         Some(raw) if raw.eq_ignore_ascii_case("cursor") => AgentType::Cursor,
@@ -1984,17 +2330,13 @@ async fn create_session(
         }
     };
 
-    let clean_branch_from = body
-        .branch_from_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let has_parent = body
-        .parent_session_id
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
+    if !coding_settings.is_enabled(&agent) {
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "agent_disabled",
+            "Coding agent is disabled in Settings",
+        ));
+    }
 
     if agent != AgentType::Antigravity && (clean_branch_from.is_some() || has_parent) {
         return Err(ApiError::with_code(
@@ -2019,7 +2361,12 @@ async fn create_session(
         .model
         .take()
         .map(|m| m.trim().to_string())
-        .filter(|m| !m.is_empty());
+        .filter(|m| !m.is_empty())
+        .or_else(|| {
+            coding_settings
+                .default_model_for(&agent)
+                .map(str::to_string)
+        });
 
     let mut launch = if let Some(branch_from_id) = clean_branch_from {
         prepare_branched_session_launch(&state, branch_from_id, body, normalized_model).await?
@@ -2972,6 +3319,18 @@ async fn send_session_prompt(
         ));
     }
 
+    let coding_settings = read_unpoisoned(&state.live).coding_agent_settings.clone();
+    if !coding_settings.is_enabled(&target_agent) {
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "agent_disabled",
+            "Coding agent is disabled in Settings",
+        ));
+    }
+    let settings_default_model = coding_settings
+        .default_model_for(&target_agent)
+        .map(str::to_string);
+
     let normalized_model = body
         .model
         .map(|m| m.trim().to_string())
@@ -3098,6 +3457,7 @@ async fn send_session_prompt(
                 target_agent: target_agent_bg,
                 prompt: prompt_bg,
                 model: normalized_model,
+                settings_default_model,
                 attachments: attachments_bg,
                 now_ms,
                 on_peer_create_failed,
@@ -5274,6 +5634,16 @@ async fn run_automation_now_handler(
     State(state): State<Arc<AppServerState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<(StatusCode, Json<AutomationRun>), ApiError> {
+    if !read_unpoisoned(&state.live)
+        .coding_agent_settings
+        .is_enabled(&AgentType::Antigravity)
+    {
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "agent_disabled",
+            "Coding agent is disabled in Settings (Antigravity)",
+        ));
+    }
     let engine = require_automation_engine(&state)?;
     let job_id = id.trim().to_string();
     let run = tokio::task::spawn_blocking(move || engine.run_now(&job_id))
@@ -5404,6 +5774,16 @@ async fn start_workflow_run_handler(
     State(state): State<Arc<AppServerState>>,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<(StatusCode, Json<WorkflowRun>), ApiError> {
+    if !read_unpoisoned(&state.live)
+        .coding_agent_settings
+        .is_enabled(&AgentType::Antigravity)
+    {
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "agent_disabled",
+            "Coding agent is disabled in Settings (Antigravity)",
+        ));
+    }
     let engine = require_workflow_engine(&state)?;
     let input: StartRunInput = parse_workflow_json(body)?;
     let now_ms = now_epoch_ms();

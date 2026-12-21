@@ -675,6 +675,7 @@ pub struct HandoffDispatchRequest {
     pub target_agent: AgentType,
     pub prompt: String,
     pub model: Option<String>,
+    pub settings_default_model: Option<String>,
     pub attachments: Vec<ResolvedPromptAttachment>,
     pub now_ms: i64,
     pub on_peer_create_failed: Option<PeerCreateFailedCallback>,
@@ -778,11 +779,25 @@ pub fn dispatch_session_prompt(
         .model
         .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty());
-    let normalized_model = explicit_model.clone().or_else(|| {
-        existing_meta
-            .as_ref()
-            .and_then(|m| m.model_for_agent(&target_agent))
-    });
+    let settings_default_model = req
+        .settings_default_model
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty());
+    let remembered_model = existing_meta
+        .as_ref()
+        .and_then(|m| m.model_for_agent(&target_agent))
+        .or_else(|| {
+            if target_agent == req.session.agent_type {
+                let s = req.session.model.trim();
+                (!s.is_empty()).then(|| s.to_string())
+            } else {
+                None
+            }
+        });
+    let normalized_model = explicit_model
+        .clone()
+        .or_else(|| remembered_model.clone())
+        .or_else(|| settings_default_model.clone());
 
     let existing_is_multi = req.session.is_multi_agent
         || existing_meta
@@ -792,13 +807,20 @@ pub fn dispatch_session_prompt(
         existing_is_multi || target_agent != prev_agent || target_agent != primary_agent;
 
     if !is_multi_agent {
+        let send_model = explicit_model.clone().or_else(|| {
+            if req.session.model.trim().is_empty() {
+                settings_default_model.clone()
+            } else {
+                None
+            }
+        });
         runtime.send_prompt_for_agent(
             target_agent.clone(),
             primary_id.clone(),
             workspace_path,
             req.prompt,
             SendPromptOptions {
-                model: explicit_model,
+                model: send_model,
                 dispatched_prompt: None,
                 attachments: req.attachments,
             },
@@ -1562,6 +1584,7 @@ mod tests {
                 target_agent: AgentType::Codex,
                 prompt: "codex turn 1".into(),
                 model: Some("gpt-5".into()),
+                settings_default_model: None,
                 attachments: Vec::new(),
                 now_ms: 1_797_642_010_000,
                 on_peer_create_failed: None,
@@ -1591,6 +1614,7 @@ mod tests {
                 target_agent: AgentType::OpenCode,
                 prompt: "opencode turn 2".into(),
                 model: None,
+                settings_default_model: None,
                 attachments: Vec::new(),
                 now_ms: 1_797_642_020_000,
                 on_peer_create_failed: None,
@@ -1619,6 +1643,7 @@ mod tests {
                 target_agent: AgentType::Codex,
                 prompt: "codex turn 3".into(),
                 model: None,
+                settings_default_model: None,
                 attachments: Vec::new(),
                 now_ms: 1_797_642_030_000,
                 on_peer_create_failed: None,
@@ -1651,6 +1676,7 @@ mod tests {
                 target_agent: AgentType::Antigravity,
                 prompt: "agy turn 4".into(),
                 model: None,
+                settings_default_model: None,
                 attachments: Vec::new(),
                 now_ms: 1_797_642_040_000,
                 on_peer_create_failed: None,
@@ -1720,6 +1746,7 @@ mod tests {
                 target_agent: AgentType::Codex,
                 prompt: "try codex".into(),
                 model: Some("gpt-5".into()),
+                settings_default_model: None,
                 attachments: Vec::new(),
                 now_ms: 1_797_642_050_000,
                 on_peer_create_failed: Some(Box::new(move |err| {

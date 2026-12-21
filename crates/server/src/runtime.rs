@@ -11,6 +11,9 @@ use agent_desk_core::attachments::{
 };
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveManager};
 use agent_desk_core::automation::{AutomationEngine, AutomationEngineConfig};
+use agent_desk_core::coding_agents::{
+    AgentDiscoveryStatus, CodingAgentSettings, INTEGRATED_CODING_AGENTS,
+};
 use agent_desk_core::editors::{
     EditorEnv, EditorFileKind, EditorManager, HostEditorEnv, LaunchCommand,
 };
@@ -525,6 +528,17 @@ impl EmbeddedServerHandle {
     /// Replaces the live per-agent model catalog, persists it to `state.db`, and
     /// broadcasts `ModelsCatalogUpdated` to connected WebSocket clients.
     pub fn update_models_catalog(&self, catalog: AgentModelCatalog) {
+        let statuses = self.acp.discovery_statuses();
+        self.update_models_catalog_with_statuses(catalog, statuses);
+    }
+
+    /// Replaces the live per-agent model catalog and discovery statuses, persists
+    /// the catalog to `state.db`, and broadcasts `ModelsCatalogUpdated`.
+    pub fn update_models_catalog_with_statuses(
+        &self,
+        catalog: AgentModelCatalog,
+        statuses: Vec<AgentDiscoveryStatus>,
+    ) {
         self.acp.seed_models_catalog(catalog.clone());
         if let Some(store) = self.settings_store.as_deref()
             && let Err(err) = save_cached_model_catalog(store, &catalog)
@@ -533,14 +547,38 @@ impl EmbeddedServerHandle {
         }
         let (available_models, default_model_id) = {
             let mut live = write_unpoisoned(&self.live);
-            live.apply_models_catalog(catalog.clone());
+            live.apply_models_catalog_with_statuses(catalog.clone(), statuses.clone());
             (live.available_models.clone(), live.default_model_id.clone())
         };
         let _ = self.ws_tx.send(WsServerMessage::ModelsCatalogUpdated {
             models_catalog: catalog,
+            agent_discovery_statuses: statuses,
             available_models,
             default_model_id,
         });
+    }
+
+    /// Replaces live coding agent settings, persists them to `state.db`, and
+    /// broadcasts `CodingAgentSettingsUpdated` to connected WebSocket clients.
+    pub fn update_coding_agent_settings(&self, settings: CodingAgentSettings) {
+        if let Some(store) = self.settings_store.as_deref()
+            && let Err(err) = store.set_coding_agent_settings(&settings)
+        {
+            eprintln!("[agent-desk-server] warning: failed to save coding agent settings: {err}");
+        }
+        let mut normalized = settings;
+        normalized.normalize();
+        let default_model_id = {
+            let mut live = write_unpoisoned(&self.live);
+            live.apply_coding_agent_settings(normalized.clone());
+            live.default_model_id.clone()
+        };
+        let _ = self
+            .ws_tx
+            .send(WsServerMessage::CodingAgentSettingsUpdated {
+                coding_agent_settings: normalized,
+                default_model_id,
+            });
     }
 
     /// Removes a deleted session from the live in-memory overlay (`synthetic_sessions` and `session_errors`).
@@ -989,6 +1027,10 @@ fn start_inner(
     let (ws_tx, _) = broadcast::channel::<WsServerMessage>(WS_BROADCAST_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let live = Arc::new(RwLock::new(ServerLiveState::default()));
+    let initial_coding_agent_settings = settings_store
+        .as_deref()
+        .and_then(|store| store.get_coding_agent_settings().ok())
+        .unwrap_or_default();
     if let Some(store) = settings_store.as_ref() {
         acp.attach_settings_store(Arc::clone(store));
         let _ = agent_desk_core::message_order::normalize_loaded_multi_agent_sessions(
@@ -997,7 +1039,15 @@ fn start_inner(
         );
         let cached_catalog = load_cached_model_catalog(store);
         acp.seed_models_catalog(cached_catalog.clone());
-        write_unpoisoned(&live).apply_models_catalog(cached_catalog);
+        let initial_statuses = acp.discovery_statuses();
+        let mut live_guard = write_unpoisoned(&live);
+        live_guard.apply_coding_agent_settings(initial_coding_agent_settings.clone());
+        live_guard.apply_models_catalog_with_statuses(cached_catalog, initial_statuses);
+    } else {
+        let initial_statuses = acp.discovery_statuses();
+        let mut live_guard = write_unpoisoned(&live);
+        live_guard.apply_coding_agent_settings(initial_coding_agent_settings.clone());
+        live_guard.agent_discovery_statuses = initial_statuses;
     }
     let fallback_machine_name = if discover_network
         && config
@@ -1352,6 +1402,71 @@ fn start_inner(
         git_forge,
         extensions,
     });
+
+    if discover_network {
+        let startup_refresh_state = Arc::clone(&state);
+        let _ = thread::Builder::new()
+            .name("agent-desk-startup-model-refresh".to_string())
+            .spawn(move || {
+                if *startup_refresh_state.shutdown_rx.borrow() {
+                    return;
+                }
+                let enabled: HashSet<_> = {
+                    let live = read_unpoisoned(&startup_refresh_state.live);
+                    INTEGRATED_CODING_AGENTS
+                        .iter()
+                        .filter(|agent| live.coding_agent_settings.is_enabled(agent))
+                        .cloned()
+                        .collect()
+                };
+                let probe_workspace = startup_refresh_state
+                    .settings_store
+                    .as_deref()
+                    .and_then(|s| s.get_default_workspace_dir().ok().flatten())
+                    .or_else(|| {
+                        startup_refresh_state
+                            .config
+                            .home_dir
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().into_owned())
+                    });
+                let result = startup_refresh_state.acp.refresh_models_with_options(
+                    probe_workspace.as_deref(),
+                    None,
+                    Some(&enabled),
+                );
+                if *startup_refresh_state.shutdown_rx.borrow() {
+                    return;
+                }
+                if let Some(store) = startup_refresh_state.settings_store.as_deref()
+                    && let Err(err) = save_cached_model_catalog(store, &result.catalog)
+                {
+                    eprintln!(
+                        "[agent-desk-server] warning: failed to save startup model catalog: {err}"
+                    );
+                }
+                let (available_models, default_model_id) = {
+                    let mut live = write_unpoisoned(&startup_refresh_state.live);
+                    live.apply_models_catalog_with_statuses(
+                        result.catalog.clone(),
+                        result.statuses.clone(),
+                    );
+                    (live.available_models.clone(), live.default_model_id.clone())
+                };
+                let _ = startup_refresh_state
+                    .ws_tx
+                    .send(WsServerMessage::ModelsCatalogUpdated {
+                        models_catalog: result.catalog.clone(),
+                        agent_discovery_statuses: result.statuses.clone(),
+                        available_models,
+                        default_model_id,
+                    });
+                startup_refresh_state.emit_ui_event(ServerUiEvent::ModelsCatalogUpdated {
+                    catalog: result.catalog,
+                    statuses: result.statuses,
+                });
+            });
+    }
 
     let bridge_live = Arc::clone(&live);
     let bridge_ws_tx = ws_tx.clone();

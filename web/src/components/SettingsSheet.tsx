@@ -18,9 +18,12 @@ import {
   normalizeLabelColor,
   sortSessionGroups,
   type AccessEndpoint,
+  type AgentDiscoveryStatus,
+  type AgentModelCatalog,
   type AppInfo,
   type AutoApproveConfig,
   type AutoApproveScope,
+  type CodingAgentSettings,
   type GitAccountPublic,
   type LabelColor,
   type Project,
@@ -36,6 +39,7 @@ import {
   saveThemePreference,
   type ThemePreference,
 } from "../lib/theme";
+import { CodingAgentsSettingsSection } from "./CodingAgentsSettingsSection";
 import { GitSettingsSection } from "./GitSettingsSection";
 import { LabelColorPicker } from "./LabelColorPicker";
 import { VoiceSettingsPanel } from "./VoiceSettingsPanel";
@@ -60,6 +64,15 @@ interface SettingsSheetProps {
   accessUrls: AccessEndpoint[];
   nodeName?: string;
   authRequired: boolean;
+  modelsCatalog?: AgentModelCatalog;
+  codingAgentSettings?: CodingAgentSettings;
+  agentDiscoveryStatuses?: AgentDiscoveryStatus[];
+  refreshingModels?: boolean;
+  onRefreshModels?: (agentType?: string) => Promise<void> | void;
+  onCodingAgentSettingsUpdated?: (
+    next: CodingAgentSettings,
+    statuses?: AgentDiscoveryStatus[]
+  ) => void;
   onKeepAwakeUpdated: (enabled: boolean) => void;
   onAutoApproveUpdated: (config: AutoApproveConfig) => void;
   onLabelUpserted: (label: SessionLabel) => void;
@@ -158,6 +171,12 @@ export function SettingsSheet({
   accessUrls,
   nodeName,
   authRequired,
+  modelsCatalog = {},
+  codingAgentSettings = { defaultAgent: "antigravity" },
+  agentDiscoveryStatuses = [],
+  refreshingModels = false,
+  onRefreshModels,
+  onCodingAgentSettingsUpdated,
   onKeepAwakeUpdated,
   onAutoApproveUpdated,
   onLabelUpserted,
@@ -1268,6 +1287,17 @@ export function SettingsSheet({
             <span className="field-label">Điều khiển giọng nói (Voice)</span>
             <VoiceSettingsPanel standalone />
           </div>
+
+          {onRefreshModels && onCodingAgentSettingsUpdated && (
+            <CodingAgentsSettingsSection
+              modelsCatalog={modelsCatalog}
+              settings={codingAgentSettings}
+              statuses={agentDiscoveryStatuses}
+              refreshingModels={refreshingModels}
+              onRefreshModels={onRefreshModels}
+              onSettingsUpdated={onCodingAgentSettingsUpdated}
+            />
+          )}
 
           <GitSettingsSection
             accounts={gitAccounts}
