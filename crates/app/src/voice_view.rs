@@ -1,13 +1,27 @@
-use agent_desk_core::voice::engine::{SpeechPriority, SpeechRequest, VoiceRuntimeEvent};
+use std::time::Duration;
+
+use agent_desk_core::acp::PendingPermissionInfo;
+use agent_desk_core::questions::parse_ask_question_items_from_json;
+use agent_desk_core::voice::engine::{
+    SpeechPriority, SpeechRequest, SttPermissionStatus, VoiceRuntimeEvent,
+};
 use agent_desk_core::voice::sanitizer::test_voice_sample;
 use agent_desk_core::voice::settings::{
     VoiceAnnounceScope, VoiceCompletionVerbosity, VoiceInputMode, VoiceLang, VoiceSettingsPatch,
 };
 use gpui::{Context, Div, FontWeight, SharedString, Stateful, Window, div, prelude::*, px};
 
+use crate::icons::{IconName, icon};
 use crate::state::ActiveModal;
 use crate::view::AgentDeskView;
-use crate::voice_state::{PlannedSpeech, resolve_active_voice_target};
+use crate::voice_dispatch::{
+    DesktopVoiceAction, VoiceDispatchContext, append_transcript_to_prompt,
+    plan_voice_transcript_dispatch,
+};
+use crate::voice_state::{
+    PlannedSpeech, VoiceSttOrigin, VoiceTarget, resolve_active_voice_target,
+    stt_permission_help_text, stt_status_label, truncate_interim_transcript,
+};
 
 fn format_voice_rate(rate: f32) -> String {
     let raw = format!("{rate:.2}");
@@ -19,7 +33,7 @@ fn voice_pill_button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     active: bool,
-    p: &'static crate::theme::ThemeTokens,
+    p: &crate::theme::ThemeTokens,
 ) -> Stateful<Div> {
     let idle_bg = if active {
         gpui::Rgba {
@@ -139,9 +153,6 @@ impl AgentDeskView {
             },
             cx,
         );
-        if !next_enabled {
-            self.handle_stop_voice_speaking(cx);
-        }
     }
 
     pub(crate) fn handle_update_voice_settings(
@@ -150,10 +161,27 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) {
         let was_enabled = self.state.voice.settings.enabled;
+        let prev_lang = self.state.voice.settings.lang;
+        let prev_input_mode = self.state.voice.settings.input_mode;
         self.state.voice.apply_settings_patch(&patch);
         if was_enabled && !self.state.voice.settings.enabled {
             self.voice_runtime.stop_speaking();
             self.state.voice.set_speaking(false, None);
+            self.cancel_voice_listening_and_auto_listen(cx);
+        } else {
+            if prev_input_mode == VoiceInputMode::AutoListen
+                && self.state.voice.settings.input_mode != VoiceInputMode::AutoListen
+            {
+                self.state.voice.cancel_pending_auto_listen();
+            }
+            if prev_lang != self.state.voice.settings.lang
+                && (self.state.voice.listening || self.voice_stt_starting)
+            {
+                self.cancel_voice_listening_and_auto_listen(cx);
+                self.state.voice.set_status_hint(Some(
+                    "Voice language changed — press Mic to start listening again.".to_string(),
+                ));
+            }
         }
         if let Some(store) = &self.settings_store
             && let Err(err) = store.save_voice_settings(&self.state.voice.settings)
@@ -254,6 +282,484 @@ impl AgentDeskView {
         cx.notify();
     }
 
+    pub(crate) fn handle_toggle_voice_listening(
+        &mut self,
+        origin: VoiceSttOrigin,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.voice.listening {
+            self.handle_stop_voice_listening(false, cx);
+            return;
+        }
+        if self.voice_stt_starting {
+            self.cancel_voice_listening_and_auto_listen(cx);
+            cx.notify();
+            return;
+        }
+        self.start_voice_listening(origin, cx);
+    }
+
+    pub(crate) fn handle_stop_voice_listening(
+        &mut self,
+        discard_result: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.voice.pending_start_origin = None;
+        self.state.voice.cancel_pending_auto_listen();
+        if self.voice_stt_starting && discard_result {
+            self.voice_stt_cancel_pending = true;
+        }
+        if discard_result {
+            if self.state.voice.listening_generation > 0 {
+                self.voice_stt_ended_gen = self
+                    .voice_stt_ended_gen
+                    .max(self.state.voice.listening_generation);
+            }
+            self.state.voice.listening = false;
+            self.state.voice.interim_transcript.clear();
+        }
+        self.voice_runtime.stop_listening(discard_result);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_voice_listening_and_auto_listen(&mut self, cx: &mut Context<Self>) {
+        self.state.voice.pending_start_origin = None;
+        self.state.voice.cancel_pending_auto_listen();
+        if self.voice_stt_starting {
+            self.voice_stt_cancel_pending = true;
+        }
+        let was_listening = self.state.voice.listening;
+        if was_listening || self.voice_stt_starting {
+            if self.state.voice.listening_generation > 0 {
+                self.voice_stt_ended_gen = self
+                    .voice_stt_ended_gen
+                    .max(self.state.voice.listening_generation);
+            }
+            self.state.voice.listening = false;
+            self.state.voice.interim_transcript.clear();
+            self.voice_runtime.stop_listening(true);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_request_or_recheck_stt_permission(&mut self, cx: &mut Context<Self>) {
+        self.state.voice.stt_supported = self.voice_runtime.stt_supported();
+        if !self.state.voice.stt_supported {
+            self.state.voice.set_status_hint(Some(
+                "Native speech recognition is not supported on this device.".to_string(),
+            ));
+            cx.notify();
+            return;
+        }
+        let status = self.voice_runtime.stt_permission_status();
+        self.state.voice.stt_permission = status;
+        match status {
+            SttPermissionStatus::NotDetermined => {
+                self.state.voice.pending_start_origin = None;
+                self.state.voice.set_status_hint(Some(
+                    "Requesting Microphone and Speech Recognition permissions...".to_string(),
+                ));
+                self.voice_runtime.request_stt_permissions();
+            }
+            SttPermissionStatus::Authorized => {
+                self.state.voice.set_status_hint(None);
+            }
+            other => {
+                let hint = stt_permission_help_text(other)
+                    .unwrap_or_else(|| stt_status_label(true, other));
+                self.state.voice.set_status_hint(Some(hint.to_string()));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn start_voice_listening(&mut self, origin: VoiceSttOrigin, cx: &mut Context<Self>) {
+        if !self.state.voice.settings.enabled {
+            return;
+        }
+        let supported = self.voice_runtime.stt_supported();
+        self.state.voice.stt_supported = supported;
+        if !supported {
+            self.state.voice.pending_start_origin = None;
+            self.state.voice.set_status_hint(Some(
+                "Native speech recognition is not supported on this device.".to_string(),
+            ));
+            cx.notify();
+            return;
+        }
+        // Guard TCC permission BEFORE calling `start_listening` so failed/unauthorized
+        // starts never interrupt active TTS playback.
+        let status = self.voice_runtime.stt_permission_status();
+        self.state.voice.stt_permission = status;
+        match status {
+            SttPermissionStatus::Authorized => {}
+            SttPermissionStatus::NotDetermined => {
+                self.state.voice.pending_start_origin = Some(origin);
+                self.state.voice.set_status_hint(Some(
+                    "Requesting Microphone and Speech Recognition permissions...".to_string(),
+                ));
+                self.voice_runtime.request_stt_permissions();
+                cx.notify();
+                return;
+            }
+            other => {
+                self.state.voice.pending_start_origin = None;
+                let hint = stt_permission_help_text(other)
+                    .unwrap_or_else(|| stt_status_label(true, other));
+                self.state.voice.set_status_hint(Some(hint.to_string()));
+                cx.notify();
+                return;
+            }
+        }
+
+        if self.voice_stt_starting || self.state.voice.listening {
+            return;
+        }
+
+        self.state.voice.pending_start_origin = None;
+        self.state.voice.cancel_pending_auto_listen();
+        self.state.voice.set_status_hint(None);
+        self.state.voice.interim_transcript.clear();
+        self.state.voice.stt_origin = origin;
+        self.state.voice.set_speaking(false, None);
+        self.voice_stt_starting = true;
+        self.voice_stt_cancel_pending = false;
+
+        let lang = self.state.voice.settings.lang;
+        let runtime = std::sync::Arc::clone(&self.voice_runtime);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { runtime.start_listening(lang) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.voice_stt_starting = false;
+                let cancelled = view.voice_stt_cancel_pending;
+                view.voice_stt_cancel_pending = false;
+                match result {
+                    Ok(generation) => {
+                        if cancelled || !view.state.voice.settings.enabled {
+                            view.voice_stt_ended_gen = view.voice_stt_ended_gen.max(generation);
+                            view.state.voice.listening = false;
+                            view.state.voice.interim_transcript.clear();
+                            view.voice_runtime.stop_listening(true);
+                        } else if generation > view.voice_stt_ended_gen {
+                            let _ = view.state.voice.begin_listening(generation, origin);
+                        }
+                    }
+                    Err(message) => {
+                        view.state.voice.listening = false;
+                        view.state.voice.interim_transcript.clear();
+                        view.state.voice.stt_permission =
+                            view.voice_runtime.stt_permission_status();
+                        if !cancelled {
+                            view.state
+                                .voice
+                                .set_status_hint(Some(format!("Voice input error: {message}")));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn schedule_auto_listen_timer(&mut self, timer_seq: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let origin = if view.state.new_session_draft.is_some() {
+                    None
+                } else {
+                    match resolve_active_voice_target(&view.state) {
+                        Some(VoiceTarget::Subagent { .. }) => Some(VoiceSttOrigin::Subagent),
+                        Some(VoiceTarget::Session { .. }) => Some(VoiceSttOrigin::Chat),
+                        None => None,
+                    }
+                };
+                if !view.voice_stt_starting
+                    && let Some(origin) = origin
+                    && view.state.voice.should_auto_listen_after_completion(
+                        timer_seq,
+                        view.state.voice.settings.enabled,
+                        view.state.voice.stt_supported,
+                        view.state.voice.stt_permission,
+                        view.state.voice.settings.input_mode == VoiceInputMode::AutoListen,
+                    )
+                {
+                    view.start_voice_listening(origin, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn active_voice_inline_permissions(&self) -> Vec<PendingPermissionInfo> {
+        let Some(target) = resolve_active_voice_target(&self.state) else {
+            return Vec::new();
+        };
+        let mut perms: Vec<PendingPermissionInfo> = match target {
+            VoiceTarget::Session { session_id } => self
+                .state
+                .pending_permissions
+                .values()
+                .filter(|perm| perm.belongs_to_session(&session_id))
+                .cloned()
+                .collect(),
+            VoiceTarget::Subagent { subagent_id, .. } => self
+                .state
+                .pending_permissions
+                .values()
+                .filter(|perm| perm.session_id == subagent_id)
+                .cloned()
+                .collect(),
+        };
+        perms.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        perms
+    }
+
+    fn resolve_question_step_meta(
+        &self,
+        inline_permissions: &[PendingPermissionInfo],
+        perm_id: &str,
+    ) -> (usize, usize, bool) {
+        let Some(perm) = inline_permissions.iter().find(|p| p.id == perm_id) else {
+            return (0, 1, false);
+        };
+        let questions = if !perm.questions.is_empty() {
+            perm.questions.clone()
+        } else {
+            parse_ask_question_items_from_json(&perm.args_json)
+        };
+        let total = questions.len().max(1);
+        let step_index = self
+            .state
+            .question_drafts
+            .get(perm_id)
+            .map_or(0, |d| d.step_index)
+            .min(total.saturating_sub(1));
+        let is_multi_select = questions.get(step_index).is_some_and(|q| q.is_multi_select);
+        (step_index, total, is_multi_select)
+    }
+
+    fn enqueue_voice_confirmation(&mut self, confirmation: String, auto_listen_after: bool) {
+        if confirmation.trim().is_empty() {
+            return;
+        }
+        if auto_listen_after && self.state.voice.settings.input_mode == VoiceInputMode::AutoListen {
+            self.state.voice.arm_auto_listen_for_next_tts();
+        }
+        self.enqueue_voice_text(confirmation, SpeechPriority::High, None);
+    }
+
+    fn handle_voice_final_transcript(
+        &mut self,
+        origin: VoiceSttOrigin,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let is_new_session =
+            origin == VoiceSttOrigin::NewSession || self.state.new_session_draft.is_some();
+        let allow_dictation = origin != VoiceSttOrigin::Subagent;
+        let inline_permissions = if is_new_session {
+            Vec::new()
+        } else {
+            self.active_voice_inline_permissions()
+        };
+        let actions = {
+            let ctx = VoiceDispatchContext {
+                settings: &self.state.voice.settings,
+                inline_permissions: &inline_permissions,
+                question_drafts: &self.state.question_drafts,
+                allow_dictation,
+                is_new_session,
+            };
+            plan_voice_transcript_dispatch(&text, &ctx)
+        };
+
+        for action in actions {
+            match action {
+                DesktopVoiceAction::StopSpeaking => {
+                    self.handle_stop_voice_speaking(cx);
+                }
+                DesktopVoiceAction::Replay => {
+                    self.handle_replay_voice_announcement(cx);
+                }
+                DesktopVoiceAction::SetStatusHint(hint) => {
+                    self.state.voice.set_status_hint(Some(hint));
+                }
+                DesktopVoiceAction::DecidePermission {
+                    permission_id,
+                    allow,
+                    confirmation,
+                } => {
+                    self.handle_permission_decision(&permission_id, allow, cx);
+                    self.enqueue_voice_confirmation(confirmation, false);
+                }
+                DesktopVoiceAction::ToggleQuestionOption {
+                    permission_id,
+                    option,
+                    confirmation,
+                    auto_listen_after,
+                } => {
+                    let (step_index, _total, is_multi_select) =
+                        self.resolve_question_step_meta(&inline_permissions, &permission_id);
+                    self.handle_toggle_question_option(
+                        &permission_id,
+                        step_index,
+                        &option,
+                        is_multi_select,
+                        cx,
+                    );
+                    self.enqueue_voice_confirmation(confirmation, auto_listen_after);
+                }
+                DesktopVoiceAction::AdvanceQuestionWithOption {
+                    permission_id,
+                    option,
+                    already_selected,
+                    confirmation,
+                } => {
+                    let (step_index, total, is_multi_select) =
+                        self.resolve_question_step_meta(&inline_permissions, &permission_id);
+                    if !already_selected {
+                        self.handle_toggle_question_option(
+                            &permission_id,
+                            step_index,
+                            &option,
+                            is_multi_select,
+                            cx,
+                        );
+                    }
+                    self.enqueue_voice_confirmation(confirmation, false);
+                    self.handle_step_question(&permission_id, 1, total, cx);
+                }
+                DesktopVoiceAction::SubmitQuestionWithOption {
+                    permission_id,
+                    option,
+                    already_selected,
+                    confirmation,
+                } => {
+                    let (step_index, _total, is_multi_select) =
+                        self.resolve_question_step_meta(&inline_permissions, &permission_id);
+                    if !already_selected {
+                        self.handle_toggle_question_option(
+                            &permission_id,
+                            step_index,
+                            &option,
+                            is_multi_select,
+                            cx,
+                        );
+                    }
+                    self.enqueue_voice_confirmation(confirmation, false);
+                    self.handle_submit_question_answers(&permission_id, cx);
+                }
+                DesktopVoiceAction::SetQuestionCustomText {
+                    permission_id,
+                    text: custom_text,
+                    confirmation,
+                    auto_listen_after,
+                } => {
+                    let (step_index, _total, _is_multi_select) =
+                        self.resolve_question_step_meta(&inline_permissions, &permission_id);
+                    self.state
+                        .set_question_custom_text(&permission_id, step_index, custom_text);
+                    self.active_wizard_perm_id = Some(permission_id);
+                    self.synced_wizard_target = None;
+                    self.sync_wizard_input_to_active_step(cx);
+                    self.enqueue_voice_confirmation(confirmation, auto_listen_after);
+                }
+                DesktopVoiceAction::AdvanceQuestionWithCustomText {
+                    permission_id,
+                    text: custom_text,
+                    confirmation,
+                } => {
+                    let (step_index, total, _is_multi_select) =
+                        self.resolve_question_step_meta(&inline_permissions, &permission_id);
+                    self.state
+                        .set_question_custom_text(&permission_id, step_index, custom_text);
+                    self.active_wizard_perm_id = Some(permission_id.clone());
+                    self.synced_wizard_target = None;
+                    self.sync_wizard_input_to_active_step(cx);
+                    self.enqueue_voice_confirmation(confirmation, false);
+                    self.handle_step_question(&permission_id, 1, total, cx);
+                }
+                DesktopVoiceAction::SubmitQuestionWithCustomText {
+                    permission_id,
+                    text: custom_text,
+                    confirmation,
+                } => {
+                    let (step_index, _total, _is_multi_select) =
+                        self.resolve_question_step_meta(&inline_permissions, &permission_id);
+                    self.state
+                        .set_question_custom_text(&permission_id, step_index, custom_text);
+                    self.active_wizard_perm_id = Some(permission_id.clone());
+                    self.synced_wizard_target = None;
+                    self.sync_wizard_input_to_active_step(cx);
+                    self.enqueue_voice_confirmation(confirmation, false);
+                    self.handle_submit_question_answers(&permission_id, cx);
+                }
+                DesktopVoiceAction::SubmitQuestion {
+                    permission_id,
+                    confirmation,
+                } => {
+                    self.enqueue_voice_confirmation(confirmation, false);
+                    self.handle_submit_question_answers(&permission_id, cx);
+                }
+                DesktopVoiceAction::AdvanceQuestion { permission_id } => {
+                    let (_step_index, total, _is_multi_select) =
+                        self.resolve_question_step_meta(&inline_permissions, &permission_id);
+                    self.handle_step_question(&permission_id, 1, total, cx);
+                }
+                DesktopVoiceAction::DictatePrompt {
+                    text: dictated,
+                    auto_send,
+                } => {
+                    let existing = self.composer.read(cx).content().to_string();
+                    let merged = append_transcript_to_prompt(&existing, &dictated);
+                    let can_auto_send = auto_send
+                        && origin != VoiceSttOrigin::NewSession
+                        && self.state.new_session_draft.is_none();
+                    if can_auto_send {
+                        if !self.state.composer_eligibility().is_editable() {
+                            self.state.voice.set_status_hint(Some(
+                                "Cannot send right now in the current session state.".to_string(),
+                            ));
+                        } else if self.state.workflows.attach.is_some() {
+                            self.composer_preview_mode = false;
+                            self.composer.update(cx, |composer, cx| {
+                                composer.restore_text(merged, cx);
+                            });
+                            self.sync_composer_state(cx);
+                            self.state.voice.set_status_hint(Some(
+                                "Voice text added to workflow prompt — press Enter to send."
+                                    .to_string(),
+                            ));
+                        } else {
+                            self.composer.update(cx, |composer, cx| {
+                                composer.restore_text(String::new(), cx);
+                            });
+                            self.submit_prompt_with_optional_window(merged, None, cx);
+                        }
+                    } else {
+                        self.composer_preview_mode = false;
+                        self.composer.update(cx, |composer, cx| {
+                            composer.restore_text(merged, cx);
+                        });
+                        self.sync_composer_state(cx);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn handle_voice_runtime_event(
         &mut self,
         event: VoiceRuntimeEvent,
@@ -266,28 +772,115 @@ impl AgentDeskView {
             VoiceRuntimeEvent::SpeechStarted { message_key, .. } => {
                 self.state.voice.set_speaking(true, message_key);
             }
-            VoiceRuntimeEvent::SpeechFinished { .. } => {
+            VoiceRuntimeEvent::SpeechFinished { completed, .. } => {
                 self.state.voice.set_speaking(false, None);
+                if self.state.voice.settings.input_mode == VoiceInputMode::AutoListen {
+                    if let Some(timer_seq) = self.state.voice.consume_auto_listen_on_tts_finished(
+                        completed,
+                        self.state.voice.settings.enabled,
+                        self.state.voice.stt_supported,
+                        self.state.voice.stt_permission,
+                    ) {
+                        self.schedule_auto_listen_timer(timer_seq, cx);
+                    }
+                } else {
+                    self.state.voice.cancel_pending_auto_listen();
+                }
             }
             VoiceRuntimeEvent::SpeechError { message, .. } => {
                 self.state.voice.set_speaking(false, None);
+                self.state.voice.cancel_pending_auto_listen();
                 self.state
                     .voice
-                    .set_status_hint(Some(format!("Lỗi đọc Voice: {message}")));
+                    .set_status_hint(Some(format!("Voice playback error: {message}")));
             }
-            // Wired to desktop STT state in Stage 5D-2 Task 5.
-            VoiceRuntimeEvent::SttPermission(_)
-            | VoiceRuntimeEvent::SttStarted { .. }
-            | VoiceRuntimeEvent::SttInterim { .. }
-            | VoiceRuntimeEvent::SttFinal { .. }
-            | VoiceRuntimeEvent::SttStopped { .. }
-            | VoiceRuntimeEvent::SttError { .. } => {}
+            VoiceRuntimeEvent::SttPermission(status) => {
+                self.state.voice.stt_permission = status;
+                if status == SttPermissionStatus::Authorized {
+                    if let Some(origin) = self.state.voice.pending_start_origin.take() {
+                        self.state.voice.set_status_hint(None);
+                        self.start_voice_listening(origin, cx);
+                    } else {
+                        self.state.voice.set_status_hint(None);
+                    }
+                } else if status != SttPermissionStatus::NotDetermined {
+                    let had_pending = self.state.voice.pending_start_origin.take().is_some();
+                    if had_pending {
+                        let hint = stt_permission_help_text(status).unwrap_or_else(|| {
+                            stt_status_label(self.state.voice.stt_supported, status)
+                        });
+                        self.state.voice.set_status_hint(Some(hint.to_string()));
+                    }
+                }
+            }
+            VoiceRuntimeEvent::SttStarted { generation } => {
+                if generation > self.voice_stt_ended_gen
+                    && generation >= self.state.voice.listening_generation
+                {
+                    let origin = self.state.voice.stt_origin;
+                    let _ = self.state.voice.begin_listening(generation, origin);
+                }
+            }
+            VoiceRuntimeEvent::SttInterim { generation, text } => {
+                let _ = self.state.voice.update_interim(generation, text);
+            }
+            VoiceRuntimeEvent::SttFinal { generation, text } => {
+                if generation == 0
+                    || generation <= self.voice_stt_last_final_gen
+                    || generation < self.state.voice.listening_generation
+                    || self.voice_stt_cancel_pending
+                    || !self.state.voice.settings.enabled
+                {
+                    return;
+                }
+                self.voice_stt_last_final_gen = generation;
+                self.voice_stt_ended_gen = self.voice_stt_ended_gen.max(generation);
+                let origin = self.state.voice.stt_origin;
+                if !self.state.voice.finish_listening(generation) && self.voice_stt_starting {
+                    self.state.voice.listening = false;
+                    self.state.voice.interim_transcript.clear();
+                }
+                self.handle_voice_final_transcript(origin, text, cx);
+            }
+            VoiceRuntimeEvent::SttStopped { generation } => {
+                if generation >= self.state.voice.listening_generation {
+                    self.voice_stt_ended_gen = self.voice_stt_ended_gen.max(generation);
+                }
+                let _ = self.state.voice.finish_listening(generation);
+            }
+            VoiceRuntimeEvent::SttError {
+                generation,
+                message,
+            } => {
+                let matches_current = generation == 0
+                    || generation == self.state.voice.listening_generation
+                    || (self.voice_stt_starting && generation > self.voice_stt_ended_gen);
+                if matches_current {
+                    if generation == 0 {
+                        self.state.voice.listening = false;
+                        self.state.voice.interim_transcript.clear();
+                    } else {
+                        self.voice_stt_ended_gen = self.voice_stt_ended_gen.max(generation);
+                        if !self.state.voice.finish_listening(generation) && self.voice_stt_starting
+                        {
+                            self.state.voice.listening = false;
+                            self.state.voice.interim_transcript.clear();
+                        }
+                    }
+                    self.state
+                        .voice
+                        .set_status_hint(Some(format!("Voice input error: {message}")));
+                }
+            }
         }
         cx.notify();
     }
 
-    pub(crate) fn handle_voice_target_changed(&mut self, _cx: &mut Context<Self>) {
+    pub(crate) fn handle_voice_target_changed(&mut self, cx: &mut Context<Self>) {
         let next = resolve_active_voice_target(&self.state);
+        if self.last_voice_target != next {
+            self.cancel_voice_listening_and_auto_listen(cx);
+        }
         if self
             .state
             .voice
@@ -299,15 +892,89 @@ impl AgentDeskView {
         self.last_voice_target = next;
     }
 
+    pub(crate) fn render_voice_mic_button(
+        &self,
+        id: impl Into<SharedString>,
+        origin: VoiceSttOrigin,
+        label: Option<&'static str>,
+        size_px: f32,
+        p: &'static crate::theme::ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let is_listening_here = self.state.voice.listening && self.state.voice.stt_origin == origin;
+        let is_starting_here = self.voice_stt_starting && self.state.voice.stt_origin == origin;
+        let (bg, hover_bg, border, ink) = if is_listening_here {
+            (
+                p.status_negative_surface,
+                crate::theme::status_tint_for_hex(0xef4444, 0.24, p),
+                p.status_negative_border,
+                p.status_negative_ink,
+            )
+        } else if is_starting_here {
+            (
+                p.accent_amber_surface,
+                p.accent_amber_hover,
+                p.accent_amber_border,
+                p.accent_amber_ink,
+            )
+        } else {
+            (p.bg_raised, p.bg_hover, p.border_hairline, p.text_secondary)
+        };
+
+        let mut btn = div()
+            .id(id.into())
+            .h(px(size_px))
+            .rounded_full()
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .hover(move |style| style.bg(hover_bg))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(5.0))
+            .flex_shrink_0()
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                if this.state.voice.listening {
+                    this.handle_stop_voice_listening(false, cx);
+                } else {
+                    this.handle_toggle_voice_listening(origin, cx);
+                }
+            }))
+            .child(icon(IconName::Mic, ink, px(13.0)));
+
+        if let Some(text) = label {
+            btn = btn
+                .px(px(10.0))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ink)
+                .child(if is_listening_here {
+                    "Stop"
+                } else if is_starting_here {
+                    "Starting..."
+                } else {
+                    text
+                });
+        } else {
+            btn = btn.w(px(size_px));
+        }
+
+        btn
+    }
+
     pub(crate) fn render_voice_status_strip(
         &self,
         compact: bool,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let listening = self.state.voice.listening;
+        let starting = self.voice_stt_starting;
         let speaking = self.state.voice.speaking;
         let hint = self.state.voice.status_hint.clone();
-        if !speaking && hint.is_none() {
+        if !listening && !starting && !speaking && hint.is_none() {
             return None;
         }
 
@@ -323,6 +990,78 @@ impl AgentDeskView {
             .flex_wrap()
             .items_center()
             .gap(px(8.0));
+
+        if listening || starting {
+            let interim = truncate_interim_transcript(&self.state.voice.interim_transcript, 72);
+            let mut pill = div()
+                .max_w_full()
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(999.0))
+                .border_1()
+                .border_color(if listening {
+                    p.status_negative_border
+                } else {
+                    p.accent_amber_border
+                })
+                .bg(if listening {
+                    p.status_negative_surface
+                } else {
+                    p.accent_amber_surface
+                })
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon(
+                    IconName::Mic,
+                    if listening {
+                        p.status_negative_ink
+                    } else {
+                        p.accent_amber_ink
+                    },
+                    px(12.0),
+                ))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if listening {
+                            p.status_negative_ink
+                        } else {
+                            p.accent_amber_ink
+                        })
+                        .child(if listening {
+                            "Listening..."
+                        } else {
+                            "Starting mic..."
+                        }),
+                );
+
+            if !interim.is_empty() {
+                pill = pill.child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_xs()
+                        .text_color(p.text_primary)
+                        .child(interim),
+                );
+            }
+
+            pill = pill.child(
+                voice_pill_button("voice-strip-stop-listen", "Stop", false, p).on_click(
+                    cx.listener(|this, _event, _window, cx| {
+                        if this.state.voice.listening {
+                            this.handle_stop_voice_listening(false, cx);
+                        } else {
+                            this.cancel_voice_listening_and_auto_listen(cx);
+                        }
+                    }),
+                ),
+            );
+            bar = bar.child(pill);
+        }
 
         if speaking {
             bar = bar.child(
@@ -386,7 +1125,7 @@ impl AgentDeskView {
             );
         }
 
-        if !speaking && self.state.voice.last_announcement.is_some() {
+        if !listening && !starting && !speaking && self.state.voice.last_announcement.is_some() {
             bar = bar.child(
                 voice_pill_button("voice-strip-replay", "Replay", false, p).on_click(cx.listener(
                     |this, _event, _window, cx| {
@@ -728,28 +1467,16 @@ impl AgentDeskView {
                             },
                         )),
                     ), p))
-            .child(voice_section_label("NHẬP GIỌNG NÓI (STT — Nhịp 5D-2)", p))
-            .child(
-                div()
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(crate::theme::status_tint_for_hex(0xf59e0b, 0.267, p))
-                    .bg(crate::theme::status_tint_for_hex(0xf59e0b, 0.078, p))
-                    .text_size(px(11.0))
-                    .text_color(crate::theme::status_ink_for_hex(0xfde68a, p))
-                    .child("Micro native (macOS Speech.framework) sẽ được kích hoạt ở nhịp 5D-2. Hiện tại bạn có thể dùng macOS Dictation (nhấn Fn × 2) để đọc trực tiếp vào khung nhập prompt, hoặc dùng đầy đủ 2 chiều trên Mobile PWA."),
-            )
+            .child(voice_section_label("SPEECH INPUT (STT — macOS Speech.framework)", p))
+            .child(self.render_voice_tcc_status_box(false, p, cx))
             .child(voice_setting_row(
-                "Cách bật micro (lưu sẵn)",
-                "Cấu hình sẵn cho nhịp 5D-2.",
+                "Microphone trigger",
+                "Tap to talk opens the mic manually; Auto-listen re-opens after confirmation replies.",
                 div()
                     .flex()
                     .gap(px(4.0))
                     .child(
-                        voice_pill_button("voice-input-tap", "Chạm nói", s.input_mode == VoiceInputMode::TapToTalk, p)
+                        voice_pill_button("voice-input-tap", "Tap to talk", s.input_mode == VoiceInputMode::TapToTalk, p)
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.handle_update_voice_settings(
                                 VoiceSettingsPatch {
@@ -761,7 +1488,7 @@ impl AgentDeskView {
                         })),
                     )
                     .child(
-                        voice_pill_button("voice-input-auto", "Tự nghe", s.input_mode == VoiceInputMode::AutoListen, p)
+                        voice_pill_button("voice-input-auto", "Auto-listen", s.input_mode == VoiceInputMode::AutoListen, p)
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.handle_update_voice_settings(
                                 VoiceSettingsPatch {
@@ -773,10 +1500,10 @@ impl AgentDeskView {
                         })),
                     ), p))
             .child(voice_setting_row(
-                "Tự gửi sau khi nói (lưu sẵn)",
-                "Tự gửi prompt khi bật STT native ở nhịp 5D-2.",
+                "Auto-send after speaking",
+                "Turn off to review and edit the prompt before sending.",
                 div().child(
-                    voice_pill_button("voice-auto-send", if s.auto_send { "Bật" } else { "Tắt" }, s.auto_send, p)
+                    voice_pill_button("voice-auto-send", if s.auto_send { "On" } else { "Off" }, s.auto_send, p)
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         let next = !this.state.voice.settings.auto_send;
                         this.handle_update_voice_settings(
@@ -789,10 +1516,10 @@ impl AgentDeskView {
                     })),
                 ), p))
             .child(voice_setting_row(
-                "Lệnh thoại duyệt & trả lời (lưu sẵn)",
-                "Hỗ trợ duyệt/bỏ qua/chọn phương án khi bật STT native ở nhịp 5D-2.",
+                "Voice commands for approvals & answers",
+                "Recognize approve, skip, choose 1, recommended, repeat, and stop speaking.",
                 div().child(
-                    voice_pill_button("voice-commands-toggle", if s.voice_commands { "Bật" } else { "Tắt" }, s.voice_commands, p)
+                    voice_pill_button("voice-commands-toggle", if s.voice_commands { "On" } else { "Off" }, s.voice_commands, p)
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         let next = !this.state.voice.settings.voice_commands;
                         this.handle_update_voice_settings(
@@ -838,5 +1565,121 @@ impl AgentDeskView {
                     ),
             )
             .child(content)
+    }
+
+    pub(crate) fn render_voice_tcc_status_box(
+        &self,
+        settings_tab: bool,
+        p: &crate::theme::ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let supported = self.state.voice.stt_supported;
+        let permission = self.state.voice.stt_permission;
+        let status_label = stt_status_label(supported, permission);
+        let help_text = supported
+            .then(|| stt_permission_help_text(permission))
+            .flatten();
+
+        let (border_color, bg_color, ink_color, badge_icon) = if !supported {
+            (
+                p.border_hairline,
+                p.bg_raised,
+                p.text_muted,
+                IconName::AlertTriangle,
+            )
+        } else {
+            match permission {
+                SttPermissionStatus::Authorized => (
+                    p.status_positive_border,
+                    p.status_positive_surface,
+                    p.status_positive_ink,
+                    IconName::CheckCircle,
+                ),
+                SttPermissionStatus::NotDetermined => (
+                    p.accent_amber_border,
+                    p.accent_amber_surface,
+                    p.accent_amber_ink,
+                    IconName::Mic,
+                ),
+                SttPermissionStatus::MicDenied
+                | SttPermissionStatus::SpeechDenied
+                | SttPermissionStatus::Restricted
+                | SttPermissionStatus::Unavailable => (
+                    p.status_negative_border,
+                    p.status_negative_surface,
+                    p.status_negative_ink,
+                    IconName::AlertTriangle,
+                ),
+            }
+        };
+
+        let mut row = div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(border_color)
+            .bg(bg_color)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_start()
+                    .gap(px(9.0))
+                    .child(icon(badge_icon, ink_color, px(15.0)).flex_shrink_0())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ink_color)
+                                    .child(format!(
+                                        "Microphone & Speech Recognition: {status_label}"
+                                    )),
+                            )
+                            .when_some(help_text, |el, help| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_secondary)
+                                        .child(help),
+                                )
+                            }),
+                    ),
+            );
+
+        if supported {
+            let btn_id = if settings_tab {
+                "s-voice-stt-perm-btn"
+            } else {
+                "voice-modal-stt-perm-btn"
+            };
+            let btn_label = if permission == SttPermissionStatus::NotDetermined {
+                "Request Permission"
+            } else {
+                "Recheck"
+            };
+            row = row.child(
+                voice_pill_button(btn_id, btn_label, false, p).on_click(cx.listener(
+                    |this, _event, _window, cx| {
+                        this.handle_request_or_recheck_stt_permission(cx);
+                    },
+                )),
+            );
+        }
+
+        row
     }
 }

@@ -9,27 +9,22 @@ use agent_desk_core::voice::settings::VoiceSettings;
 use crate::state::QuestionWizardDraft;
 
 /// English hint shown when multiple requests are waiting for approval or answers.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const MULTI_PERMISSION_VOICE_HINT: &str =
     "Multiple requests are waiting — please click directly to avoid approving the wrong one.";
 
 /// English hint shown when voice commands are disabled and dictation is unavailable.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const VOICE_COMMANDS_DISABLED_HINT: &str =
     "Enable Voice Commands in Voice Settings to approve by voice.";
 
 /// English hint shown when trying to submit an unanswered question step by voice.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const QUESTION_UNANSWERED_HINT: &str =
     "Please select an option or speak an answer before submitting.";
 
 /// English hint shown when dictation is unavailable (e.g., Subagent view without composer).
-#[cfg_attr(not(test), allow(dead_code))]
 pub const SUBAGENT_NO_DICTATION_HINT: &str =
     "Say approve, skip, or click a button directly on screen.";
 
 /// Appends a finalized speech transcript onto an existing prompt draft using natural spacing.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn append_transcript_to_prompt(current: &str, transcript: &str) -> String {
     let spoken = transcript.trim();
     if spoken.is_empty() {
@@ -46,7 +41,6 @@ pub fn append_transcript_to_prompt(current: &str, transcript: &str) -> String {
 }
 
 /// Pure planned actions produced from a finalized desktop voice transcript.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesktopVoiceAction {
     StopSpeaking,
@@ -105,7 +99,6 @@ pub enum DesktopVoiceAction {
 }
 
 /// Contextual inputs required to plan how a finalized transcript should be dispatched.
-#[cfg_attr(not(test), allow(dead_code))]
 pub struct VoiceDispatchContext<'a> {
     pub settings: &'a VoiceSettings,
     pub inline_permissions: &'a [PendingPermissionInfo],
@@ -143,7 +136,6 @@ fn is_step_answered(draft: Option<&QuestionWizardDraft>, step_index: usize) -> b
 /// - When `ctx.is_new_session` is `true`, strictly returns dictation only with `auto_send: false`.
 /// - When multiple permissions are pending, short commands emit `MULTI_PERMISSION_VOICE_HINT`.
 /// - When `voice_commands` is `false`, commands are ignored and transcript is dictated (or hinted).
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn plan_voice_transcript_dispatch(
     transcript: &str,
     ctx: &VoiceDispatchContext<'_>,
