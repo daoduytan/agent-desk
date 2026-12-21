@@ -9519,7 +9519,7 @@ impl AgentDeskView {
         .detach();
     }
 
-    fn active_split_subagent_ids(&self) -> HashSet<String> {
+    pub(crate) fn active_split_subagent_ids(&self) -> HashSet<String> {
         let scope = self.state.active_split_scope();
         let Some(layout) = self.state.split_workspace.layout_for_scope(&scope) else {
             return HashSet::new();
