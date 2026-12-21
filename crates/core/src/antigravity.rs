@@ -944,6 +944,7 @@ fn build_chat_message(
             backend_session_id: String::new(),
             source_step_index: None,
             is_branch_context: false,
+            spawned_subagents: Vec::new(),
             created_at_ms,
         },
     ))

@@ -41,6 +41,7 @@ pub fn normalize_branch_snapshot(
             normalized.session_id = sid.to_string();
             normalized.step_index = idx.saturating_sub(total);
             normalized.is_branch_context = true;
+            normalized.spawned_subagents.clear();
             normalized
         })
         .collect()
@@ -580,5 +581,27 @@ mod tests {
         assert!(merged_stray.contains("Step 2/2"));
         assert!(merged_stray.contains("hidden role"));
         assert_eq!(strip_handoff_context(&merged_stray), "Continue feature");
+    }
+
+    #[test]
+    fn normalize_branch_snapshot_strips_spawned_subagents() {
+        let source = vec![ChatMessage {
+            id: "src-1".into(),
+            session_id: "src".into(),
+            step_index: 5,
+            role: "assistant".into(),
+            content: "Spawning worker".into(),
+            spawned_subagents: vec![crate::models::SpawnedSubagentRef {
+                id: "sub-from-src".into(),
+                name: "Worker".into(),
+                role: "research".into(),
+            }],
+            ..ChatMessage::default()
+        }];
+        let normalized = normalize_branch_snapshot("branch-1", &source);
+        assert_eq!(normalized.len(), 1);
+        assert!(normalized[0].is_branch_context);
+        assert_eq!(normalized[0].step_index, -1);
+        assert!(normalized[0].spawned_subagents.is_empty());
     }
 }
