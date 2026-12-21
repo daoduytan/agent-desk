@@ -13,9 +13,12 @@ function normalizeSubagentId(id: string): string {
   return String(id || "").trim().toLowerCase();
 }
 
-function matchesSubagentToolName(toolName: string): boolean {
+function matchesSubagentLaunchTool(toolName: string, toolArgs: string): boolean {
   const trimmed = String(toolName || "").trim().toLowerCase();
-  return trimmed === "invoke_subagent" || trimmed === "swarm";
+  if (trimmed === "invoke_subagent") return true;
+  if (trimmed !== "swarm") return false;
+  const args = parseToolArgs(toolArgs);
+  return typeof args?.action === "string" && args.action.trim().toLowerCase() === "add";
 }
 
 function compareAscii(a: string, b: string): number {
@@ -133,7 +136,7 @@ export function isSubagentLaunchOnlyMessage(msg: ChatMessage): boolean {
     !msg.isBranchContext &&
     Boolean(msg.spawnedSubagents && msg.spawnedSubagents.length > 0) &&
     isToolOnlyMessage(msg) &&
-    matchesSubagentToolName(msg.toolName)
+    matchesSubagentLaunchTool(msg.toolName, msg.toolArgs)
   );
 }
 
@@ -141,7 +144,7 @@ export function shouldHideRedundantSubagentToolBlock(msg: ChatMessage): boolean 
   return (
     !msg.isBranchContext &&
     Boolean(msg.spawnedSubagents && msg.spawnedSubagents.length > 0) &&
-    matchesSubagentToolName(msg.toolName)
+    matchesSubagentLaunchTool(msg.toolName, msg.toolArgs)
   );
 }
 

@@ -9604,11 +9604,9 @@ impl AgentDeskView {
                 let start = range.start;
                 self.chat_rows = next_rows;
                 self.chat_list.splice(range, count);
-                if target_norm.is_some() {
-                    for (ix, row) in self.chat_rows.iter().take(start).enumerate() {
-                        if row_matches(row, target_norm.as_deref()) {
-                            self.chat_list.splice(ix..ix.saturating_add(1), 1);
-                        }
+                for (ix, row) in self.chat_rows.iter().take(start).enumerate() {
+                    if row_matches(row, target_norm.as_deref()) {
+                        self.chat_list.splice(ix..ix.saturating_add(1), 1);
                     }
                 }
             }

@@ -322,3 +322,77 @@ test("9. isSubagentView: true emits neither subagent_group nor subagents_fallbac
   assert.equal(items.some((it) => it.type === "subagent_group"), false);
   assert.equal(items.some((it) => it.type === "subagents_fallback"), false);
 });
+
+test("10. swarm only suppresses launch step and hides tool block when action is add", () => {
+  const swarmList = makeMsg({
+    id: "m-swarm-list",
+    role: "tool",
+    toolName: "swarm",
+    toolArgs: '{"action":"list"}',
+    content: "Tool: swarm",
+    stepIndex: 10,
+    spawnedSubagents: [{ id: "sub-list", name: "Worker", role: "coder" }],
+  });
+  const swarmListProse = makeMsg({
+    id: "m-swarm-list-prose",
+    role: "assistant",
+    toolName: "swarm",
+    toolArgs: '{"action":"list"}',
+    content: "Checking swarm status",
+    stepIndex: 11,
+    spawnedSubagents: [{ id: "sub-list", name: "Worker", role: "coder" }],
+  });
+  const swarmEmptyArgs = makeMsg({
+    id: "m-swarm-empty",
+    role: "tool",
+    toolName: "swarm",
+    toolArgs: "",
+    content: "Tool: swarm",
+    stepIndex: 12,
+    spawnedSubagents: [{ id: "sub-empty", name: "Worker", role: "coder" }],
+  });
+  const swarmAdd = makeMsg({
+    id: "m-swarm-add",
+    role: "tool",
+    toolName: "SWARM",
+    toolArgs: '{"action":"add"}',
+    content: "Tool: SWARM",
+    stepIndex: 13,
+    spawnedSubagents: [{ id: "sub-add", name: "Adder", role: "coder" }],
+  });
+  const swarmAddUpper = makeMsg({
+    id: "m-swarm-add-upper",
+    role: "tool",
+    toolName: "swarm",
+    toolArgs: '{"action":" ADD "}',
+    content: "Tool: swarm",
+    stepIndex: 14,
+    spawnedSubagents: [{ id: "sub-add-2", name: "Adder 2", role: "coder" }],
+  });
+
+  assert.equal(isSubagentLaunchOnlyMessage(swarmList), false);
+  assert.equal(shouldHideRedundantSubagentToolBlock(swarmList), false);
+  assert.equal(shouldHideRedundantSubagentToolBlock(swarmListProse), false);
+  assert.equal(isSubagentLaunchOnlyMessage(swarmEmptyArgs), false);
+  assert.equal(shouldHideRedundantSubagentToolBlock(swarmEmptyArgs), false);
+
+  const listItems = buildChatStreamItems([swarmList], { subagents: [] });
+  assert.deepEqual(
+    listItems.map((it) => it.type),
+    ["tool_group", "subagent_group"]
+  );
+  assert.equal(listItems[0].steps[0].id, "m-swarm-list");
+  assert.equal(listItems[1].items[0].id, "sub-list");
+
+  assert.equal(isSubagentLaunchOnlyMessage(swarmAdd), true);
+  assert.equal(shouldHideRedundantSubagentToolBlock(swarmAdd), true);
+  assert.equal(isSubagentLaunchOnlyMessage(swarmAddUpper), true);
+  assert.equal(shouldHideRedundantSubagentToolBlock(swarmAddUpper), true);
+
+  const addItems = buildChatStreamItems([swarmAdd], { subagents: [] });
+  assert.deepEqual(
+    addItems.map((it) => it.type),
+    ["subagent_group"]
+  );
+  assert.equal(addItems[0].items[0].id, "sub-add");
+});
