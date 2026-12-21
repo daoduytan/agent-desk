@@ -2,14 +2,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use agent_desk_core::acp::PendingPermissionInfo;
 use agent_desk_core::models::{ChatMessage, Session, SessionStatus};
-use agent_desk_core::voice::engine::{SpeechPriority, SystemVoiceInfo};
+use agent_desk_core::voice::engine::{SpeechPriority, SttPermissionStatus, SystemVoiceInfo};
 use agent_desk_core::voice::sanitizer::{
     build_completion_announcement, build_completion_count_announcement, build_error_announcement,
     build_permission_announcement, sanitize_for_speech,
 };
 use agent_desk_core::voice::settings::{VoiceAnnounceScope, VoiceSettings, VoiceSettingsPatch};
 
-use crate::split_layout::SplitLeafTarget;
+use crate::split_layout::{SplitLeafTarget, SplitWorkspaceLayout};
 use crate::state::{ChatViewMode, WorkspaceState};
 
 const MAX_SEEN_VOICE_KEYS: usize = 250;
@@ -107,6 +107,122 @@ pub fn resolve_active_voice_target(state: &WorkspaceState) -> Option<VoiceTarget
     }
 }
 
+/// Surface that initiated the active desktop STT listening session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VoiceSttOrigin {
+    #[default]
+    Chat,
+    Subagent,
+    NewSession,
+}
+
+/// Returns whether Column 3 owns rendering the single `VoiceStatusStrip`.
+pub fn col3_renders_voice_strip(state: &WorkspaceState) -> bool {
+    let is_tool_screen = matches!(
+        state.chat_view_mode,
+        ChatViewMode::Workflows | ChatViewMode::PullRequests | ChatViewMode::Extensions
+    );
+    let is_split_active = !is_tool_screen
+        && state.new_session_draft.is_none()
+        && state
+            .split_workspace
+            .layout_for_scope(&state.active_split_scope())
+            .is_some_and(SplitWorkspaceLayout::is_split);
+    is_tool_screen || is_split_active || state.new_session_draft.is_some()
+}
+
+/// Action plan for Spotlight's `ToggleVoiceListening` command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpotlightVoiceTogglePlan {
+    StopOrCancel,
+    Hint(&'static str),
+    Start(VoiceSttOrigin),
+}
+
+/// Routes Spotlight voice toggling, stopping cleanly on any screen and guarding non-Chat states.
+pub fn plan_spotlight_voice_toggle(
+    state: &WorkspaceState,
+    is_stt_starting: bool,
+) -> SpotlightVoiceTogglePlan {
+    if state.voice.listening || is_stt_starting {
+        return SpotlightVoiceTogglePlan::StopOrCancel;
+    }
+    if !state.voice.settings.enabled {
+        return SpotlightVoiceTogglePlan::Hint("Enable Voice in Settings to use voice input.");
+    }
+    if state.new_session_draft.is_some() {
+        return SpotlightVoiceTogglePlan::Start(VoiceSttOrigin::NewSession);
+    }
+    match resolve_active_voice_target(state) {
+        Some(VoiceTarget::Subagent { .. }) => {
+            SpotlightVoiceTogglePlan::Start(VoiceSttOrigin::Subagent)
+        }
+        Some(VoiceTarget::Session { .. }) => SpotlightVoiceTogglePlan::Start(VoiceSttOrigin::Chat),
+        None => SpotlightVoiceTogglePlan::Hint("Open a chat or subagent to use voice input."),
+    }
+}
+
+/// Concise English status label for desktop STT capability and TCC permission state.
+pub fn stt_status_label(stt_supported: bool, permission: SttPermissionStatus) -> &'static str {
+    if !stt_supported {
+        return "Not supported";
+    }
+    match permission {
+        SttPermissionStatus::Authorized => "Ready",
+        SttPermissionStatus::NotDetermined => "Permission needed",
+        SttPermissionStatus::MicDenied => "Microphone denied",
+        SttPermissionStatus::SpeechDenied => "Speech recognition denied",
+        SttPermissionStatus::Restricted => "Restricted",
+        SttPermissionStatus::Unavailable => "Unavailable",
+    }
+}
+
+/// Actionable English System Settings guidance when STT permission is blocked or unavailable.
+pub fn stt_permission_help_text(permission: SttPermissionStatus) -> Option<&'static str> {
+    match permission {
+        SttPermissionStatus::Authorized | SttPermissionStatus::NotDetermined => None,
+        SttPermissionStatus::MicDenied => {
+            Some("Open System Settings → Privacy & Security → Microphone and enable Agent Desk.")
+        }
+        SttPermissionStatus::SpeechDenied => Some(
+            "Open System Settings → Privacy & Security → Speech Recognition and enable Agent Desk.",
+        ),
+        SttPermissionStatus::Restricted => {
+            Some("Microphone or Speech Recognition is restricted by macOS policies on this device.")
+        }
+        SttPermissionStatus::Unavailable => {
+            Some("Speech recognition is currently unavailable on this device.")
+        }
+    }
+}
+
+/// Truncates a live interim transcript on UTF-8 character boundaries, keeping the trailing words.
+pub fn truncate_interim_transcript(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let skip = count.saturating_sub(keep);
+    let tail: String = trimmed.chars().skip(skip).collect();
+    format!("…{}", tail.trim_start())
+}
+
+/// Returns whether the compact Mic control should appear in the Subagent read-only footer.
+pub fn should_show_subagent_mic(
+    voice_enabled: bool,
+    stt_supported: bool,
+    subagent_perm_count: usize,
+    speaking: bool,
+    listening: bool,
+) -> bool {
+    voice_enabled && stt_supported && (subagent_perm_count == 1 || speaking || listening)
+}
+
 /// GPU-free desktop Voice state, deduplication ledger, and speech planner.
 #[derive(Debug, Clone)]
 pub struct DesktopVoiceState {
@@ -117,6 +233,16 @@ pub struct DesktopVoiceState {
     pub speaking_message_key: Option<String>,
     pub status_hint: Option<String>,
     pub last_announcement: Option<String>,
+    pub stt_supported: bool,
+    pub stt_permission: SttPermissionStatus,
+    pub listening: bool,
+    pub listening_generation: u64,
+    pub interim_transcript: String,
+    pub auto_listen_armed: bool,
+    pub auto_listen_speech_id: Option<String>,
+    pub auto_listen_timer_seq: u64,
+    pub stt_origin: VoiceSttOrigin,
+    pub pending_start_origin: Option<VoiceSttOrigin>,
     seen_order: VecDeque<String>,
     seen_set: HashSet<String>,
     prev_session_statuses: HashMap<String, SessionStatus>,
@@ -150,6 +276,16 @@ impl DesktopVoiceState {
             speaking_message_key: None,
             status_hint: None,
             last_announcement: None,
+            stt_supported: false,
+            stt_permission: SttPermissionStatus::Unavailable,
+            listening: false,
+            listening_generation: 0,
+            interim_transcript: String::new(),
+            auto_listen_armed: false,
+            auto_listen_speech_id: None,
+            auto_listen_timer_seq: 0,
+            stt_origin: VoiceSttOrigin::default(),
+            pending_start_origin: None,
             seen_order: VecDeque::new(),
             seen_set: HashSet::new(),
             prev_session_statuses: HashMap::new(),
@@ -187,6 +323,112 @@ impl DesktopVoiceState {
         if !text.trim().is_empty() {
             self.last_announcement = Some(text);
         }
+    }
+
+    /// Transitions into active listening for `generation`, cancelling any pending auto-listen timer.
+    ///
+    /// Returns `false` and leaves state untouched if `generation` would regress below
+    /// `listening_generation`.
+    pub fn begin_listening(&mut self, generation: u64, origin: VoiceSttOrigin) -> bool {
+        if generation < self.listening_generation {
+            return false;
+        }
+        self.cancel_pending_auto_listen();
+        self.interim_transcript.clear();
+        self.pending_start_origin = None;
+        self.listening = true;
+        self.listening_generation = generation;
+        self.stt_origin = origin;
+        self.set_speaking(false, None);
+        true
+    }
+
+    /// Updates `interim_transcript` only when actively listening on the matching `generation`.
+    pub fn update_interim(&mut self, generation: u64, text: String) -> bool {
+        if self.listening && generation == self.listening_generation {
+            self.interim_transcript = text;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ends active listening only when `generation` matches the current listening session.
+    pub fn finish_listening(&mut self, generation: u64) -> bool {
+        if self.listening && generation == self.listening_generation {
+            self.listening = false;
+            self.interim_transcript.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Arms auto-listen to open the microphone after `speech_id` finishes playing.
+    pub fn arm_auto_listen_for_speech(&mut self, speech_id: String) {
+        self.auto_listen_armed = true;
+        self.auto_listen_speech_id = Some(speech_id);
+    }
+
+    /// Consumes the armed auto-listen flag when `speech_id` matches the armed utterance,
+    /// returning a new timer token if eligible. Stale/mismatched utterance IDs leave armed state intact.
+    pub fn consume_auto_listen_on_tts_finished(
+        &mut self,
+        speech_id: &str,
+        completed: bool,
+        voice_enabled: bool,
+        stt_supported: bool,
+        permission: SttPermissionStatus,
+    ) -> Option<u64> {
+        if self.auto_listen_speech_id.as_deref() != Some(speech_id) {
+            return None;
+        }
+        let was_armed = self.auto_listen_armed;
+        self.auto_listen_armed = false;
+        self.auto_listen_speech_id = None;
+        self.auto_listen_timer_seq = self.auto_listen_timer_seq.saturating_add(1);
+        if was_armed
+            && completed
+            && voice_enabled
+            && stt_supported
+            && permission == SttPermissionStatus::Authorized
+        {
+            Some(self.auto_listen_timer_seq)
+        } else {
+            None
+        }
+    }
+
+    /// Advances `auto_listen_timer_seq` to invalidate in-flight timers without clearing
+    /// `auto_listen_armed` (which may belong to the TTS utterance that just started).
+    pub fn invalidate_auto_listen_timer(&mut self) {
+        self.auto_listen_timer_seq = self.auto_listen_timer_seq.saturating_add(1);
+    }
+
+    /// Clears `auto_listen_armed` / `auto_listen_speech_id` and advances `auto_listen_timer_seq`.
+    pub fn cancel_pending_auto_listen(&mut self) {
+        self.auto_listen_armed = false;
+        self.auto_listen_speech_id = None;
+        self.invalidate_auto_listen_timer();
+    }
+
+    /// Validates that a delayed auto-listen timer callback is still current and safe to open the mic.
+    pub fn should_auto_listen_after_completion(
+        &self,
+        seq: u64,
+        voice_enabled: bool,
+        stt_supported: bool,
+        permission: SttPermissionStatus,
+        auto_listen_setting: bool,
+    ) -> bool {
+        seq != 0
+            && seq == self.auto_listen_timer_seq
+            && voice_enabled
+            && stt_supported
+            && permission == SttPermissionStatus::Authorized
+            && auto_listen_setting
+            && !self.listening
+            && !self.speaking
     }
 
     pub fn mark_seen_key(&mut self, key: String) -> bool {
@@ -935,5 +1177,403 @@ mod tests {
             ..ChatMessage::default()
         };
         assert!(voice.can_speak_message(&code_only));
+    }
+
+    #[test]
+    fn voice_state_stt_generation_filtering_and_origin() {
+        let mut voice = DesktopVoiceState::default();
+        voice.set_speaking(true, Some("m1".to_string()));
+        voice.pending_start_origin = Some(VoiceSttOrigin::Subagent);
+        voice.arm_auto_listen_for_speech("s-1".to_string());
+        let prev_seq = voice.auto_listen_timer_seq;
+
+        assert!(voice.begin_listening(7, VoiceSttOrigin::Subagent));
+        assert!(voice.listening);
+        assert_eq!(voice.listening_generation, 7);
+        assert_eq!(voice.stt_origin, VoiceSttOrigin::Subagent);
+        assert!(voice.interim_transcript.is_empty());
+        assert!(voice.pending_start_origin.is_none());
+        assert!(!voice.auto_listen_armed);
+        assert!(voice.auto_listen_speech_id.is_none());
+        assert!(voice.auto_listen_timer_seq > prev_seq);
+        assert!(!voice.speaking);
+
+        // Stale SttStarted must not regress listening_generation or overwrite origin.
+        assert!(!voice.begin_listening(6, VoiceSttOrigin::Chat));
+        assert_eq!(voice.listening_generation, 7);
+        assert_eq!(voice.stt_origin, VoiceSttOrigin::Subagent);
+
+        assert!(!voice.update_interim(6, "stale".to_string()));
+        assert!(voice.interim_transcript.is_empty());
+        assert!(voice.update_interim(7, "hello world".to_string()));
+        assert_eq!(voice.interim_transcript, "hello world");
+
+        assert!(!voice.finish_listening(6));
+        assert!(voice.listening);
+        assert_eq!(voice.interim_transcript, "hello world");
+
+        assert!(voice.finish_listening(7));
+        assert!(!voice.listening);
+        assert!(voice.interim_transcript.is_empty());
+        assert!(!voice.finish_listening(7));
+        // Finished generation must also reject stale earlier generation.
+        assert!(!voice.begin_listening(6, VoiceSttOrigin::Chat));
+        assert!(!voice.listening);
+        assert_eq!(voice.listening_generation, 7);
+    }
+
+    #[test]
+    fn voice_state_auto_listen_arm_consume_and_cancel_invalidation() {
+        let mut voice = DesktopVoiceState::default();
+        // Unarmed consume returns None and leaves timer seq unchanged.
+        let seq0 = voice.auto_listen_timer_seq;
+        assert_eq!(
+            voice.consume_auto_listen_on_tts_finished(
+                "u-0",
+                true,
+                true,
+                true,
+                SttPermissionStatus::Authorized
+            ),
+            None
+        );
+        assert_eq!(voice.auto_listen_timer_seq, seq0);
+
+        // Stale/mismatched utterance ID must NOT consume or clear armed state.
+        voice.arm_auto_listen_for_speech("u-2".to_string());
+        assert!(voice.auto_listen_armed);
+        assert_eq!(voice.auto_listen_speech_id.as_deref(), Some("u-2"));
+        assert_eq!(
+            voice.consume_auto_listen_on_tts_finished(
+                "u-1",
+                false,
+                true,
+                true,
+                SttPermissionStatus::Authorized
+            ),
+            None
+        );
+        assert!(voice.auto_listen_armed);
+        assert_eq!(voice.auto_listen_speech_id.as_deref(), Some("u-2"));
+        assert_eq!(voice.auto_listen_timer_seq, seq0);
+
+        // Matching ID + eligible returns Some(new_seq) and clears both fields.
+        let token = voice
+            .consume_auto_listen_on_tts_finished(
+                "u-2",
+                true,
+                true,
+                true,
+                SttPermissionStatus::Authorized,
+            )
+            .expect("expected timer token");
+        assert!(!voice.auto_listen_armed);
+        assert!(voice.auto_listen_speech_id.is_none());
+        assert!(voice.should_auto_listen_after_completion(
+            token,
+            true,
+            true,
+            SttPermissionStatus::Authorized,
+            true
+        ));
+
+        // Guard flags must block auto-listen.
+        assert!(!voice.should_auto_listen_after_completion(
+            token.saturating_sub(1),
+            true,
+            true,
+            SttPermissionStatus::Authorized,
+            true
+        ));
+        assert!(!voice.should_auto_listen_after_completion(
+            0,
+            true,
+            true,
+            SttPermissionStatus::Authorized,
+            true
+        ));
+        assert!(!voice.should_auto_listen_after_completion(
+            token,
+            false,
+            true,
+            SttPermissionStatus::Authorized,
+            true
+        ));
+        assert!(!voice.should_auto_listen_after_completion(
+            token,
+            true,
+            false,
+            SttPermissionStatus::Authorized,
+            true
+        ));
+        assert!(!voice.should_auto_listen_after_completion(
+            token,
+            true,
+            true,
+            SttPermissionStatus::MicDenied,
+            true
+        ));
+        assert!(!voice.should_auto_listen_after_completion(
+            token,
+            true,
+            true,
+            SttPermissionStatus::Authorized,
+            false
+        ));
+
+        voice.set_speaking(true, None);
+        assert!(!voice.should_auto_listen_after_completion(
+            token,
+            true,
+            true,
+            SttPermissionStatus::Authorized,
+            true
+        ));
+        voice.set_speaking(false, None);
+
+        voice.begin_listening(1, VoiceSttOrigin::Chat);
+        assert!(!voice.should_auto_listen_after_completion(
+            token,
+            true,
+            true,
+            SttPermissionStatus::Authorized,
+            true
+        ));
+        voice.finish_listening(1);
+
+        // `invalidate_auto_listen_timer` expires in-flight timers while preserving armed state.
+        voice.arm_auto_listen_for_speech("u-3".to_string());
+        let token_before_speech = voice.auto_listen_timer_seq.saturating_add(1);
+        voice.auto_listen_timer_seq = token_before_speech;
+        voice.invalidate_auto_listen_timer();
+        assert!(voice.auto_listen_armed);
+        assert_eq!(voice.auto_listen_speech_id.as_deref(), Some("u-3"));
+        assert!(!voice.should_auto_listen_after_completion(
+            token_before_speech,
+            true,
+            true,
+            SttPermissionStatus::Authorized,
+            true
+        ));
+        voice.cancel_pending_auto_listen();
+        assert!(!voice.auto_listen_armed);
+        assert!(voice.auto_listen_speech_id.is_none());
+
+        // Cancel invalidates prior timer token.
+        voice.arm_auto_listen_for_speech("u-4".to_string());
+        let token2 = voice
+            .consume_auto_listen_on_tts_finished(
+                "u-4",
+                true,
+                true,
+                true,
+                SttPermissionStatus::Authorized,
+            )
+            .expect("expected second timer token");
+        voice.cancel_pending_auto_listen();
+        assert!(!voice.auto_listen_armed);
+        assert!(voice.auto_listen_speech_id.is_none());
+        assert!(!voice.should_auto_listen_after_completion(
+            token2,
+            true,
+            true,
+            SttPermissionStatus::Authorized,
+            true
+        ));
+
+        // Incomplete or unauthorized consume with matching ID clears armed state and returns None.
+        voice.arm_auto_listen_for_speech("u-5".to_string());
+        assert_eq!(
+            voice.consume_auto_listen_on_tts_finished(
+                "u-5",
+                false,
+                true,
+                true,
+                SttPermissionStatus::Authorized
+            ),
+            None
+        );
+        assert!(!voice.auto_listen_armed);
+        assert!(voice.auto_listen_speech_id.is_none());
+
+        voice.arm_auto_listen_for_speech("u-6".to_string());
+        assert_eq!(
+            voice.consume_auto_listen_on_tts_finished(
+                "u-6",
+                true,
+                true,
+                true,
+                SttPermissionStatus::SpeechDenied
+            ),
+            None
+        );
+        assert!(!voice.auto_listen_armed);
+        assert!(voice.auto_listen_speech_id.is_none());
+    }
+
+    #[test]
+    fn voice_state_stt_status_labels_and_help_text_cover_all_statuses() {
+        assert_eq!(
+            stt_status_label(false, SttPermissionStatus::Authorized),
+            "Not supported"
+        );
+        assert_eq!(
+            stt_status_label(true, SttPermissionStatus::Authorized),
+            "Ready"
+        );
+        assert_eq!(
+            stt_status_label(true, SttPermissionStatus::NotDetermined),
+            "Permission needed"
+        );
+        assert_eq!(
+            stt_status_label(true, SttPermissionStatus::MicDenied),
+            "Microphone denied"
+        );
+        assert_eq!(
+            stt_status_label(true, SttPermissionStatus::SpeechDenied),
+            "Speech recognition denied"
+        );
+        assert_eq!(
+            stt_status_label(true, SttPermissionStatus::Restricted),
+            "Restricted"
+        );
+        assert_eq!(
+            stt_status_label(true, SttPermissionStatus::Unavailable),
+            "Unavailable"
+        );
+
+        assert!(stt_permission_help_text(SttPermissionStatus::Authorized).is_none());
+        assert!(stt_permission_help_text(SttPermissionStatus::NotDetermined).is_none());
+        assert!(
+            stt_permission_help_text(SttPermissionStatus::MicDenied)
+                .is_some_and(|t| t.contains("System Settings") && t.contains("Microphone"))
+        );
+        assert!(
+            stt_permission_help_text(SttPermissionStatus::SpeechDenied)
+                .is_some_and(|t| t.contains("System Settings") && t.contains("Speech Recognition"))
+        );
+        assert!(stt_permission_help_text(SttPermissionStatus::Restricted).is_some());
+        assert!(stt_permission_help_text(SttPermissionStatus::Unavailable).is_some());
+    }
+
+    #[test]
+    fn voice_state_truncates_interim_utf8_and_gates_subagent_mic() {
+        assert_eq!(truncate_interim_transcript("   ", 10), "");
+        assert_eq!(truncate_interim_transcript("hello", 0), "");
+        assert_eq!(truncate_interim_transcript("xin chào", 10), "xin chào");
+        let truncated = truncate_interim_transcript("đang nghe câu tiếng Việt rất dài", 12);
+        assert!(truncated.starts_with('…'));
+        assert!(truncated.chars().count() <= 12);
+        assert!(truncated.ends_with("dài"));
+
+        assert!(!should_show_subagent_mic(false, true, 1, false, false));
+        assert!(!should_show_subagent_mic(true, false, 1, false, false));
+        assert!(!should_show_subagent_mic(true, true, 0, false, false));
+        assert!(!should_show_subagent_mic(true, true, 2, false, false));
+        assert!(should_show_subagent_mic(true, true, 1, false, false));
+        assert!(should_show_subagent_mic(true, true, 0, true, false));
+        assert!(should_show_subagent_mic(true, true, 2, false, true));
+    }
+
+    #[test]
+    fn col3_renders_voice_strip_matches_single_strip_invariant() {
+        let mut ws = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![make_session("s1", SessionStatus::Idle, 10)],
+            ..WorkspaceSnapshot::default()
+        });
+        assert!(!col3_renders_voice_strip(&ws));
+
+        ws.chat_view_mode = ChatViewMode::Subagent {
+            parent_session_id: "s1".to_string(),
+            subagent_id: "sub1".to_string(),
+        };
+        assert!(!col3_renders_voice_strip(&ws));
+
+        ws.chat_view_mode = ChatViewMode::Workflows;
+        assert!(col3_renders_voice_strip(&ws));
+        ws.chat_view_mode = ChatViewMode::PullRequests;
+        assert!(col3_renders_voice_strip(&ws));
+        ws.chat_view_mode = ChatViewMode::Extensions;
+        assert!(col3_renders_voice_strip(&ws));
+
+        ws.chat_view_mode = ChatViewMode::Chat;
+        ws.begin_new_session_draft().unwrap();
+        assert!(col3_renders_voice_strip(&ws));
+        ws.cancel_new_session_draft();
+        assert!(!col3_renders_voice_strip(&ws));
+
+        let scope = ws.active_split_scope();
+        let layout = ws
+            .split_workspace
+            .ensure_scope_layout(&scope, Some("s1"), 100)
+            .unwrap();
+        let first_id = layout.focused_leaf().unwrap().id.clone();
+        layout
+            .split_pane(
+                &first_id,
+                SplitDirection::Row,
+                SplitLeafTarget::Session {
+                    session_id: "s1".to_string(),
+                },
+            )
+            .unwrap();
+        assert!(col3_renders_voice_strip(&ws));
+    }
+
+    #[test]
+    fn plan_spotlight_voice_toggle_routes_and_guards_all_states() {
+        let mut ws = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![make_session("s1", SessionStatus::Idle, 10)],
+            ..WorkspaceSnapshot::default()
+        });
+        // Disabled voice returns concise hint.
+        assert_eq!(
+            plan_spotlight_voice_toggle(&ws, false),
+            SpotlightVoiceTogglePlan::Hint("Enable Voice in Settings to use voice input.")
+        );
+        // Active listening or starting stops/cancels even on non-Chat screens with voice disabled.
+        ws.chat_view_mode = ChatViewMode::Workflows;
+        ws.voice.listening = true;
+        assert_eq!(
+            plan_spotlight_voice_toggle(&ws, false),
+            SpotlightVoiceTogglePlan::StopOrCancel
+        );
+        ws.voice.listening = false;
+        assert_eq!(
+            plan_spotlight_voice_toggle(&ws, true),
+            SpotlightVoiceTogglePlan::StopOrCancel
+        );
+
+        // Enabled voice on non-Chat screen refuses to start listening.
+        ws.voice.settings.enabled = true;
+        assert_eq!(
+            plan_spotlight_voice_toggle(&ws, false),
+            SpotlightVoiceTogglePlan::Hint("Open a chat or subagent to use voice input.")
+        );
+        ws.chat_view_mode = ChatViewMode::Diff;
+        assert_eq!(
+            plan_spotlight_voice_toggle(&ws, false),
+            SpotlightVoiceTogglePlan::Hint("Open a chat or subagent to use voice input.")
+        );
+
+        // Chat, Subagent, and NewSession draft route to their respective origins.
+        ws.chat_view_mode = ChatViewMode::Chat;
+        assert_eq!(
+            plan_spotlight_voice_toggle(&ws, false),
+            SpotlightVoiceTogglePlan::Start(VoiceSttOrigin::Chat)
+        );
+        ws.chat_view_mode = ChatViewMode::Subagent {
+            parent_session_id: "s1".to_string(),
+            subagent_id: "sub1".to_string(),
+        };
+        assert_eq!(
+            plan_spotlight_voice_toggle(&ws, false),
+            SpotlightVoiceTogglePlan::Start(VoiceSttOrigin::Subagent)
+        );
+        ws.begin_new_session_draft().unwrap();
+        assert_eq!(
+            plan_spotlight_voice_toggle(&ws, false),
+            SpotlightVoiceTogglePlan::Start(VoiceSttOrigin::NewSession)
+        );
     }
 }

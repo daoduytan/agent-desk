@@ -32,6 +32,7 @@ mod theme;
 mod top_bar;
 mod ui_kit;
 mod view;
+mod voice_dispatch;
 mod voice_state;
 mod voice_view;
 mod workflow_state;
