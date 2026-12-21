@@ -1,12 +1,19 @@
 use std::sync::Arc;
 
-use crate::voice::engine::{DesktopSttBackend, SttEvent, SttPermissionStatus};
+#[cfg(any(target_os = "macos", test))]
+use crate::voice::engine::SttEvent;
+use crate::voice::engine::{DesktopSttBackend, SttPermissionStatus};
 use crate::voice::settings::VoiceLang;
 
+#[cfg(any(target_os = "macos", test))]
 const STT_EVENT_INTERIM: i32 = 1;
+#[cfg(any(target_os = "macos", test))]
 const STT_EVENT_FINAL: i32 = 2;
+#[cfg(any(target_os = "macos", test))]
 const STT_EVENT_ERROR: i32 = 3;
+#[cfg(any(target_os = "macos", test))]
 const STT_EVENT_STOPPED: i32 = 4;
+#[cfg(any(target_os = "macos", test))]
 const STT_EVENT_PERMISSION: i32 = 5;
 
 /// Maps native macOS permission status codes (`0..=5`) into [`SttPermissionStatus`].
@@ -70,7 +77,10 @@ fn decode_callback_event(generation: u64, kind: i32, code: i32, text: &str) -> O
                 text.to_string()
             },
         }),
-        STT_EVENT_STOPPED => Some(SttEvent::ListeningChanged(false)),
+        STT_EVENT_STOPPED => Some(SttEvent::ListeningChanged {
+            generation,
+            listening: false,
+        }),
         STT_EVENT_PERMISSION => Some(SttEvent::PermissionUpdated(permission_code_to_status(code))),
         _ => None,
     }
@@ -204,10 +214,7 @@ mod platform {
             }
             let generation = self
                 .permission_req_gen
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                    Some(v.saturating_add(1))
-                })
-                .unwrap_or(0)
+                .fetch_add(1, Ordering::Relaxed)
                 .saturating_add(1);
             // SAFETY: `self.handle` is a live handle created by `ad_stt_create`.
             unsafe { ad_stt_request_permissions(self.handle, generation) };
@@ -343,7 +350,10 @@ mod tests {
         );
         assert_eq!(
             decode_callback_event(7, STT_EVENT_STOPPED, 0, ""),
-            Some(SttEvent::ListeningChanged(false))
+            Some(SttEvent::ListeningChanged {
+                generation: 7,
+                listening: false
+            })
         );
         assert_eq!(
             decode_callback_event(7, STT_EVENT_PERMISSION, 1, ""),
