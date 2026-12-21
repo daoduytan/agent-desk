@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::process::Child;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -56,6 +57,25 @@ pub enum VoiceRuntimeEvent {
     },
     SpeechError {
         id: String,
+        message: String,
+    },
+    SttPermission(SttPermissionStatus),
+    SttStarted {
+        generation: u64,
+    },
+    SttInterim {
+        generation: u64,
+        text: String,
+    },
+    SttFinal {
+        generation: u64,
+        text: String,
+    },
+    SttStopped {
+        generation: u64,
+    },
+    SttError {
+        generation: u64,
         message: String,
     },
 }
@@ -435,9 +455,11 @@ struct SharedQueueState {
     cached_voices: Vec<SystemVoiceInfo>,
 }
 
-/// Thread-safe desktop TTS queue running speech synthesis and voice discovery off the UI thread.
+/// Thread-safe desktop TTS and STT runtime running speech work off the UI thread.
 pub struct DesktopVoiceRuntime {
     backend: Arc<dyn DesktopTtsBackend>,
+    stt_backend: Arc<dyn DesktopSttBackend>,
+    stt_generation: AtomicU64,
     state: Arc<(Mutex<SharedQueueState>, Condvar)>,
     event_tx: Sender<VoiceRuntimeEvent>,
     worker: Option<JoinHandle<()>>,
@@ -445,7 +467,43 @@ pub struct DesktopVoiceRuntime {
 
 impl DesktopVoiceRuntime {
     pub fn new(backend: Arc<dyn DesktopTtsBackend>) -> (Self, Receiver<VoiceRuntimeEvent>) {
+        Self::with_stt(backend, Arc::new(NoopSttBackend))
+    }
+
+    pub fn with_stt(
+        backend: Arc<dyn DesktopTtsBackend>,
+        stt_backend: Arc<dyn DesktopSttBackend>,
+    ) -> (Self, Receiver<VoiceRuntimeEvent>) {
         let (event_tx, event_rx) = mpsc::channel();
+        let stt_tx = event_tx.clone();
+        stt_backend.set_event_sink(Arc::new(move |event| {
+            let mapped = match event {
+                SttEvent::PermissionUpdated(status) => VoiceRuntimeEvent::SttPermission(status),
+                SttEvent::ListeningChanged {
+                    generation,
+                    listening: true,
+                } => VoiceRuntimeEvent::SttStarted { generation },
+                SttEvent::ListeningChanged {
+                    generation,
+                    listening: false,
+                } => VoiceRuntimeEvent::SttStopped { generation },
+                SttEvent::Interim { generation, text } => {
+                    VoiceRuntimeEvent::SttInterim { generation, text }
+                }
+                SttEvent::Final { generation, text } => {
+                    VoiceRuntimeEvent::SttFinal { generation, text }
+                }
+                SttEvent::Error {
+                    generation,
+                    message,
+                } => VoiceRuntimeEvent::SttError {
+                    generation,
+                    message,
+                },
+            };
+            let _ = stt_tx.send(mapped);
+        }));
+
         let state = Arc::new((
             Mutex::new(SharedQueueState {
                 queue: VecDeque::new(),
@@ -470,6 +528,8 @@ impl DesktopVoiceRuntime {
         (
             Self {
                 backend,
+                stt_backend,
+                stt_generation: AtomicU64::new(0),
                 state,
                 event_tx,
                 worker,
@@ -478,7 +538,66 @@ impl DesktopVoiceRuntime {
         )
     }
 
+    pub fn stt_supported(&self) -> bool {
+        self.stt_backend.is_supported()
+    }
+
+    pub fn stt_permission_status(&self) -> SttPermissionStatus {
+        self.stt_backend.permission_status()
+    }
+
+    pub fn request_stt_permissions(&self) {
+        self.stt_backend.request_permissions();
+    }
+
+    pub fn start_listening(&self, lang: VoiceLang) -> Result<u64, String> {
+        let is_shutdown = {
+            let (lock, _) = &*self.state;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutdown
+        };
+        if is_shutdown {
+            return Err("Voice runtime is shutting down.".to_string());
+        }
+
+        let generation = self.next_stt_generation();
+        // Barge-in: stop active and queued TTS before starting speech recognition.
+        self.stop_speaking();
+        self.stt_backend.start(generation, lang)?;
+        Ok(generation)
+    }
+
+    pub fn stop_listening(&self, discard_result: bool) {
+        self.stt_backend.stop(discard_result);
+    }
+
+    fn next_stt_generation(&self) -> u64 {
+        let mut current = self.stt_generation.load(Ordering::SeqCst);
+        loop {
+            let next = current.saturating_add(1);
+            match self.stt_generation.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return next,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
     pub fn enqueue(&self, req: SpeechRequest) {
+        {
+            let (lock, _) = &*self.state;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                return;
+            }
+        }
+        // Echo prevention: discard active STT before enqueueing TTS playback.
+        self.stt_backend.stop(true);
+
         let mut should_stop_backend = false;
         let mut dropped_ids = Vec::new();
         {
@@ -588,6 +707,7 @@ impl Drop for DesktopVoiceRuntime {
             guard.queue.clear();
             cv.notify_all();
         }
+        self.stt_backend.stop(true);
         self.backend.stop();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -805,12 +925,21 @@ malformed line without locale
         gate: FakeTtsGate,
         block_first: Arc<std::sync::atomic::AtomicBool>,
         cancelled: Arc<std::sync::atomic::AtomicBool>,
+        call_log: Option<Arc<Mutex<Vec<String>>>>,
     }
 
     impl FakeTts {
         fn new(
             spoken_tx: mpsc::Sender<String>,
             stop_tx: mpsc::Sender<()>,
+        ) -> (Self, FakeTtsGate, Arc<std::sync::atomic::AtomicBool>) {
+            Self::with_log(spoken_tx, stop_tx, None)
+        }
+
+        fn with_log(
+            spoken_tx: mpsc::Sender<String>,
+            stop_tx: mpsc::Sender<()>,
+            call_log: Option<Arc<Mutex<Vec<String>>>>,
         ) -> (Self, FakeTtsGate, Arc<std::sync::atomic::AtomicBool>) {
             let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
             let block_first = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -827,6 +956,7 @@ malformed line without locale
                     gate: Arc::clone(&gate),
                     block_first: Arc::clone(&block_first),
                     cancelled,
+                    call_log,
                 },
                 gate,
                 block_first,
@@ -847,6 +977,11 @@ malformed line without locale
         ) -> Result<SpeakOutcome, String> {
             self.cancelled
                 .store(false, std::sync::atomic::Ordering::SeqCst);
+            if let Some(log) = &self.call_log {
+                log.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(format!("tts:speak:{text}"));
+            }
             let _ = self.spoken_tx.send(text.to_string());
             if self
                 .block_first
@@ -876,11 +1011,90 @@ malformed line without locale
         fn stop(&self) {
             self.cancelled
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(log) = &self.call_log {
+                log.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push("tts:stop".to_string());
+            }
             let (lock, cv) = &*self.gate;
             let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
             *open = true;
             cv.notify_all();
             let _ = self.stop_tx.send(());
+        }
+    }
+
+    struct FakeStt {
+        supported: bool,
+        permission: Mutex<SttPermissionStatus>,
+        sink: Mutex<Option<SttEventSink>>,
+        start_error: Mutex<Option<String>>,
+        call_log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeStt {
+        fn new(call_log: Arc<Mutex<Vec<String>>>) -> Self {
+            Self {
+                supported: true,
+                permission: Mutex::new(SttPermissionStatus::NotDetermined),
+                sink: Mutex::new(None),
+                start_error: Mutex::new(None),
+                call_log,
+            }
+        }
+
+        fn emit(&self, event: SttEvent) {
+            if let Some(sink) = self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                sink(event);
+            }
+        }
+
+        fn set_start_error(&self, err: Option<String>) {
+            *self.start_error.lock().unwrap_or_else(|e| e.into_inner()) = err;
+        }
+    }
+
+    impl DesktopSttBackend for FakeStt {
+        fn is_supported(&self) -> bool {
+            self.supported
+        }
+
+        fn permission_status(&self) -> SttPermissionStatus {
+            *self.permission.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        fn set_event_sink(&self, sink: SttEventSink) {
+            *self.sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+        }
+
+        fn request_permissions(&self) {
+            self.call_log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push("stt:request_permissions".to_string());
+        }
+
+        fn start(&self, generation: u64, lang: VoiceLang) -> Result<(), String> {
+            self.call_log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(format!("stt:start:{generation}:{}", lang.as_bcp47()));
+            if let Some(err) = self
+                .start_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                return Err(err);
+            }
+            Ok(())
+        }
+
+        fn stop(&self, discard_result: bool) {
+            self.call_log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(format!("stt:stop:{discard_result}"));
         }
     }
 
@@ -1003,5 +1217,191 @@ malformed line without locale
         assert!(noop.start(1, VoiceLang::EnUs).is_err());
         noop.stop(true);
         drop(rt);
+    }
+
+    #[test]
+    fn runtime_stt_barge_in_stops_tts_before_starting_stt_and_increments_generation() {
+        let call_log = Arc::new(Mutex::new(Vec::new()));
+        let (spoken_tx, spoken_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let (tts, _gate, block_first) =
+            FakeTts::with_log(spoken_tx, stop_tx, Some(Arc::clone(&call_log)));
+        block_first.store(true, std::sync::atomic::Ordering::SeqCst);
+        let stt = Arc::new(FakeStt::new(Arc::clone(&call_log)));
+        let (rt, events) = DesktopVoiceRuntime::with_stt(Arc::new(tts), stt);
+
+        assert!(rt.stt_supported());
+        assert_eq!(
+            rt.stt_permission_status(),
+            SttPermissionStatus::NotDetermined
+        );
+
+        rt.enqueue(req("n1", "blocking speech", SpeechPriority::Normal));
+        assert_eq!(
+            spoken_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "blocking speech"
+        );
+        call_log.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        let g1 = rt.start_listening(VoiceLang::ViVn).unwrap();
+        assert_eq!(g1, 1);
+        stop_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let mut saw_cancelled = false;
+        for _ in 0..4 {
+            if let Ok(ev) = events.recv_timeout(Duration::from_millis(500)) {
+                if ev
+                    == (VoiceRuntimeEvent::SpeechFinished {
+                        id: "n1".to_string(),
+                        completed: false,
+                    })
+                {
+                    saw_cancelled = true;
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        assert!(saw_cancelled);
+
+        let g2 = rt.start_listening(VoiceLang::EnUs).unwrap();
+        assert_eq!(g2, 2);
+        rt.stop_listening(false);
+        rt.request_stt_permissions();
+
+        let log = call_log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(
+            log,
+            vec![
+                "tts:stop",
+                "stt:start:1:vi-VN",
+                "tts:stop",
+                "stt:start:2:en-US",
+                "stt:stop:false",
+                "stt:request_permissions",
+            ]
+        );
+    }
+
+    #[test]
+    fn runtime_tts_enqueue_stops_active_stt_with_discard_for_echo_prevention() {
+        let call_log = Arc::new(Mutex::new(Vec::new()));
+        let (spoken_tx, spoken_rx) = mpsc::channel();
+        let (stop_tx, _stop_rx) = mpsc::channel();
+        let (tts, _gate, _block_first) =
+            FakeTts::with_log(spoken_tx, stop_tx, Some(Arc::clone(&call_log)));
+        let stt = Arc::new(FakeStt::new(Arc::clone(&call_log)));
+        let (rt, events) = DesktopVoiceRuntime::with_stt(Arc::new(tts), stt);
+
+        let g1 = rt.start_listening(VoiceLang::ViVn).unwrap();
+        assert_eq!(g1, 1);
+        call_log.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        rt.enqueue(req("r1", "echo guard", SpeechPriority::Normal));
+        assert_eq!(
+            spoken_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "echo guard"
+        );
+        let log = call_log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(log, vec!["stt:stop:true", "tts:speak:echo guard"]);
+
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            VoiceRuntimeEvent::SpeechStarted {
+                id: "r1".to_string(),
+                message_key: None,
+            }
+        );
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            VoiceRuntimeEvent::SpeechFinished {
+                id: "r1".to_string(),
+                completed: true,
+            }
+        );
+    }
+
+    #[test]
+    fn runtime_stt_forwards_events_handles_start_error_and_stops_on_drop() {
+        let call_log = Arc::new(Mutex::new(Vec::new()));
+        let (spoken_tx, _spoken_rx) = mpsc::channel();
+        let (stop_tx, _stop_rx) = mpsc::channel();
+        let (tts, _gate, _block_first) =
+            FakeTts::with_log(spoken_tx, stop_tx, Some(Arc::clone(&call_log)));
+        let stt = Arc::new(FakeStt::new(Arc::clone(&call_log)));
+        let (rt, events) = DesktopVoiceRuntime::with_stt(
+            Arc::new(tts),
+            Arc::clone(&stt) as Arc<dyn DesktopSttBackend>,
+        );
+
+        stt.emit(SttEvent::PermissionUpdated(SttPermissionStatus::Authorized));
+        stt.emit(SttEvent::ListeningChanged {
+            generation: 1,
+            listening: true,
+        });
+        stt.emit(SttEvent::Interim {
+            generation: 1,
+            text: "xin".to_string(),
+        });
+        stt.emit(SttEvent::Final {
+            generation: 1,
+            text: "xin chào".to_string(),
+        });
+        stt.emit(SttEvent::ListeningChanged {
+            generation: 1,
+            listening: false,
+        });
+        stt.emit(SttEvent::Error {
+            generation: 2,
+            message: "mic busy".to_string(),
+        });
+
+        let received: Vec<VoiceRuntimeEvent> = (0..6)
+            .map(|_| events.recv_timeout(Duration::from_secs(2)).unwrap())
+            .collect();
+        assert_eq!(
+            received,
+            vec![
+                VoiceRuntimeEvent::SttPermission(SttPermissionStatus::Authorized),
+                VoiceRuntimeEvent::SttStarted { generation: 1 },
+                VoiceRuntimeEvent::SttInterim {
+                    generation: 1,
+                    text: "xin".to_string(),
+                },
+                VoiceRuntimeEvent::SttFinal {
+                    generation: 1,
+                    text: "xin chào".to_string(),
+                },
+                VoiceRuntimeEvent::SttStopped { generation: 1 },
+                VoiceRuntimeEvent::SttError {
+                    generation: 2,
+                    message: "mic busy".to_string(),
+                },
+            ]
+        );
+
+        stt.set_start_error(Some("no microphone".to_string()));
+        assert_eq!(
+            rt.start_listening(VoiceLang::EnUs).unwrap_err(),
+            "no microphone"
+        );
+
+        call_log.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        drop(rt);
+        let log = call_log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(log.contains(&"stt:stop:true".to_string()));
+        assert!(log.contains(&"tts:stop".to_string()));
+
+        let (s2, _sr2) = mpsc::channel();
+        let (st2, _str2) = mpsc::channel();
+        let (tts2, _g2, _b2) = FakeTts::new(s2, st2);
+        let (default_rt, _ev2) = DesktopVoiceRuntime::new(Arc::new(tts2));
+        assert!(!default_rt.stt_supported());
+        assert_eq!(
+            default_rt.stt_permission_status(),
+            SttPermissionStatus::Unavailable
+        );
+        assert!(default_rt.start_listening(VoiceLang::EnUs).is_err());
     }
 }
