@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use agent_desk_core::acp::PendingPermissionInfo;
 use agent_desk_core::models::{ChatMessage, Session, SessionStatus};
-use agent_desk_core::voice::engine::{SpeechPriority, SystemVoiceInfo};
+use agent_desk_core::voice::engine::{SpeechPriority, SttPermissionStatus, SystemVoiceInfo};
 use agent_desk_core::voice::sanitizer::{
     build_completion_announcement, build_completion_count_announcement, build_error_announcement,
     build_permission_announcement, sanitize_for_speech,
@@ -107,6 +107,52 @@ pub fn resolve_active_voice_target(state: &WorkspaceState) -> Option<VoiceTarget
     }
 }
 
+/// Surface that initiated the active desktop STT listening session.
+#[allow(dead_code)] // Wired in Stage 5D-2 Task 5.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VoiceSttOrigin {
+    #[default]
+    Chat,
+    Subagent,
+    NewSession,
+}
+
+/// Concise English status label for desktop STT capability and TCC permission state.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn stt_status_label(stt_supported: bool, permission: SttPermissionStatus) -> &'static str {
+    if !stt_supported {
+        return "Not supported";
+    }
+    match permission {
+        SttPermissionStatus::Authorized => "Ready",
+        SttPermissionStatus::NotDetermined => "Permission needed",
+        SttPermissionStatus::MicDenied => "Microphone denied",
+        SttPermissionStatus::SpeechDenied => "Speech recognition denied",
+        SttPermissionStatus::Restricted => "Restricted",
+        SttPermissionStatus::Unavailable => "Unavailable",
+    }
+}
+
+/// Actionable English System Settings guidance when STT permission is blocked or unavailable.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn stt_permission_help_text(permission: SttPermissionStatus) -> Option<&'static str> {
+    match permission {
+        SttPermissionStatus::Authorized | SttPermissionStatus::NotDetermined => None,
+        SttPermissionStatus::MicDenied => {
+            Some("Open System Settings → Privacy & Security → Microphone and enable Agent Desk.")
+        }
+        SttPermissionStatus::SpeechDenied => Some(
+            "Open System Settings → Privacy & Security → Speech Recognition and enable Agent Desk.",
+        ),
+        SttPermissionStatus::Restricted => {
+            Some("Microphone or Speech Recognition is restricted by macOS policies on this device.")
+        }
+        SttPermissionStatus::Unavailable => {
+            Some("Speech recognition is currently unavailable on this device.")
+        }
+    }
+}
+
 /// GPU-free desktop Voice state, deduplication ledger, and speech planner.
 #[derive(Debug, Clone)]
 pub struct DesktopVoiceState {
@@ -117,6 +163,24 @@ pub struct DesktopVoiceState {
     pub speaking_message_key: Option<String>,
     pub status_hint: Option<String>,
     pub last_announcement: Option<String>,
+    #[allow(dead_code)] // Wired in Stage 5D-2 Task 5.
+    pub stt_supported: bool,
+    #[allow(dead_code)] // Wired in Stage 5D-2 Task 5.
+    pub stt_permission: SttPermissionStatus,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub listening: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub listening_generation: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub interim_transcript: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub auto_listen_armed: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub auto_listen_timer_seq: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub stt_origin: VoiceSttOrigin,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub pending_start_origin: Option<VoiceSttOrigin>,
     seen_order: VecDeque<String>,
     seen_set: HashSet<String>,
     prev_session_statuses: HashMap<String, SessionStatus>,
@@ -150,6 +214,15 @@ impl DesktopVoiceState {
             speaking_message_key: None,
             status_hint: None,
             last_announcement: None,
+            stt_supported: false,
+            stt_permission: SttPermissionStatus::Unavailable,
+            listening: false,
+            listening_generation: 0,
+            interim_transcript: String::new(),
+            auto_listen_armed: false,
+            auto_listen_timer_seq: 0,
+            stt_origin: VoiceSttOrigin::default(),
+            pending_start_origin: None,
             seen_order: VecDeque::new(),
             seen_set: HashSet::new(),
             prev_session_statuses: HashMap::new(),
@@ -187,6 +260,98 @@ impl DesktopVoiceState {
         if !text.trim().is_empty() {
             self.last_announcement = Some(text);
         }
+    }
+
+    /// Transitions into active listening for `generation`, cancelling any pending auto-listen timer.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn begin_listening(&mut self, generation: u64, origin: VoiceSttOrigin) {
+        self.cancel_pending_auto_listen();
+        self.interim_transcript.clear();
+        self.pending_start_origin = None;
+        self.listening = true;
+        self.listening_generation = generation;
+        self.stt_origin = origin;
+        self.set_speaking(false, None);
+    }
+
+    /// Updates `interim_transcript` only when actively listening on the matching `generation`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn update_interim(&mut self, generation: u64, text: String) -> bool {
+        if self.listening && generation == self.listening_generation {
+            self.interim_transcript = text;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ends active listening only when `generation` matches the current listening session.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn finish_listening(&mut self, generation: u64) -> bool {
+        if self.listening && generation == self.listening_generation {
+            self.listening = false;
+            self.interim_transcript.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Arms auto-listen to open the microphone after the next completed TTS utterance.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn arm_auto_listen_for_next_tts(&mut self) {
+        self.auto_listen_armed = true;
+    }
+
+    /// Consumes the armed auto-listen flag on `SpeechFinished`, returning a new timer token if eligible.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn consume_auto_listen_on_tts_finished(
+        &mut self,
+        completed: bool,
+        voice_enabled: bool,
+        stt_supported: bool,
+        permission: SttPermissionStatus,
+    ) -> Option<u64> {
+        let was_armed = self.auto_listen_armed;
+        self.auto_listen_armed = false;
+        self.auto_listen_timer_seq = self.auto_listen_timer_seq.saturating_add(1);
+        if was_armed
+            && completed
+            && voice_enabled
+            && stt_supported
+            && permission == SttPermissionStatus::Authorized
+        {
+            Some(self.auto_listen_timer_seq)
+        } else {
+            None
+        }
+    }
+
+    /// Clears `auto_listen_armed` and advances `auto_listen_timer_seq` so in-flight timers expire.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn cancel_pending_auto_listen(&mut self) {
+        self.auto_listen_armed = false;
+        self.auto_listen_timer_seq = self.auto_listen_timer_seq.saturating_add(1);
+    }
+
+    /// Validates that a delayed auto-listen timer callback is still current and safe to open the mic.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn should_auto_listen_after_completion(
+        &self,
+        seq: u64,
+        voice_enabled: bool,
+        stt_supported: bool,
+        permission: SttPermissionStatus,
+        auto_listen_setting: bool,
+    ) -> bool {
+        seq != 0
+            && seq == self.auto_listen_timer_seq
+            && voice_enabled
+            && stt_supported
+            && permission == SttPermissionStatus::Authorized
+            && auto_listen_setting
+            && !self.listening
+            && !self.speaking
     }
 
     pub fn mark_seen_key(&mut self, key: String) -> bool {
@@ -935,5 +1100,219 @@ mod tests {
             ..ChatMessage::default()
         };
         assert!(voice.can_speak_message(&code_only));
+    }
+
+    #[test]
+    fn voice_state_stt_generation_filtering_and_origin() {
+        let mut voice = DesktopVoiceState::default();
+        voice.set_speaking(true, Some("m1".to_string()));
+        voice.pending_start_origin = Some(VoiceSttOrigin::Subagent);
+        voice.arm_auto_listen_for_next_tts();
+        let prev_seq = voice.auto_listen_timer_seq;
+
+        voice.begin_listening(7, VoiceSttOrigin::Subagent);
+        assert!(voice.listening);
+        assert_eq!(voice.listening_generation, 7);
+        assert_eq!(voice.stt_origin, VoiceSttOrigin::Subagent);
+        assert!(voice.interim_transcript.is_empty());
+        assert!(voice.pending_start_origin.is_none());
+        assert!(!voice.auto_listen_armed);
+        assert!(voice.auto_listen_timer_seq > prev_seq);
+        assert!(!voice.speaking);
+
+        assert!(!voice.update_interim(6, "stale".to_string()));
+        assert!(voice.interim_transcript.is_empty());
+        assert!(voice.update_interim(7, "hello world".to_string()));
+        assert_eq!(voice.interim_transcript, "hello world");
+
+        assert!(!voice.finish_listening(6));
+        assert!(voice.listening);
+        assert_eq!(voice.interim_transcript, "hello world");
+
+        assert!(voice.finish_listening(7));
+        assert!(!voice.listening);
+        assert!(voice.interim_transcript.is_empty());
+        assert!(!voice.finish_listening(7));
+    }
+
+    #[test]
+    fn voice_state_auto_listen_arm_consume_and_cancel_invalidation() {
+        let mut voice = DesktopVoiceState::default();
+        // Unarmed consume still bumps seq and returns None.
+        let seq0 = voice.auto_listen_timer_seq;
+        assert_eq!(
+            voice.consume_auto_listen_on_tts_finished(
+                true,
+                true,
+                true,
+                SttPermissionStatus::Authorized
+            ),
+            None
+        );
+        assert!(voice.auto_listen_timer_seq > seq0);
+
+        // Armed + eligible returns Some(new_seq) and clears armed.
+        voice.arm_auto_listen_for_next_tts();
+        assert!(voice.auto_listen_armed);
+        let token = voice
+            .consume_auto_listen_on_tts_finished(true, true, true, SttPermissionStatus::Authorized)
+            .expect("expected timer token");
+        assert!(!voice.auto_listen_armed);
+        assert!(voice.should_auto_listen_after_completion(
+            token,
+            true,
+            true,
+            SttPermissionStatus::Authorized,
+            true
+        ));
+
+        // Guard flags must block auto-listen.
+        assert!(!voice.should_auto_listen_after_completion(
+            token.saturating_sub(1),
+            true,
+            true,
+            SttPermissionStatus::Authorized,
+            true
+        ));
+        assert!(!voice.should_auto_listen_after_completion(
+            0,
+            true,
+            true,
+            SttPermissionStatus::Authorized,
+            true
+        ));
+        assert!(!voice.should_auto_listen_after_completion(
+            token,
+            false,
+            true,
+            SttPermissionStatus::Authorized,
+            true
+        ));
+        assert!(!voice.should_auto_listen_after_completion(
+            token,
+            true,
+            false,
+            SttPermissionStatus::Authorized,
+            true
+        ));
+        assert!(!voice.should_auto_listen_after_completion(
+            token,
+            true,
+            true,
+            SttPermissionStatus::MicDenied,
+            true
+        ));
+        assert!(!voice.should_auto_listen_after_completion(
+            token,
+            true,
+            true,
+            SttPermissionStatus::Authorized,
+            false
+        ));
+
+        voice.set_speaking(true, None);
+        assert!(!voice.should_auto_listen_after_completion(
+            token,
+            true,
+            true,
+            SttPermissionStatus::Authorized,
+            true
+        ));
+        voice.set_speaking(false, None);
+
+        voice.begin_listening(1, VoiceSttOrigin::Chat);
+        assert!(!voice.should_auto_listen_after_completion(
+            token,
+            true,
+            true,
+            SttPermissionStatus::Authorized,
+            true
+        ));
+        voice.finish_listening(1);
+
+        // Cancel invalidates prior timer token.
+        voice.arm_auto_listen_for_next_tts();
+        let token2 = voice
+            .consume_auto_listen_on_tts_finished(true, true, true, SttPermissionStatus::Authorized)
+            .expect("expected second timer token");
+        voice.cancel_pending_auto_listen();
+        assert!(!voice.auto_listen_armed);
+        assert!(!voice.should_auto_listen_after_completion(
+            token2,
+            true,
+            true,
+            SttPermissionStatus::Authorized,
+            true
+        ));
+
+        // Incomplete or unauthorized consume clears armed and returns None.
+        voice.arm_auto_listen_for_next_tts();
+        assert_eq!(
+            voice.consume_auto_listen_on_tts_finished(
+                false,
+                true,
+                true,
+                SttPermissionStatus::Authorized
+            ),
+            None
+        );
+        assert!(!voice.auto_listen_armed);
+
+        voice.arm_auto_listen_for_next_tts();
+        assert_eq!(
+            voice.consume_auto_listen_on_tts_finished(
+                true,
+                true,
+                true,
+                SttPermissionStatus::SpeechDenied
+            ),
+            None
+        );
+        assert!(!voice.auto_listen_armed);
+    }
+
+    #[test]
+    fn voice_state_stt_status_labels_and_help_text_cover_all_statuses() {
+        assert_eq!(
+            stt_status_label(false, SttPermissionStatus::Authorized),
+            "Not supported"
+        );
+        assert_eq!(
+            stt_status_label(true, SttPermissionStatus::Authorized),
+            "Ready"
+        );
+        assert_eq!(
+            stt_status_label(true, SttPermissionStatus::NotDetermined),
+            "Permission needed"
+        );
+        assert_eq!(
+            stt_status_label(true, SttPermissionStatus::MicDenied),
+            "Microphone denied"
+        );
+        assert_eq!(
+            stt_status_label(true, SttPermissionStatus::SpeechDenied),
+            "Speech recognition denied"
+        );
+        assert_eq!(
+            stt_status_label(true, SttPermissionStatus::Restricted),
+            "Restricted"
+        );
+        assert_eq!(
+            stt_status_label(true, SttPermissionStatus::Unavailable),
+            "Unavailable"
+        );
+
+        assert!(stt_permission_help_text(SttPermissionStatus::Authorized).is_none());
+        assert!(stt_permission_help_text(SttPermissionStatus::NotDetermined).is_none());
+        assert!(
+            stt_permission_help_text(SttPermissionStatus::MicDenied)
+                .is_some_and(|t| t.contains("System Settings") && t.contains("Microphone"))
+        );
+        assert!(
+            stt_permission_help_text(SttPermissionStatus::SpeechDenied)
+                .is_some_and(|t| t.contains("System Settings") && t.contains("Speech Recognition"))
+        );
+        assert!(stt_permission_help_text(SttPermissionStatus::Restricted).is_some());
+        assert!(stt_permission_help_text(SttPermissionStatus::Unavailable).is_some());
     }
 }

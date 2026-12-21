@@ -1489,7 +1489,9 @@ fn spotlight_action_icon(action: SpotlightActionKind) -> crate::icons::IconName 
         SpotlightActionKind::OpenExtensionsSkills => IconName::Book,
         SpotlightActionKind::OpenExtensionsMcp => IconName::Server,
         SpotlightActionKind::RescanExtensions => IconName::Blocks,
-        SpotlightActionKind::ToggleVoiceMode => IconName::Mic,
+        SpotlightActionKind::ToggleVoiceMode | SpotlightActionKind::ToggleVoiceListening => {
+            IconName::Mic
+        }
         SpotlightActionKind::OpenVoiceSettings => IconName::Sliders,
         SpotlightActionKind::StopVoiceSpeaking => IconName::Square,
         SpotlightActionKind::ReplayVoiceAnnouncement => IconName::Volume2,
@@ -4538,6 +4540,11 @@ impl AgentDeskView {
                     SpotlightActionKind::ToggleVoiceMode => {
                         self.close_active_modal_without_focus(cx);
                         self.handle_toggle_voice_enabled(cx);
+                        self.restore_previous_focus(window, cx);
+                    }
+                    SpotlightActionKind::ToggleVoiceListening => {
+                        // Wired in Stage 5D-2 Task 5.
+                        self.close_active_modal_without_focus(cx);
                         self.restore_previous_focus(window, cx);
                     }
                     SpotlightActionKind::OpenVoiceSettings => {
