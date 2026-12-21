@@ -1527,9 +1527,10 @@ impl AgentDeskView {
                 self.sync_secondary_pane_scrolls();
                 self.sync_chat_list_reset();
                 self.sync_composer_state(cx);
+                self.sync_subagent_polling(cx);
+                self.handle_voice_target_changed(cx);
                 self.persist_split_layouts();
                 self.request_subagent_messages_load(parent_session_id, subagent_id, true, cx);
-                self.sync_subagent_polling(cx);
                 cx.notify();
             }
             Err(_) => {

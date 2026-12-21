@@ -344,10 +344,16 @@ impl DesktopVoiceState {
         }
     }
 
+    /// Advances `auto_listen_timer_seq` to invalidate in-flight timers without clearing
+    /// `auto_listen_armed` (which may belong to the TTS utterance that just started).
+    pub fn invalidate_auto_listen_timer(&mut self) {
+        self.auto_listen_timer_seq = self.auto_listen_timer_seq.saturating_add(1);
+    }
+
     /// Clears `auto_listen_armed` and advances `auto_listen_timer_seq` so in-flight timers expire.
     pub fn cancel_pending_auto_listen(&mut self) {
         self.auto_listen_armed = false;
-        self.auto_listen_timer_seq = self.auto_listen_timer_seq.saturating_add(1);
+        self.invalidate_auto_listen_timer();
     }
 
     /// Validates that a delayed auto-listen timer callback is still current and safe to open the mic.
@@ -1253,6 +1259,22 @@ mod tests {
             true
         ));
         voice.finish_listening(1);
+
+        // `invalidate_auto_listen_timer` expires in-flight timers while preserving `auto_listen_armed`.
+        voice.arm_auto_listen_for_next_tts();
+        let token_before_speech = voice.auto_listen_timer_seq.saturating_add(1);
+        voice.auto_listen_timer_seq = token_before_speech;
+        voice.invalidate_auto_listen_timer();
+        assert!(voice.auto_listen_armed);
+        assert!(!voice.should_auto_listen_after_completion(
+            token_before_speech,
+            true,
+            true,
+            SttPermissionStatus::Authorized,
+            true
+        ));
+        voice.cancel_pending_auto_listen();
+        assert!(!voice.auto_listen_armed);
 
         // Cancel invalidates prior timer token.
         voice.arm_auto_listen_for_next_tts();
