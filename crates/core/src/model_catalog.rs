@@ -363,16 +363,20 @@ fn split_agy_model_line(line: &str) -> Option<(&str, &str)> {
     }
     let rest = &line[id_end..];
     let mut ws_count = 0usize;
+    let mut has_tab = false;
     let mut name_start = id_end;
     for (rel_idx, ch) in rest.char_indices() {
         if ch.is_whitespace() {
             ws_count += 1;
+            if ch == '\t' {
+                has_tab = true;
+            }
             name_start = id_end + rel_idx + ch.len_utf8();
         } else {
             break;
         }
     }
-    if ws_count < 2 {
+    if !has_tab && ws_count < 2 {
         return None;
     }
     let name = line[name_start..].trim();
@@ -904,6 +908,30 @@ malformed single space\n\
             vec![
                 model("gemini-2.5-pro", "Gemini 2.5 Pro", "", false),
                 model("claude-sonnet-4", "Claude Sonnet 4", "", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_agy_models_output_parses_piped_tsv_and_ignores_single_space_prose() {
+        let raw = "\
+\r\x1b[2KFetching available models...\r\
+ID\tNAME\n\
+Fetching available models...\n\
+gemini-4-neon-high\tGemini Neon (High)\n\
+gemini-4-carbon-medium\tGemini Carbon (Medium)\n\
+gemini-4-neon-high\tDuplicate\n\
+";
+        assert_eq!(
+            parse_agy_models_output(raw),
+            vec![
+                model("gemini-4-neon-high", "Gemini Neon (High)", "", false),
+                model(
+                    "gemini-4-carbon-medium",
+                    "Gemini Carbon (Medium)",
+                    "",
+                    false
+                ),
             ]
         );
     }

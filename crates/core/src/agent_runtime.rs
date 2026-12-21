@@ -13,6 +13,9 @@ use crate::acp::{
 use crate::agent_store::agent_type_from_session_id;
 use crate::auto_approve::{AutoApproveConfig, AutoApproveManager};
 use crate::codex::{CODEX_SESSION_PREFIX, CodexConfig, CodexManager};
+use crate::coding_agents::{
+    AgentDiscoveryStatus, INTEGRATED_CODING_AGENTS, ModelDiscoverySource, RefreshModelsResult,
+};
 use crate::model_catalog::AgentModelCatalog;
 use crate::models::{AgentType, CoreError};
 use crate::settings_store::SettingsStore;
@@ -47,6 +50,7 @@ struct RuntimeInner {
     opencode: Option<Arc<AcpManager>>,
     codex: Option<Arc<CodexManager>>,
     models_catalog: Mutex<AgentModelCatalog>,
+    discovery_statuses: Mutex<Vec<AgentDiscoveryStatus>>,
     model_refresh_mu: Mutex<()>,
     settings_store: Mutex<Option<Arc<SettingsStore>>>,
     peer_routes: Mutex<HashMap<String, PeerRoute>>,
@@ -375,6 +379,38 @@ impl AgentRuntime {
         codex: Option<Arc<CodexManager>>,
     ) -> (Self, mpsc::Receiver<AcpEvent>) {
         let (event_tx, event_rx) = mpsc::channel();
+        let initial_statuses = INTEGRATED_CODING_AGENTS
+            .iter()
+            .map(|agent| {
+                let binary_path = match agent {
+                    AgentType::Antigravity => antigravity
+                        .binary_path()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    AgentType::Cline => cline
+                        .as_ref()
+                        .and_then(|m| m.binary_path())
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    AgentType::Cursor => cursor
+                        .as_ref()
+                        .and_then(|m| m.binary_path())
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    AgentType::Devin => devin
+                        .as_ref()
+                        .and_then(|m| m.binary_path())
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    AgentType::OpenCode => opencode
+                        .as_ref()
+                        .and_then(|m| m.binary_path())
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    AgentType::Codex => codex
+                        .as_ref()
+                        .and_then(|m| m.binary_path())
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    AgentType::Other(_) => None,
+                };
+                AgentDiscoveryStatus::initial(agent.clone(), binary_path)
+            })
+            .collect();
         let inner = Arc::new(RuntimeInner {
             antigravity,
             cline,
@@ -383,6 +419,7 @@ impl AgentRuntime {
             opencode,
             codex,
             models_catalog: Mutex::new(AgentModelCatalog::default()),
+            discovery_statuses: Mutex::new(initial_statuses),
             model_refresh_mu: Mutex::new(()),
             settings_store: Mutex::new(None),
             peer_routes: Mutex::new(HashMap::new()),
@@ -779,104 +816,340 @@ impl AgentRuntime {
 
     /// Seeds empty per-agent slices in the runtime catalog from cached `state.db` data.
     pub fn seed_models_catalog(&self, cached: AgentModelCatalog) {
-        lock_unpoisoned(&self.inner.models_catalog).seed_missing_from(cached);
+        let mut catalog = lock_unpoisoned(&self.inner.models_catalog);
+        catalog.seed_missing_from(cached);
+        let updated_at_ms = catalog.updated_at_ms;
+        let mut statuses = lock_unpoisoned(&self.inner.discovery_statuses);
+        for status in statuses.iter_mut() {
+            if status.source == ModelDiscoverySource::None
+                && !catalog.models_for(&status.agent_type).is_empty()
+            {
+                status.source = ModelDiscoverySource::Cached;
+                if status.updated_at_ms.is_none() {
+                    status.updated_at_ms = updated_at_ms;
+                }
+            }
+        }
+    }
+
+    /// Returns a snapshot of the latest per-agent binary and model discovery statuses.
+    pub fn discovery_statuses(&self) -> Vec<AgentDiscoveryStatus> {
+        lock_unpoisoned(&self.inner.discovery_statuses).clone()
+    }
+
+    /// Runs model discovery for a single agent, preserving prior cached entries on failure.
+    pub fn refresh_models_for_agent(
+        &self,
+        agent: &AgentType,
+        probe_workspace: Option<&str>,
+    ) -> RefreshModelsResult {
+        self.refresh_models_with_options(probe_workspace, Some(agent), None)
+    }
+
+    /// Runs model discovery across enabled agents (or a single `target_agent`), preserving
+    /// prior cached entries on failure, recording per-agent error/source statuses, and
+    /// tombstoning any Antigravity ACP `session/new` probe id in `state.db`.
+    pub fn refresh_models_with_options(
+        &self,
+        probe_workspace: Option<&str>,
+        target_agent: Option<&AgentType>,
+        enabled_agents: Option<&HashSet<AgentType>>,
+    ) -> RefreshModelsResult {
+        let _guard = lock_unpoisoned(&self.inner.model_refresh_mu);
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return RefreshModelsResult {
+                catalog: self.models_catalog(),
+                statuses: self.discovery_statuses(),
+            };
+        }
+
+        let should_probe = |agent: &AgentType| -> bool {
+            if let Some(target) = target_agent {
+                return target == agent;
+            }
+            enabled_agents.is_none_or(|set| set.contains(agent))
+        };
+
+        let probe_ag = should_probe(&AgentType::Antigravity);
+        let probe_cline = should_probe(&AgentType::Cline);
+        let probe_cursor = should_probe(&AgentType::Cursor);
+        let probe_devin = should_probe(&AgentType::Devin);
+        let probe_opencode = should_probe(&AgentType::OpenCode);
+        let probe_codex = should_probe(&AgentType::Codex);
+
+        let ag = probe_ag.then(|| Arc::clone(&self.inner.antigravity));
+        let cline = probe_cline.then(|| self.inner.cline.clone()).flatten();
+        let cursor = probe_cursor.then(|| self.inner.cursor.clone()).flatten();
+        let devin = probe_devin.then(|| self.inner.devin.clone()).flatten();
+        let opencode = probe_opencode
+            .then(|| self.inner.opencode.clone())
+            .flatten();
+        let codex = probe_codex.then(|| self.inner.codex.clone()).flatten();
+
+        let (ag_res, cline_res, cursor_res, devin_res, opencode_res, codex_res) =
+            thread::scope(|scope| {
+                let ag_h = ag
+                    .map(|mgr| scope.spawn(move || mgr.discover_models_detailed(probe_workspace)));
+                let cline_h = cline
+                    .map(|mgr| scope.spawn(move || mgr.discover_models_detailed(probe_workspace)));
+                let cursor_h = cursor
+                    .map(|mgr| scope.spawn(move || mgr.discover_models_detailed(probe_workspace)));
+                let devin_h = devin
+                    .map(|mgr| scope.spawn(move || mgr.discover_models_detailed(probe_workspace)));
+                let opencode_h = opencode
+                    .map(|mgr| scope.spawn(move || mgr.discover_models_detailed(probe_workspace)));
+                let codex_h = codex.map(|mgr| scope.spawn(move || mgr.discover_models_detailed()));
+
+                (
+                    ag_h.map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(CoreError::Acp("discovery thread panicked".to_string()))
+                        })
+                    }),
+                    cline_h.map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(CoreError::Acp("discovery thread panicked".to_string()))
+                        })
+                    }),
+                    cursor_h.map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(CoreError::Acp("discovery thread panicked".to_string()))
+                        })
+                    }),
+                    devin_h.map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(CoreError::Acp("discovery thread panicked".to_string()))
+                        })
+                    }),
+                    opencode_h.map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(CoreError::Acp("discovery thread panicked".to_string()))
+                        })
+                    }),
+                    codex_h.map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(CoreError::Acp("discovery thread panicked".to_string()))
+                        })
+                    }),
+                )
+            });
+
+        let now_ms = now_epoch_ms();
+        let mut probed_ag_sid: Option<String> = None;
+        let mut changed_events: Vec<AcpEvent> = Vec::new();
+        let (catalog_snapshot, statuses_snapshot) = {
+            let mut catalog = lock_unpoisoned(&self.inner.models_catalog);
+            let mut statuses = lock_unpoisoned(&self.inner.discovery_statuses);
+
+            let update_status = |statuses: &mut Vec<AgentDiscoveryStatus>,
+                                 agent: &AgentType,
+                                 source: Option<ModelDiscoverySource>,
+                                 err: Option<String>,
+                                 has_cached: bool| {
+                if let Some(st) = statuses.iter_mut().find(|s| &s.agent_type == agent) {
+                    if let Some(src) = source {
+                        st.source = src;
+                        st.last_error = None;
+                        st.updated_at_ms = Some(now_ms);
+                    } else {
+                        st.last_error = err;
+                        if has_cached && st.source == ModelDiscoverySource::None {
+                            st.source = ModelDiscoverySource::Cached;
+                        } else if !has_cached {
+                            st.source = ModelDiscoverySource::None;
+                        }
+                    }
+                }
+            };
+
+            if probe_ag && let Some(res) = ag_res {
+                match res {
+                    Ok((models, src, sid)) if !models.is_empty() => {
+                        if src == ModelDiscoverySource::AcpSessionProbe {
+                            probed_ag_sid = sid;
+                        }
+                        if catalog.merge_models_for(&AgentType::Antigravity, models, Some(now_ms)) {
+                            let updated = catalog.models_for(&AgentType::Antigravity).to_vec();
+                            let current_model_id =
+                                catalog.default_model_id_for(&AgentType::Antigravity);
+                            changed_events.push(AcpEvent::ModelsDiscovered {
+                                agent_type: Some(AgentType::Antigravity),
+                                session_id: None,
+                                models: updated,
+                                current_model_id,
+                            });
+                        }
+                        update_status(
+                            &mut statuses,
+                            &AgentType::Antigravity,
+                            Some(src),
+                            None,
+                            true,
+                        );
+                    }
+                    Ok((_, src, sid)) => {
+                        if src == ModelDiscoverySource::AcpSessionProbe {
+                            probed_ag_sid = sid;
+                        }
+                        let has_cached = !catalog.models_for(&AgentType::Antigravity).is_empty();
+                        update_status(
+                            &mut statuses,
+                            &AgentType::Antigravity,
+                            None,
+                            Some("No models returned".to_string()),
+                            has_cached,
+                        );
+                    }
+                    Err(err) => {
+                        let has_cached = !catalog.models_for(&AgentType::Antigravity).is_empty();
+                        update_status(
+                            &mut statuses,
+                            &AgentType::Antigravity,
+                            None,
+                            Some(err.to_string()),
+                            has_cached,
+                        );
+                    }
+                }
+            }
+
+            for (agent, was_probed, opt_res) in [
+                (AgentType::Cline, probe_cline, cline_res),
+                (AgentType::Cursor, probe_cursor, cursor_res),
+                (AgentType::Devin, probe_devin, devin_res),
+                (AgentType::OpenCode, probe_opencode, opencode_res),
+            ] {
+                if !was_probed {
+                    continue;
+                }
+                let Some(res) = opt_res else {
+                    let has_cached = !catalog.models_for(&agent).is_empty();
+                    update_status(
+                        &mut statuses,
+                        &agent,
+                        None,
+                        Some("Agent manager is not enabled".to_string()),
+                        has_cached,
+                    );
+                    continue;
+                };
+                match res {
+                    Ok((models, src, _sid)) if !models.is_empty() => {
+                        if catalog.set_models_for(&agent, models, None, Some(now_ms)) {
+                            let updated = catalog.models_for(&agent).to_vec();
+                            let current_model_id = catalog.default_model_id_for(&agent);
+                            changed_events.push(AcpEvent::ModelsDiscovered {
+                                agent_type: Some(agent.clone()),
+                                session_id: None,
+                                models: updated,
+                                current_model_id,
+                            });
+                        }
+                        update_status(&mut statuses, &agent, Some(src), None, true);
+                    }
+                    Ok(_) => {
+                        let has_cached = !catalog.models_for(&agent).is_empty();
+                        update_status(
+                            &mut statuses,
+                            &agent,
+                            None,
+                            Some("No models returned".to_string()),
+                            has_cached,
+                        );
+                    }
+                    Err(err) => {
+                        let has_cached = !catalog.models_for(&agent).is_empty();
+                        update_status(
+                            &mut statuses,
+                            &agent,
+                            None,
+                            Some(err.to_string()),
+                            has_cached,
+                        );
+                    }
+                }
+            }
+
+            if probe_codex {
+                match codex_res {
+                    Some(Ok((models, src))) if !models.is_empty() => {
+                        if catalog.set_models_for(&AgentType::Codex, models, None, Some(now_ms)) {
+                            let updated = catalog.models_for(&AgentType::Codex).to_vec();
+                            let current_model_id = catalog.default_model_id_for(&AgentType::Codex);
+                            changed_events.push(AcpEvent::ModelsDiscovered {
+                                agent_type: Some(AgentType::Codex),
+                                session_id: None,
+                                models: updated,
+                                current_model_id,
+                            });
+                        }
+                        update_status(&mut statuses, &AgentType::Codex, Some(src), None, true);
+                    }
+                    Some(Ok(_)) => {
+                        let has_cached = !catalog.models_for(&AgentType::Codex).is_empty();
+                        update_status(
+                            &mut statuses,
+                            &AgentType::Codex,
+                            None,
+                            Some("No models returned".to_string()),
+                            has_cached,
+                        );
+                    }
+                    Some(Err(err)) => {
+                        let has_cached = !catalog.models_for(&AgentType::Codex).is_empty();
+                        update_status(
+                            &mut statuses,
+                            &AgentType::Codex,
+                            None,
+                            Some(err.to_string()),
+                            has_cached,
+                        );
+                    }
+                    None => {
+                        let has_cached = !catalog.models_for(&AgentType::Codex).is_empty();
+                        update_status(
+                            &mut statuses,
+                            &AgentType::Codex,
+                            None,
+                            Some("Codex manager is not enabled".to_string()),
+                            has_cached,
+                        );
+                    }
+                }
+            }
+
+            (catalog.clone(), statuses.clone())
+        };
+
+        if let Some(sid) = probed_ag_sid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(store) = lock_unpoisoned(&self.inner.settings_store).clone()
+        {
+            let payload = format!(r#"{{"deletedAt":{now_ms}}}"#);
+            if let Err(err) = store.set_kv("deleted_session", sid, &payload) {
+                eprintln!(
+                    "[agent-desk] warning: failed to tombstone Antigravity probe session {sid}: {err}"
+                );
+            }
+        }
+
+        for ev in changed_events {
+            self.inner.emit_event(ev);
+        }
+        RefreshModelsResult {
+            catalog: catalog_snapshot,
+            statuses: statuses_snapshot,
+        }
     }
 
     /// Runs model discovery concurrently across all enabled agents, preserving prior
     /// cached entries for any agent whose refresh fails or returns empty, and emits
     /// `ModelsDiscovered` for each agent whose catalog changed.
     pub fn refresh_models(&self, probe_workspace: Option<&str>) -> AgentModelCatalog {
-        let _guard = lock_unpoisoned(&self.inner.model_refresh_mu);
-        if self.inner.shutting_down.load(Ordering::Acquire) {
-            return self.models_catalog();
-        }
-        let ag = Arc::clone(&self.inner.antigravity);
-        let cline = self.inner.cline.clone();
-        let cursor = self.inner.cursor.clone();
-        let devin = self.inner.devin.clone();
-        let opencode = self.inner.opencode.clone();
-        let codex = self.inner.codex.clone();
-
-        let (ag_res, cline_res, cursor_res, devin_res, opencode_res, codex_res) =
-            thread::scope(|scope| {
-                let ag_h = scope.spawn(move || ag.discover_models(probe_workspace));
-                let cline_h =
-                    cline.map(|mgr| scope.spawn(move || mgr.discover_models(probe_workspace)));
-                let cursor_h =
-                    cursor.map(|mgr| scope.spawn(move || mgr.discover_models(probe_workspace)));
-                let devin_h =
-                    devin.map(|mgr| scope.spawn(move || mgr.discover_models(probe_workspace)));
-                let opencode_h =
-                    opencode.map(|mgr| scope.spawn(move || mgr.discover_models(probe_workspace)));
-                let codex_h = codex.map(|mgr| scope.spawn(move || mgr.discover_models()));
-
-                (
-                    ag_h.join().ok().and_then(Result::ok).unwrap_or_default(),
-                    cline_h
-                        .and_then(|h| h.join().ok())
-                        .and_then(Result::ok)
-                        .unwrap_or_default(),
-                    cursor_h
-                        .and_then(|h| h.join().ok())
-                        .and_then(Result::ok)
-                        .unwrap_or_default(),
-                    devin_h
-                        .and_then(|h| h.join().ok())
-                        .and_then(Result::ok)
-                        .unwrap_or_default(),
-                    opencode_h
-                        .and_then(|h| h.join().ok())
-                        .and_then(Result::ok)
-                        .unwrap_or_default(),
-                    codex_h
-                        .and_then(|h| h.join().ok())
-                        .and_then(Result::ok)
-                        .unwrap_or_default(),
-                )
-            });
-
-        let now_ms = now_epoch_ms();
-        let mut changed_events: Vec<AcpEvent> = Vec::new();
-        let snapshot = {
-            let mut catalog = lock_unpoisoned(&self.inner.models_catalog);
-            if !ag_res.is_empty()
-                && catalog.merge_models_for(&AgentType::Antigravity, ag_res, Some(now_ms))
-            {
-                let models = catalog.models_for(&AgentType::Antigravity).to_vec();
-                let current_model_id = catalog.default_model_id_for(&AgentType::Antigravity);
-                changed_events.push(AcpEvent::ModelsDiscovered {
-                    agent_type: Some(AgentType::Antigravity),
-                    session_id: None,
-                    models,
-                    current_model_id,
-                });
-            }
-            for (agent, models) in [
-                (AgentType::Cline, cline_res),
-                (AgentType::Cursor, cursor_res),
-                (AgentType::Devin, devin_res),
-                (AgentType::OpenCode, opencode_res),
-                (AgentType::Codex, codex_res),
-            ] {
-                if !models.is_empty() && catalog.set_models_for(&agent, models, None, Some(now_ms))
-                {
-                    let updated = catalog.models_for(&agent).to_vec();
-                    let current_model_id = catalog.default_model_id_for(&agent);
-                    changed_events.push(AcpEvent::ModelsDiscovered {
-                        agent_type: Some(agent),
-                        session_id: None,
-                        models: updated,
-                        current_model_id,
-                    });
-                }
-            }
-            catalog.clone()
-        };
-
-        for ev in changed_events {
-            self.inner.emit_event(ev);
-        }
-        snapshot
+        self.refresh_models_with_options(probe_workspace, None, None)
+            .catalog
     }
 
     /// Shuts down all managers, joins fan-in workers, and closes subscribers.
@@ -1767,6 +2040,135 @@ mod tests {
                 .unregister_primary_peers("agy-primary-99")
                 .contains(&"codex-peer-99".to_string())
         );
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn refresh_models_with_options_records_errors_preserves_cache_and_tombstones_antigravity_probe()
+    {
+        use crate::acp::AcpTransport;
+        use crate::acp::AgentModelInfo;
+        use serde_json::{Value, json};
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
+        struct ProbeAcpStarter;
+        impl AcpStarter for ProbeAcpStarter {
+            fn start(&self, _bin: &str, _args: &[String]) -> Result<AcpTransport, CoreError> {
+                let (client_sock, server_sock) =
+                    UnixStream::pair().map_err(|e| CoreError::Acp(e.to_string()))?;
+                let client_write = client_sock
+                    .try_clone()
+                    .map_err(|e| CoreError::Acp(e.to_string()))?;
+                let server_write = server_sock
+                    .try_clone()
+                    .map_err(|e| CoreError::Acp(e.to_string()))?;
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(server_sock);
+                    let mut writer = server_write;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                                    continue;
+                                };
+                                let method =
+                                    msg.get("method").and_then(Value::as_str).unwrap_or("");
+                                let resp = match method {
+                                    "initialize" => json!({ "protocolVersion": 1 }),
+                                    "session/new" => json!({
+                                        "sessionId": "probe-ag-1",
+                                        "models": {
+                                            "currentModelId": "gemini-4-neon-high",
+                                            "availableModels": [
+                                                { "modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)" }
+                                            ]
+                                        }
+                                    }),
+                                    _ => json!({}),
+                                };
+                                let payload =
+                                    json!({ "jsonrpc": "2.0", "id": msg["id"], "result": resp });
+                                if writeln!(writer, "{payload}").is_err() || writer.flush().is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+                let client_shutdown = client_sock
+                    .try_clone()
+                    .map_err(|e| CoreError::Acp(e.to_string()))?;
+                Ok(AcpTransport {
+                    stdin: Box::new(client_write),
+                    stdout: Box::new(client_sock),
+                    stderr: None,
+                    shutdown: Box::new(move || {
+                        let _ = client_shutdown.shutdown(std::net::Shutdown::Both);
+                    }),
+                })
+            }
+        }
+
+        let dir = TempDir::new("refresh-detailed-tombstone");
+        let store = Arc::new(SettingsStore::open(dir.path().join("state.db")).unwrap());
+        let ag_cfg = AcpConfig {
+            home_dir: None,
+            binary_path: Some(PathBuf::from("/nonexistent/fake-agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: true,
+            agent_type: AgentType::Antigravity,
+            starter: Arc::new(ProbeAcpStarter),
+        };
+        let (runtime, _rx) =
+            AgentRuntime::from_all_configs(ag_cfg, None, None, None, None, None, None);
+        runtime.attach_settings_store(Arc::clone(&store));
+
+        // Seed cached Codex models so failing refresh keeps them intact.
+        let seed = AgentModelCatalog {
+            codex: vec![AgentModelInfo {
+                id: "gpt-5-cached".to_string(),
+                name: "GPT-5 Cached".to_string(),
+                provider: "openai".to_string(),
+                is_default: true,
+            }],
+            ..Default::default()
+        };
+        runtime.seed_models_catalog(seed);
+
+        let result = runtime.refresh_models_for_agent(&AgentType::Antigravity, Some("/tmp/ws"));
+        assert_eq!(result.catalog.antigravity.len(), 1);
+        assert_eq!(result.catalog.antigravity[0].id, "gemini-4-neon-high");
+        assert_eq!(result.catalog.codex[0].id, "gpt-5-cached");
+        let ag_status = result
+            .statuses
+            .iter()
+            .find(|s| s.agent_type == AgentType::Antigravity)
+            .expect("ag status");
+        assert_eq!(ag_status.source, ModelDiscoverySource::AcpSessionProbe);
+        assert!(ag_status.last_error.is_none());
+        assert!(
+            store
+                .get_kv("deleted_session", "probe-ag-1")
+                .unwrap()
+                .is_some(),
+            "Antigravity ACP probe session must be tombstoned"
+        );
+
+        let codex_refresh = runtime.refresh_models_for_agent(&AgentType::Codex, Some("/tmp/ws"));
+        assert_eq!(codex_refresh.catalog.codex[0].id, "gpt-5-cached");
+        let codex_status = codex_refresh
+            .statuses
+            .iter()
+            .find(|s| s.agent_type == AgentType::Codex)
+            .expect("codex status");
+        assert!(codex_status.last_error.is_some());
+        assert_eq!(codex_status.source, ModelDiscoverySource::Cached);
+
         runtime.shutdown();
     }
 }

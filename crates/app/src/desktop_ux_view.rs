@@ -889,6 +889,7 @@ impl AgentDeskView {
         div()
             .id("shortcuts-modal-dialog")
             .w(px(640.0))
+            .max_w_full()
             .max_h(px(620.0))
             .rounded(px(12.0))
             .border_1()
