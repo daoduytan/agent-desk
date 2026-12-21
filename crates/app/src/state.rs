@@ -3826,6 +3826,10 @@ impl WorkspaceState {
                     SessionStatus::Idle
                 };
                 self.update_synthetic_session_status(&session_id, final_synth_status, now_ms);
+                if let Some(base_status) = self.base_session_statuses.get_mut(&session_id) {
+                    *base_status = final_synth_status;
+                }
+                self.waiting_subagents_hints.remove(&session_id);
 
                 if !cancelled && !has_error {
                     if let Some(synth) = self.synthetic_sessions.get_mut(&session_id) {
@@ -8418,6 +8422,58 @@ mod tests {
             SessionStatus::Idle
         );
         assert!(!state.has_external_running_status(live_sess));
+
+        // 6b. TurnCompleted clears stale base_session_statuses + waiting_subagents_hints
+        //     for non-synthetic snapshot sessions as well.
+        let mut snap_sess = Session {
+            id: "s-disk-running".into(),
+            title: "Disk Session".into(),
+            status: SessionStatus::Running,
+            waiting_subagents: true,
+            activity: "Working...".into(),
+            updated_at_ms: 3000,
+            ..Session::default()
+        };
+        snap_sess.agent_type = AgentType::Antigravity;
+        let mut disk_state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![snap_sess],
+            ..WorkspaceSnapshot::default()
+        });
+        disk_state
+            .waiting_subagents_hints
+            .insert("s-disk-running".into());
+        disk_state.streaming_turns.insert(
+            "s-disk-running".into(),
+            StreamingTurn {
+                user_prompt: "hi".into(),
+                assistant_text: "done".into(),
+                thinking_text: String::new(),
+                activity: String::new(),
+                started_at_ms: 3000,
+                attachments: Vec::new(),
+                baseline_user_count: Some(0),
+            },
+        );
+        let _ = disk_state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "s-disk-running".into(),
+                cancelled: false,
+                error: None,
+            },
+            3100,
+        );
+        let disk_after = disk_state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "s-disk-running")
+            .unwrap();
+        assert_eq!(
+            disk_state.effective_session_status(disk_after),
+            SessionStatus::Idle
+        );
+        assert!(!disk_after.waiting_subagents);
+        assert!(disk_after.activity.is_empty());
 
         // 7. ProcessExited while idle is a silent no-op (after clearing other permission).
         let _ = state.apply_acp_event(
