@@ -460,6 +460,8 @@ pub fn apply_live_subagent_overlay(
                 activity: String::new(),
                 nesting_depth: 1,
                 has_pending_permission: true,
+                parent_step_index: None,
+                spawn_order: 0,
                 updated_at_ms: perm.created_at_ms,
             });
         }
@@ -541,6 +543,8 @@ pub fn load_subagent_messages_for_parent(
                 activity: String::new(),
                 nesting_depth: lineage.nesting_depth,
                 has_pending_permission: false,
+                parent_step_index: None,
+                spawn_order: 0,
                 updated_at_ms,
             }
         };
@@ -841,6 +845,8 @@ fn attach_discovered_subagents(
                     activity,
                     nesting_depth: raw.nesting_depth,
                     has_pending_permission: false,
+                    parent_step_index: None,
+                    spawn_order: 0,
                     updated_at_ms: raw.updated_at_ms,
                 });
             }
