@@ -171,7 +171,7 @@ pub fn resolve_subagent_status_indicator(
     if has_live_perm || sub.has_pending_permission {
         return SessionStatusIndicator::Spinner(StatusSpinnerTone::Warn);
     }
-    resolve_session_status_indicator(sub.status.clone(), false)
+    resolve_session_status_indicator(sub.status, false)
 }
 
 /// Theme token color for each [`StatusSpinnerTone`].

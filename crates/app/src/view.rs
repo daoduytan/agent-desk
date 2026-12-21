@@ -203,6 +203,7 @@ pub fn label_color_rgb(color: &str) -> u32 {
 }
 
 /// Returns the English status label and accent RGB color for a session status.
+#[cfg(test)]
 pub fn status_badge_meta(status: &SessionStatus) -> (&'static str, u32) {
     match status {
         SessionStatus::Running => ("Running", 0x22c55e),
@@ -213,6 +214,7 @@ pub fn status_badge_meta(status: &SessionStatus) -> (&'static str, u32) {
 }
 
 /// Returns the Inbox pill label and RGB color, distinguishing `"Subagents"` from direct `"Running"`.
+#[cfg(test)]
 pub fn inbox_status_badge_meta(
     status: &SessionStatus,
     waiting_subagents: bool,
@@ -224,6 +226,7 @@ pub fn inbox_status_badge_meta(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn subagent_status_badge_meta(sub: &SubagentInfo) -> (&'static str, u32) {
     if sub.has_pending_permission || sub.status == SessionStatus::WaitingPermission {
         ("Approval", 0xf59e0b)

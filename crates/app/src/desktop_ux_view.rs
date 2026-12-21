@@ -31,7 +31,7 @@ use crate::state::{
 };
 use crate::view::{
     AgentDeskView, header_button, is_subagent_active, now_epoch_ms, role_display_name,
-    status_badge_meta, subagent_display_name, subagent_status_badge_meta,
+    subagent_display_name,
 };
 
 pub(crate) const MIN_COLUMN3_HEIGHT_PX: f32 = 240.0;
@@ -1999,9 +1999,21 @@ impl AgentDeskView {
         let agent_label = sess_opt
             .map(|s| s.agent_type.display_name().to_string())
             .unwrap_or_default();
-        let status_meta = sess_opt
-            .map(|s| self.state.effective_session_status(s))
-            .map(|st| status_badge_meta(&st));
+        let status_indicator = sess_opt
+            .map(|s| {
+                let st = self.state.effective_session_status(s);
+                let waiting_subagents = self.state.effective_waiting_subagents(s);
+                crate::ui_kit::resolve_session_status_indicator(st, waiting_subagents)
+            })
+            .and_then(|ind| {
+                crate::ui_kit::session_status_indicator(
+                    gpui::ElementId::Name(format!("split-spin-{pane_id}-{session_id}").into()),
+                    ind,
+                    px(13.0),
+                    true,
+                    p,
+                )
+            });
         let pending_count = self
             .state
             .pending_permissions
@@ -2057,39 +2069,7 @@ impl AgentDeskView {
                                 .child(agent_label),
                         )
                     })
-                    .when_some(status_meta, |el, (label, color)| {
-                        let (ink, bg, border) = match color {
-                            0x22c55e => (
-                                p.status_positive_ink,
-                                p.status_positive_surface,
-                                p.status_positive_border,
-                            ),
-                            0xf59e0b => (
-                                p.accent_amber_ink,
-                                p.accent_amber_surface,
-                                p.accent_amber_border,
-                            ),
-                            0xef4444 => (
-                                p.status_negative_ink,
-                                p.status_negative_surface,
-                                p.status_negative_border,
-                            ),
-                            _ => (p.text_muted, p.bg_raised, p.border_hairline),
-                        };
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(999.0))
-                                .border_1()
-                                .border_color(border)
-                                .bg(bg)
-                                .text_size(px(10.0))
-                                .text_color(ink)
-                                .child(label),
-                        )
-                    })
+                    .when_some(status_indicator, |el, indicator_el| el.child(indicator_el))
                     .when(pending_count > 0, |el| {
                         el.child(
                             div()
@@ -2347,31 +2327,20 @@ impl AgentDeskView {
             .filter(|perm| perm.session_id == subagent_id)
             .count();
         let has_perm = subagent_perm_count > 0;
-        let (status_text, status_color) = if has_perm {
-            ("Approval", 0xf59e0b)
-        } else if let Some(sub) = sub_info {
-            subagent_status_badge_meta(sub)
+        let status_indicator = if let Some(sub) = sub_info {
+            crate::ui_kit::resolve_subagent_status_indicator(sub, has_perm)
+        } else if has_perm {
+            crate::ui_kit::SessionStatusIndicator::Spinner(crate::ui_kit::StatusSpinnerTone::Warn)
         } else {
-            ("Idle", 0x71717a)
+            crate::ui_kit::SessionStatusIndicator::Hidden
         };
-        let (s_ink, s_bg, s_border) = match status_color {
-            0x22c55e => (
-                p.status_positive_ink,
-                p.status_positive_surface,
-                p.status_positive_border,
-            ),
-            0xf59e0b => (
-                p.accent_amber_ink,
-                p.accent_amber_surface,
-                p.accent_amber_border,
-            ),
-            0xef4444 => (
-                p.status_negative_ink,
-                p.status_negative_surface,
-                p.status_negative_border,
-            ),
-            _ => (p.text_muted, p.bg_raised, p.border_hairline),
-        };
+        let status_indicator_el = crate::ui_kit::session_status_indicator(
+            gpui::ElementId::Name(format!("sub-split-spin-{pane_id}-{subagent_id}").into()),
+            status_indicator,
+            px(13.0),
+            true,
+            p,
+        );
         let can_stop = has_perm || sub_info.is_some_and(is_subagent_active);
         let is_stopping = self.state.subagent_stopping_ids.contains(subagent_id);
 
@@ -2521,19 +2490,9 @@ impl AgentDeskView {
                                 .child(r),
                         )
                     })
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(999.0))
-                            .border_1()
-                            .border_color(s_border)
-                            .bg(s_bg)
-                            .text_size(px(10.0))
-                            .text_color(s_ink)
-                            .child(status_text),
-                    ),
+                    .when_some(status_indicator_el, |el, indicator_el| {
+                        el.child(indicator_el)
+                    }),
             )
             .child(controls);
 

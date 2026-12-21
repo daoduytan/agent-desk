@@ -27,7 +27,7 @@ use crate::split_layout::SplitDirection;
 use crate::state::{InboxRow, SessionStatusFilter, format_relative_time};
 use crate::theme::{self, ContentSurfaces, ThemeMode, ThemeTokens, label_color_tokens};
 use crate::ui_kit;
-use crate::view::{AgentDeskView, inbox_active_subagents_summary, inbox_status_badge_meta};
+use crate::view::{AgentDeskView, inbox_active_subagents_summary};
 use crate::workflow_state::WorkflowTab;
 
 #[allow(dead_code)]
@@ -79,40 +79,6 @@ pub(crate) fn session_card_palette(
         ),
         SessionStatus::Running => (p.bg_card, p.status_positive_border, p.bg_session_hover),
         SessionStatus::Idle => (p.bg_card, p.border_hairline, p.bg_session_hover),
-    }
-}
-
-/// Computes `(bg, border, ink)` for an inbox status badge pill.
-fn status_pill_colors(
-    status: SessionStatus,
-    waiting_subagents: bool,
-    p: &ThemeTokens,
-) -> (Rgba, Rgba, Rgba) {
-    if status == SessionStatus::Running && waiting_subagents {
-        (
-            tinted(p.accent_primary, 0.14),
-            tinted(p.accent_primary, 0.42),
-            p.accent_primary,
-        )
-    } else {
-        match status {
-            SessionStatus::Running => (
-                p.status_positive_surface,
-                p.status_positive_border,
-                p.status_positive_ink,
-            ),
-            SessionStatus::WaitingPermission => (
-                p.accent_amber_surface,
-                p.accent_amber_border,
-                p.accent_amber_ink,
-            ),
-            SessionStatus::Error => (
-                p.status_negative_surface,
-                p.status_negative_border,
-                p.status_negative_ink,
-            ),
-            SessionStatus::Idle => (p.bg_raised, p.border_hairline, p.text_muted),
-        }
     }
 }
 
@@ -1626,7 +1592,6 @@ impl AgentDeskView {
             sess.title.clone()
         };
         let rel_time = format_relative_time(sess.updated_at_ms, now_ms);
-        let (status_text, _) = inbox_status_badge_meta(&effective_status, waiting_subagents);
         let active_subagents_summary = inbox_active_subagents_summary(&sess.subagents);
         let lc_meta = lifecycle_meta_en(sess.lifecycle_state);
         let lc_color = lifecycle_ink(lc_meta.color_key, p);
@@ -1881,22 +1846,16 @@ impl AgentDeskView {
         }
 
         let mut meta_trailing = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
-        if effective_status != SessionStatus::Idle {
-            let (pill_bg, pill_border, pill_ink) =
-                status_pill_colors(effective_status, waiting_subagents, p);
-            meta_trailing = meta_trailing.child(
-                div()
-                    .px(px(6.0))
-                    .py(px(1.5))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(pill_border)
-                    .bg(pill_bg)
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(pill_ink)
-                    .child(status_text),
-            );
+        let indicator =
+            ui_kit::resolve_session_status_indicator(effective_status, waiting_subagents);
+        if let Some(el) = ui_kit::session_status_indicator(
+            ElementId::Name(format!("inbox-spin-{section_prefix}-{idx}-{}", sess.id).into()),
+            indicator,
+            px(14.0),
+            false,
+            p,
+        ) {
+            meta_trailing = meta_trailing.child(el);
         } else if is_unread {
             meta_trailing = meta_trailing.child(
                 div()
@@ -2209,7 +2168,6 @@ impl AgentDeskView {
             sess.title.clone()
         };
         let rel_time = format_relative_time(sess.updated_at_ms, now_ms);
-        let (status_text, _) = inbox_status_badge_meta(&effective_status, waiting_subagents);
 
         let mut top_left = div()
             .flex_1()
@@ -2369,22 +2327,16 @@ impl AgentDeskView {
         }
 
         let mut meta_trailing = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
-        if effective_status != SessionStatus::Idle {
-            let (pill_bg, pill_border, pill_ink) =
-                status_pill_colors(effective_status, waiting_subagents, p);
-            meta_trailing = meta_trailing.child(
-                div()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(pill_border)
-                    .bg(pill_bg)
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(pill_ink)
-                    .child(status_text),
-            );
+        let indicator =
+            ui_kit::resolve_session_status_indicator(effective_status, waiting_subagents);
+        if let Some(el) = ui_kit::session_status_indicator(
+            ElementId::Name(format!("inbox-sub-spin-{}", sess.id).into()),
+            indicator,
+            px(13.0),
+            true,
+            p,
+        ) {
+            meta_trailing = meta_trailing.child(el);
         } else if is_unread {
             meta_trailing = meta_trailing.child(
                 div()
