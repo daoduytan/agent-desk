@@ -94,7 +94,16 @@ pub fn build_turn_input(
 }
 
 fn update_event(session_id: &str, kind: AcpUpdateKind, text: String) -> Option<AcpEvent> {
-    if text.trim().is_empty() {
+    let preserve_whitespace = matches!(
+        kind,
+        AcpUpdateKind::AgentMessageChunk | AcpUpdateKind::AgentThoughtChunk
+    );
+    let empty = if preserve_whitespace {
+        text.is_empty()
+    } else {
+        text.trim().is_empty()
+    };
+    if empty {
         None
     } else {
         Some(AcpEvent::Update {
@@ -673,6 +682,58 @@ mod tests {
         }
 
         assert!(map_update_notification("codex-th-1", "turn/started", &json!({})).is_none());
+    }
+
+    #[test]
+    fn map_update_notification_preserves_whitespace_only_message_and_thought_deltas() {
+        for delta in [" ", "\n", "\n\n", "  "] {
+            let msg = map_update_notification(
+                "codex-th-1",
+                "item/agentMessage/delta",
+                &json!({ "threadId": "th-1", "delta": delta }),
+            )
+            .expect("whitespace message delta must be preserved");
+            assert_eq!(
+                msg,
+                AcpEvent::Update {
+                    session_id: "codex-th-1".to_string(),
+                    kind: AcpUpdateKind::AgentMessageChunk,
+                    text: delta.to_string(),
+                }
+            );
+
+            let thought = map_update_notification(
+                "codex-th-1",
+                "item/reasoning/textDelta",
+                &json!({ "threadId": "th-1", "delta": delta }),
+            )
+            .expect("whitespace thought delta must be preserved");
+            assert_eq!(
+                thought,
+                AcpEvent::Update {
+                    session_id: "codex-th-1".to_string(),
+                    kind: AcpUpdateKind::AgentThoughtChunk,
+                    text: delta.to_string(),
+                }
+            );
+        }
+
+        assert!(
+            map_update_notification(
+                "codex-th-1",
+                "item/agentMessage/delta",
+                &json!({ "threadId": "th-1", "delta": "" }),
+            )
+            .is_none()
+        );
+        assert!(
+            map_update_notification(
+                "codex-th-1",
+                "item/commandExecution/outputDelta",
+                &json!({ "delta": "   \n\t  " }),
+            )
+            .is_none()
+        );
     }
 
     #[test]

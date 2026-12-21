@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 /// Folds Vietnamese diacritics (NFC precomposed and macOS NFD combining marks)
 /// and `đ`/`Đ` into ASCII search tokens in lowercase, trimmed.
 pub fn normalize_search_text(input: &str) -> String {
@@ -64,6 +66,105 @@ pub fn score_spotlight_match(query: &str, primary: &str, secondaries: &[&str]) -
 
     let avg = (total as f64 / tokens.len() as f64).round() as u32;
     Some(avg.saturating_add(full_bonus))
+}
+
+/// Computes merged UTF-8 byte ranges in `original` matching Vietnamese-folded
+/// tokens of `query` (substring first, then ordered subsequence fallback).
+pub fn compute_highlight_ranges(original: &str, query: &str) -> Vec<Range<usize>> {
+    let norm_query = normalize_search_text(query);
+    let tokens: Vec<&str> = norm_query.split_whitespace().collect();
+    if original.is_empty() || tokens.is_empty() {
+        return Vec::new();
+    }
+
+    // Build folded ASCII/lowercase string alongside the original UTF-8 byte span
+    // for every folded character (absorbing trailing NFD combining marks).
+    let mut folded = String::with_capacity(original.len());
+    let mut byte_spans: Vec<(usize, Range<usize>)> = Vec::with_capacity(original.len());
+    let mut iter = original.char_indices().peekable();
+    while let Some((start, ch)) = iter.next() {
+        let mut end = start.saturating_add(ch.len_utf8());
+        while let Some(&(_, next_ch)) = iter.peek() {
+            if ('\u{0300}'..='\u{036F}').contains(&next_ch) {
+                end = end.saturating_add(next_ch.len_utf8());
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        for lc in ch.to_lowercase() {
+            if ('\u{0300}'..='\u{036F}').contains(&lc) {
+                continue;
+            }
+            let folded_ch = fold_vietnamese_char(lc);
+            let folded_pos = folded.len();
+            folded.push(folded_ch);
+            byte_spans.push((folded_pos, start..end));
+        }
+    }
+
+    if folded.is_empty() {
+        return Vec::new();
+    }
+
+    let mut raw_ranges: Vec<Range<usize>> = Vec::new();
+    for token in tokens {
+        if let Some(match_start) = folded.find(token) {
+            let match_end = match_start.saturating_add(token.len());
+            let mut orig_start: Option<usize> = None;
+            let mut orig_end: usize = 0;
+            for (fpos, span) in &byte_spans {
+                if *fpos >= match_start && *fpos < match_end {
+                    if orig_start.is_none() {
+                        orig_start = Some(span.start);
+                    }
+                    orig_end = orig_end.max(span.end);
+                }
+            }
+            if let Some(s) = orig_start
+                && orig_end > s
+            {
+                raw_ranges.push(s..orig_end);
+            }
+            continue;
+        }
+
+        // Ordered subsequence fallback for fuzzy matches
+        let mut cursor = 0usize;
+        let mut matched_spans: Vec<Range<usize>> = Vec::new();
+        let mut ok = true;
+        for target_ch in token.chars() {
+            if let Some(rel_idx) = folded[cursor..].find(target_ch) {
+                let abs_pos = cursor.saturating_add(rel_idx);
+                if let Some((_, span)) = byte_spans.iter().find(|(fp, _)| *fp == abs_pos) {
+                    matched_spans.push(span.clone());
+                }
+                cursor = abs_pos.saturating_add(target_ch.len_utf8());
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            raw_ranges.extend(matched_spans);
+        }
+    }
+
+    if raw_ranges.len() <= 1 {
+        return raw_ranges;
+    }
+    raw_ranges.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(raw_ranges.len());
+    for range in raw_ranges {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
 }
 
 fn fold_vietnamese_char(ch: char) -> char {
@@ -244,5 +345,36 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn compute_highlight_ranges_handles_vietnamese_diacritics_multi_token_and_fuzzy() {
+        assert_eq!(compute_highlight_ranges("Alpha", ""), Vec::new());
+        assert_eq!(compute_highlight_ranges("", "abc"), Vec::new());
+
+        // Exact & substring match
+        let ranges = compute_highlight_ranges("Fix auth bug", "auth");
+        assert_eq!(ranges, vec![4..8]);
+        assert_eq!(&"Fix auth bug"[ranges[0].clone()], "auth");
+
+        // Vietnamese NFC & đ/Đ folding preserves exact UTF-8 byte spans
+        let vn = "Định dạng Dự án";
+        let vn_ranges = compute_highlight_ranges(vn, "dinh du");
+        let highlighted: Vec<&str> = vn_ranges.iter().map(|r| &vn[r.clone()]).collect();
+        assert_eq!(highlighted, vec!["Định", "Dự"]);
+
+        // NFD combining marks are absorbed into the character's byte span
+        let nfd = "Du\u{031b} a\u{0301}n";
+        let nfd_ranges = compute_highlight_ranges(nfd, "du");
+        assert_eq!(nfd_ranges.len(), 1);
+        assert_eq!(&nfd[nfd_ranges[0].clone()], "Du\u{031b}");
+
+        // Ordered subsequence fallback for fuzzy token
+        let fuzzy = compute_highlight_ranges("alpha", "aph");
+        let fuzzy_parts: Vec<&str> = fuzzy.iter().map(|r| &("alpha")[r.clone()]).collect();
+        assert_eq!(fuzzy_parts, vec!["a", "ph"]);
+
+        // Non-matching token produces empty ranges
+        assert_eq!(compute_highlight_ranges("alpha", "zzz"), Vec::new());
     }
 }
