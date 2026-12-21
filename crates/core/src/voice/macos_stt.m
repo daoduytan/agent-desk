@@ -29,10 +29,13 @@ enum {
     AD_STT_EVENT_PERMISSION = 5,
 };
 
+static char kCallbackQueueKey = 0;
+
 @interface ADSttState : NSObject
 @property(nonatomic, assign) void *ctx;
 @property(nonatomic, assign) ad_stt_callback_t cb;
 @property(nonatomic, strong) dispatch_queue_t queue;
+@property(nonatomic, strong) dispatch_queue_t callbackQueue;
 @property(nonatomic, assign) BOOL destroyed;
 @property(nonatomic, assign) uint64_t activeGeneration;
 @property(nonatomic, assign) BOOL isListening;
@@ -55,14 +58,19 @@ static void ad_stt_emit_locked(
     int32_t code,
     NSString *text
 ) {
-    if (state.destroyed || state.cb == NULL) {
+    if (state.destroyed || state.cb == NULL || state.callbackQueue == nil) {
         return;
     }
-    const char *utf8 = (text != nil) ? [text UTF8String] : "";
-    if (utf8 == NULL) {
-        utf8 = "";
-    }
-    state.cb(state.ctx, generation, kind, code, utf8);
+    ad_stt_callback_t cb = state.cb;
+    void *ctx = state.ctx;
+    NSString *textCopy = [text copy];
+    dispatch_queue_t callbackQueue = state.callbackQueue;
+    dispatch_async(callbackQueue, ^{
+        @autoreleasepool {
+            const char *utf8 = (textCopy != nil) ? [textCopy UTF8String] : NULL;
+            cb(ctx, generation, kind, code, utf8);
+        }
+    });
 }
 
 static void ad_stt_cleanup_locked(ADSttState *state) {
@@ -79,14 +87,6 @@ static void ad_stt_cleanup_locked(ADSttState *state) {
     state.isListening = NO;
     state.lastTranscript = nil;
 
-    if (request != nil) {
-        @try {
-            [request endAudio];
-        } @catch (NSException *ex) {
-            (void)ex;
-        }
-    }
-
     if (engine != nil) {
         @try {
             if (engine.isRunning) {
@@ -101,6 +101,14 @@ static void ad_stt_cleanup_locked(ADSttState *state) {
             } @catch (NSException *ex) {
                 (void)ex;
             }
+        }
+    }
+
+    if (request != nil) {
+        @try {
+            [request endAudio];
+        } @catch (NSException *ex) {
+            (void)ex;
         }
     }
 
@@ -120,12 +128,21 @@ void *ad_stt_create(void *ctx, ad_stt_callback_t cb) {
             return NULL;
         }
         dispatch_queue_t queue = dispatch_queue_create("com.agentdesk.desktop.stt", DISPATCH_QUEUE_SERIAL);
-        if (queue == nil) {
+        dispatch_queue_t callbackQueue =
+            dispatch_queue_create("com.agentdesk.macos-stt-callbacks", DISPATCH_QUEUE_SERIAL);
+        if (queue == nil || callbackQueue == nil) {
             return NULL;
         }
+        dispatch_queue_set_specific(
+            callbackQueue,
+            &kCallbackQueueKey,
+            (__bridge void *)callbackQueue,
+            NULL
+        );
         state.ctx = ctx;
         state.cb = cb;
         state.queue = queue;
+        state.callbackQueue = callbackQueue;
         state.destroyed = NO;
         state.activeGeneration = 0;
         state.isListening = NO;
@@ -142,12 +159,17 @@ void ad_stt_destroy(void *handle) {
     @autoreleasepool {
         ADSttState *state = (__bridge ADSttState *)handle;
         dispatch_queue_t queue = state.queue;
+        dispatch_queue_t callbackQueue = state.callbackQueue;
         dispatch_sync(queue, ^{
             state.destroyed = YES;
             ad_stt_cleanup_locked(state);
             state.cb = NULL;
             state.ctx = NULL;
         });
+        if (callbackQueue != nil &&
+            dispatch_get_specific(&kCallbackQueueKey) != (__bridge void *)callbackQueue) {
+            dispatch_sync(callbackQueue, ^{});
+        }
         (void)CFBridgingRelease(handle);
     }
 }
@@ -185,18 +207,26 @@ void ad_stt_request_permissions(void *handle, uint64_t generation) {
     }
     @autoreleasepool {
         ADSttState *state = (__bridge ADSttState *)handle;
+        __weak ADSttState *weakState = state;
 
         void (^emitPermission)(void) = ^{
+            ADSttState *strongState = weakState;
+            if (strongState == nil) {
+                return;
+            }
             int32_t status = ad_stt_permission_status();
-            dispatch_async(state.queue, ^{
-                if (state.destroyed) {
+            dispatch_async(strongState.queue, ^{
+                if (strongState.destroyed) {
                     return;
                 }
-                ad_stt_emit_locked(state, generation, AD_STT_EVENT_PERMISSION, status, NULL);
+                ad_stt_emit_locked(strongState, generation, AD_STT_EVENT_PERMISSION, status, NULL);
             });
         };
 
         void (^requestSpeech)(void) = ^{
+            if (weakState == nil) {
+                return;
+            }
             SFSpeechRecognizerAuthorizationStatus speech = [SFSpeechRecognizer authorizationStatus];
             if (speech != SFSpeechRecognizerAuthorizationStatusNotDetermined) {
                 emitPermission();
@@ -235,9 +265,6 @@ int32_t ad_stt_start(void *handle, uint64_t generation, const char *locale_utf8)
         if (localeId == nil || localeId.length == 0) {
             return -1;
         }
-        if (ad_stt_permission_status() != AD_STT_PERM_AUTHORIZED) {
-            return -2;
-        }
 
         ADSttState *state = (__bridge ADSttState *)handle;
         __block int32_t rc = 0;
@@ -258,6 +285,11 @@ int32_t ad_stt_start(void *handle, uint64_t generation, const char *locale_utf8)
                        state.recognitionTask != nil ||
                        state.recognitionRequest != nil) {
                 ad_stt_cleanup_locked(state);
+            }
+
+            if (ad_stt_permission_status() != AD_STT_PERM_AUTHORIZED) {
+                rc = -2;
+                return;
             }
 
             NSLocale *locale = [NSLocale localeWithLocaleIdentifier:localeId];

@@ -87,7 +87,7 @@ pub enum SttPermissionStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SttEvent {
     PermissionUpdated(SttPermissionStatus),
-    ListeningChanged(bool),
+    ListeningChanged { generation: u64, listening: bool },
     Interim { generation: u64, text: String },
     Final { generation: u64, text: String },
     Error { generation: u64, message: String },
