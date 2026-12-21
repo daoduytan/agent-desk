@@ -1,12 +1,14 @@
+use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ClipboardEntry, ClipboardItem, Context, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, GlobalElementId, Image, InspectorElementId,
-    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, PaintQuad, Pixels, Point,
-    Render, Rgba, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
-    div, fill, point, prelude::*, px, relative, rgb, rgba, size,
+    App, AvailableSpace, Bounds, ClipboardEntry, ClipboardItem, Context, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Font, GlobalElementId, Hsla,
+    Image, InspectorElementId, IntoElement, KeyDownEvent, LayoutId, LineLayout, MouseButton,
+    MouseDownEvent, PaintQuad, Pixels, Point, Render, Rgba, ScrollHandle, ShapedLine, SharedString,
+    Size, Style, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, point, prelude::*, px,
+    relative, rgb, rgba, size,
 };
 
 use crate::theme::ThemeTokens;
@@ -131,6 +133,259 @@ fn line_byte_ranges(text: &str) -> Vec<Range<usize>> {
     }
     ranges.push(start..text.len());
     ranges
+}
+
+/// Visual line range within the backing buffer after applying optional soft wrapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisualLineSpan {
+    pub range: Range<usize>,
+    pub is_soft_wrapped_end: bool,
+}
+
+fn is_combining_or_joiner(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{200D}'
+    )
+}
+
+fn previous_char_start(text: &str, offset: usize) -> usize {
+    let clamped = clamp_char_boundary(text, offset);
+    text[..clamped]
+        .char_indices()
+        .next_back()
+        .map_or(0, |(idx, _)| idx)
+}
+
+fn advance_over_combining(text: &str, end: usize) -> usize {
+    let mut cursor = clamp_char_boundary(text, end);
+    while cursor < text.len() {
+        let Some(ch) = text[cursor..].chars().next() else {
+            break;
+        };
+        if is_combining_or_joiner(ch) {
+            cursor = cursor.saturating_add(ch.len_utf8());
+        } else {
+            break;
+        }
+    }
+    cursor
+}
+
+/// Wraps a single logical line (without `\n`) into sub-ranges using a byte-to-x measurer.
+#[allow(clippy::single_range_in_vec_init)]
+pub fn wrap_logical_line_ranges(
+    line: &str,
+    max_width: f32,
+    mut x_for_byte: impl FnMut(usize) -> f32,
+) -> Vec<Range<usize>> {
+    if line.is_empty() || !max_width.is_finite() || max_width <= 0.0 {
+        return vec![0..line.len()];
+    }
+    let total_width = x_for_byte(line.len());
+    if total_width <= max_width {
+        return vec![0..line.len()];
+    }
+
+    let mut ranges = Vec::new();
+    let mut seg_start = 0usize;
+    while seg_start < line.len() {
+        let seg_start_x = x_for_byte(seg_start);
+        if total_width - seg_start_x <= max_width {
+            ranges.push(seg_start..line.len());
+            break;
+        }
+
+        let mut seen_non_ws = false;
+        let mut prev_was_ws = false;
+        let mut last_ws_break: Option<usize> = None;
+        let mut split_at: Option<usize> = None;
+
+        for (rel_idx, ch) in line[seg_start..].char_indices() {
+            let byte_idx = seg_start.saturating_add(rel_idx);
+            let char_end = byte_idx.saturating_add(ch.len_utf8());
+            let is_ws = ch == ' ' || ch == '\t';
+
+            if !is_ws {
+                if prev_was_ws && seen_non_ws {
+                    last_ws_break = Some(byte_idx);
+                }
+                seen_non_ws = true;
+            }
+
+            let width = x_for_byte(char_end) - seg_start_x;
+            if width > max_width {
+                if is_ws {
+                    prev_was_ws = true;
+                    continue;
+                }
+                if let Some(break_idx) = last_ws_break
+                    && break_idx > seg_start
+                {
+                    split_at = Some(break_idx);
+                } else if byte_idx > seg_start {
+                    // Never split a combining mark / joiner away from its base character.
+                    let mut candidate = byte_idx;
+                    if is_combining_or_joiner(ch) {
+                        while candidate > seg_start {
+                            let prev = previous_char_start(line, candidate);
+                            let Some(prev_ch) = line[prev..candidate].chars().next() else {
+                                break;
+                            };
+                            candidate = prev;
+                            if !is_combining_or_joiner(prev_ch) {
+                                break;
+                            }
+                        }
+                    }
+                    if candidate > seg_start {
+                        split_at = Some(candidate);
+                    } else {
+                        split_at = Some(advance_over_combining(line, char_end));
+                    }
+                } else {
+                    split_at = Some(advance_over_combining(line, char_end));
+                }
+                break;
+            }
+
+            prev_was_ws = is_ws;
+        }
+
+        if let Some(next_start) = split_at
+            && next_start > seg_start
+            && next_start < line.len()
+        {
+            ranges.push(seg_start..next_start);
+            seg_start = next_start;
+        } else {
+            ranges.push(seg_start..line.len());
+            break;
+        }
+    }
+
+    if ranges.is_empty() {
+        ranges.push(0..line.len());
+    }
+    ranges
+}
+
+/// Splits `text` into visual line spans combining explicit `\n` breaks and optional soft wrapping.
+#[cfg(test)]
+pub fn wrap_text_visual_spans<F, M>(
+    text: &str,
+    max_width: Option<f32>,
+    mut make_measurer: F,
+) -> Vec<VisualLineSpan>
+where
+    F: FnMut(&str) -> M,
+    M: FnMut(usize) -> f32,
+{
+    let mut spans = Vec::new();
+    for logical_range in line_byte_ranges(text) {
+        let line_slice = &text[logical_range.start..logical_range.end];
+        let Some(max_w) = max_width else {
+            spans.push(VisualLineSpan {
+                range: logical_range,
+                is_soft_wrapped_end: false,
+            });
+            continue;
+        };
+        if line_slice.is_empty() {
+            spans.push(VisualLineSpan {
+                range: logical_range,
+                is_soft_wrapped_end: false,
+            });
+            continue;
+        }
+        let sub_ranges = wrap_logical_line_ranges(line_slice, max_w, make_measurer(line_slice));
+        let sub_count = sub_ranges.len();
+        for (sub_idx, sub) in sub_ranges.into_iter().enumerate() {
+            spans.push(VisualLineSpan {
+                range: logical_range.start.saturating_add(sub.start)
+                    ..logical_range.start.saturating_add(sub.end),
+                is_soft_wrapped_end: sub_idx.saturating_add(1) < sub_count,
+            });
+        }
+    }
+    spans
+}
+
+/// Maps a UTF-8 byte offset to its owning visual line span index.
+/// Soft-wrap boundary bytes belong to the start of the following visual line.
+pub fn visual_line_index_for_offset(spans: &[VisualLineSpan], offset: usize) -> Option<usize> {
+    if spans.is_empty() {
+        return None;
+    }
+    for (idx, span) in spans.iter().enumerate() {
+        let in_span = if span.is_soft_wrapped_end {
+            offset >= span.range.start && offset < span.range.end
+        } else {
+            offset >= span.range.start && offset <= span.range.end
+        };
+        if in_span {
+            return Some(idx);
+        }
+    }
+    let last = spans.last()?;
+    if offset >= last.range.end {
+        spans.len().checked_sub(1)
+    } else {
+        Some(0)
+    }
+}
+
+/// Clamps a hit-test or vertical-navigation byte offset within `span`.
+/// On soft-wrapped lines, offsets at or past `span.range.end` step back one UTF-8 character
+/// so the caret stays visually on `span` instead of snapping to the next line.
+pub fn clamp_offset_for_visual_line(
+    content: &str,
+    span: &VisualLineSpan,
+    candidate_offset: usize,
+) -> usize {
+    let start = clamp_char_boundary(content, span.range.start);
+    let end = clamp_char_boundary(content, span.range.end.max(start));
+    let mut clamped = clamp_char_boundary(content, candidate_offset.clamp(start, end));
+    if span.is_soft_wrapped_end
+        && clamped >= end
+        && start < end
+        && let Some((prev_rel, _)) = content[start..end].char_indices().next_back()
+    {
+        clamped = start.saturating_add(prev_rel);
+    }
+    clamped
+}
+
+/// Computes the minimal clamped vertical scroll offset (negative scrolling down)
+/// needed to keep `[cursor_top, cursor_bottom]` inside `[viewport_top, viewport_bottom]`.
+pub fn compute_cursor_reveal_scroll_y(
+    current_offset_y: f32,
+    max_scroll_y: f32,
+    viewport_top: f32,
+    viewport_bottom: f32,
+    cursor_top: f32,
+    cursor_bottom: f32,
+) -> f32 {
+    if !max_scroll_y.is_finite()
+        || max_scroll_y <= 0.0
+        || !viewport_top.is_finite()
+        || !viewport_bottom.is_finite()
+        || viewport_bottom <= viewport_top
+    {
+        return 0.0;
+    }
+    let mut next_y = current_offset_y.clamp(-max_scroll_y, 0.0);
+    if cursor_bottom > viewport_bottom {
+        next_y -= cursor_bottom - viewport_bottom;
+    } else if cursor_top < viewport_top {
+        next_y += viewport_top - cursor_top;
+    }
+    next_y.clamp(-max_scroll_y, 0.0)
 }
 
 /// Pure, GPU-free prompt composer state with UTF-16 <-> UTF-8 IME safety.
@@ -1042,11 +1297,227 @@ pub fn resolve_composer_key_action(
     }
 }
 
+/// Returns `true` for key actions that must not re-fire on OS key auto-repeat
+/// (`KeyDownEvent::is_held`), preventing duplicate submits or popup confirms.
+pub fn should_ignore_held_key_action(action: ComposerKeyAction, is_held: bool) -> bool {
+    is_held
+        && matches!(
+            action,
+            ComposerKeyAction::Submit | ComposerKeyAction::PopupConfirm
+        )
+}
+
+struct LineXLookup {
+    positions: Vec<(usize, f32)>,
+    line_width: f32,
+}
+
+impl LineXLookup {
+    fn from_layout(layout: &LineLayout) -> Self {
+        let mut positions = Vec::new();
+        let mut needs_sort = false;
+        let mut prev_idx: Option<usize> = None;
+        for run in &layout.runs {
+            for glyph in &run.glyphs {
+                let x = f32::from(glyph.position.x);
+                if let Some(prev) = prev_idx
+                    && glyph.index < prev
+                {
+                    needs_sort = true;
+                }
+                prev_idx = Some(glyph.index);
+                positions.push((glyph.index, x));
+            }
+        }
+        if needs_sort {
+            positions.sort_by_key(|&(idx, _)| idx);
+            positions.dedup_by_key(|entry| entry.0);
+        }
+        Self {
+            positions,
+            line_width: f32::from(layout.width),
+        }
+    }
+
+    fn x_for_byte(&self, byte_index: usize) -> f32 {
+        let idx = self
+            .positions
+            .partition_point(|&(glyph_idx, _)| glyph_idx < byte_index);
+        self.positions.get(idx).map_or(self.line_width, |&(_, x)| x)
+    }
+}
+
+fn build_marked_line_runs(
+    line_range: &Range<usize>,
+    line_len: usize,
+    marked_range: Option<&Range<usize>>,
+    font: &Font,
+    text_color: Hsla,
+) -> Vec<TextRun> {
+    if line_len == 0 {
+        return Vec::new();
+    }
+    let base_run = TextRun {
+        len: line_len,
+        font: font.clone(),
+        color: text_color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let Some(marked) = marked_range else {
+        return vec![base_run];
+    };
+    let local_start = marked
+        .start
+        .max(line_range.start)
+        .min(line_range.end)
+        .saturating_sub(line_range.start);
+    let local_end = marked
+        .end
+        .min(line_range.end)
+        .max(line_range.start)
+        .saturating_sub(line_range.start);
+    if local_start >= local_end {
+        return vec![base_run];
+    }
+    vec![
+        TextRun {
+            len: local_start,
+            ..base_run.clone()
+        },
+        TextRun {
+            len: local_end.saturating_sub(local_start),
+            underline: Some(UnderlineStyle {
+                color: Some(text_color),
+                thickness: px(1.0),
+                wavy: false,
+            }),
+            ..base_run.clone()
+        },
+        TextRun {
+            len: line_len.saturating_sub(local_end),
+            ..base_run
+        },
+    ]
+    .into_iter()
+    .filter(|run| run.len > 0)
+    .collect()
+}
+
+fn effective_wrap_max_width(wrap_width: Option<Pixels>) -> Option<f32> {
+    wrap_width.map(|w| (f32::from(w) - 2.0).max(1.0))
+}
+
+fn compute_wrapped_spans_with_window(
+    content: &str,
+    marked_range: Option<&Range<usize>>,
+    font: &Font,
+    font_size: Pixels,
+    text_color: Hsla,
+    wrap_width: Option<Pixels>,
+    window: &Window,
+) -> Vec<VisualLineSpan> {
+    let max_width = effective_wrap_max_width(wrap_width);
+    let text_system = window.text_system();
+    let mut spans = Vec::new();
+    for logical_range in line_byte_ranges(content) {
+        let line_slice = &content[logical_range.start..logical_range.end];
+        let Some(max_w) = max_width else {
+            spans.push(VisualLineSpan {
+                range: logical_range,
+                is_soft_wrapped_end: false,
+            });
+            continue;
+        };
+        if line_slice.is_empty() {
+            spans.push(VisualLineSpan {
+                range: logical_range,
+                is_soft_wrapped_end: false,
+            });
+            continue;
+        }
+        let runs = build_marked_line_runs(
+            &logical_range,
+            line_slice.len(),
+            marked_range,
+            font,
+            text_color,
+        );
+        let layout = text_system.layout_line(line_slice, font_size, &runs, None);
+        if f32::from(layout.width) <= max_w {
+            spans.push(VisualLineSpan {
+                range: logical_range,
+                is_soft_wrapped_end: false,
+            });
+            continue;
+        }
+        let lookup = LineXLookup::from_layout(&layout);
+        let sub_ranges = wrap_logical_line_ranges(line_slice, max_w, |b| lookup.x_for_byte(b));
+        let sub_count = sub_ranges.len();
+        for (sub_idx, sub) in sub_ranges.into_iter().enumerate() {
+            spans.push(VisualLineSpan {
+                range: logical_range.start.saturating_add(sub.start)
+                    ..logical_range.start.saturating_add(sub.end),
+                is_soft_wrapped_end: sub_idx.saturating_add(1) < sub_count,
+            });
+        }
+    }
+    spans
+}
+
+fn compute_wrapped_placeholder_lines(
+    placeholder: &str,
+    font: &Font,
+    font_size: Pixels,
+    placeholder_color: Hsla,
+    wrap_width: Option<Pixels>,
+    window: &Window,
+) -> Vec<SharedString> {
+    let clean = placeholder.replace(['\r', '\n'], " ");
+    if clean.is_empty() {
+        return vec![SharedString::from("")];
+    }
+    let Some(max_w) = effective_wrap_max_width(wrap_width) else {
+        return vec![SharedString::from(clean)];
+    };
+    let runs = vec![TextRun {
+        len: clean.len(),
+        font: font.clone(),
+        color: placeholder_color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    let layout = window
+        .text_system()
+        .layout_line(&clean, font_size, &runs, None);
+    if f32::from(layout.width) <= max_w {
+        return vec![SharedString::from(clean)];
+    }
+    let lookup = LineXLookup::from_layout(&layout);
+    let sub_ranges = wrap_logical_line_ranges(&clean, max_w, |b| lookup.x_for_byte(b));
+    sub_ranges
+        .into_iter()
+        .map(|r| SharedString::from(clean[r].to_owned()))
+        .collect()
+}
+
 struct LayoutLine {
     range: Range<usize>,
+    is_soft_wrapped_end: bool,
     shaped: ShapedLine,
     top: Pixels,
     height: Pixels,
+}
+
+impl LayoutLine {
+    fn span(&self) -> VisualLineSpan {
+        VisualLineSpan {
+            range: self.range.clone(),
+            is_soft_wrapped_end: self.is_soft_wrapped_end,
+        }
+    }
 }
 
 /// GPUI text input view backed by `ComposerState` and macOS IME (`EntityInputHandler`).
@@ -1060,10 +1531,18 @@ pub struct ComposerView {
     clear_on_submit: bool,
     theme: ComposerTheme,
     focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
+    reveal_cursor_on_paint: bool,
+    vertical_cursor_x: Option<Pixels>,
+    content_revision: u64,
+    last_layout_revision: u64,
     on_submit: SubmitCallback,
     on_escape: Option<EscapeCallback>,
     on_navigate: Option<NavigateCallback>,
     on_tab: Option<TabCallback>,
+    on_right_at_end: Option<EscapeCallback>,
+    on_left_capture: Option<EscapeCallback>,
+    capture_left_arrow: bool,
     on_popup_confirm: Option<EscapeCallback>,
     on_paste_image: Option<PasteImageCallback>,
     popup_capture: bool,
@@ -1089,10 +1568,18 @@ impl ComposerView {
             clear_on_submit: true,
             theme: ComposerTheme::default(),
             focus_handle: cx.focus_handle(),
+            scroll_handle: ScrollHandle::new(),
+            reveal_cursor_on_paint: false,
+            vertical_cursor_x: None,
+            content_revision: 0,
+            last_layout_revision: 0,
             on_submit: Rc::new(on_submit),
             on_escape: None,
             on_navigate: None,
             on_tab: None,
+            on_right_at_end: None,
+            on_left_capture: None,
+            capture_left_arrow: false,
             on_popup_confirm: None,
             on_paste_image: None,
             popup_capture: false,
@@ -1103,11 +1590,106 @@ impl ComposerView {
         }
     }
 
+    fn mark_content_changed(&mut self) {
+        self.content_revision = self.content_revision.wrapping_add(1);
+        self.reveal_cursor_on_paint = true;
+        self.vertical_cursor_x = None;
+    }
+
+    fn mark_cursor_moved(&mut self, preserve_vertical_x: bool) {
+        self.reveal_cursor_on_paint = true;
+        if !preserve_vertical_x {
+            self.vertical_cursor_x = None;
+        }
+    }
+
+    fn vertical_padding(&self) -> (Pixels, Pixels) {
+        if self.single_line && self.borderless {
+            (px(2.0), px(2.0))
+        } else if self.single_line {
+            (px(5.0), px(5.0))
+        } else if self.borderless {
+            (px(12.0), px(4.0))
+        } else {
+            (px(8.0), px(8.0))
+        }
+    }
+
+    fn move_cursor_vertical(&mut self, delta: i32) {
+        let sel = self.state.selected_range();
+        if !sel.is_empty() {
+            if delta < 0 {
+                self.state.move_up();
+            } else {
+                self.state.move_down();
+            }
+            self.mark_cursor_moved(false);
+            return;
+        }
+        if self.content_revision != self.last_layout_revision || self.last_lines.is_empty() {
+            if delta < 0 {
+                self.state.move_up();
+            } else {
+                self.state.move_down();
+            }
+            self.mark_cursor_moved(false);
+            return;
+        }
+
+        let spans: Vec<VisualLineSpan> = self.last_lines.iter().map(LayoutLine::span).collect();
+        let cursor = self.state.cursor_offset();
+        let Some(cur_idx) = visual_line_index_for_offset(&spans, cursor) else {
+            self.mark_cursor_moved(false);
+            return;
+        };
+
+        let cur_line = &self.last_lines[cur_idx];
+        let local_cursor = cursor.saturating_sub(cur_line.range.start);
+        let target_x = self
+            .vertical_cursor_x
+            .unwrap_or_else(|| cur_line.shaped.x_for_index(local_cursor));
+
+        let next_idx = if delta < 0 {
+            if cur_idx == 0 {
+                self.state.set_cursor_offset(0);
+                self.mark_cursor_moved(false);
+                return;
+            }
+            cur_idx.saturating_sub(1)
+        } else {
+            let last_idx = self.last_lines.len().saturating_sub(1);
+            if cur_idx >= last_idx {
+                self.state.set_cursor_offset(self.state.content().len());
+                self.mark_cursor_moved(false);
+                return;
+            }
+            cur_idx.saturating_add(1)
+        };
+
+        let target_line = &self.last_lines[next_idx];
+        let target_span = target_line.span();
+        let target_len = target_line
+            .range
+            .end
+            .saturating_sub(target_line.range.start);
+        let local_utf8 = target_line
+            .shaped
+            .closest_index_for_x(target_x)
+            .min(target_len);
+        let candidate = target_line.range.start.saturating_add(local_utf8);
+        let next_offset =
+            clamp_offset_for_visual_line(self.state.content(), &target_span, candidate);
+        self.state.set_cursor_offset(next_offset);
+        self.vertical_cursor_x = Some(target_x);
+        self.mark_cursor_moved(true);
+    }
+
     pub fn set_single_line(&mut self, single_line: bool) {
         self.single_line = single_line;
         if single_line && self.state.content().contains(['\r', '\n']) {
             let normalized = normalize_single_line_paste(self.state.content());
             self.state.set_text(normalized);
+            self.mark_content_changed();
         }
     }
 
@@ -1122,6 +1704,21 @@ impl ComposerView {
     /// Registers a `Tab`/`Shift+Tab` callback fired when popup capture is inactive.
     pub fn set_on_tab(&mut self, cb: impl Fn(bool, &mut Window, &mut App) + 'static) {
         self.on_tab = Some(Rc::new(cb));
+    }
+
+    /// Registers an `ArrowRight` callback fired when the caret is at the end of the text.
+    pub fn set_on_right_at_end(&mut self, cb: impl Fn(&mut Window, &mut App) + 'static) {
+        self.on_right_at_end = Some(Rc::new(cb));
+    }
+
+    /// Registers an `ArrowLeft` callback fired when `set_capture_left_arrow(true)` is active.
+    pub fn set_on_left_capture(&mut self, cb: impl Fn(&mut Window, &mut App) + 'static) {
+        self.on_left_capture = Some(Rc::new(cb));
+    }
+
+    /// Enables/disables capturing unmodified `ArrowLeft` for external pane navigation.
+    pub fn set_capture_left_arrow(&mut self, capture: bool) {
+        self.capture_left_arrow = capture;
     }
 
     /// Enables or disables smart Markdown editing shortcuts and URL link pasting.
@@ -1189,6 +1786,7 @@ impl ComposerView {
             text
         };
         self.state.set_text(normalized);
+        self.mark_content_changed();
         cx.notify();
     }
 
@@ -1220,17 +1818,20 @@ impl ComposerView {
     ) {
         self.state
             .replace_byte_range(range, replacement, new_cursor);
+        self.mark_content_changed();
         cx.notify();
     }
 
     pub fn insert_skill_command(&mut self, skill_name: &str, cx: &mut Context<Self>) {
         self.state.insert_skill_command(skill_name);
+        self.mark_content_changed();
         cx.notify();
     }
 
     pub fn take_trimmed_prompt(&mut self, cx: &mut Context<Self>) -> Option<String> {
         let prompt = self.state.take_trimmed_prompt();
         if prompt.is_some() {
+            self.mark_content_changed();
             cx.notify();
         }
         prompt
@@ -1268,9 +1869,11 @@ impl ComposerView {
         let local_x = (target.x - bounds.left()).max(px(0.0));
         let line_len = line.range.end.saturating_sub(line.range.start);
         let local_utf8 = line.shaped.closest_index_for_x(local_x).min(line_len);
-        Some(clamp_char_boundary(
+        let candidate = line.range.start.saturating_add(local_utf8);
+        Some(clamp_offset_for_visual_line(
             self.state.content(),
-            line.range.start.saturating_add(local_utf8),
+            &line.span(),
+            candidate,
         ))
     }
 
@@ -1285,6 +1888,7 @@ impl ComposerView {
             && let Some(idx) = self.byte_index_for_point(event.position)
         {
             self.state.set_cursor_offset(idx);
+            self.mark_cursor_moved(false);
             cx.notify();
         }
     }
@@ -1310,6 +1914,7 @@ impl ComposerView {
                 MarkdownShortcut::Bold,
             );
             self.state.apply_buffer_edit(next, rng);
+            self.mark_content_changed();
             cx.notify();
             cx.stop_propagation();
             return;
@@ -1335,6 +1940,7 @@ impl ComposerView {
                     MarkdownShortcut::Bold,
                 );
                 self.state.apply_buffer_edit(next, rng);
+                self.mark_content_changed();
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -1351,6 +1957,7 @@ impl ComposerView {
                     shortcut,
                 );
                 self.state.apply_buffer_edit(next, rng);
+                self.mark_content_changed();
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -1365,6 +1972,7 @@ impl ComposerView {
                 )
             {
                 self.state.apply_buffer_edit(next, rng);
+                self.mark_content_changed();
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -1378,6 +1986,7 @@ impl ComposerView {
                     apply_markdown_newline(self.state.content(), self.state.selected_range())
             {
                 self.state.apply_buffer_edit(next, rng);
+                self.mark_content_changed();
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -1398,7 +2007,7 @@ impl ComposerView {
             return;
         }
 
-        match resolve_composer_key_action(
+        let key_action = resolve_composer_key_action(
             key,
             mods.platform,
             mods.shift,
@@ -1410,7 +2019,12 @@ impl ComposerView {
             self.on_navigate.is_some(),
             self.popup_capture,
             self.on_popup_confirm.is_some(),
-        ) {
+        );
+        if should_ignore_held_key_action(key_action, event.is_held) {
+            cx.stop_propagation();
+            return;
+        }
+        match key_action {
             ComposerKeyAction::ConsumeNoOp => {
                 cx.stop_propagation();
                 return;
@@ -1425,6 +2039,7 @@ impl ComposerView {
                 } else {
                     self.state.insert_newline();
                 }
+                self.mark_content_changed();
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -1438,6 +2053,7 @@ impl ComposerView {
                         .state
                         .resolve_submit_prompt(self.allow_empty_submit, self.clear_on_submit);
                     if self.clear_on_submit && had_content {
+                        self.mark_content_changed();
                         cx.notify();
                     }
                     prompt
@@ -1484,15 +2100,28 @@ impl ComposerView {
         match key {
             "backspace" if no_cmd_ctrl_alt && !mods.shift && not_composing => {
                 self.state.backspace();
+                self.mark_content_changed();
                 cx.notify();
                 cx.stop_propagation();
             }
             "delete" if no_cmd_ctrl_alt && !mods.shift && not_composing => {
                 self.state.delete_forward();
+                self.mark_content_changed();
                 cx.notify();
                 cx.stop_propagation();
             }
             "left" if !mods.control && !mods.alt && not_composing => {
+                if !mods.shift
+                    && !mods.platform
+                    && self.capture_left_arrow
+                    && let Some(on_left_capture) = self.on_left_capture.clone()
+                {
+                    window.defer(cx, move |window, cx| {
+                        on_left_capture(window, cx);
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
                 if mods.shift {
                     if mods.platform {
                         self.state.extend_selection_home();
@@ -1504,10 +2133,23 @@ impl ComposerView {
                 } else {
                     self.state.move_left();
                 }
+                self.mark_cursor_moved(false);
                 cx.notify();
                 cx.stop_propagation();
             }
             "right" if !mods.control && !mods.alt && not_composing => {
+                if !mods.shift
+                    && !mods.platform
+                    && self.state.selected_range().is_empty()
+                    && self.state.cursor_offset() == self.state.content().len()
+                    && let Some(on_right_at_end) = self.on_right_at_end.clone()
+                {
+                    window.defer(cx, move |window, cx| {
+                        on_right_at_end(window, cx);
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
                 if mods.shift {
                     if mods.platform {
                         self.state.extend_selection_end();
@@ -1519,6 +2161,7 @@ impl ComposerView {
                 } else {
                     self.state.move_right();
                 }
+                self.mark_cursor_moved(false);
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -1528,6 +2171,7 @@ impl ComposerView {
                 } else {
                     self.state.move_home();
                 }
+                self.mark_cursor_moved(false);
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -1537,16 +2181,17 @@ impl ComposerView {
                 } else {
                     self.state.move_end();
                 }
+                self.mark_cursor_moved(false);
                 cx.notify();
                 cx.stop_propagation();
             }
             "up" if !self.single_line && no_cmd_ctrl_alt && !mods.shift && not_composing => {
-                self.state.move_up();
+                self.move_cursor_vertical(-1);
                 cx.notify();
                 cx.stop_propagation();
             }
             "down" if !self.single_line && no_cmd_ctrl_alt && !mods.shift && not_composing => {
-                self.state.move_down();
+                self.move_cursor_vertical(1);
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -1567,6 +2212,7 @@ impl ComposerView {
                 if !selected.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(selected));
                     self.state.backspace();
+                    self.mark_content_changed();
                     cx.notify();
                 }
                 cx.stop_propagation();
@@ -1587,13 +2233,16 @@ impl ComposerView {
                         let normalized = self.normalize_inserted_text(&text);
                         self.state.insert_text(&normalized);
                     }
+                    self.mark_content_changed();
                     cx.notify();
-                } else if let Some(image) = clipboard.and_then(|item| {
-                    item.into_entries().find_map(|entry| match entry {
-                        ClipboardEntry::Image(image) => Some(image),
-                        ClipboardEntry::String(_) => None,
+                } else if !event.is_held
+                    && let Some(image) = clipboard.and_then(|item| {
+                        item.into_entries().find_map(|entry| match entry {
+                            ClipboardEntry::Image(image) => Some(image),
+                            ClipboardEntry::String(_) => None,
+                        })
                     })
-                }) {
+                {
                     // Clipboard carries an image (e.g. screenshot) but no text:
                     // hand it to the attachment pipeline instead of inserting nothing.
                     if let Some(on_paste_image) = self.on_paste_image.clone() {
@@ -1674,6 +2323,7 @@ impl EntityInputHandler for ComposerView {
         let normalized = self.normalize_inserted_text(text);
         self.state
             .replace_text_in_range_utf16(range_utf16, &normalized);
+        self.mark_content_changed();
         cx.notify();
     }
 
@@ -1694,6 +2344,7 @@ impl EntityInputHandler for ComposerView {
             &normalized,
             new_selected_range_utf16,
         );
+        self.mark_content_changed();
         cx.notify();
     }
 
@@ -1713,11 +2364,9 @@ impl EntityInputHandler for ComposerView {
         }
 
         let range = self.state.range_from_utf16(&range_utf16);
-        let line = self
-            .last_lines
-            .iter()
-            .find(|line| range.start >= line.range.start && range.start <= line.range.end)
-            .or_else(|| self.last_lines.last())?;
+        let spans: Vec<VisualLineSpan> = self.last_lines.iter().map(LayoutLine::span).collect();
+        let line_idx = visual_line_index_for_offset(&spans, range.start)?;
+        let line = &self.last_lines[line_idx];
 
         let local_start = clamp_char_boundary(
             &line.shaped.text,
@@ -1764,25 +2413,65 @@ impl Render for ComposerView {
             (t.bg, t.border, t.text)
         };
 
-        let (min_height, max_height, padding_x, padding_t, padding_b) = if self.single_line {
-            (px(30.0), px(34.0), px(12.0), px(5.0), px(5.0))
-        } else if self.borderless {
-            (px(46.0), px(190.0), px(14.0), px(12.0), px(4.0))
-        } else {
-            (px(40.0), px(160.0), px(12.0), px(8.0), px(8.0))
-        };
+        let (min_height, max_height, padding_x, padding_t, padding_b, text_sz, line_h) =
+            if self.single_line && self.borderless {
+                (
+                    px(26.0),
+                    px(30.0),
+                    px(0.0),
+                    px(2.0),
+                    px(2.0),
+                    px(15.0),
+                    px(21.0),
+                )
+            } else if self.single_line {
+                (
+                    px(30.0),
+                    px(34.0),
+                    px(12.0),
+                    px(5.0),
+                    px(5.0),
+                    px(13.5),
+                    px(20.0),
+                )
+            } else if self.borderless {
+                (
+                    px(46.0),
+                    px(190.0),
+                    px(14.0),
+                    px(12.0),
+                    px(4.0),
+                    px(14.0),
+                    px(21.0),
+                )
+            } else {
+                (
+                    px(40.0),
+                    px(160.0),
+                    px(12.0),
+                    px(8.0),
+                    px(8.0),
+                    px(13.5),
+                    px(20.0),
+                )
+            };
 
         let container = div()
+            .id("composer-input-scroll")
             .w_full()
+            .min_w(px(0.0))
             .min_h(min_height)
             .max_h(max_height)
             .px(padding_x)
             .pt(padding_t)
             .pb(padding_b)
-            .text_size(if self.borderless { px(14.0) } else { px(13.5) })
+            .text_size(text_sz)
             .text_color(text_color)
-            .line_height(if self.borderless { px(21.0) } else { px(20.0) })
+            .line_height(line_h)
             .overflow_hidden()
+            .when(!self.single_line, |el| {
+                el.overflow_y_scroll().track_scroll(&self.scroll_handle)
+            })
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -1806,12 +2495,22 @@ struct ComposerInputElement {
     input: Entity<ComposerView>,
 }
 
+struct MeasuredLayoutCache {
+    wrap_width: Option<Pixels>,
+    definite_width: Option<Pixels>,
+    spans: Vec<VisualLineSpan>,
+    placeholder_lines: Vec<SharedString>,
+    size: Size<Pixels>,
+}
+
 struct ComposerPrepaintState {
     lines: Vec<LayoutLine>,
-    placeholder_line: Option<(ShapedLine, Pixels, Pixels)>,
+    placeholder_lines: Vec<(ShapedLine, Pixels, Pixels)>,
     selections: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
+    cursor_vertical_span: Option<(Pixels, Pixels)>,
     line_height: Pixels,
+    content_revision: u64,
 }
 
 impl IntoElement for ComposerInputElement {
@@ -1823,7 +2522,7 @@ impl IntoElement for ComposerInputElement {
 }
 
 impl Element for ComposerInputElement {
-    type RequestLayoutState = ();
+    type RequestLayoutState = Rc<RefCell<Option<MeasuredLayoutCache>>>;
     type PrepaintState = ComposerPrepaintState;
 
     fn id(&self) -> Option<ElementId> {
@@ -1841,19 +2540,90 @@ impl Element for ComposerInputElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let line_count = {
+        let (content, marked_range, placeholder, single_line, placeholder_color) = {
             let view = self.input.read(cx);
-            if view.single_line || view.state.is_empty() {
-                1usize
-            } else {
-                line_byte_ranges(view.state.content()).len().max(1)
-            }
+            (
+                view.state.content().to_owned(),
+                view.state.marked_range(),
+                view.placeholder.clone(),
+                view.single_line,
+                view.theme.placeholder,
+            )
         };
+
+        // Snapshot text style before entering `request_measured_layout`, because
+        // `Div::with_text_style` has exited when Taffy invokes the measure callback.
+        let text_style = window.text_style();
+        let font_size = text_style.font_size.to_pixels(window.rem_size());
+        let line_height = window.line_height();
+        let font = text_style.font();
+        let text_color = text_style.color;
 
         let mut style = Style::default();
         style.size.width = relative(1.0).into();
-        style.size.height = (window.line_height() * (line_count as f32)).into();
-        (window.request_layout(style, [], cx), ())
+        style.min_size.width = px(0.0).into();
+
+        let measure_cache: Self::RequestLayoutState = Rc::new(RefCell::new(None));
+        let cache_ref = Rc::clone(&measure_cache);
+        let placeholder_hsla: Hsla = placeholder_color.into();
+
+        let layout_id = window.request_measured_layout(
+            style,
+            move |known_dimensions, available_space, window, _cx| {
+                let definite_width = known_dimensions.width.or(match available_space.width {
+                    AvailableSpace::Definite(w) => Some(w),
+                    _ => None,
+                });
+                let wrap_width = if single_line { None } else { definite_width };
+
+                if let Some(cached) = cache_ref.borrow().as_ref()
+                    && cached.wrap_width == wrap_width
+                    && cached.definite_width == definite_width
+                {
+                    return cached.size;
+                }
+
+                let width = definite_width.unwrap_or(px(0.0));
+                let (spans, placeholder_lines, line_count) = if single_line {
+                    (Vec::new(), Vec::new(), 1usize)
+                } else if content.is_empty() {
+                    let wrapped = compute_wrapped_placeholder_lines(
+                        &placeholder,
+                        &font,
+                        font_size,
+                        placeholder_hsla,
+                        wrap_width,
+                        window,
+                    );
+                    let count = wrapped.len().max(1);
+                    (Vec::new(), wrapped, count)
+                } else {
+                    let spans = compute_wrapped_spans_with_window(
+                        &content,
+                        marked_range.as_ref(),
+                        &font,
+                        font_size,
+                        text_color,
+                        wrap_width,
+                        window,
+                    );
+                    let count = spans.len().max(1);
+                    (spans, Vec::new(), count)
+                };
+
+                let measured = size(width, line_height * (line_count as f32));
+                *cache_ref.borrow_mut() = Some(MeasuredLayoutCache {
+                    wrap_width,
+                    definite_width,
+                    spans,
+                    placeholder_lines,
+                    size: measured,
+                });
+                measured
+            },
+        );
+
+        (layout_id, measure_cache)
     }
 
     fn prepaint(
@@ -1861,11 +2631,20 @@ impl Element for ComposerInputElement {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
+        request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let (content, selected_range, marked_range, placeholder, disabled, input_theme) = {
+        let (
+            content,
+            selected_range,
+            marked_range,
+            placeholder,
+            disabled,
+            single_line,
+            input_theme,
+            content_revision,
+        ) = {
             let view = self.input.read(cx);
             (
                 view.state.content().to_owned(),
@@ -1873,7 +2652,9 @@ impl Element for ComposerInputElement {
                 view.state.marked_range(),
                 view.placeholder.clone(),
                 view.disabled,
+                view.single_line,
                 view.theme,
+                view.content_revision,
             )
         };
 
@@ -1882,26 +2663,53 @@ impl Element for ComposerInputElement {
         let line_height = window.line_height();
         let font = text_style.font();
         let text_color = text_style.color;
+        let effective_wrap_width = if single_line {
+            None
+        } else {
+            Some(bounds.size.width)
+        };
+        let placeholder_hsla: Hsla = input_theme.placeholder.into();
 
         if content.is_empty() {
-            let clean_placeholder = placeholder.replace(['\r', '\n'], " ");
-            let placeholder_shared: SharedString = clean_placeholder.into();
-            let runs = if placeholder_shared.is_empty() {
-                Vec::new()
-            } else {
-                vec![TextRun {
-                    len: placeholder_shared.len(),
-                    font,
-                    color: input_theme.placeholder.into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                }]
-            };
-            let shaped =
-                window
+            let cached_lines = request_layout.borrow().as_ref().and_then(|cached| {
+                if cached.wrap_width == effective_wrap_width && !cached.placeholder_lines.is_empty()
+                {
+                    Some(cached.placeholder_lines.clone())
+                } else {
+                    None
+                }
+            });
+            let wrapped_placeholder = cached_lines.unwrap_or_else(|| {
+                compute_wrapped_placeholder_lines(
+                    &placeholder,
+                    &font,
+                    font_size,
+                    placeholder_hsla,
+                    effective_wrap_width,
+                    window,
+                )
+            });
+
+            let mut placeholder_lines = Vec::with_capacity(wrapped_placeholder.len());
+            for (idx, line_text) in wrapped_placeholder.into_iter().enumerate() {
+                let runs = if line_text.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![TextRun {
+                        len: line_text.len(),
+                        font: font.clone(),
+                        color: placeholder_hsla,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }]
+                };
+                let shaped = window
                     .text_system()
-                    .shape_line(placeholder_shared, font_size, &runs, None);
+                    .shape_line(line_text, font_size, &runs, None);
+                let line_top = bounds.top() + line_height * (idx as f32);
+                placeholder_lines.push((shaped, line_top, line_height));
+            }
             let cursor = if !disabled {
                 Some(fill(
                     Bounds::new(bounds.origin, size(px(2.0), line_height)),
@@ -1910,79 +2718,57 @@ impl Element for ComposerInputElement {
             } else {
                 None
             };
+            let cursor_vertical_span =
+                (!disabled).then_some((bounds.top(), bounds.top() + line_height));
             return ComposerPrepaintState {
                 lines: Vec::new(),
-                placeholder_line: Some((shaped, bounds.top(), line_height)),
+                placeholder_lines,
                 selections: Vec::new(),
                 cursor,
+                cursor_vertical_span,
                 line_height,
+                content_revision,
             };
         }
 
-        let ranges = line_byte_ranges(&content);
-        let mut lines = Vec::with_capacity(ranges.len());
+        let cached_spans = request_layout.borrow().as_ref().and_then(|cached| {
+            if cached.wrap_width == effective_wrap_width && !cached.spans.is_empty() {
+                Some(cached.spans.clone())
+            } else {
+                None
+            }
+        });
+        let spans = cached_spans.unwrap_or_else(|| {
+            compute_wrapped_spans_with_window(
+                &content,
+                marked_range.as_ref(),
+                &font,
+                font_size,
+                text_color,
+                effective_wrap_width,
+                window,
+            )
+        });
+
+        let mut lines = Vec::with_capacity(spans.len());
         let mut selections = Vec::new();
         let mut cursor = None;
+        let mut cursor_vertical_span = None;
         let cursor_offset = selected_range.end;
+        let cursor_line_idx = visual_line_index_for_offset(&spans, cursor_offset);
 
-        for (idx, line_range) in ranges.into_iter().enumerate() {
+        for (idx, span) in spans.iter().enumerate() {
             let line_top = bounds.top() + line_height * (idx as f32);
             let line_bottom = line_top + line_height;
-            let line_slice = &content[line_range.start..line_range.end];
+            let line_slice = &content[span.range.start..span.range.end];
             let line_shared: SharedString = line_slice.to_owned().into();
-
-            let base_run = TextRun {
-                len: line_shared.len(),
-                font: font.clone(),
-                color: text_color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-
-            let runs: Vec<TextRun> = if line_shared.is_empty() {
-                Vec::new()
-            } else if let Some(marked) = marked_range.as_ref() {
-                let local_start = marked
-                    .start
-                    .max(line_range.start)
-                    .min(line_range.end)
-                    .saturating_sub(line_range.start);
-                let local_end = marked
-                    .end
-                    .min(line_range.end)
-                    .max(line_range.start)
-                    .saturating_sub(line_range.start);
-                if local_start < local_end {
-                    vec![
-                        TextRun {
-                            len: local_start,
-                            ..base_run.clone()
-                        },
-                        TextRun {
-                            len: local_end.saturating_sub(local_start),
-                            underline: Some(UnderlineStyle {
-                                color: Some(text_color),
-                                thickness: px(1.0),
-                                wavy: false,
-                            }),
-                            ..base_run.clone()
-                        },
-                        TextRun {
-                            len: line_shared.len().saturating_sub(local_end),
-                            ..base_run
-                        },
-                    ]
-                    .into_iter()
-                    .filter(|run| run.len > 0)
-                    .collect()
-                } else {
-                    vec![base_run]
-                }
-            } else {
-                vec![base_run]
-            };
-
+            let runs = build_marked_line_runs(
+                &span.range,
+                line_shared.len(),
+                marked_range.as_ref(),
+                &font,
+                text_color,
+            );
             let shaped = window
                 .text_system()
                 .shape_line(line_shared, font_size, &runs, None);
@@ -1990,14 +2776,14 @@ impl Element for ComposerInputElement {
             if !selected_range.is_empty() {
                 let local_start = selected_range
                     .start
-                    .max(line_range.start)
-                    .min(line_range.end)
-                    .saturating_sub(line_range.start);
+                    .max(span.range.start)
+                    .min(span.range.end)
+                    .saturating_sub(span.range.start);
                 let local_end = selected_range
                     .end
-                    .min(line_range.end)
-                    .max(line_range.start)
-                    .saturating_sub(line_range.start);
+                    .min(span.range.end)
+                    .max(span.range.start)
+                    .saturating_sub(span.range.start);
 
                 if local_start < local_end {
                     let x_start = bounds.left() + shaped.x_for_index(local_start);
@@ -2006,8 +2792,9 @@ impl Element for ComposerInputElement {
                         Bounds::from_corners(point(x_start, line_top), point(x_end, line_bottom)),
                         input_theme.selection_bg,
                     ));
-                } else if selected_range.start <= line_range.end
-                    && selected_range.end > line_range.end
+                } else if !span.is_soft_wrapped_end
+                    && selected_range.start <= span.range.end
+                    && selected_range.end > span.range.end
                 {
                     let x_start = bounds.left() + shaped.x_for_index(local_start);
                     selections.push(fill(
@@ -2018,21 +2805,26 @@ impl Element for ComposerInputElement {
                         input_theme.selection_bg,
                     ));
                 }
-            } else if !disabled
-                && cursor.is_none()
-                && cursor_offset >= line_range.start
-                && cursor_offset <= line_range.end
-            {
-                let local_cursor = cursor_offset.saturating_sub(line_range.start);
-                let cursor_x = bounds.left() + shaped.x_for_index(local_cursor);
+            } else if !disabled && cursor_line_idx == Some(idx) {
+                let local_cursor = cursor_offset
+                    .clamp(span.range.start, span.range.end)
+                    .saturating_sub(span.range.start);
+                let raw_cursor_x = bounds.left() + shaped.x_for_index(local_cursor);
+                let cursor_x = if single_line {
+                    raw_cursor_x
+                } else {
+                    raw_cursor_x.min((bounds.right() - px(2.0)).max(bounds.left()))
+                };
                 cursor = Some(fill(
                     Bounds::new(point(cursor_x, line_top), size(px(2.0), line_height)),
                     input_theme.caret,
                 ));
+                cursor_vertical_span = Some((line_top, line_bottom));
             }
 
             lines.push(LayoutLine {
-                range: line_range,
+                range: span.range.clone(),
+                is_soft_wrapped_end: span.is_soft_wrapped_end,
                 shaped,
                 top: line_top,
                 height: line_height,
@@ -2041,10 +2833,12 @@ impl Element for ComposerInputElement {
 
         ComposerPrepaintState {
             lines,
-            placeholder_line: None,
+            placeholder_lines: Vec::new(),
             selections,
             cursor,
+            cursor_vertical_span,
             line_height,
+            content_revision,
         }
     }
 
@@ -2073,7 +2867,7 @@ impl Element for ComposerInputElement {
             window.paint_quad(selection);
         }
 
-        if let Some((placeholder_line, top, height)) = prepaint.placeholder_line.take() {
+        for (placeholder_line, top, height) in prepaint.placeholder_lines.drain(..) {
             let _ = placeholder_line.paint(point(bounds.left(), top), height, window, cx);
         }
 
@@ -2092,11 +2886,46 @@ impl Element for ComposerInputElement {
 
         let laid_out_lines = std::mem::take(&mut prepaint.lines);
         let line_height = prepaint.line_height;
+        let cursor_vertical_span = prepaint.cursor_vertical_span;
+        let content_revision = prepaint.content_revision;
+        let mut should_notify = false;
         self.input.update(cx, |view, _cx| {
             view.last_lines = laid_out_lines;
             view.last_bounds = Some(bounds);
             view.last_line_height = Some(line_height);
+            view.last_layout_revision = content_revision;
+
+            if !view.single_line
+                && std::mem::take(&mut view.reveal_cursor_on_paint)
+                && let Some((cursor_top, cursor_bottom)) = cursor_vertical_span
+            {
+                let (pad_t, pad_b) = view.vertical_padding();
+                let viewport_bounds = view.scroll_handle.bounds();
+                let viewport_top = viewport_bounds.top() + pad_t;
+                let viewport_bottom = viewport_bounds.bottom() - pad_b;
+                let max_scroll_y = f32::from(view.scroll_handle.max_offset().height);
+                let current_offset = view.scroll_handle.offset();
+                let current_y = f32::from(current_offset.y);
+                let next_y = compute_cursor_reveal_scroll_y(
+                    current_y,
+                    max_scroll_y,
+                    f32::from(viewport_top),
+                    f32::from(viewport_bottom),
+                    f32::from(cursor_top),
+                    f32::from(cursor_bottom),
+                );
+                if (next_y - current_y).abs() > 0.5 {
+                    view.scroll_handle
+                        .set_offset(point(current_offset.x, px(next_y)));
+                    should_notify = true;
+                }
+            }
         });
+        if should_notify {
+            self.input.update(cx, |_view, cx| {
+                cx.notify();
+            });
+        }
     }
 }
 
@@ -2788,5 +3617,271 @@ mod tests {
         assert_eq!(st.selected_text(), "ào");
         st.extend_selection_right();
         assert_eq!(st.selected_text(), "o");
+    }
+
+    #[test]
+    fn held_enter_and_popup_confirm_are_ignored_to_prevent_duplicate_submits() {
+        assert!(should_ignore_held_key_action(
+            ComposerKeyAction::Submit,
+            true
+        ));
+        assert!(!should_ignore_held_key_action(
+            ComposerKeyAction::Submit,
+            false
+        ));
+        assert!(should_ignore_held_key_action(
+            ComposerKeyAction::PopupConfirm,
+            true
+        ));
+        assert!(!should_ignore_held_key_action(
+            ComposerKeyAction::InsertNewline,
+            true
+        ));
+        assert!(!should_ignore_held_key_action(
+            ComposerKeyAction::Navigate(1),
+            true
+        ));
+    }
+
+    #[test]
+    fn wrap_logical_line_ranges_wraps_vietnamese_words_without_splitting_mid_word() {
+        let line = "Lỗi input prompt không tự động xuống hàng khi gõ quá dài";
+        // Deterministic 10.0px per character measurer (ignoring byte offset mid-char).
+        let x_for_byte = |text: &str, byte_offset: usize| -> f32 {
+            let clamped = clamp_char_boundary(text, byte_offset);
+            (text[..clamped].chars().count() as f32) * 10.0
+        };
+
+        let ranges = wrap_logical_line_ranges(line, 160.0, |b| x_for_byte(line, b));
+        let wrapped: Vec<&str> = ranges.iter().map(|r| &line[r.clone()]).collect();
+
+        // Every boundary is on a valid UTF-8 char boundary and concatenates back verbatim.
+        assert_eq!(wrapped.concat(), line);
+        for range in &ranges {
+            assert!(line.is_char_boundary(range.start));
+            assert!(line.is_char_boundary(range.end));
+        }
+
+        // Words with Latin Extended Additional Vietnamese characters must stay intact.
+        assert_eq!(
+            wrapped,
+            vec![
+                "Lỗi input prompt ",
+                "không tự động ",
+                "xuống hàng khi ",
+                "gõ quá dài",
+            ]
+        );
+    }
+
+    #[test]
+    fn wrap_logical_line_ranges_handles_unbroken_tokens_trailing_spaces_leading_indent_and_edge_widths()
+     {
+        let char_x = |text: &str, byte_offset: usize| -> f32 {
+            let clamped = clamp_char_boundary(text, byte_offset);
+            (text[..clamped].chars().count() as f32) * 10.0
+        };
+
+        // Long unbroken token wraps cleanly at char boundaries without losing bytes.
+        let url = "https://example.com/path";
+        let url_ranges = wrap_logical_line_ranges(url, 80.0, |b| char_x(url, b));
+        let url_parts: Vec<&str> = url_ranges.iter().map(|r| &url[r.clone()]).collect();
+        assert_eq!(url_parts, vec!["https://", "example.", "com/path"]);
+        assert_eq!(url_parts.concat(), url);
+
+        // Single character wider than max_width still consumes one full char and terminates.
+        let wide_word = "abc";
+        let wide_ranges = wrap_logical_line_ranges(wide_word, 5.0, |b| char_x(wide_word, b));
+        let wide_parts: Vec<&str> = wide_ranges.iter().map(|r| &wide_word[r.clone()]).collect();
+        assert_eq!(wide_parts, vec!["a", "b", "c"]);
+
+        // Trailing space at exact right edge hangs on line 1 instead of pulling "worl" down.
+        let edge_spaces = "hello worl foo";
+        let edge_ranges = wrap_logical_line_ranges(edge_spaces, 100.0, |b| char_x(edge_spaces, b));
+        let edge_parts: Vec<&str> = edge_ranges
+            .iter()
+            .map(|r| &edge_spaces[r.clone()])
+            .collect();
+        assert_eq!(edge_parts, vec!["hello worl ", "foo"]);
+
+        // Trailing spaces with no following word stay on line 1 without looping.
+        let trailing = "hello        ";
+        let trailing_ranges = wrap_logical_line_ranges(trailing, 60.0, |b| char_x(trailing, b));
+        assert_eq!(trailing_ranges, vec![0..trailing.len()]);
+
+        // Leading spaces do not produce a spurious blank whitespace-only first line.
+        let leading_words = "   hello world";
+        let leading_ranges =
+            wrap_logical_line_ranges(leading_words, 80.0, |b| char_x(leading_words, b));
+        let leading_parts: Vec<&str> = leading_ranges
+            .iter()
+            .map(|r| &leading_words[r.clone()])
+            .collect();
+        assert_eq!(leading_parts, vec!["   hello ", "world"]);
+
+        let leading_unbroken = "   abcdefghijk";
+        let leading_unbroken_ranges =
+            wrap_logical_line_ranges(leading_unbroken, 80.0, |b| char_x(leading_unbroken, b));
+        let leading_unbroken_parts: Vec<&str> = leading_unbroken_ranges
+            .iter()
+            .map(|r| &leading_unbroken[r.clone()])
+            .collect();
+        assert_eq!(leading_unbroken_parts, vec!["   abcde", "fghijk"]);
+
+        // Empty line, non-positive width, and NaN safely return the full line.
+        assert_eq!(wrap_logical_line_ranges("", 100.0, |_| 0.0), vec![0..0]);
+        assert_eq!(
+            wrap_logical_line_ranges("hello world", 0.0, |b| char_x("hello world", b)),
+            vec![0.."hello world".len()]
+        );
+        assert_eq!(
+            wrap_logical_line_ranges("hello world", -20.0, |b| char_x("hello world", b)),
+            vec![0.."hello world".len()]
+        );
+        assert_eq!(
+            wrap_logical_line_ranges("hello world", f32::NAN, |b| char_x("hello world", b)),
+            vec![0.."hello world".len()]
+        );
+
+        // Zero-width NFD combining marks never split from their base letter.
+        let nfd = "abce\u{0302}\u{0323}fg";
+        let nfd_x = |byte_offset: usize| -> f32 {
+            let clamped = clamp_char_boundary(nfd, byte_offset);
+            let base_count = nfd[..clamped]
+                .chars()
+                .filter(|c| !is_combining_or_joiner(*c))
+                .count();
+            (base_count as f32) * 10.0
+        };
+        let nfd_ranges = wrap_logical_line_ranges(nfd, 40.0, nfd_x);
+        let nfd_parts: Vec<&str> = nfd_ranges.iter().map(|r| &nfd[r.clone()]).collect();
+        assert_eq!(nfd_parts, vec!["abce\u{0302}\u{0323}", "fg"]);
+
+        // Base + combining marks wider than max_width keeps the whole cluster together.
+        let single_nfd = "e\u{0302}\u{0323}f";
+        let single_nfd_x = |byte_offset: usize| -> f32 {
+            let clamped = clamp_char_boundary(single_nfd, byte_offset);
+            let base_count = single_nfd[..clamped]
+                .chars()
+                .filter(|c| !is_combining_or_joiner(*c))
+                .count();
+            (base_count as f32) * 10.0
+        };
+        let single_nfd_ranges = wrap_logical_line_ranges(single_nfd, 5.0, single_nfd_x);
+        let single_nfd_parts: Vec<&str> = single_nfd_ranges
+            .iter()
+            .map(|r| &single_nfd[r.clone()])
+            .collect();
+        assert_eq!(single_nfd_parts, vec!["e\u{0302}\u{0323}", "f"]);
+    }
+
+    #[test]
+    fn wrap_text_visual_spans_combines_hard_newlines_soft_wraps_and_cursor_mapping() {
+        let text = "abcde fghij\n\nTiếng 👋\n";
+        let make_measurer = |line: &str| {
+            let line = line.to_owned();
+            move |byte_offset: usize| -> f32 {
+                let clamped = clamp_char_boundary(&line, byte_offset);
+                (line[..clamped].chars().count() as f32) * 10.0
+            }
+        };
+
+        let spans = wrap_text_visual_spans(text, Some(60.0), make_measurer);
+        let slices: Vec<(&str, bool)> = spans
+            .iter()
+            .map(|s| (&text[s.range.clone()], s.is_soft_wrapped_end))
+            .collect();
+        assert_eq!(
+            slices,
+            vec![
+                ("abcde ", true),
+                ("fghij", false),
+                ("", false),
+                ("Tiếng ", true),
+                ("👋", false),
+                ("", false),
+            ]
+        );
+
+        // Soft-wrap boundary byte maps to the START of the next visual line.
+        let soft_boundary = spans[0].range.end;
+        assert_eq!(soft_boundary, spans[1].range.start);
+        assert_eq!(visual_line_index_for_offset(&spans, soft_boundary), Some(1));
+
+        // Every byte offset 0..=text.len() maps to a valid visual line index.
+        for offset in 0..=text.len() {
+            let idx = visual_line_index_for_offset(&spans, offset).expect("line index");
+            let span = &spans[idx];
+            assert!(offset >= span.range.start);
+            if span.is_soft_wrapped_end {
+                assert!(offset < span.range.end || idx + 1 == spans.len());
+            } else {
+                assert!(offset <= span.range.end || idx + 1 == spans.len());
+            }
+        }
+
+        // Clamping on a soft-wrapped line steps back one UTF-8 char from range.end.
+        assert_eq!(
+            clamp_offset_for_visual_line(text, &spans[0], spans[0].range.end),
+            spans[0].range.end - 1
+        );
+        // Multi-byte trailing char on soft-wrapped line steps back to valid char boundary.
+        let vn_soft = &spans[3];
+        let clamped_vn = clamp_offset_for_visual_line(text, vn_soft, vn_soft.range.end);
+        assert!(text.is_char_boundary(clamped_vn));
+        assert!(clamped_vn < vn_soft.range.end);
+        // Hard-ended line preserves span.range.end.
+        assert_eq!(
+            clamp_offset_for_visual_line(text, &spans[1], spans[1].range.end),
+            spans[1].range.end
+        );
+        // Empty span clamps to start.
+        assert_eq!(
+            clamp_offset_for_visual_line(text, &spans[2], 999),
+            spans[2].range.start
+        );
+
+        // Unconstrained wrapping returns only hard-line spans with is_soft_wrapped_end == false.
+        let hard_spans = wrap_text_visual_spans(text, None, make_measurer);
+        assert_eq!(hard_spans.len(), 4);
+        assert!(hard_spans.iter().all(|s| !s.is_soft_wrapped_end));
+    }
+
+    #[test]
+    fn compute_cursor_reveal_scroll_y_scrolls_minimally_and_clamps() {
+        // Caret already inside viewport: keep current offset unchanged.
+        assert_eq!(
+            compute_cursor_reveal_scroll_y(-40.0, 200.0, 100.0, 260.0, 140.0, 160.0),
+            -40.0
+        );
+        // Caret below viewport: scroll down by exact delta (290 - 260 = 30 -> -70).
+        assert_eq!(
+            compute_cursor_reveal_scroll_y(-40.0, 200.0, 100.0, 260.0, 270.0, 290.0),
+            -70.0
+        );
+        // Caret far below viewport: clamp at -max_scroll_y.
+        assert_eq!(
+            compute_cursor_reveal_scroll_y(-40.0, 200.0, 100.0, 260.0, 500.0, 520.0),
+            -200.0
+        );
+        // Caret above viewport: scroll up by exact delta (100 - 80 = 20 -> -20).
+        assert_eq!(
+            compute_cursor_reveal_scroll_y(-40.0, 200.0, 100.0, 260.0, 80.0, 100.0),
+            -20.0
+        );
+        // Caret far above viewport: clamp at 0.0.
+        assert_eq!(
+            compute_cursor_reveal_scroll_y(-40.0, 200.0, 100.0, 260.0, 10.0, 30.0),
+            0.0
+        );
+        // Non-scrollable or degenerate viewport always returns 0.0.
+        assert_eq!(
+            compute_cursor_reveal_scroll_y(-20.0, 0.0, 100.0, 260.0, 280.0, 300.0),
+            0.0
+        );
+        assert_eq!(
+            compute_cursor_reveal_scroll_y(-20.0, 200.0, 200.0, 200.0, 210.0, 230.0),
+            0.0
+        );
     }
 }

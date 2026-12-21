@@ -38,6 +38,13 @@ Sidebar GPUI đang hiển thị sub-header **“Groups”** và dòng **“No gr
 - `Labels`: ẩn toàn bộ section khi chưa có nhãn; header action là `Clear` khi đang lọc nhãn (bỏ `Manage` khỏi sidebar — vẫn vào được Label Manager qua popover Labels ở chat header). Collapsed meta hiển thị số lượng (1 nếu đang lọc, ngược lại tổng số nhãn).
 - `Status` collapsed meta hiển thị số filter đang bật (`1`) thay vì tên lifecycle.
 
+### 4. Hover menu `…` trên project/group row (cập nhật 2026-12-21)
+
+- Nút `…` không nằm trong luồng layout của trailing: đặt absolute `right: 5px`, kích thước 22×22, canh giữa theo chiều dọc của row (Go `.btn-sidebar-project-menu`), nên badge count/status dot không còn bị đẩy lùi bởi một khoảng padding bên phải.
+- Mặc định nút `…` ẩn (`opacity 0`); khi hover row hoặc menu đang mở thì nút hiện.
+- Đồng thời khi hover row hoặc menu đang mở, toàn bộ trailing badge (shield Auto-Approve, status dot, count) ẩn đi (`opacity 0`), giống `.sidebar-project-item:hover .sidebar-row-trailing { opacity: 0 }` của Go.
+- Áp dụng cho cả project row và group row trong cây nhóm.
+
 ## Kiểm thử
 
 - Unit test cho load/save expanded project keys (round-trip, sanitize, corrupt/schema lạ).

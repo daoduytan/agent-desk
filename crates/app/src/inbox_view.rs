@@ -7,8 +7,9 @@ use std::collections::HashSet;
 
 use agent_desk_core::models::{Session, SessionLabel, SessionLifecycleState, SessionStatus};
 use gpui::{
-    AnyElement, Context, Div, ElementId, Entity, FontWeight, MouseButton, MouseDownEvent, Pixels,
-    Point, Rgba, SharedString, Stateful, Window, div, list, prelude::*, px, size,
+    AnimationExt, AnyElement, Context, Div, ElementId, Entity, FontWeight, MouseButton,
+    MouseDownEvent, Pixels, Point, Rgba, SharedString, Stateful, Window, div, list, prelude::*, px,
+    size,
 };
 
 use crate::icons::{IconName, agent_logo, icon};
@@ -1312,7 +1313,10 @@ impl AgentDeskView {
             .on_click(cx.listener(|this, _event, _window, cx| {
                 this.close_inbox_filter_popover(cx);
             }))
-            .child(card)
+            .child(crate::motion::with_overlay_enter(
+                card,
+                "anim-inbox-filter-popover",
+            ))
     }
 
     // ---- Task 6: Session cards, sub-sessions, ShowMore & context menu ----
@@ -1532,7 +1536,10 @@ impl AgentDeskView {
             .on_click(cx.listener(|this, _event, _window, cx| {
                 this.close_session_context_menu(cx);
             }))
-            .child(card)
+            .child(crate::motion::with_overlay_enter(
+                card,
+                "anim-session-context-menu",
+            ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2051,7 +2058,20 @@ impl AgentDeskView {
                     .items_center()
                     .gap(px(6.0))
                     .min_w(px(0.0))
-                    .child(ui_kit::status_dot(p.status_positive, px(6.0)))
+                    .child(if effective_status == SessionStatus::Running {
+                        let dot_id = ElementId::Name(
+                            format!("anim-run-dot-{section_prefix}-{idx}-{}", sess.id).into(),
+                        );
+                        ui_kit::status_dot(p.status_positive, px(6.0))
+                            .with_animation(
+                                dot_id,
+                                crate::motion::running_pulse_animation(),
+                                |el, delta| el.opacity(delta),
+                            )
+                            .into_any_element()
+                    } else {
+                        ui_kit::status_dot(p.status_positive, px(6.0)).into_any_element()
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -2487,7 +2507,19 @@ impl AgentDeskView {
                     .items_center()
                     .gap(px(6.0))
                     .min_w(px(0.0))
-                    .child(ui_kit::status_dot(p.status_positive, px(5.5)))
+                    .child(if effective_status == SessionStatus::Running {
+                        let dot_id =
+                            ElementId::Name(format!("anim-sub-run-dot-{}", sess.id).into());
+                        ui_kit::status_dot(p.status_positive, px(5.5))
+                            .with_animation(
+                                dot_id,
+                                crate::motion::running_pulse_animation(),
+                                |el, delta| el.opacity(delta),
+                            )
+                            .into_any_element()
+                    } else {
+                        ui_kit::status_dot(p.status_positive, px(5.5)).into_any_element()
+                    })
                     .child(
                         div()
                             .flex_1()

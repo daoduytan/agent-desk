@@ -96,6 +96,37 @@ pub fn project_icon_name(appearance: &ProjectAppearance, project_name: &str) -> 
         .unwrap_or(DEFAULT_PROJECT_ICON)
 }
 
+/// Resolves the sidebar row icon for a project. Grouped projects using the
+/// default folder icon switch between `Folder` (collapsed) and `FolderOpen`
+/// (expanded); custom non-folder icons are preserved.
+pub fn project_row_icon(
+    appearance: &ProjectAppearance,
+    project_name: &str,
+    has_groups: bool,
+    is_expanded: bool,
+) -> IconName {
+    let base = project_icon_name(appearance, project_name);
+    if has_groups && is_expanded && base == IconName::Folder {
+        IconName::FolderOpen
+    } else {
+        base
+    }
+}
+
+/// Computes whether a grouped project should be expanded after clicking its
+/// sidebar row: clicking an unselected row expands it; clicking the already
+/// active row toggles its expanded state.
+pub fn next_project_expanded_on_click(
+    has_groups: bool,
+    was_row_active: bool,
+    is_expanded: bool,
+) -> bool {
+    if !has_groups {
+        return false;
+    }
+    if was_row_active { !is_expanded } else { true }
+}
+
 /// Resolves the custom label-color name for a project, or `None`.
 /// Returns only the key; callers map it via `label_color_rgb` / theme tokens.
 pub fn project_color_name(
@@ -722,6 +753,39 @@ fn sidebar_return_to_chat(state: &mut WorkspaceState) {
     }
 }
 
+/// True when a project or group scope filter is active — top-nav rows
+/// (`All sessions`, `Running sessions`, `Recently finished`) stay highlighted
+/// while narrowing with `Status` (lifecycle) or `Labels`.
+fn sidebar_scope_filters_active_for(state: &WorkspaceState) -> bool {
+    state.selected_project.is_some() || state.selected_group_id.is_some()
+}
+
+/// Switches the sidebar to `project`, clearing top-nav status and agent filters
+/// so stale `Running` / `Recently finished` filters cannot hide project sessions.
+fn sidebar_select_project(state: &mut WorkspaceState, project: String) {
+    sidebar_return_to_chat(state);
+    state.only_active = false;
+    state.finished_only = false;
+    state.selected_agent = None;
+    state.select_project(Some(project));
+}
+
+/// Selects (or clears) a group under `project`, ensuring `selected_project`
+/// matches the owning project and clearing top-nav status and agent filters.
+fn sidebar_select_group(
+    state: &mut WorkspaceState,
+    project: String,
+    target_group_id: Option<String>,
+) {
+    sidebar_return_to_chat(state);
+    state.only_active = false;
+    state.finished_only = false;
+    state.selected_agent = None;
+    let clean_project = project.trim();
+    state.selected_project = (!clean_project.is_empty()).then(|| clean_project.to_string());
+    state.select_group(target_group_id);
+}
+
 impl AgentDeskView {
     // ----- Column resize drag (spec §4.5) -----
 
@@ -911,12 +975,8 @@ impl AgentDeskView {
         }
     }
 
-    /// Toggles a project's nested group list (Go `toggleProjectSidebarExpanded`).
-    pub(crate) fn sidebar_toggle_project_expanded(
-        &mut self,
-        project_name: &str,
-        cx: &mut Context<Self>,
-    ) {
+    /// Persists the expanded/collapsed state for a project's nested group list.
+    fn set_project_expanded(&mut self, project_name: &str, expanded: bool) {
         let key = project_expand_key(
             self.state
                 .resolve_project_id_for_name(project_name)
@@ -926,11 +986,14 @@ impl AgentDeskView {
         if key.is_empty() {
             return;
         }
-        if !self.state.expanded_project_ids.remove(&key) {
-            self.state.expanded_project_ids.insert(key);
+        let changed = if expanded {
+            self.state.expanded_project_ids.insert(key)
+        } else {
+            self.state.expanded_project_ids.remove(&key)
+        };
+        if changed {
+            self.persist_expanded_projects();
         }
-        self.persist_expanded_projects();
-        cx.notify();
     }
 
     /// Reveals (and persists) the project containing `project_name` so its
@@ -955,13 +1018,10 @@ impl AgentDeskView {
         }
     }
 
-    /// True when a project/group/lifecycle/label scope filter is active —
-    /// the top-nav rows only highlight when no scope filter narrows the list.
+    /// True when a project or group scope filter is active — the top-nav rows
+    /// only highlight when no project/group scope narrows the list.
     fn sidebar_scope_filters_active(&self) -> bool {
-        self.state.selected_project.is_some()
-            || self.state.selected_group_id.is_some()
-            || self.state.selected_lifecycle.is_some()
-            || self.state.selected_label_id.is_some()
+        sidebar_scope_filters_active_for(&self.state)
     }
 
     /// "All sessions": back to Chat view (from Workflows/PR/Extensions),
@@ -1303,7 +1363,10 @@ impl AgentDeskView {
 
         let mut section = div().flex().flex_col().w_full().child(header);
         if !collapsed {
-            section = section.child(self.render_sidebar_project_rows(cx, p));
+            section = section.child(crate::motion::with_overlay_enter(
+                self.render_sidebar_project_rows(cx, p),
+                "anim-sidebar-section-projects",
+            ));
         }
         section
     }
@@ -1368,12 +1431,26 @@ impl AgentDeskView {
             let is_row_active = is_selected
                 && self.state.chat_view_mode == ChatViewMode::Chat
                 && self.state.selected_group_id.is_none();
-            let icon_name = project_icon_name(&self.state.project_appearance, &entry.name);
+            let groups = self.state.groups_for_project_name(&entry.name);
+            let has_groups = !groups.is_empty();
+            let expand_key = project_expand_key(
+                self.state
+                    .resolve_project_id_for_name(&entry.name)
+                    .as_deref(),
+                &entry.name,
+            );
+            let is_expanded = has_groups && self.state.expanded_project_ids.contains(&expand_key);
+            let icon_name = project_row_icon(
+                &self.state.project_appearance,
+                &entry.name,
+                has_groups,
+                is_expanded,
+            );
             let accent = project_color_name(&self.state.project_appearance, &entry.name)
                 .map(|color| theme::label_color_tokens(color, self.state.theme.mode).dot);
 
             let row_id = ElementId::named_usize("sidebar-project", idx);
-            let row_group = ui_kit::sidebar_row_group_name(&row_id);
+            let hover_group = SharedString::from(format!("sidebar-project-hover-{idx}"));
             let is_menu_open = self
                 .sidebar_popover
                 .as_ref()
@@ -1388,7 +1465,10 @@ impl AgentDeskView {
                 p,
             )
             .opacity(if is_menu_open { 1.0 } else { 0.0 })
-            .group_hover(row_group, |style| style.opacity(1.0))
+            .group_hover(hover_group.clone(), |style| style.opacity(1.0))
+            .absolute()
+            .right(px(5.0))
+            .top(px(5.0))
             .on_click(cx.listener(
                 move |this, event: &gpui::ClickEvent, _window, cx| {
                     cx.stop_propagation();
@@ -1398,7 +1478,16 @@ impl AgentDeskView {
 
             let auto_approve_on =
                 is_project_auto_approve_enabled(&self.state.auto_approve.projects, &entry.name);
-            let mut trailing = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
+            let trailing_opacity = if is_menu_open { 0.0 } else { 1.0 };
+            let mut trailing = div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .flex_shrink_0()
+                .opacity(trailing_opacity);
+            if !is_menu_open {
+                trailing = trailing.group_hover(hover_group.clone(), |style| style.opacity(0.0));
+            }
             if auto_approve_on {
                 trailing =
                     trailing.child(icon(IconName::ShieldCheck, p.status_positive_ink, px(12.0)));
@@ -1410,9 +1499,7 @@ impl AgentDeskView {
                 };
                 trailing = trailing.child(ui_kit::status_dot(color, px(6.0)));
             }
-            trailing = trailing
-                .child(sidebar_count_text(entry.session_count, is_row_active, p))
-                .child(more_button);
+            trailing = trailing.child(sidebar_count_text(entry.session_count, is_row_active, p));
 
             let select_name = entry.name.clone();
             let row = ui_kit::sidebar_row(
@@ -1430,60 +1517,23 @@ impl AgentDeskView {
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 let project = select_name.clone();
                 this.close_inbox_overlays(cx);
+                if has_groups {
+                    let next_expanded =
+                        next_project_expanded_on_click(true, is_row_active, is_expanded);
+                    this.set_project_expanded(&project, next_expanded);
+                }
                 this.update_selection_and_notify(cx, move |state| {
-                    sidebar_return_to_chat(state);
-                    state.select_project(Some(project));
+                    sidebar_select_project(state, project);
                 });
             }));
+            let row = div()
+                .group(hover_group)
+                .relative()
+                .w_full()
+                .child(row)
+                .child(more_button);
 
-            let groups = self.state.groups_for_project_name(&entry.name);
-            let has_groups = !groups.is_empty();
-            let expand_key = project_expand_key(
-                self.state
-                    .resolve_project_id_for_name(&entry.name)
-                    .as_deref(),
-                &entry.name,
-            );
-            let is_expanded = has_groups && self.state.expanded_project_ids.contains(&expand_key);
-
-            if has_groups {
-                let toggle_name = entry.name.clone();
-                let chevron = div()
-                    .id(ElementId::named_usize("sidebar-project-expand", idx))
-                    .w(px(18.0))
-                    .h(px(24.0))
-                    .rounded(px(6.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(ui_kit::sidebar_row_bg(false, true, p)))
-                    .child(icon(
-                        if is_expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        },
-                        p.text_muted,
-                        px(13.0),
-                    ))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        cx.stop_propagation();
-                        this.sidebar_toggle_project_expanded(&toggle_name, cx);
-                    }));
-                list = list.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .w_full()
-                        .gap(px(2.0))
-                        .child(chevron)
-                        .child(div().flex_1().min_w(px(0.0)).child(row)),
-                );
-            } else {
-                list = list.child(row);
-            }
+            list = list.child(row);
 
             if is_expanded {
                 list = list.child(self.render_sidebar_project_groups(
@@ -1530,7 +1580,7 @@ impl AgentDeskView {
             let stats = group_stats.get(&grp.id).copied().unwrap_or_default();
             let gid = grp.id.clone();
             let row_id = ElementId::from(SharedString::from(format!("sidebar-group-{}", grp.id)));
-            let row_group = ui_kit::sidebar_row_group_name(&row_id);
+            let hover_group = SharedString::from(format!("sidebar-group-hover-{}", grp.id));
             let menu_project = menu_project_id.clone();
             let more_button = ui_kit::icon_button(
                 ElementId::named_usize("sidebar-group-menu", g_idx),
@@ -1541,40 +1591,53 @@ impl AgentDeskView {
                 p,
             )
             .opacity(0.0)
-            .group_hover(row_group, |style| style.opacity(1.0))
+            .group_hover(hover_group.clone(), |style| style.opacity(1.0))
+            .absolute()
+            .right(px(5.0))
+            .top(px(5.0))
             .on_click(cx.listener(move |this, _event, window, cx| {
                 cx.stop_propagation();
                 this.open_group_manager_modal(menu_project.clone(), window, cx);
             }));
 
-            let mut trailing = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
+            let mut trailing = div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .flex_shrink_0()
+                .group_hover(hover_group.clone(), |style| style.opacity(0.0));
             if stats.has_waiting {
                 trailing = trailing.child(ui_kit::status_dot(p.accent_amber, px(6.0)));
             } else if stats.has_running {
                 trailing = trailing.child(ui_kit::status_dot(p.status_positive, px(6.0)));
             }
-            trailing = trailing
-                .child(sidebar_count_text(stats.thread_count, g_active, p))
-                .child(more_button);
+            trailing = trailing.child(sidebar_count_text(stats.thread_count, g_active, p));
 
+            let select_project_name = project_name.to_string();
+            let group_row = ui_kit::sidebar_row(
+                row_id,
+                None,
+                grp.name.clone(),
+                None,
+                g_active,
+                Some(trailing.into_any_element()),
+                p,
+            )
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                let target_gid = (!g_active).then(|| gid.clone());
+                let target_project = select_project_name.clone();
+                this.close_inbox_overlays(cx);
+                this.update_selection_and_notify(cx, move |state| {
+                    sidebar_select_group(state, target_project, target_gid);
+                });
+            }));
             tree = tree.child(
-                ui_kit::sidebar_row(
-                    row_id,
-                    None,
-                    grp.name.clone(),
-                    None,
-                    g_active,
-                    Some(trailing.into_any_element()),
-                    p,
-                )
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    let target_gid = (!g_active).then(|| gid.clone());
-                    this.close_inbox_overlays(cx);
-                    this.update_selection_and_notify(cx, move |state| {
-                        sidebar_return_to_chat(state);
-                        state.select_group(target_gid);
-                    });
-                })),
+                div()
+                    .group(hover_group)
+                    .relative()
+                    .w_full()
+                    .child(group_row)
+                    .child(more_button),
             );
         }
         tree
@@ -1609,6 +1672,8 @@ impl AgentDeskView {
                     this.update_selection_and_notify(cx, |state| {
                         sidebar_return_to_chat(state);
                         state.selected_lifecycle = None;
+                        state.reset_visible_recent_count();
+                        state.select_default_session();
                     });
                 }))
                 .child("Clear")
@@ -1656,7 +1721,10 @@ impl AgentDeskView {
                     })),
                 );
             }
-            section = section.child(body);
+            section = section.child(crate::motion::with_overlay_enter(
+                body,
+                "anim-sidebar-section-status",
+            ));
         }
         section
     }
@@ -1760,7 +1828,10 @@ impl AgentDeskView {
                     );
                 }
             }
-            section = section.child(body);
+            section = section.child(crate::motion::with_overlay_enter(
+                body,
+                "anim-sidebar-section-labels",
+            ));
         }
         section
     }
@@ -1985,7 +2056,10 @@ impl AgentDeskView {
             .on_click(cx.listener(|this, _event, _window, cx| {
                 this.close_sidebar_popover(cx);
             }))
-            .child(menu)
+            .child(crate::motion::with_overlay_enter(
+                menu,
+                "anim-sidebar-popover",
+            ))
     }
 
     /// Renders one [`ProjectMenuItem`] inside the project popover.
@@ -2516,6 +2590,133 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_select_project_clears_status_and_agent_filters() {
+        use agent_desk_core::models::{
+            AgentType, Session, SessionGroup, SessionLifecycleState, SessionStatus,
+            WorkspaceSnapshot,
+        };
+
+        let make_session = |id: &str, project: &str, status: SessionStatus| Session {
+            id: id.into(),
+            project_name: project.into(),
+            status,
+            agent_type: AgentType::Antigravity,
+            lifecycle_state: SessionLifecycleState::Active,
+            ..Session::default()
+        };
+
+        let mut state = crate::state::WorkspaceState::new(WorkspaceSnapshot {
+            groups: vec![SessionGroup {
+                id: "g1".into(),
+                project_id: "p-alpha".into(),
+                name: "UI".into(),
+            }],
+            sessions: vec![
+                make_session("s-alpha-idle", "Alpha", SessionStatus::Idle),
+                make_session("s-beta-run", "Beta", SessionStatus::Running),
+            ],
+            ..WorkspaceSnapshot::default()
+        });
+
+        state.set_status_filter(SessionStatusFilter::Running);
+        state.set_agent_filter(Some(AgentType::Codex));
+        state.selected_group_id = Some("g1".into());
+        state.chat_view_mode = ChatViewMode::Workflows;
+
+        sidebar_select_project(&mut state, "Alpha".into());
+
+        assert_eq!(state.chat_view_mode, ChatViewMode::Chat);
+        assert_eq!(state.status_filter(), SessionStatusFilter::All);
+        assert!(!state.only_active);
+        assert!(!state.finished_only);
+        assert_eq!(state.selected_agent, None);
+        assert_eq!(state.selected_group_id, None);
+        assert_eq!(state.selected_project.as_deref(), Some("Alpha"));
+        assert_eq!(
+            state
+                .filtered_sessions()
+                .into_iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-alpha-idle"]
+        );
+    }
+
+    #[test]
+    fn sidebar_select_group_scopes_project_and_clears_status_and_agent_filters() {
+        use agent_desk_core::models::{
+            AgentType, Session, SessionGroup, SessionStatus, WorkspaceSnapshot,
+        };
+
+        let mut state = crate::state::WorkspaceState::new(WorkspaceSnapshot {
+            groups: vec![SessionGroup {
+                id: "g-alpha".into(),
+                project_id: "p-alpha".into(),
+                name: "Backend".into(),
+            }],
+            sessions: vec![Session {
+                id: "s-alpha".into(),
+                project_name: "Alpha".into(),
+                group_id: "g-alpha".into(),
+                status: SessionStatus::Idle,
+                agent_type: AgentType::Antigravity,
+                ..Session::default()
+            }],
+            ..WorkspaceSnapshot::default()
+        });
+
+        state.set_status_filter(SessionStatusFilter::Running);
+        state.selected_project = Some("Beta".into());
+        state.set_agent_filter(Some(AgentType::Codex));
+
+        sidebar_select_group(&mut state, "Alpha".into(), Some("g-alpha".into()));
+
+        assert_eq!(state.status_filter(), SessionStatusFilter::All);
+        assert_eq!(state.selected_agent, None);
+        assert_eq!(state.selected_project.as_deref(), Some("Alpha"));
+        assert_eq!(state.selected_group_id.as_deref(), Some("g-alpha"));
+        assert_eq!(
+            state
+                .filtered_sessions()
+                .into_iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-alpha"]
+        );
+
+        // Toggling off the active group keeps the owning project selected.
+        sidebar_select_group(&mut state, "Alpha".into(), None);
+        assert_eq!(state.selected_project.as_deref(), Some("Alpha"));
+        assert_eq!(state.selected_group_id, None);
+    }
+
+    #[test]
+    fn sidebar_scope_filters_active_ignores_lifecycle_and_label_filters() {
+        use agent_desk_core::models::{SessionLifecycleState, WorkspaceSnapshot};
+
+        let mut state = crate::state::WorkspaceState::new(WorkspaceSnapshot::default());
+        assert!(!sidebar_scope_filters_active_for(&state));
+
+        state.set_status_filter(SessionStatusFilter::Running);
+        state.toggle_lifecycle(SessionLifecycleState::Active);
+        state.toggle_label("lbl-bug".into());
+        assert_eq!(state.status_filter(), SessionStatusFilter::Running);
+        assert_eq!(
+            state.selected_lifecycle,
+            Some(SessionLifecycleState::Active)
+        );
+        assert_eq!(state.selected_label_id.as_deref(), Some("lbl-bug"));
+        assert!(!sidebar_scope_filters_active_for(&state));
+
+        state.selected_project = Some("Alpha".into());
+        assert!(sidebar_scope_filters_active_for(&state));
+
+        state.selected_project = None;
+        state.selected_group_id = Some("g1".into());
+        assert!(sidebar_scope_filters_active_for(&state));
+    }
+
+    #[test]
     fn sidebar_optional_count_and_pr_count_display_hide_zero() {
         assert_eq!(sidebar_optional_count(0), None);
         assert_eq!(sidebar_optional_count(5), Some(5));
@@ -2682,5 +2883,46 @@ mod tests {
         assert!(!is_project_auto_approve_enabled(&projects, "other"));
         assert!(!is_project_auto_approve_enabled(&projects, "missing"));
         assert!(!is_project_auto_approve_enabled(&projects, "   "));
+    }
+
+    #[test]
+    fn project_row_icon_swaps_default_folder_when_grouped_and_expanded() {
+        let mut appearance = ProjectAppearance::default();
+        assert_eq!(
+            project_row_icon(&appearance, "Alpha", false, false),
+            IconName::Folder
+        );
+        assert_eq!(
+            project_row_icon(&appearance, "Alpha", false, true),
+            IconName::Folder
+        );
+        assert_eq!(
+            project_row_icon(&appearance, "Alpha", true, false),
+            IconName::Folder
+        );
+        assert_eq!(
+            project_row_icon(&appearance, "Alpha", true, true),
+            IconName::FolderOpen
+        );
+
+        appearance.icons.insert("alpha".into(), "code".into());
+        assert_eq!(
+            project_row_icon(&appearance, "Alpha", true, true),
+            IconName::Code
+        );
+        assert_eq!(
+            project_row_icon(&appearance, "Alpha", true, false),
+            IconName::Code
+        );
+    }
+
+    #[test]
+    fn next_project_expanded_on_click_expands_unselected_and_toggles_active() {
+        assert!(!next_project_expanded_on_click(false, false, false));
+        assert!(!next_project_expanded_on_click(false, true, true));
+        assert!(next_project_expanded_on_click(true, false, false));
+        assert!(next_project_expanded_on_click(true, false, true));
+        assert!(!next_project_expanded_on_click(true, true, true));
+        assert!(next_project_expanded_on_click(true, true, false));
     }
 }

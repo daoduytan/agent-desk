@@ -250,24 +250,28 @@ impl AgentDeskView {
                     doc.content.clone()
                 };
                 let key_cb = copy_key.clone();
-                header_right = header_right.child(
-                    icon_button(
-                        "md-panel-copy-btn",
-                        if is_copied {
-                            IconName::Check
-                        } else {
-                            IconName::Copy
-                        },
-                        px(26.0),
-                        px(13.0),
-                        is_copied,
-                        p,
-                    )
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text_to_copy.clone()));
-                        this.trigger_copied_feedback(key_cb.clone(), cx);
-                    })),
-                );
+                let copy_btn = icon_button(
+                    "md-panel-copy-btn",
+                    if is_copied {
+                        IconName::Check
+                    } else {
+                        IconName::Copy
+                    },
+                    px(26.0),
+                    px(13.0),
+                    is_copied,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text_to_copy.clone()));
+                    this.trigger_copied_feedback(key_cb.clone(), cx);
+                }));
+                header_right = header_right.child(if is_copied {
+                    crate::motion::with_micro_enter(copy_btn, "anim-md-panel-copied")
+                        .into_any_element()
+                } else {
+                    copy_btn.into_any_element()
+                });
             }
         }
 

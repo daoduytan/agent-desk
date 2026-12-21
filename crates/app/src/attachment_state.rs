@@ -305,6 +305,41 @@ impl AttachmentUiState {
         self.draft_attachments_by_key.remove(key);
     }
 
+    /// Removes and returns every chip stored under `key`.
+    pub fn take_key(&mut self, key: &str) -> Vec<ComposerAttachmentItem> {
+        self.draft_attachments_by_key
+            .remove(key)
+            .unwrap_or_default()
+    }
+
+    /// Restores previously taken chips under `key` (used on dispatch rollback),
+    /// skipping any chip whose attachment is already present under `key` and
+    /// respecting [`MAX_PROMPT_ATTACHMENTS`].
+    pub fn restore_items_preserving_existing(
+        &mut self,
+        key: &str,
+        items: Vec<ComposerAttachmentItem>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let mut seen: HashSet<String> = self
+            .items_for_key(key)
+            .iter()
+            .filter_map(|item| item.attachment.as_ref().map(attachment_dedupe_key))
+            .collect();
+        for item in items {
+            if let Some(att) = item.attachment.as_ref()
+                && !seen.insert(attachment_dedupe_key(att))
+            {
+                continue;
+            }
+            if self.add_ready_item(key, item).is_err() {
+                break;
+            }
+        }
+    }
+
     /// Collects every `upload` attachment id that must stay protected from the
     /// orphan-draft sweeper: all draft chips plus `queued_attachments` (the
     /// attachments carried by in-memory [`crate::state::QueuedPrompt`]s).
@@ -1122,5 +1157,45 @@ mod tests {
         assert!(ids.contains("queued-1"));
         assert!(!ids.contains("w.rs")); // workspace kind never protected as upload
         assert_eq!(ids.len(), 2);
+    }
+
+    #[test]
+    fn take_key_and_restore_items_clears_immediately_and_dedupes_on_rollback() {
+        let mut ui = AttachmentUiState::default();
+        ui.add_ready_item(
+            "session:s1",
+            ComposerAttachmentItem::ready_upload(0, upload_att("img-1"), None),
+        )
+        .expect("add img-1");
+        ui.add_ready_item(
+            "session:s1",
+            ComposerAttachmentItem::ready_workspace(0, &ws_entry("src/app.rs")),
+        )
+        .expect("add ws");
+
+        let taken = ui.take_key("session:s1");
+        assert_eq!(taken.len(), 2);
+        assert!(ui.items_for_key("session:s1").is_empty());
+
+        // User adds a new image while dispatch is in flight, then dispatch fails and rolls back.
+        ui.add_ready_item(
+            "session:s1",
+            ComposerAttachmentItem::ready_upload(0, upload_att("img-2"), None),
+        )
+        .expect("add img-2");
+        ui.restore_items_preserving_existing("session:s1", taken.clone());
+
+        let restored = ui.items_for_key("session:s1");
+        assert_eq!(restored.len(), 3);
+        let ids: Vec<String> = restored
+            .iter()
+            .filter_map(|item| item.attachment.as_ref().map(|a| a.id.clone()))
+            .collect();
+        assert!(ids.contains(&"img-1".to_string()));
+        assert!(ids.contains(&"img-2".to_string()));
+
+        // Restoring the same taken items again must not duplicate existing chips.
+        ui.restore_items_preserving_existing("session:s1", taken);
+        assert_eq!(ui.items_for_key("session:s1").len(), 3);
     }
 }

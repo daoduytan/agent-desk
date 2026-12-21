@@ -12,8 +12,12 @@ use crate::remote_access_state::RemoteAccessModalState;
 use crate::voice_state::DesktopVoiceState;
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
 use agent_desk_core::agent_store::agent_type_from_session_id;
+use agent_desk_core::attachments::{
+    ATTACHMENT_KIND_UPLOAD, ATTACHMENT_KIND_WORKSPACE, EMPTY_ATTACHMENT_PROMPT_FALLBACK,
+};
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveScope};
 use agent_desk_core::automation::AutomationJob;
+use agent_desk_core::branch::strip_nested_handoff_blocks;
 use agent_desk_core::gitdiff::{DiffFileSummary, SessionDiffSummary, SessionFileDiff};
 use agent_desk_core::metadata::{
     StateOverrides, apply_state_overrides_to_session, is_deleted_in_state_overrides,
@@ -196,6 +200,191 @@ pub struct StreamingTurn {
     pub started_at_ms: i64,
     /// Prompt attachments carried by this turn (empty for text-only prompts).
     pub attachments: Vec<PromptAttachment>,
+    /// Number of non-branch-context user messages already present in
+    /// `messages_by_session` when this turn started (`None` if messages were
+    /// not loaded yet). Used to hide the optimistic streaming user bubble once
+    /// the persisted user message appears in `messages_by_session`.
+    pub baseline_user_count: Option<usize>,
+}
+
+/// Counts non-branch-context user messages in `messages`.
+pub fn count_non_branch_user_messages(messages: &[ChatMessage]) -> usize {
+    messages
+        .iter()
+        .filter(|m| m.role.trim().eq_ignore_ascii_case("user") && !m.is_branch_context)
+        .count()
+}
+
+fn streaming_attachment_key(att: &PromptAttachment) -> String {
+    if att.kind == ATTACHMENT_KIND_UPLOAD && !att.id.is_empty() {
+        format!("upload:{}", att.id)
+    } else if att.kind == ATTACHMENT_KIND_WORKSPACE && !att.rel_path.is_empty() {
+        format!("workspace:{}", att.rel_path)
+    } else {
+        format!(
+            "other:{}:{}:{}:{}",
+            att.kind, att.id, att.rel_path, att.name
+        )
+    }
+}
+
+fn prompt_attachments_match(a: &[PromptAttachment], b: &[PromptAttachment]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(lhs, rhs)| streaming_attachment_key(lhs) == streaming_attachment_key(rhs))
+}
+
+fn strip_attached_workspace_files_suffix(text: &str) -> &str {
+    const MARKER: &str = "\n\nAttached workspace file(s):";
+    if let Some((head, tail)) = text.rsplit_once(MARKER)
+        && tail
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .all(|line| line.trim_start().starts_with("- "))
+    {
+        head
+    } else {
+        text
+    }
+}
+
+fn user_message_matches_streaming_turn(
+    msg: &ChatMessage,
+    turn: &StreamingTurn,
+    allow_unhydrated_attachments: bool,
+) -> bool {
+    if !msg.role.trim().eq_ignore_ascii_case("user") || msg.is_branch_context {
+        return false;
+    }
+    let msg_text_raw = strip_nested_handoff_blocks(&msg.content);
+    let msg_text = msg_text_raw.trim();
+    let msg_text_stripped = strip_attached_workspace_files_suffix(msg_text).trim();
+    let turn_text_raw = strip_nested_handoff_blocks(&turn.user_prompt);
+    let turn_text = turn_text_raw.trim();
+    let text_matches = msg_text == turn_text
+        || (!turn.attachments.is_empty() && msg_text_stripped == turn_text)
+        || (turn_text.is_empty()
+            && !turn.attachments.is_empty()
+            && msg_text == EMPTY_ATTACHMENT_PROMPT_FALLBACK);
+    if !text_matches {
+        return false;
+    }
+    if turn.attachments.is_empty() {
+        msg.attachments.is_empty()
+    } else {
+        prompt_attachments_match(&msg.attachments, &turn.attachments)
+            || (allow_unhydrated_attachments && msg.attachments.is_empty())
+    }
+}
+
+fn baseline_user_count_for_turn_start(
+    messages: &[ChatMessage],
+    prompt: &str,
+    attachments: &[PromptAttachment],
+    now_ms: i64,
+) -> usize {
+    let count = count_non_branch_user_messages(messages);
+    if count == 0 {
+        return 0;
+    }
+    let probe = StreamingTurn {
+        user_prompt: prompt.to_string(),
+        assistant_text: String::new(),
+        thinking_text: String::new(),
+        activity: String::new(),
+        started_at_ms: now_ms,
+        attachments: attachments.to_vec(),
+        baseline_user_count: None,
+    };
+    if messages
+        .last()
+        .is_some_and(|last| user_message_matches_streaming_turn(last, &probe, true))
+    {
+        count.saturating_sub(1)
+    } else {
+        count
+    }
+}
+
+fn has_persisted_turn_user_message(messages: &[ChatMessage], turn: &StreamingTurn) -> bool {
+    let user_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role.trim().eq_ignore_ascii_case("user") && !m.is_branch_context)
+        .map(|(idx, _)| idx)
+        .collect();
+
+    if let Some(baseline) = turn.baseline_user_count {
+        return user_indices.len() > baseline
+            && user_indices[baseline..]
+                .iter()
+                .any(|&idx| user_message_matches_streaming_turn(&messages[idx], turn, true));
+    }
+
+    if let Some(last) = messages.last()
+        && user_message_matches_streaming_turn(last, turn, true)
+    {
+        return true;
+    }
+    if let Some(&last_user_idx) = user_indices.last() {
+        let last_user = &messages[last_user_idx];
+        let recent = last_user.created_at_ms > 0
+            && last_user.created_at_ms >= turn.started_at_ms.saturating_sub(5_000);
+        if recent && user_message_matches_streaming_turn(last_user, turn, true) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `render_streaming_turn` should still show the optimistic
+/// user bubble for `turn`, and `false` once the matching persisted user message
+/// is already present in `messages` (preventing duplicate user bubbles).
+pub fn should_render_streaming_user_bubble(messages: &[ChatMessage], turn: &StreamingTurn) -> bool {
+    if turn.user_prompt.trim().is_empty() && turn.attachments.is_empty() {
+        return false;
+    }
+    !has_persisted_turn_user_message(messages, turn)
+}
+
+fn strip_all_whitespace(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Returns `true` when `all_messages[abs_index]` is the trailing in-progress
+/// persisted assistant message written for the active `StreamingTurn` (for
+/// example by `agent_store` or `handoff` during a background reload), so
+/// `build_chat_rows` suppresses it while `ChatRow::StreamingTurn` is rendering.
+fn is_in_progress_streaming_assistant_message(
+    all_messages: &[ChatMessage],
+    abs_index: usize,
+    turn: &StreamingTurn,
+) -> bool {
+    if abs_index.saturating_add(1) != all_messages.len() {
+        return false;
+    }
+    let msg = &all_messages[abs_index];
+    if !msg.role.trim().eq_ignore_ascii_case("assistant")
+        || msg.is_branch_context
+        || !msg.tool_name.trim().is_empty()
+    {
+        return false;
+    }
+    if !has_persisted_turn_user_message(&all_messages[..abs_index], turn) {
+        return false;
+    }
+    let msg_c = strip_all_whitespace(&msg.content);
+    let turn_c = strip_all_whitespace(&turn.assistant_text);
+    let content_overlaps = !msg_c.is_empty()
+        && !turn_c.is_empty()
+        && (turn_c.contains(&msg_c) || msg_c.contains(&turn_c));
+    let msg_t = strip_all_whitespace(&msg.thinking);
+    let turn_t = strip_all_whitespace(&turn.thinking_text);
+    let thinking_overlaps = !msg_t.is_empty()
+        && !turn_t.is_empty()
+        && (turn_t.contains(&msg_t) || msg_t.contains(&turn_t));
+    content_overlaps || thinking_overlaps
 }
 
 /// Source message snapshot context when drafting a branched Antigravity session.
@@ -463,9 +652,9 @@ pub enum SpotlightTypeFilter {
 impl SpotlightTypeFilter {
     pub const ALL: [Self; 5] = [
         Self::All,
-        Self::Sessions,
         Self::Projects,
         Self::Groups,
+        Self::Sessions,
         Self::Actions,
     ];
 
@@ -499,6 +688,50 @@ impl SpotlightTypeFilter {
     }
 }
 
+/// Per-category item counts displayed on Spotlight filter chips (matching Go).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SpotlightTypeCounts {
+    pub all: usize,
+    pub projects: usize,
+    pub groups: usize,
+    pub sessions: usize,
+    pub actions: usize,
+}
+
+impl SpotlightTypeCounts {
+    pub fn from_rows(rows: &[SpotlightRow]) -> Self {
+        let mut counts = Self::default();
+        for row in rows {
+            if let Some(item) = row.as_item() {
+                counts.all = counts.all.saturating_add(1);
+                if SpotlightTypeFilter::Projects.matches_item(&item.kind) {
+                    counts.projects = counts.projects.saturating_add(1);
+                }
+                if SpotlightTypeFilter::Groups.matches_item(&item.kind) {
+                    counts.groups = counts.groups.saturating_add(1);
+                }
+                if SpotlightTypeFilter::Sessions.matches_item(&item.kind) {
+                    counts.sessions = counts.sessions.saturating_add(1);
+                }
+                if SpotlightTypeFilter::Actions.matches_item(&item.kind) {
+                    counts.actions = counts.actions.saturating_add(1);
+                }
+            }
+        }
+        counts
+    }
+
+    pub fn count_for(self, filter: SpotlightTypeFilter) -> usize {
+        match filter {
+            SpotlightTypeFilter::All => self.all,
+            SpotlightTypeFilter::Projects => self.projects,
+            SpotlightTypeFilter::Groups => self.groups,
+            SpotlightTypeFilter::Sessions => self.sessions,
+            SpotlightTypeFilter::Actions => self.actions,
+        }
+    }
+}
+
 /// Active keyboard pane inside the 2-pane Spotlight modal (`Tab` switches between panes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpotlightPaneFocus {
@@ -512,6 +745,7 @@ pub enum SpotlightPaneFocus {
 pub enum SpotlightContextActionId {
     OpenSession,
     OpenInSplit,
+    SplitDown,
     OpenInNewWindow,
     TogglePin,
     NewSubSession,
@@ -533,9 +767,35 @@ pub struct SpotlightContextAction {
     pub id: SpotlightContextActionId,
     pub label: String,
     pub shortcut_hint: Option<&'static str>,
+    pub badge: Option<String>,
     pub is_danger: bool,
     pub disabled: bool,
     pub disabled_reason: Option<String>,
+}
+
+/// Status dot tone displayed in Spotlight's detail header (matches Go `statusDot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpotlightStatusDot {
+    Run,
+    Warn,
+    Error,
+    Idle,
+}
+
+/// Semantic tone for badges rendered in Spotlight's detail header (matches Go).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpotlightBadgeTone {
+    Default,
+    Accent,
+    Positive,
+    Warn,
+}
+
+/// One badge pill in Spotlight's detail header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotlightPreviewBadge {
+    pub label: String,
+    pub tone: SpotlightBadgeTone,
 }
 
 /// Preview metadata rendered at the top of Spotlight's right-hand detail pane.
@@ -545,7 +805,12 @@ pub struct SpotlightPreview {
     pub title: String,
     pub subtitle: String,
     pub stats_text: String,
-    pub badges: Vec<String>,
+    pub status_dot: Option<SpotlightStatusDot>,
+    pub badges: Vec<SpotlightPreviewBadge>,
+    pub label_ids: Vec<String>,
+    pub lifecycle_state: Option<SessionLifecycleState>,
+    pub project_name_for_color: Option<String>,
+    pub is_sub_session: bool,
     pub summary_text: Option<String>,
 }
 
@@ -556,6 +821,7 @@ pub struct SpotlightState {
     pub rows: Vec<SpotlightRow>,
     pub selected_row_index: Option<usize>,
     pub type_filter: SpotlightTypeFilter,
+    pub type_counts: SpotlightTypeCounts,
     pub active_pane: SpotlightPaneFocus,
     pub selected_action_index: usize,
 }
@@ -580,19 +846,57 @@ impl SpotlightState {
         self.selected_action_index = 0;
     }
 
-    /// Moves keyboard focus into the right-hand actions pane when at least one action is enabled.
-    pub fn focus_actions_pane(&mut self, enabled_count: usize) {
-        if enabled_count > 0 {
-            self.active_pane = SpotlightPaneFocus::Actions;
-            if self.selected_action_index >= enabled_count {
-                self.selected_action_index = 0;
-            }
+    /// Moves keyboard focus into the right-hand actions pane, ensuring selection lands on
+    /// an enabled action (first enabled action when the current slot is disabled/out-of-bounds).
+    pub fn focus_actions_pane_for(&mut self, actions: &[SpotlightContextAction]) {
+        let Some(first_enabled) = actions.iter().position(|act| !act.disabled) else {
+            return;
+        };
+        self.active_pane = SpotlightPaneFocus::Actions;
+        let current_valid = actions
+            .get(self.selected_action_index)
+            .is_some_and(|act| !act.disabled);
+        if !current_valid {
+            self.selected_action_index = first_enabled;
         }
     }
 
     /// Returns keyboard focus to the left-hand results list.
     pub fn focus_results_pane(&mut self) {
         self.active_pane = SpotlightPaneFocus::Results;
+    }
+
+    /// Highlights a selectable result row (e.g. on mouse hover) and returns `true` when state changed.
+    pub fn highlight_row(&mut self, row_index: usize) -> bool {
+        if !self
+            .rows
+            .get(row_index)
+            .is_some_and(SpotlightRow::is_selectable)
+        {
+            return false;
+        }
+        let changed = self.selected_row_index != Some(row_index)
+            || self.active_pane != SpotlightPaneFocus::Results;
+        self.active_pane = SpotlightPaneFocus::Results;
+        self.selected_row_index = Some(row_index);
+        self.selected_action_index = 0;
+        changed
+    }
+
+    /// Highlights an enabled action row in the detail pane (e.g. on mouse hover).
+    pub fn highlight_action(
+        &mut self,
+        action_index: usize,
+        actions: &[SpotlightContextAction],
+    ) -> bool {
+        if actions.get(action_index).is_none_or(|act| act.disabled) {
+            return false;
+        }
+        let changed = self.active_pane != SpotlightPaneFocus::Actions
+            || self.selected_action_index != action_index;
+        self.active_pane = SpotlightPaneFocus::Actions;
+        self.selected_action_index = action_index;
+        changed
     }
 
     /// Moves selection inside the right-hand actions list, skipping disabled actions and wrapping safely.
@@ -798,6 +1102,12 @@ pub struct WorkspaceState {
     pub expanded_tool_groups: HashSet<String>,
     pub show_all_thinking: bool,
     pub streaming_turns: HashMap<String, StreamingTurn>,
+    /// Tracks active streaming sessions that emitted a tool activity after
+    /// assistant text, so the next text chunk starts a fresh paragraph.
+    streaming_pending_assistant_break: HashSet<String>,
+    /// Tracks active streaming sessions that emitted a tool activity after
+    /// thinking text, so the next thought chunk starts a fresh paragraph.
+    streaming_pending_thinking_break: HashSet<String>,
     pub pending_permissions: HashMap<String, PendingPermissionInfo>,
     pub question_drafts: HashMap<String, QuestionWizardDraft>,
     pub auto_approve: AutoApproveConfig,
@@ -817,6 +1127,12 @@ pub struct WorkspaceState {
     /// Session ids with a queued prompt currently being dispatched to ACP
     /// (guards against double-dispatch while resolution is in flight).
     pub dispatching_queued_sessions: HashSet<String>,
+    /// Session ids with a manual attachment-carrying prompt currently being
+    /// resolved/dispatched to ACP (prevents duplicate submits before `TurnStarted`).
+    pub dispatching_manual_sessions: HashSet<String>,
+    /// Upload attachment IDs taken from composer draft chips while a manual
+    /// prompt dispatch is in flight (kept protected from the orphan sweeper).
+    pub in_flight_manual_upload_ids: HashSet<String>,
     /// Composer attachment chips + `@` mention popup state.
     pub attachments: AttachmentUiState,
     next_queue_id: u64,
@@ -915,6 +1231,8 @@ impl WorkspaceState {
             expanded_tool_groups: HashSet::new(),
             show_all_thinking: false,
             streaming_turns: HashMap::new(),
+            streaming_pending_assistant_break: HashSet::new(),
+            streaming_pending_thinking_break: HashSet::new(),
             pending_permissions: HashMap::new(),
             question_drafts: HashMap::new(),
             auto_approve: AutoApproveConfig::default(),
@@ -932,6 +1250,8 @@ impl WorkspaceState {
             diff_by_session: HashMap::new(),
             queued_prompts: HashMap::new(),
             dispatching_queued_sessions: HashSet::new(),
+            dispatching_manual_sessions: HashSet::new(),
+            in_flight_manual_upload_ids: HashSet::new(),
             attachments: AttachmentUiState::default(),
             next_queue_id: 1,
             available_models: Vec::new(),
@@ -2561,7 +2881,19 @@ impl WorkspaceState {
     pub fn build_chat_rows(&self) -> Vec<ChatRow> {
         let (visible, hidden_older) = self.visible_messages();
         let is_subagent = matches!(self.chat_view_mode, ChatViewMode::Subagent { .. });
-        let has_streaming = !is_subagent && self.active_streaming_turn().is_some();
+        let active_streaming_turn = (!is_subagent)
+            .then(|| self.active_streaming_turn())
+            .flatten();
+        let has_streaming = active_streaming_turn.is_some();
+        let all_session_messages: &[ChatMessage] = if is_subagent {
+            &[]
+        } else {
+            self.selected_session_id
+                .as_deref()
+                .and_then(|sid| self.messages_by_session.get(sid))
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+        };
         if visible.is_empty() && !has_streaming {
             return Vec::new();
         }
@@ -2611,6 +2943,11 @@ impl WorkspaceState {
             }
 
             let abs_index = hidden_older.saturating_add(offset);
+            if let Some(turn) = active_streaming_turn
+                && is_in_progress_streaming_assistant_message(all_session_messages, abs_index, turn)
+            {
+                continue;
+            }
             if is_tool_only_message(msg) {
                 pending_tools.push(abs_index);
             } else {
@@ -2968,6 +3305,7 @@ impl WorkspaceState {
     /// Returns `true` when this local `AgentDesk` instance currently owns an active ACP turn for `session_id`.
     pub fn is_local_turn_active(&self, session_id: &str) -> bool {
         self.streaming_turns.contains_key(session_id)
+            || self.dispatching_manual_sessions.contains(session_id)
     }
 
     /// Returns `true` when disk state reports `Running` without a local ACP turn active in this app.
@@ -3362,6 +3700,8 @@ impl WorkspaceState {
                 }
 
                 self.session_errors.remove(&session_id);
+                self.streaming_pending_assistant_break.remove(&session_id);
+                self.streaming_pending_thinking_break.remove(&session_id);
                 self.streaming_turns.insert(
                     session_id.clone(),
                     StreamingTurn {
@@ -3371,6 +3711,7 @@ impl WorkspaceState {
                         activity: String::new(),
                         started_at_ms: now_ms,
                         attachments,
+                        baseline_user_count: Some(0),
                     },
                 );
 
@@ -3405,7 +3746,12 @@ impl WorkspaceState {
                 ..
             } => {
                 self.session_errors.remove(&session_id);
+                self.streaming_pending_assistant_break.remove(&session_id);
+                self.streaming_pending_thinking_break.remove(&session_id);
                 self.update_synthetic_session_status(&session_id, SessionStatus::Running, now_ms);
+                let baseline_user_count = self.messages_by_session.get(&session_id).map(|msgs| {
+                    baseline_user_count_for_turn_start(msgs, &prompt, &attachments, now_ms)
+                });
                 self.streaming_turns.insert(
                     session_id.clone(),
                     StreamingTurn {
@@ -3415,6 +3761,7 @@ impl WorkspaceState {
                         activity: String::new(),
                         started_at_ms: now_ms,
                         attachments,
+                        baseline_user_count,
                     },
                 );
                 self.apply_subagent_overlays_to_snapshot(now_ms);
@@ -3430,9 +3777,37 @@ impl WorkspaceState {
             } => {
                 if let Some(turn) = self.streaming_turns.get_mut(&session_id) {
                     match kind {
-                        AcpUpdateKind::AgentMessageChunk => turn.assistant_text.push_str(&text),
-                        AcpUpdateKind::AgentThoughtChunk => turn.thinking_text.push_str(&text),
-                        AcpUpdateKind::ToolActivity => turn.activity = text,
+                        AcpUpdateKind::AgentMessageChunk => {
+                            if self.streaming_pending_assistant_break.remove(&session_id)
+                                && !turn.assistant_text.is_empty()
+                                && !turn.assistant_text.ends_with('\n')
+                                && !text.starts_with('\n')
+                            {
+                                turn.assistant_text.push_str("\n\n");
+                            }
+                            turn.assistant_text.push_str(&text);
+                        }
+                        AcpUpdateKind::AgentThoughtChunk => {
+                            if self.streaming_pending_thinking_break.remove(&session_id)
+                                && !turn.thinking_text.is_empty()
+                                && !turn.thinking_text.ends_with('\n')
+                                && !text.starts_with('\n')
+                            {
+                                turn.thinking_text.push_str("\n\n");
+                            }
+                            turn.thinking_text.push_str(&text);
+                        }
+                        AcpUpdateKind::ToolActivity => {
+                            if !turn.assistant_text.trim().is_empty() {
+                                self.streaming_pending_assistant_break
+                                    .insert(session_id.clone());
+                            }
+                            if !turn.thinking_text.trim().is_empty() {
+                                self.streaming_pending_thinking_break
+                                    .insert(session_id.clone());
+                            }
+                            turn.activity = text;
+                        }
                         AcpUpdateKind::OtherSummary => {
                             if !text.is_empty() {
                                 turn.activity = text;
@@ -3466,6 +3841,8 @@ impl WorkspaceState {
                 error,
             } => {
                 self.streaming_turns.remove(&session_id);
+                self.streaming_pending_assistant_break.remove(&session_id);
+                self.streaming_pending_thinking_break.remove(&session_id);
                 self.pending_permissions.retain(|id, perm| {
                     is_external_permission_id(id) || !perm.belongs_to_session(&session_id)
                 });
@@ -3593,6 +3970,8 @@ impl WorkspaceState {
                     }
                     self.load_error = Some(reason);
                     self.streaming_turns.clear();
+                    self.streaming_pending_assistant_break.clear();
+                    self.streaming_pending_thinking_break.clear();
                     self.pending_permissions
                         .retain(|id, _| is_external_permission_id(id));
                     self.question_drafts
@@ -4629,6 +5008,12 @@ impl WorkspaceState {
                 .filter(|id| !id.is_empty())
                 .cloned(),
         );
+        ids.extend(
+            self.in_flight_manual_upload_ids
+                .iter()
+                .filter(|id| !id.is_empty())
+                .cloned(),
+        );
         ids
     }
 
@@ -4732,10 +5117,12 @@ impl WorkspaceState {
         let next_query = query.into();
         let query_changed =
             normalize_search_text(&self.spotlight.query) != normalize_search_text(&next_query);
+        let prev_identity_for_pane = self
+            .spotlight
+            .active_item()
+            .map(SpotlightItem::identity_key);
         let prev_identity = if !query_changed {
-            self.spotlight
-                .active_item()
-                .map(SpotlightItem::identity_key)
+            prev_identity_for_pane.clone()
         } else {
             None
         };
@@ -4743,6 +5130,7 @@ impl WorkspaceState {
         self.spotlight.query = next_query;
         let unfiltered =
             build_spotlight_rows(self, keep_awake, global_auto_approve, &self.spotlight.query);
+        self.spotlight.type_counts = SpotlightTypeCounts::from_rows(&unfiltered);
         self.spotlight.rows = filter_spotlight_rows_by_type(unfiltered, self.spotlight.type_filter);
         self.spotlight.selected_row_index = prev_identity
             .and_then(|key| {
@@ -4752,7 +5140,11 @@ impl WorkspaceState {
                     .position(|row| row.as_item().is_some_and(|item| item.identity_key() == key))
             })
             .or_else(|| self.spotlight.first_selectable_index());
-        if query_changed {
+        let next_identity = self
+            .spotlight
+            .active_item()
+            .map(SpotlightItem::identity_key);
+        if query_changed || next_identity.is_none() || next_identity != prev_identity_for_pane {
             self.spotlight.active_pane = SpotlightPaneFocus::Results;
             self.spotlight.selected_action_index = 0;
         }
@@ -4973,48 +5365,99 @@ pub fn build_spotlight_preview(state: &WorkspaceState, item: &SpotlightItem) -> 
             label_ids,
         } => {
             let sess = state.snapshot.sessions.iter().find(|s| s.id == *session_id);
+            let is_sub_session = sess.is_some_and(|s| {
+                let pid = s.parent_session_id.trim();
+                !pid.is_empty() && pid != s.id
+            });
             let mut badges = Vec::new();
             if let Some(s) = sess {
-                badges.push(s.agent_type.display_name().to_string());
+                badges.push(SpotlightPreviewBadge {
+                    label: s.agent_type.display_name().to_string(),
+                    tone: SpotlightBadgeTone::Default,
+                });
             }
             if *is_pinned {
-                badges.push("Pinned".to_string());
+                badges.push(SpotlightPreviewBadge {
+                    label: "Pinned".to_string(),
+                    tone: SpotlightBadgeTone::Warn,
+                });
             }
-            badges.push(match status {
-                SessionStatus::Running => "Running".to_string(),
-                SessionStatus::WaitingPermission => "Needs approval".to_string(),
-                SessionStatus::Error => "Error".to_string(),
-                SessionStatus::Idle => "Idle".to_string(),
+            if is_sub_session {
+                badges.push(SpotlightPreviewBadge {
+                    label: "Sub-session".to_string(),
+                    tone: SpotlightBadgeTone::Default,
+                });
+            }
+            let status_dot = Some(match status {
+                SessionStatus::WaitingPermission => SpotlightStatusDot::Warn,
+                SessionStatus::Running => SpotlightStatusDot::Run,
+                SessionStatus::Error => SpotlightStatusDot::Error,
+                SessionStatus::Idle => SpotlightStatusDot::Idle,
             });
-            if *lifecycle_state != SessionLifecycleState::Active {
-                badges.push(format!("{lifecycle_state:?}"));
-            }
-            let stats_text = sess
-                .map(|s| {
-                    let mut parts = vec![if s.project_name.trim().is_empty() {
-                        "No project".to_string()
+            let status_label = match status {
+                SessionStatus::WaitingPermission => "Needs approval",
+                SessionStatus::Running => "Running",
+                SessionStatus::Error => "Error",
+                SessionStatus::Idle => "Idle",
+            };
+            let stats_text = if let Some(s) = sess
+                && !s.subagents.is_empty()
+            {
+                let sub_count = s.subagents.len();
+                format!(
+                    "{status_label} · {sub_count} {}",
+                    if sub_count == 1 {
+                        "subagent"
                     } else {
-                        s.project_name.clone()
-                    }];
-                    if !label_ids.is_empty() {
-                        parts.push(format!("{} labels", label_ids.len()));
+                        "subagents"
                     }
-                    if !s.subagents.is_empty() {
-                        parts.push(format!("{} subagents", s.subagents.len()));
+                )
+            } else {
+                status_label.to_string()
+            };
+            let subtitle = sess
+                .map(|s| {
+                    let proj = s.project_name.trim();
+                    let group_name = state
+                        .snapshot
+                        .groups
+                        .iter()
+                        .find(|g| g.id.trim() == s.group_id.trim() && !s.group_id.trim().is_empty())
+                        .map(|g| g.name.trim())
+                        .filter(|n| !n.is_empty());
+                    match (proj.is_empty(), group_name) {
+                        (false, Some(g)) => format!("{proj} / {g}"),
+                        (false, None) => proj.to_string(),
+                        (true, Some(g)) => g.to_string(),
+                        (true, None) => item.subtitle.clone(),
                     }
-                    parts.join(" · ")
                 })
-                .unwrap_or_else(|| "Session".to_string());
-            let summary_text = sess
-                .map(|s| s.activity.trim())
-                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| item.subtitle.clone());
+            let summary_text = sess.and_then(|s| {
+                let sum = s.summary.trim();
+                if !sum.is_empty() {
+                    Some(sum.to_string())
+                } else {
+                    let act = s.activity.trim();
+                    (!act.is_empty()).then(|| act.to_string())
+                }
+            });
+            let project_name_for_color = sess
+                .map(|s| s.project_name.trim())
+                .filter(|n| !n.is_empty())
                 .map(ToString::to_string);
             SpotlightPreview {
                 kind_label: "Session",
                 title: item.title.clone(),
-                subtitle: item.subtitle.clone(),
+                subtitle,
                 stats_text,
+                status_dot,
                 badges,
+                label_ids: label_ids.clone(),
+                lifecycle_state: (*lifecycle_state != SessionLifecycleState::Active)
+                    .then_some(*lifecycle_state),
+                project_name_for_color,
+                is_sub_session,
                 summary_text,
             }
         }
@@ -5030,11 +5473,20 @@ pub fn build_spotlight_preview(state: &WorkspaceState, item: &SpotlightItem) -> 
                 .copied()
                 .unwrap_or(false);
             let auto_badge = if direct_on {
-                "Auto-Approve: On"
+                SpotlightPreviewBadge {
+                    label: "Auto-Approve: On".to_string(),
+                    tone: SpotlightBadgeTone::Positive,
+                }
             } else if state.auto_approve.global {
-                "Auto-Approve: Global"
+                SpotlightPreviewBadge {
+                    label: "Auto-Approve: Global".to_string(),
+                    tone: SpotlightBadgeTone::Accent,
+                }
             } else {
-                "Auto-Approve: Off"
+                SpotlightPreviewBadge {
+                    label: "Auto-Approve: Off".to_string(),
+                    tone: SpotlightBadgeTone::Default,
+                }
             };
             let waiting = state
                 .snapshot
@@ -5045,39 +5497,149 @@ pub fn build_spotlight_preview(state: &WorkspaceState, item: &SpotlightItem) -> 
                         && state.effective_session_status(s) == SessionStatus::WaitingPermission
                 })
                 .count();
-            let stats_text = if waiting > 0 {
-                format!("{session_count} sessions · {waiting} waiting")
+            let running = state
+                .snapshot
+                .sessions
+                .iter()
+                .filter(|s| {
+                    normalize_project_key(&s.project_name) == key
+                        && state.effective_session_status(s) == SessionStatus::Running
+                })
+                .count();
+            let proj_id = state
+                .snapshot
+                .projects
+                .iter()
+                .find(|p| normalize_project_key(&p.name) == key)
+                .map(|p| p.id.as_str());
+            let group_count = proj_id
+                .map(|pid| {
+                    state
+                        .snapshot
+                        .groups
+                        .iter()
+                        .filter(|g| g.project_id.trim() == pid.trim())
+                        .count()
+                })
+                .unwrap_or(0);
+            let mut stats_parts = vec![format!(
+                "{session_count} {}",
+                if *session_count == 1 {
+                    "session"
+                } else {
+                    "sessions"
+                }
+            )];
+            if group_count > 0 {
+                stats_parts.push(format!(
+                    "{group_count} {}",
+                    if group_count == 1 { "group" } else { "groups" }
+                ));
+            }
+            if waiting > 0 {
+                stats_parts.push(format!("{waiting} waiting"));
+            } else if running > 0 {
+                stats_parts.push(format!("{running} running"));
+            }
+            let status_dot = if waiting > 0 {
+                Some(SpotlightStatusDot::Warn)
+            } else if running > 0 {
+                Some(SpotlightStatusDot::Run)
             } else {
-                format!(
-                    "{session_count} {}",
-                    if *session_count == 1 {
-                        "session"
-                    } else {
-                        "sessions"
-                    }
-                )
+                None
             };
+            let ws_path = state
+                .snapshot
+                .projects
+                .iter()
+                .find(|p| normalize_project_key(&p.name) == key)
+                .map(|p| p.path.trim())
+                .filter(|p| !p.is_empty())
+                .or_else(|| {
+                    state
+                        .snapshot
+                        .sessions
+                        .iter()
+                        .find(|s| {
+                            normalize_project_key(&s.project_name) == key
+                                && !s.workspace_path.trim().is_empty()
+                        })
+                        .map(|s| s.workspace_path.trim())
+                })
+                .unwrap_or("Project");
             SpotlightPreview {
                 kind_label: "Project",
                 title: item.title.clone(),
-                subtitle: item.subtitle.clone(),
-                stats_text,
-                badges: vec![auto_badge.to_string()],
+                subtitle: ws_path.to_string(),
+                stats_text: stats_parts.join(" · "),
+                status_dot,
+                badges: vec![auto_badge],
+                label_ids: Vec::new(),
+                lifecycle_state: None,
+                project_name_for_color: Some(project_name.clone()),
+                is_sub_session: false,
                 summary_text: None,
             }
         }
-        SpotlightItemKind::Group { project_name, .. } => SpotlightPreview {
-            kind_label: "Group",
-            title: item.title.clone(),
-            subtitle: project_name.clone(),
-            stats_text: item.subtitle.clone(),
-            badges: vec!["Group".to_string()],
-            summary_text: None,
-        },
+        SpotlightItemKind::Group {
+            group_id,
+            project_name,
+        } => {
+            let gid = group_id.trim();
+            let mut threads = 0usize;
+            let mut has_waiting = false;
+            let mut has_running = false;
+            for s in &state.snapshot.sessions {
+                if s.group_id.trim() == gid {
+                    let pid = s.parent_session_id.trim();
+                    if pid.is_empty() || pid == s.id {
+                        threads = threads.saturating_add(1);
+                    }
+                    match state.effective_session_status(s) {
+                        SessionStatus::WaitingPermission => has_waiting = true,
+                        SessionStatus::Running => has_running = true,
+                        _ => {}
+                    }
+                }
+            }
+            let mut stats_parts = vec![format!(
+                "{threads} {}",
+                if threads == 1 { "thread" } else { "threads" }
+            )];
+            if has_waiting {
+                stats_parts.push("waiting approval".to_string());
+            } else if has_running {
+                stats_parts.push("running".to_string());
+            }
+            let status_dot = if has_waiting {
+                Some(SpotlightStatusDot::Warn)
+            } else if has_running {
+                Some(SpotlightStatusDot::Run)
+            } else {
+                None
+            };
+            SpotlightPreview {
+                kind_label: "Group",
+                title: item.title.clone(),
+                subtitle: project_name.clone(),
+                stats_text: stats_parts.join(" · "),
+                status_dot,
+                badges: vec![SpotlightPreviewBadge {
+                    label: "Group".to_string(),
+                    tone: SpotlightBadgeTone::Default,
+                }],
+                label_ids: Vec::new(),
+                lifecycle_state: None,
+                project_name_for_color: (!project_name.trim().is_empty())
+                    .then(|| project_name.clone()),
+                is_sub_session: false,
+                summary_text: None,
+            }
+        }
         SpotlightItemKind::Label { session_count, .. } => SpotlightPreview {
             kind_label: "Label",
             title: item.title.clone(),
-            subtitle: item.subtitle.clone(),
+            subtitle: "Session label".to_string(),
             stats_text: format!(
                 "{session_count} {}",
                 if *session_count == 1 {
@@ -5086,7 +5648,15 @@ pub fn build_spotlight_preview(state: &WorkspaceState, item: &SpotlightItem) -> 
                     "sessions"
                 }
             ),
-            badges: vec!["Label".to_string()],
+            status_dot: None,
+            badges: vec![SpotlightPreviewBadge {
+                label: "Label".to_string(),
+                tone: SpotlightBadgeTone::Default,
+            }],
+            label_ids: Vec::new(),
+            lifecycle_state: None,
+            project_name_for_color: None,
+            is_sub_session: false,
             summary_text: None,
         },
         SpotlightItemKind::Action { .. } => SpotlightPreview {
@@ -5094,7 +5664,15 @@ pub fn build_spotlight_preview(state: &WorkspaceState, item: &SpotlightItem) -> 
             title: item.title.clone(),
             subtitle: item.subtitle.clone(),
             stats_text: "Command".to_string(),
-            badges: vec!["Action".to_string()],
+            status_dot: None,
+            badges: vec![SpotlightPreviewBadge {
+                label: "Action".to_string(),
+                tone: SpotlightBadgeTone::Accent,
+            }],
+            label_ids: Vec::new(),
+            lifecycle_state: None,
+            project_name_for_color: None,
+            is_sub_session: false,
             summary_text: None,
         },
         SpotlightItemKind::WorkflowTemplate { .. } => SpotlightPreview {
@@ -5102,27 +5680,67 @@ pub fn build_spotlight_preview(state: &WorkspaceState, item: &SpotlightItem) -> 
             title: item.title.clone(),
             subtitle: item.subtitle.clone(),
             stats_text: "Workflow template".to_string(),
-            badges: vec!["Workflow".to_string()],
+            status_dot: None,
+            badges: vec![SpotlightPreviewBadge {
+                label: "Workflow".to_string(),
+                tone: SpotlightBadgeTone::Accent,
+            }],
+            label_ids: Vec::new(),
+            lifecycle_state: None,
+            project_name_for_color: None,
+            is_sub_session: false,
             summary_text: None,
         },
         SpotlightItemKind::WorkflowRun {
             status,
             template_name,
             ..
-        } => SpotlightPreview {
-            kind_label: "Workflow",
-            title: item.title.clone(),
-            subtitle: template_name.clone(),
-            stats_text: item.subtitle.clone(),
-            badges: vec![format!("{status:?}")],
-            summary_text: None,
-        },
+        } => {
+            let status_dot = match status {
+                WorkflowRunStatus::Running => Some(SpotlightStatusDot::Run),
+                WorkflowRunStatus::WaitingCheckpoint => Some(SpotlightStatusDot::Warn),
+                WorkflowRunStatus::Failed => Some(SpotlightStatusDot::Error),
+                _ => Some(SpotlightStatusDot::Idle),
+            };
+            SpotlightPreview {
+                kind_label: "Workflow",
+                title: item.title.clone(),
+                subtitle: template_name.clone(),
+                stats_text: item.subtitle.clone(),
+                status_dot,
+                badges: vec![SpotlightPreviewBadge {
+                    label: format!("{status:?}"),
+                    tone: SpotlightBadgeTone::Default,
+                }],
+                label_ids: Vec::new(),
+                lifecycle_state: None,
+                project_name_for_color: None,
+                is_sub_session: false,
+                summary_text: None,
+            }
+        }
         SpotlightItemKind::AutomationJob { enabled, .. } => SpotlightPreview {
-            kind_label: "Automation",
+            kind_label: "Schedule",
             title: item.title.clone(),
             subtitle: item.subtitle.clone(),
             stats_text: if *enabled { "Enabled" } else { "Paused" }.to_string(),
-            badges: vec![if *enabled { "Active" } else { "Paused" }.to_string()],
+            status_dot: Some(if *enabled {
+                SpotlightStatusDot::Run
+            } else {
+                SpotlightStatusDot::Idle
+            }),
+            badges: vec![SpotlightPreviewBadge {
+                label: if *enabled { "Active" } else { "Paused" }.to_string(),
+                tone: if *enabled {
+                    SpotlightBadgeTone::Positive
+                } else {
+                    SpotlightBadgeTone::Default
+                },
+            }],
+            label_ids: Vec::new(),
+            lifecycle_state: None,
+            project_name_for_color: None,
+            is_sub_session: false,
             summary_text: None,
         },
     }
@@ -5152,14 +5770,25 @@ pub fn build_spotlight_context_actions(
                     id: SpotlightContextActionId::OpenSession,
                     label: "Open session".to_string(),
                     shortcut_hint: Some("↵"),
+                    badge: None,
                     is_danger: false,
                     disabled: false,
                     disabled_reason: None,
                 },
                 SpotlightContextAction {
                     id: SpotlightContextActionId::OpenInSplit,
-                    label: "Open in split pane".to_string(),
+                    label: "Split right".to_string(),
                     shortcut_hint: None,
+                    badge: None,
+                    is_danger: false,
+                    disabled: false,
+                    disabled_reason: None,
+                },
+                SpotlightContextAction {
+                    id: SpotlightContextActionId::SplitDown,
+                    label: "Split down".to_string(),
+                    shortcut_hint: None,
+                    badge: None,
                     is_danger: false,
                     disabled: false,
                     disabled_reason: None,
@@ -5168,6 +5797,16 @@ pub fn build_spotlight_context_actions(
                     id: SpotlightContextActionId::OpenInNewWindow,
                     label: "Open in new window".to_string(),
                     shortcut_hint: None,
+                    badge: None,
+                    is_danger: false,
+                    disabled: false,
+                    disabled_reason: None,
+                },
+                SpotlightContextAction {
+                    id: SpotlightContextActionId::NewSubSession,
+                    label: "Create sub-session".to_string(),
+                    shortcut_hint: None,
+                    badge: None,
                     is_danger: false,
                     disabled: false,
                     disabled_reason: None,
@@ -5181,14 +5820,7 @@ pub fn build_spotlight_context_actions(
                     }
                     .to_string(),
                     shortcut_hint: None,
-                    is_danger: false,
-                    disabled: false,
-                    disabled_reason: None,
-                },
-                SpotlightContextAction {
-                    id: SpotlightContextActionId::NewSubSession,
-                    label: "New sub-session".to_string(),
-                    shortcut_hint: None,
+                    badge: (*is_pinned).then(|| "Pinned".to_string()),
                     is_danger: false,
                     disabled: false,
                     disabled_reason: None,
@@ -5197,14 +5829,16 @@ pub fn build_spotlight_context_actions(
                     id: SpotlightContextActionId::RenameSession,
                     label: "Rename session".to_string(),
                     shortcut_hint: None,
+                    badge: None,
                     is_danger: false,
                     disabled: false,
                     disabled_reason: None,
                 },
                 SpotlightContextAction {
                     id: SpotlightContextActionId::OpenProjectInEditor,
-                    label: "Open project in editor".to_string(),
+                    label: "Open in editor".to_string(),
                     shortcut_hint: None,
+                    badge: None,
                     is_danger: false,
                     disabled: !has_ws,
                     disabled_reason: (!has_ws).then(|| "No workspace path".to_string()),
@@ -5213,6 +5847,7 @@ pub fn build_spotlight_context_actions(
                     id: SpotlightContextActionId::DeleteSession,
                     label: "Delete session".to_string(),
                     shortcut_hint: None,
+                    badge: None,
                     is_danger: true,
                     disabled: is_busy,
                     disabled_reason: is_busy
@@ -5228,30 +5863,40 @@ pub fn build_spotlight_context_actions(
                 .get(&key)
                 .copied()
                 .unwrap_or(false);
-            let has_ws = state.snapshot.sessions.iter().any(|s| {
-                normalize_project_key(&s.project_name) == key && !s.workspace_path.trim().is_empty()
-            });
+            let via_global = state.auto_approve.global;
+            let has_ws = state
+                .snapshot
+                .projects
+                .iter()
+                .any(|p| normalize_project_key(&p.name) == key && !p.path.trim().is_empty())
+                || state.snapshot.sessions.iter().any(|s| {
+                    normalize_project_key(&s.project_name) == key
+                        && !s.workspace_path.trim().is_empty()
+                });
             vec![
                 SpotlightContextAction {
                     id: SpotlightContextActionId::FilterProject,
-                    label: "Filter inbox by project".to_string(),
+                    label: "Open project".to_string(),
                     shortcut_hint: Some("↵"),
+                    badge: None,
                     is_danger: false,
                     disabled: false,
                     disabled_reason: None,
                 },
                 SpotlightContextAction {
                     id: SpotlightContextActionId::NewSessionInProject,
-                    label: "New session in project".to_string(),
+                    label: "New session".to_string(),
                     shortcut_hint: None,
+                    badge: None,
                     is_danger: false,
                     disabled: false,
                     disabled_reason: None,
                 },
                 SpotlightContextAction {
                     id: SpotlightContextActionId::OpenProjectInEditor,
-                    label: "Open project in editor".to_string(),
+                    label: "Open in editor".to_string(),
                     shortcut_hint: None,
+                    badge: None,
                     is_danger: false,
                     disabled: !has_ws,
                     disabled_reason: (!has_ws).then(|| "No workspace path".to_string()),
@@ -5259,12 +5904,22 @@ pub fn build_spotlight_context_actions(
                 SpotlightContextAction {
                     id: SpotlightContextActionId::ToggleProjectAutoApprove,
                     label: if direct_on {
-                        "Disable project Auto-Approve"
+                        "Disable Auto-Approve"
                     } else {
-                        "Enable project Auto-Approve"
+                        "Enable Auto-Approve"
                     }
                     .to_string(),
                     shortcut_hint: None,
+                    badge: Some(
+                        if direct_on {
+                            "On"
+                        } else if via_global {
+                            "Global"
+                        } else {
+                            "Off"
+                        }
+                        .to_string(),
+                    ),
                     is_danger: false,
                     disabled: false,
                     disabled_reason: None,
@@ -5274,8 +5929,9 @@ pub fn build_spotlight_context_actions(
         SpotlightItemKind::Group { .. } => vec![
             SpotlightContextAction {
                 id: SpotlightContextActionId::FilterGroup,
-                label: "Filter inbox by group".to_string(),
+                label: "Open group".to_string(),
                 shortcut_hint: Some("↵"),
+                badge: None,
                 is_danger: false,
                 disabled: false,
                 disabled_reason: None,
@@ -5284,6 +5940,7 @@ pub fn build_spotlight_context_actions(
                 id: SpotlightContextActionId::NewSessionInGroup,
                 label: "New session in group".to_string(),
                 shortcut_hint: None,
+                badge: None,
                 is_danger: false,
                 disabled: false,
                 disabled_reason: None,
@@ -5291,8 +5948,9 @@ pub fn build_spotlight_context_actions(
         ],
         SpotlightItemKind::Label { .. } => vec![SpotlightContextAction {
             id: SpotlightContextActionId::FilterLabel,
-            label: "Filter inbox by label".to_string(),
+            label: "Filter by label".to_string(),
             shortcut_hint: Some("↵"),
+            badge: None,
             is_danger: false,
             disabled: false,
             disabled_reason: None,
@@ -5304,6 +5962,7 @@ pub fn build_spotlight_context_actions(
             id: SpotlightContextActionId::RunPrimary,
             label: "Run action".to_string(),
             shortcut_hint: Some("↵"),
+            badge: None,
             is_danger: false,
             disabled: false,
             disabled_reason: None,
@@ -5340,9 +5999,7 @@ fn build_empty_spotlight_rows(
     let mut rows = Vec::new();
 
     if !active_or_pinned.is_empty() {
-        rows.push(SpotlightRow::SectionHeader(
-            "Đang hoạt động & Đã ghim".to_string(),
-        ));
+        rows.push(SpotlightRow::SectionHeader("Active & Pinned".to_string()));
         for (session, eff_status, _) in active_or_pinned
             .into_iter()
             .take(SPOTLIGHT_EMPTY_BUCKET_CAP)
@@ -5354,7 +6011,7 @@ fn build_empty_spotlight_rows(
     }
 
     if !recent.is_empty() {
-        rows.push(SpotlightRow::SectionHeader("Gần đây".to_string()));
+        rows.push(SpotlightRow::SectionHeader("Recent".to_string()));
         for (session, eff_status) in recent.into_iter().take(SPOTLIGHT_EMPTY_BUCKET_CAP) {
             rows.push(SpotlightRow::Item(make_session_spotlight_item(
                 session, eff_status, 0,
@@ -5364,7 +6021,7 @@ fn build_empty_spotlight_rows(
 
     let projects = state.project_entries();
     if !projects.is_empty() {
-        rows.push(SpotlightRow::SectionHeader("Dự án".to_string()));
+        rows.push(SpotlightRow::SectionHeader("Projects".to_string()));
         for entry in projects.into_iter().take(SPOTLIGHT_EMPTY_BUCKET_CAP) {
             rows.push(SpotlightRow::Item(make_project_spotlight_item(entry, 0)));
         }
@@ -5388,7 +6045,7 @@ fn build_empty_spotlight_rows(
         }
     }
 
-    rows.push(SpotlightRow::SectionHeader("Lệnh nhanh".to_string()));
+    rows.push(SpotlightRow::SectionHeader("Quick Actions".to_string()));
     for (action, title, subtitle, _) in
         spotlight_quick_actions(state.sidebar_collapsed, keep_awake, global_auto_approve)
     {
@@ -5713,7 +6370,7 @@ fn build_search_spotlight_rows(
 
     let mut rows = Vec::with_capacity(scored.len().saturating_add(1));
     rows.push(SpotlightRow::SectionHeader(format!(
-        "Kết quả ({})",
+        "Results ({})",
         scored.len()
     )));
     for (item, _, _) in scored {
@@ -6903,6 +7560,7 @@ mod tests {
                 activity: String::new(),
                 started_at_ms: 1000,
                 attachments: Vec::new(),
+                baseline_user_count: None,
             },
         );
         assert!(state.is_local_turn_active("s-idle"));
@@ -9882,6 +10540,7 @@ mod tests {
                 activity: String::new(),
                 started_at_ms: 1000,
                 attachments: Vec::new(),
+                baseline_user_count: None,
             },
         );
         assert_eq!(
@@ -9901,6 +10560,7 @@ mod tests {
                 activity: String::new(),
                 started_at_ms: 1000,
                 attachments: Vec::new(),
+                baseline_user_count: None,
             },
         );
         assert_eq!(
@@ -10322,6 +10982,7 @@ mod tests {
                 activity: String::new(),
                 started_at_ms: 100,
                 attachments: Vec::new(),
+                baseline_user_count: None,
             },
         );
         let eff_clean = state.apply_acp_event(
@@ -10888,6 +11549,7 @@ mod tests {
                 activity: String::new(),
                 started_at_ms: 2150,
                 attachments: Vec::new(),
+                baseline_user_count: None,
             },
         );
         state
@@ -11062,7 +11724,7 @@ mod tests {
             .collect();
         assert_eq!(
             headers,
-            vec!["Đang hoạt động & Đã ghim", "Gần đây", "Dự án", "Lệnh nhanh",]
+            vec!["Active & Pinned", "Recent", "Projects", "Quick Actions"]
         );
 
         let mut counts_by_section: Vec<usize> = Vec::new();
@@ -13250,6 +13912,7 @@ mod tests {
                 activity: String::new(),
                 started_at_ms: BASE_TS + 50,
                 attachments: Vec::new(),
+                baseline_user_count: None,
             },
         );
         assert!(state.is_local_turn_active("s1"));
@@ -13348,6 +14011,7 @@ mod tests {
                 activity: String::new(),
                 started_at_ms: BASE_TS + 420,
                 attachments: Vec::new(),
+                baseline_user_count: None,
             },
         );
         assert!(!state.is_session_locked_by_workflow("s1"));
@@ -13792,7 +14456,7 @@ mod tests {
             .collect();
         let active_sess_idx = headers
             .iter()
-            .position(|h| *h == "Đang hoạt động & Đã ghim")
+            .position(|h| *h == "Active & Pinned")
             .expect("active sessions header");
         let wf_idx = headers
             .iter()
@@ -13800,8 +14464,8 @@ mod tests {
             .expect("Workflows header");
         let actions_idx = headers
             .iter()
-            .position(|h| *h == "Lệnh nhanh")
-            .expect("Lệnh nhanh header");
+            .position(|h| *h == "Quick Actions")
+            .expect("Quick Actions header");
         assert!(active_sess_idx < wf_idx && wf_idx < actions_idx);
 
         // Extract items inside the "Workflows" section.
@@ -14409,6 +15073,7 @@ mod tests {
             activity: String::new(),
             started_at_ms: 1000,
             attachments: Vec::new(),
+            baseline_user_count: None,
         }
     }
 
@@ -14871,11 +15536,577 @@ mod tests {
         assert_eq!(sp.active_pane, SpotlightPaneFocus::Results);
         sp.set_type_filter(SpotlightTypeFilter::Sessions);
         assert_eq!(sp.type_filter, SpotlightTypeFilter::Sessions);
-        sp.focus_actions_pane(actions.len());
+        sp.focus_actions_pane_for(&actions);
         assert_eq!(sp.active_pane, SpotlightPaneFocus::Actions);
         sp.move_action_selection(1, &actions);
         assert!(sp.selected_action_index < actions.len());
         sp.focus_results_pane();
         assert_eq!(sp.active_pane, SpotlightPaneFocus::Results);
+    }
+
+    #[test]
+    fn spotlight_go_parity_counts_preview_actions_and_hover_state() {
+        use crate::state::{
+            SpotlightBadgeTone, SpotlightContextActionId, SpotlightPaneFocus, SpotlightStatusDot,
+            SpotlightTypeFilter, build_spotlight_context_actions, build_spotlight_preview,
+        };
+
+        // Filter chip order matches Go: All, Projects, Groups, Sessions, Actions
+        assert_eq!(
+            SpotlightTypeFilter::ALL,
+            [
+                SpotlightTypeFilter::All,
+                SpotlightTypeFilter::Projects,
+                SpotlightTypeFilter::Groups,
+                SpotlightTypeFilter::Sessions,
+                SpotlightTypeFilter::Actions,
+            ]
+        );
+
+        let mut sess = make_session("s1");
+        sess.title = "Fix spotlight".into();
+        sess.project_name = "Alpha".into();
+        sess.workspace_path = "/tmp/alpha".into();
+        sess.status = SessionStatus::Running;
+        sess.pinned_at_ms = Some(10_000);
+        sess.label_ids = vec!["lbl-1".into()];
+        sess.summary = "Investigating Spotlight UI differences".into();
+
+        let mut sub = make_session("s2");
+        sub.title = "Sub investigation".into();
+        sub.project_name = "Alpha".into();
+        sub.parent_session_id = "s1".into();
+        sub.status = SessionStatus::WaitingPermission;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![Project {
+                id: "p1".into(),
+                name: "Alpha".into(),
+                path: "/tmp/alpha".into(),
+                ..Project::default()
+            }],
+            labels: vec![SessionLabel {
+                id: "lbl-1".into(),
+                name: "UI".into(),
+                color: "blue".into(),
+            }],
+            sessions: vec![sess, sub],
+            ..WorkspaceSnapshot::default()
+        });
+        state.auto_approve.projects.insert("alpha".into(), true);
+
+        state.refresh_spotlight(false, false, "");
+        assert_eq!(state.spotlight.type_counts.sessions, 2);
+        assert_eq!(state.spotlight.type_counts.projects, 1);
+        assert_eq!(state.spotlight.type_counts.actions, 22);
+        assert_eq!(state.spotlight.type_counts.all, 2 + 1 + 22);
+
+        // Filtering to Sessions keeps unfiltered chip counts intact (like Go)
+        state
+            .spotlight
+            .set_type_filter(SpotlightTypeFilter::Sessions);
+        state.refresh_spotlight(false, false, "");
+        assert_eq!(state.spotlight.type_counts.projects, 1);
+        assert_eq!(state.spotlight.type_counts.sessions, 2);
+
+        // Preview metadata matches Go semantic tones, status dot, labels & summary
+        let s1_item = state
+            .spotlight
+            .rows
+            .iter()
+            .filter_map(SpotlightRow::as_item)
+            .find(|it| it.identity_key() == "session:s1")
+            .expect("s1 item");
+        let preview = build_spotlight_preview(&state, s1_item);
+        assert_eq!(preview.status_dot, Some(SpotlightStatusDot::Run));
+        assert_eq!(preview.label_ids, vec!["lbl-1".to_string()]);
+        assert_eq!(
+            preview.summary_text.as_deref(),
+            Some("Investigating Spotlight UI differences")
+        );
+        assert!(
+            preview
+                .badges
+                .iter()
+                .any(|b| b.label == "Pinned" && b.tone == SpotlightBadgeTone::Warn)
+        );
+        assert_eq!(preview.project_name_for_color.as_deref(), Some("Alpha"));
+
+        // Session actions include SplitDown and Pin badge
+        let actions = build_spotlight_context_actions(&state, s1_item);
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.id == SpotlightContextActionId::SplitDown)
+        );
+        let pin_act = actions
+            .iter()
+            .find(|a| a.id == SpotlightContextActionId::TogglePin)
+            .expect("toggle pin");
+        assert_eq!(pin_act.badge.as_deref(), Some("Pinned"));
+
+        // Project preview carries Positive Auto-Approve badge & Warn dot (because s2 is waiting)
+        state
+            .spotlight
+            .set_type_filter(SpotlightTypeFilter::Projects);
+        state.refresh_spotlight(false, false, "");
+        let proj_item = state.active_spotlight_item().expect("project item").clone();
+        let proj_preview = build_spotlight_preview(&state, &proj_item);
+        assert_eq!(proj_preview.status_dot, Some(SpotlightStatusDot::Warn));
+        assert!(
+            proj_preview
+                .badges
+                .iter()
+                .any(|b| b.label == "Auto-Approve: On" && b.tone == SpotlightBadgeTone::Positive)
+        );
+        let proj_actions = build_spotlight_context_actions(&state, &proj_item);
+        let auto_act = proj_actions
+            .iter()
+            .find(|a| a.id == SpotlightContextActionId::ToggleProjectAutoApprove)
+            .expect("auto approve action");
+        assert_eq!(auto_act.badge.as_deref(), Some("On"));
+
+        // Hover row / action updates selection cleanly
+        state.spotlight.set_type_filter(SpotlightTypeFilter::All);
+        state.refresh_spotlight(false, false, "");
+        let second_item_ix = state
+            .spotlight
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, r)| r.is_selectable().then_some(ix))
+            .nth(1)
+            .expect("second selectable row");
+        assert!(state.spotlight.highlight_row(second_item_ix));
+        assert_eq!(state.spotlight.selected_row_index, Some(second_item_ix));
+        assert_eq!(state.spotlight.active_pane, SpotlightPaneFocus::Results);
+        // Header row index is ignored by highlight_row
+        assert!(!state.spotlight.highlight_row(0));
+        // focus_actions_pane_for skips disabled first actions
+        let mut fake_actions = actions.clone();
+        fake_actions[0].disabled = true;
+        state.spotlight.focus_actions_pane_for(&fake_actions);
+        assert_eq!(state.spotlight.active_pane, SpotlightPaneFocus::Actions);
+        assert_eq!(state.spotlight.selected_action_index, 1);
+    }
+
+    #[test]
+    fn streaming_user_bubble_deduplicates_persisted_image_and_text_messages() {
+        let img = PromptAttachment {
+            id: "att-img-1".to_string(),
+            kind: "upload".to_string(),
+            name: "screenshot.png".to_string(),
+            rel_path: String::new(),
+            mime_type: "image/png".to_string(),
+            size_bytes: 2048,
+            is_image: true,
+        };
+
+        // 1. Brand-new session with image-only prompt: shown before persisted, hidden once persisted.
+        let image_only_turn = StreamingTurn {
+            user_prompt: String::new(),
+            assistant_text: String::new(),
+            thinking_text: String::new(),
+            activity: String::new(),
+            started_at_ms: 10_000,
+            attachments: vec![img.clone()],
+            baseline_user_count: Some(0),
+        };
+        assert!(should_render_streaming_user_bubble(&[], &image_only_turn));
+
+        let persisted_image_only = ChatMessage {
+            id: "m0".into(),
+            session_id: "s1".into(),
+            step_index: 0,
+            role: "user".into(),
+            content: String::new(),
+            attachments: vec![img.clone()],
+            created_at_ms: 10_050,
+            ..ChatMessage::default()
+        };
+        assert!(!should_render_streaming_user_bubble(
+            std::slice::from_ref(&persisted_image_only),
+            &image_only_turn
+        ));
+
+        // Also hidden if Antigravity transcript still shows EMPTY_ATTACHMENT_PROMPT_FALLBACK before rehydration.
+        let unhydrated_fallback = ChatMessage {
+            id: "m0".into(),
+            session_id: "s1".into(),
+            step_index: 0,
+            role: "user".into(),
+            content: agent_desk_core::attachments::EMPTY_ATTACHMENT_PROMPT_FALLBACK.to_string(),
+            attachments: Vec::new(),
+            created_at_ms: 10_050,
+            ..ChatMessage::default()
+        };
+        assert!(!should_render_streaming_user_bubble(
+            std::slice::from_ref(&unhydrated_fallback),
+            &image_only_turn
+        ));
+
+        // 2. Follow-up turn repeating the exact same text + image:
+        //    must STILL render before turn 2's user message is persisted (count == baseline),
+        //    and hide as soon as turn 2's user message is persisted — even when an assistant/tool
+        //    message has already been appended after it!
+        let prior_user = ChatMessage {
+            id: "m0".into(),
+            session_id: "s1".into(),
+            step_index: 0,
+            role: "user".into(),
+            content: "check this".into(),
+            attachments: vec![img.clone()],
+            created_at_ms: 5_000,
+            ..ChatMessage::default()
+        };
+        let prior_assistant = ChatMessage {
+            id: "m1".into(),
+            session_id: "s1".into(),
+            step_index: 1,
+            role: "assistant".into(),
+            content: "looks good".into(),
+            created_at_ms: 6_000,
+            ..ChatMessage::default()
+        };
+        let repeat_turn = StreamingTurn {
+            user_prompt: "check this".into(),
+            assistant_text: String::new(),
+            thinking_text: String::new(),
+            activity: String::new(),
+            started_at_ms: 20_000,
+            attachments: vec![img.clone()],
+            baseline_user_count: Some(1),
+        };
+        assert!(should_render_streaming_user_bubble(
+            &[prior_user.clone(), prior_assistant.clone()],
+            &repeat_turn
+        ));
+
+        let new_user = ChatMessage {
+            id: "m2".into(),
+            session_id: "s1".into(),
+            step_index: 2,
+            role: "user".into(),
+            content: "check this".into(),
+            attachments: vec![img.clone()],
+            created_at_ms: 20_020,
+            ..ChatMessage::default()
+        };
+        let mid_turn_tool = ChatMessage {
+            id: "m3".into(),
+            session_id: "s1".into(),
+            step_index: 3,
+            role: "assistant".into(),
+            tool_name: "view_file".into(),
+            created_at_ms: 20_100,
+            ..ChatMessage::default()
+        };
+        assert!(!should_render_streaming_user_bubble(
+            &[
+                prior_user.clone(),
+                prior_assistant.clone(),
+                new_user.clone()
+            ],
+            &repeat_turn
+        ));
+        assert!(!should_render_streaming_user_bubble(
+            &[prior_user, prior_assistant, new_user, mid_turn_tool],
+            &repeat_turn
+        ));
+
+        // 3. Unknown baseline (None): hides when last message matches or recent user message matches.
+        let unknown_baseline_turn = StreamingTurn {
+            baseline_user_count: None,
+            ..repeat_turn
+        };
+        assert!(!should_render_streaming_user_bubble(
+            std::slice::from_ref(&ChatMessage {
+                id: "m-last".into(),
+                session_id: "s1".into(),
+                step_index: 0,
+                role: "user".into(),
+                content: "check this".into(),
+                attachments: vec![img],
+                created_at_ms: 20_010,
+                ..ChatMessage::default()
+            }),
+            &unknown_baseline_turn
+        ));
+    }
+
+    #[test]
+    fn manual_attachment_dispatch_guard_marks_session_busy_and_protects_upload_ids() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![Session {
+                id: "s1".into(),
+                agent_type: AgentType::Antigravity,
+                workspace_path: "/tmp/ws".into(),
+                status: SessionStatus::Idle,
+                ..Session::default()
+            }],
+            ..WorkspaceSnapshot::default()
+        });
+        state.selected_session_id = Some("s1".into());
+        assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+        assert!(!state.is_local_turn_active("s1"));
+
+        state.dispatching_manual_sessions.insert("s1".into());
+        state.in_flight_manual_upload_ids.insert("up-img-1".into());
+
+        assert!(state.is_local_turn_active("s1"));
+        assert_eq!(
+            state.composer_eligibility(),
+            ComposerEligibility::QueueWhileBusy
+        );
+        assert!(state.protected_attachment_upload_ids().contains("up-img-1"));
+
+        state.dispatching_manual_sessions.remove("s1");
+        state.in_flight_manual_upload_ids.remove("up-img-1");
+        assert!(!state.is_local_turn_active("s1"));
+        assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+        assert!(!state.protected_attachment_upload_ids().contains("up-img-1"));
+    }
+
+    #[test]
+    fn streaming_turn_separates_chunks_across_tool_activity_and_dedups_in_progress_assistant() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![Session {
+                id: "codex-1".into(),
+                agent_type: AgentType::Codex,
+                workspace_path: "/tmp/ws".into(),
+                status: SessionStatus::Running,
+                ..Session::default()
+            }],
+            ..WorkspaceSnapshot::default()
+        });
+        state.selected_session_id = Some("codex-1".into());
+        state.set_messages("codex-1".into(), Vec::new());
+
+        state.apply_acp_event(
+            AcpEvent::TurnStarted {
+                session_id: "codex-1".into(),
+                prompt: "Fix bug".into(),
+                attachments: Vec::new(),
+            },
+            1_000,
+        );
+        state.apply_acp_event(
+            AcpEvent::Update {
+                session_id: "codex-1".into(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "Checking files.".into(),
+            },
+            1_010,
+        );
+        state.apply_acp_event(
+            AcpEvent::Update {
+                session_id: "codex-1".into(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "read_file: main.rs".into(),
+            },
+            1_020,
+        );
+        state.apply_acp_event(
+            AcpEvent::Update {
+                session_id: "codex-1".into(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "Found the root cause.".into(),
+            },
+            1_030,
+        );
+
+        let turn = state
+            .active_streaming_turn()
+            .expect("active streaming turn");
+        assert_eq!(
+            turn.assistant_text,
+            "Checking files.\n\nFound the root cause."
+        );
+
+        // Simulate background reload loading the persisted user + in-progress assistant row
+        // written by agent_store while StreamingTurn is still active.
+        state.set_messages(
+            "codex-1".into(),
+            vec![
+                ChatMessage {
+                    id: "codex-1:msg-0".into(),
+                    session_id: "codex-1".into(),
+                    step_index: 0,
+                    role: "user".into(),
+                    content: "Fix bug".into(),
+                    created_at_ms: 1_005,
+                    ..ChatMessage::default()
+                },
+                ChatMessage {
+                    id: "codex-1:msg-1".into(),
+                    session_id: "codex-1".into(),
+                    step_index: 1,
+                    role: "assistant".into(),
+                    content: "Checking files.Found the root cause.".into(),
+                    created_at_ms: 1_030,
+                    ..ChatMessage::default()
+                },
+            ],
+        );
+
+        // While streaming, the duplicate in-progress assistant ChatRow::Message must be suppressed
+        // so only the persisted user row + ChatRow::StreamingTurn appear.
+        let rows_streaming = state.build_chat_rows();
+        assert_eq!(
+            rows_streaming,
+            vec![
+                ChatRow::Message { message_index: 0 },
+                ChatRow::StreamingTurn,
+            ]
+        );
+
+        // Once TurnCompleted removes StreamingTurn, the persisted assistant row renders normally.
+        state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "codex-1".into(),
+                cancelled: false,
+                error: None,
+            },
+            1_100,
+        );
+        let rows_done = state.build_chat_rows();
+        assert_eq!(
+            rows_done,
+            vec![
+                ChatRow::Message { message_index: 0 },
+                ChatRow::Message { message_index: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn turn_started_baseline_handles_pre_persisted_user_message_without_hiding_repeat_turn() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![Session {
+                id: "codex-1".into(),
+                agent_type: AgentType::Codex,
+                workspace_path: "/tmp/ws".into(),
+                status: SessionStatus::Running,
+                ..Session::default()
+            }],
+            ..WorkspaceSnapshot::default()
+        });
+        state.selected_session_id = Some("codex-1".into());
+
+        // Case 1: Race condition — reload already inserted the new user message as the last row
+        // before TurnStarted reached the UI thread.
+        let prior_user = ChatMessage {
+            id: "codex-1:msg-0".into(),
+            session_id: "codex-1".into(),
+            step_index: 0,
+            role: "user".into(),
+            content: "Hello".into(),
+            created_at_ms: 1_000,
+            ..ChatMessage::default()
+        };
+        let prior_assistant = ChatMessage {
+            id: "codex-1:msg-1".into(),
+            session_id: "codex-1".into(),
+            step_index: 1,
+            role: "assistant".into(),
+            content: "Hi there".into(),
+            created_at_ms: 1_500,
+            ..ChatMessage::default()
+        };
+        let pre_persisted_new_user = ChatMessage {
+            id: "codex-1:msg-2".into(),
+            session_id: "codex-1".into(),
+            step_index: 2,
+            role: "user".into(),
+            content: "Second prompt".into(),
+            created_at_ms: 2_000,
+            ..ChatMessage::default()
+        };
+        state.set_messages(
+            "codex-1".into(),
+            vec![
+                prior_user.clone(),
+                prior_assistant.clone(),
+                pre_persisted_new_user.clone(),
+            ],
+        );
+
+        state.apply_acp_event(
+            AcpEvent::TurnStarted {
+                session_id: "codex-1".into(),
+                prompt: "Second prompt".into(),
+                attachments: Vec::new(),
+            },
+            2_010,
+        );
+        let turn = state
+            .active_streaming_turn()
+            .expect("active streaming turn");
+        assert_eq!(turn.baseline_user_count, Some(1));
+        assert!(!should_render_streaming_user_bubble(
+            &[
+                prior_user.clone(),
+                prior_assistant.clone(),
+                pre_persisted_new_user
+            ],
+            turn
+        ));
+
+        // Case 2: Repeat prompt right after a completed assistant reply (even within 5s)
+        // must still set baseline to 1 and show the optimistic streaming user bubble.
+        state.set_messages(
+            "codex-1".into(),
+            vec![prior_user.clone(), prior_assistant.clone()],
+        );
+        state.apply_acp_event(
+            AcpEvent::TurnStarted {
+                session_id: "codex-1".into(),
+                prompt: "Hello".into(),
+                attachments: Vec::new(),
+            },
+            2_100,
+        );
+        let repeat_turn = state.active_streaming_turn().expect("repeat turn");
+        assert_eq!(repeat_turn.baseline_user_count, Some(1));
+        assert!(should_render_streaming_user_bubble(
+            &[prior_user, prior_assistant],
+            repeat_turn
+        ));
+    }
+
+    #[test]
+    fn streaming_user_bubble_matches_unhydrated_attached_workspace_files_suffix() {
+        let ws_file = PromptAttachment {
+            id: String::new(),
+            kind: ATTACHMENT_KIND_WORKSPACE.to_string(),
+            name: "main.rs".to_string(),
+            rel_path: "src/main.rs".to_string(),
+            mime_type: "text/plain".to_string(),
+            size_bytes: 120,
+            is_image: false,
+        };
+        let turn = StreamingTurn {
+            user_prompt: "Review this file".into(),
+            assistant_text: String::new(),
+            thinking_text: String::new(),
+            activity: String::new(),
+            started_at_ms: 10_000,
+            attachments: vec![ws_file],
+            baseline_user_count: Some(0),
+        };
+        let persisted_before_rehydrate = ChatMessage {
+            id: "m0".into(),
+            session_id: "s1".into(),
+            step_index: 0,
+            role: "user".into(),
+            content: "Review this file\n\nAttached workspace file(s):\n- src/main.rs".into(),
+            attachments: Vec::new(),
+            created_at_ms: 10_020,
+            ..ChatMessage::default()
+        };
+        assert!(!should_render_streaming_user_bubble(
+            std::slice::from_ref(&persisted_before_rehydrate),
+            &turn
+        ));
     }
 }
