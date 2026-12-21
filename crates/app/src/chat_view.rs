@@ -768,7 +768,9 @@ impl AgentDeskView {
         if let Some(banner) = self.render_status_banners(cx) {
             col = col.child(banner);
         }
-        if let Some(voice_strip) = self.render_voice_status_strip(false, cx) {
+        if !crate::voice_state::col3_renders_voice_strip(&self.state)
+            && let Some(voice_strip) = self.render_voice_status_strip(false, cx)
+        {
             col = col.child(voice_strip);
         }
 

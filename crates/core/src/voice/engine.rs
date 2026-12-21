@@ -460,6 +460,9 @@ pub struct DesktopVoiceRuntime {
     backend: Arc<dyn DesktopTtsBackend>,
     stt_backend: Arc<dyn DesktopSttBackend>,
     stt_generation: AtomicU64,
+    stt_cancel_epoch: AtomicU64,
+    // Lock ordering: always acquire `stt_ops` before `state`; never hold `state` while locking `stt_ops`.
+    stt_ops: Mutex<()>,
     state: Arc<(Mutex<SharedQueueState>, Condvar)>,
     event_tx: Sender<VoiceRuntimeEvent>,
     worker: Option<JoinHandle<()>>,
@@ -530,6 +533,8 @@ impl DesktopVoiceRuntime {
                 backend,
                 stt_backend,
                 stt_generation: AtomicU64::new(0),
+                stt_cancel_epoch: AtomicU64::new(0),
+                stt_ops: Mutex::new(()),
                 state,
                 event_tx,
                 worker,
@@ -550,7 +555,19 @@ impl DesktopVoiceRuntime {
         self.stt_backend.request_permissions();
     }
 
-    pub fn start_listening(&self, lang: VoiceLang) -> Result<u64, String> {
+    pub fn stt_cancel_epoch(&self) -> u64 {
+        self.stt_cancel_epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn start_listening_if_epoch(
+        &self,
+        lang: VoiceLang,
+        expected_epoch: u64,
+    ) -> Result<Option<u64>, String> {
+        let _stt_guard = self.stt_ops.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stt_cancel_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return Ok(None);
+        }
         let is_shutdown = {
             let (lock, _) = &*self.state;
             let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -564,11 +581,37 @@ impl DesktopVoiceRuntime {
         // Barge-in: stop active and queued TTS before starting speech recognition.
         self.stop_speaking();
         self.stt_backend.start(generation, lang)?;
-        Ok(generation)
+        Ok(Some(generation))
+    }
+
+    pub fn start_listening(&self, lang: VoiceLang) -> Result<u64, String> {
+        let expected_epoch = self.stt_cancel_epoch();
+        match self.start_listening_if_epoch(lang, expected_epoch)? {
+            Some(generation) => Ok(generation),
+            None => Err("Voice listening was cancelled.".to_string()),
+        }
     }
 
     pub fn stop_listening(&self, discard_result: bool) {
+        self.bump_stt_cancel_epoch();
+        let _stt_guard = self.stt_ops.lock().unwrap_or_else(|e| e.into_inner());
         self.stt_backend.stop(discard_result);
+    }
+
+    fn bump_stt_cancel_epoch(&self) -> u64 {
+        let mut current = self.stt_cancel_epoch.load(Ordering::SeqCst);
+        loop {
+            let next = current.saturating_add(1);
+            match self.stt_cancel_epoch.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return next,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     fn next_stt_generation(&self) -> u64 {
@@ -595,8 +638,13 @@ impl DesktopVoiceRuntime {
                 return;
             }
         }
-        // Echo prevention: discard active STT before enqueueing TTS playback.
-        self.stt_backend.stop(true);
+        // Echo prevention: invalidate any in-flight STT start and discard active STT
+        // before enqueueing TTS playback.
+        self.bump_stt_cancel_epoch();
+        {
+            let _stt_guard = self.stt_ops.lock().unwrap_or_else(|e| e.into_inner());
+            self.stt_backend.stop(true);
+        }
 
         let mut should_stop_backend = false;
         let mut dropped_ids = Vec::new();
@@ -707,7 +755,11 @@ impl Drop for DesktopVoiceRuntime {
             guard.queue.clear();
             cv.notify_all();
         }
-        self.stt_backend.stop(true);
+        self.bump_stt_cancel_epoch();
+        {
+            let _stt_guard = self.stt_ops.lock().unwrap_or_else(|e| e.into_inner());
+            self.stt_backend.stop(true);
+        }
         self.backend.stop();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -1403,5 +1455,61 @@ malformed line without locale
             SttPermissionStatus::Unavailable
         );
         assert!(default_rt.start_listening(VoiceLang::EnUs).is_err());
+    }
+
+    #[test]
+    fn runtime_start_listening_if_epoch_aborts_after_stop_or_enqueue_bump() {
+        let call_log = Arc::new(Mutex::new(Vec::new()));
+        let (spoken_tx, spoken_rx) = mpsc::channel();
+        let (stop_tx, _stop_rx) = mpsc::channel();
+        let (tts, _gate, _block_first) =
+            FakeTts::with_log(spoken_tx, stop_tx, Some(Arc::clone(&call_log)));
+        let stt = Arc::new(FakeStt::new(Arc::clone(&call_log)));
+        let (rt, _events) = DesktopVoiceRuntime::with_stt(Arc::new(tts), stt);
+
+        let epoch_before_stop = rt.stt_cancel_epoch();
+        rt.stop_listening(true);
+        call_log.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        assert_eq!(
+            rt.start_listening_if_epoch(VoiceLang::ViVn, epoch_before_stop)
+                .unwrap(),
+            None
+        );
+        assert!(
+            call_log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+
+        let epoch_before_enqueue = rt.stt_cancel_epoch();
+        rt.enqueue(req("e1", "tts wins", SpeechPriority::High));
+        assert_eq!(
+            spoken_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "tts wins"
+        );
+        call_log.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        assert_eq!(
+            rt.start_listening_if_epoch(VoiceLang::EnUs, epoch_before_enqueue)
+                .unwrap(),
+            None
+        );
+        assert!(
+            call_log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+
+        let current_epoch = rt.stt_cancel_epoch();
+        assert_eq!(
+            rt.start_listening_if_epoch(VoiceLang::EnUs, current_epoch)
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            *call_log.lock().unwrap_or_else(|e| e.into_inner()),
+            vec!["tts:stop", "stt:start:1:en-US"]
+        );
     }
 }

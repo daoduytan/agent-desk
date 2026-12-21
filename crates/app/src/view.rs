@@ -4561,17 +4561,24 @@ impl AgentDeskView {
                     SpotlightActionKind::ToggleVoiceListening => {
                         self.close_active_modal_without_focus(cx);
                         self.restore_previous_focus(window, cx);
-                        let origin = if self.state.new_session_draft.is_some() {
-                            crate::voice_state::VoiceSttOrigin::NewSession
-                        } else if matches!(
-                            resolve_active_voice_target(&self.state),
-                            Some(VoiceTarget::Subagent { .. })
+                        match crate::voice_state::plan_spotlight_voice_toggle(
+                            &self.state,
+                            self.voice_stt_starting,
                         ) {
-                            crate::voice_state::VoiceSttOrigin::Subagent
-                        } else {
-                            crate::voice_state::VoiceSttOrigin::Chat
-                        };
-                        self.handle_toggle_voice_listening(origin, cx);
+                            crate::voice_state::SpotlightVoiceTogglePlan::StopOrCancel => {
+                                self.handle_toggle_voice_listening(
+                                    crate::voice_state::VoiceSttOrigin::Chat,
+                                    cx,
+                                );
+                            }
+                            crate::voice_state::SpotlightVoiceTogglePlan::Hint(hint) => {
+                                self.state.voice.set_status_hint(Some(hint.to_string()));
+                                cx.notify();
+                            }
+                            crate::voice_state::SpotlightVoiceTogglePlan::Start(origin) => {
+                                self.handle_toggle_voice_listening(origin, cx);
+                            }
+                        }
                     }
                     SpotlightActionKind::OpenVoiceSettings => {
                         self.close_active_modal_without_focus(cx);
@@ -5839,6 +5846,7 @@ impl AgentDeskView {
         self.state.set_chat_view_mode(mode);
         self.sync_workflow_checkpoint_note_input(cx);
         self.sync_composer_state(cx);
+        self.handle_voice_target_changed(cx);
         match &self.state.chat_view_mode {
             ChatViewMode::Chat | ChatViewMode::Subagent { .. } => {
                 self.sync_chat_list_reset();
@@ -6153,6 +6161,7 @@ impl AgentDeskView {
                 &mut self.state,
                 &created_sid,
             );
+            self.handle_voice_target_changed(cx);
         }
 
         let new_acp_load_error = if self.state.load_error != prev_load_error {
@@ -17797,8 +17806,7 @@ impl Render for AgentDeskView {
         }
 
         // Column 3 — fills the remaining width.
-        let show_voice_strip =
-            is_tool_screen || is_split_active || self.state.new_session_draft.is_some();
+        let show_voice_strip = crate::voice_state::col3_renders_voice_strip(&self.state);
         let voice_strip = show_voice_strip
             .then(|| self.render_voice_status_strip(true, cx))
             .flatten();
