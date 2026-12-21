@@ -61,12 +61,20 @@ static void ad_stt_emit_locked(
     if (state.destroyed || state.cb == NULL || state.callbackQueue == nil) {
         return;
     }
+    ADSttState *cbState = state;
     ad_stt_callback_t cb = state.cb;
     void *ctx = state.ctx;
     NSString *textCopy = [text copy];
     dispatch_queue_t callbackQueue = state.callbackQueue;
     dispatch_async(callbackQueue, ^{
         @autoreleasepool {
+            __block BOOL canEmit = NO;
+            dispatch_sync(cbState.queue, ^{
+                canEmit = (!cbState.destroyed && cbState.cb != NULL && cbState.ctx != NULL);
+            });
+            if (!canEmit) {
+                return;
+            }
             const char *utf8 = (textCopy != nil) ? [textCopy UTF8String] : NULL;
             cb(ctx, generation, kind, code, utf8);
         }
