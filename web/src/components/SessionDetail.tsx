@@ -2473,10 +2473,7 @@ export function SessionDetail({
               </div>
             )}
 
-            {loadingMessages &&
-            messages.length === 0 &&
-            !streamingTurn &&
-            (session.subagents?.length ?? 0) === 0 ? (
+            {loadingMessages && messages.length === 0 && !streamingTurn ? (
               <div className="empty-state">
                 <p className="empty-state-title">Đang tải cuộc hội thoại...</p>
               </div>

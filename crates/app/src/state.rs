@@ -6683,10 +6683,18 @@ pub(crate) fn normalize_subagent_id(id: &str) -> String {
     id.trim().to_ascii_lowercase()
 }
 
-/// Returns `true` for Antigravity tool names that launch runtime subagents.
-pub(crate) fn matches_subagent_tool_name(tool_name: &str) -> bool {
+/// Returns `true` for Antigravity tool calls that launch runtime subagents
+/// (`invoke_subagent` or `swarm(action="add")`).
+pub(crate) fn matches_subagent_launch_tool(tool_name: &str, tool_args: &str) -> bool {
     let trimmed = tool_name.trim();
-    trimmed.eq_ignore_ascii_case("invoke_subagent") || trimmed.eq_ignore_ascii_case("swarm")
+    if trimmed.eq_ignore_ascii_case("invoke_subagent") {
+        return true;
+    }
+    if !trimmed.eq_ignore_ascii_case("swarm") {
+        return false;
+    }
+    let parsed_args = serde_json::from_str::<serde_json::Value>(tool_args.trim()).ok();
+    agent_desk_core::antigravity::is_subagent_launch_tool_call(trimmed, parsed_args.as_ref())
 }
 
 /// Returns `true` iff a message is purely a synthetic subagent launch step
@@ -6695,7 +6703,7 @@ pub fn is_subagent_launch_only_message(msg: &ChatMessage) -> bool {
     !msg.is_branch_context
         && !msg.spawned_subagents.is_empty()
         && is_tool_only_message(msg)
-        && matches_subagent_tool_name(&msg.tool_name)
+        && matches_subagent_launch_tool(&msg.tool_name, &msg.tool_args)
 }
 
 /// Returns `true` iff a message has inline spawned subagents and its redundant
@@ -6703,7 +6711,7 @@ pub fn is_subagent_launch_only_message(msg: &ChatMessage) -> bool {
 pub fn should_hide_redundant_subagent_tool_block(msg: &ChatMessage) -> bool {
     !msg.is_branch_context
         && !msg.spawned_subagents.is_empty()
-        && matches_subagent_tool_name(&msg.tool_name)
+        && matches_subagent_launch_tool(&msg.tool_name, &msg.tool_args)
 }
 
 /// Flattens visible chat messages and interleaves runtime subagents chronologically
@@ -16845,6 +16853,114 @@ mod tests {
             empty_state.build_chat_rows(),
             vec![ChatRow::ToolGroup {
                 message_indices: vec![0],
+            }]
+        );
+    }
+
+    #[test]
+    fn swarm_subagent_launch_detection_requires_action_add() {
+        use agent_desk_core::models::SpawnedSubagentRef;
+
+        let make_swarm = |id: &str, role: &str, content: &str, tool_args: &str| ChatMessage {
+            id: id.into(),
+            session_id: "p1".into(),
+            step_index: 10,
+            role: role.into(),
+            content: content.into(),
+            tool_name: "swarm".into(),
+            tool_args: tool_args.into(),
+            spawned_subagents: vec![SpawnedSubagentRef {
+                id: "sub-1".into(),
+                name: "Worker".into(),
+                role: "coder".into(),
+            }],
+            ..ChatMessage::default()
+        };
+
+        let swarm_list = make_swarm("m-list", "tool", "Tool: swarm", r#"{"action":"list"}"#);
+        let swarm_list_prose = make_swarm(
+            "m-list-prose",
+            "assistant",
+            "Checking swarm status",
+            r#"{"action":"list"}"#,
+        );
+        let swarm_empty_args = make_swarm("m-empty", "tool", "Tool: swarm", "");
+        let swarm_bad_json = make_swarm("m-bad", "tool", "Tool: swarm", "{not-json");
+        let swarm_add = make_swarm("m-add", "tool", "Tool: swarm", r#"{"action":"add"}"#);
+        let swarm_add_upper = make_swarm(
+            "m-add-upper",
+            "tool",
+            "Tool: swarm",
+            r#"{"action":" ADD "}"#,
+        );
+        let swarm_add_prose = make_swarm(
+            "m-add-prose",
+            "assistant",
+            "Spawning worker",
+            r#"{"action":"add"}"#,
+        );
+
+        assert!(!is_subagent_launch_only_message(&swarm_list));
+        assert!(!should_hide_redundant_subagent_tool_block(&swarm_list));
+        assert!(!should_hide_redundant_subagent_tool_block(
+            &swarm_list_prose
+        ));
+        assert!(!is_subagent_launch_only_message(&swarm_empty_args));
+        assert!(!should_hide_redundant_subagent_tool_block(
+            &swarm_empty_args
+        ));
+        assert!(!is_subagent_launch_only_message(&swarm_bad_json));
+        assert!(!should_hide_redundant_subagent_tool_block(&swarm_bad_json));
+
+        let list_rows = build_chat_rows_with_subagents(
+            std::slice::from_ref(&swarm_list),
+            0,
+            std::slice::from_ref(&swarm_list),
+            &[],
+            false,
+            None,
+            false,
+        );
+        assert_eq!(
+            list_rows,
+            vec![
+                ChatRow::ToolGroup {
+                    message_indices: vec![0],
+                },
+                ChatRow::SubagentGroup {
+                    entries: vec![InlineSubagentEntry {
+                        id: "sub-1".into(),
+                        fallback_name: "Worker".into(),
+                        fallback_role: "coder".into(),
+                    }],
+                },
+            ]
+        );
+
+        assert!(is_subagent_launch_only_message(&swarm_add));
+        assert!(should_hide_redundant_subagent_tool_block(&swarm_add));
+        assert!(is_subagent_launch_only_message(&swarm_add_upper));
+        assert!(should_hide_redundant_subagent_tool_block(&swarm_add_upper));
+        assert!(!is_subagent_launch_only_message(&swarm_add_prose));
+        assert!(should_hide_redundant_subagent_tool_block(&swarm_add_prose));
+
+        let add_rows = build_chat_rows_with_subagents(
+            std::slice::from_ref(&swarm_add),
+            0,
+            std::slice::from_ref(&swarm_add),
+            &[],
+            false,
+            None,
+            false,
+        );
+        assert_eq!(
+            add_rows,
+            vec![ChatRow::SubagentGroup {
+                entries: vec![InlineSubagentEntry {
+                    id: "sub-1".into(),
+                    fallback_name: "Worker".into(),
+                    fallback_role: "coder".into(),
+                }],
             }]
         );
     }
