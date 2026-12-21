@@ -731,6 +731,10 @@ impl AgentDeskView {
                                 ))
                                 .into_any_element()
                         }
+                        // Placeholder arms replaced with full inline subagent UI in Task 5.
+                        ChatRow::SubagentGroup { .. } | ChatRow::SubagentsFallback { .. } => {
+                            div().into_any_element()
+                        }
                         ChatRow::StreamingTurn => {
                             let Some(turn) = view.state.active_streaming_turn() else {
                                 return div().into_any_element();

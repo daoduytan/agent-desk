@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -95,6 +95,14 @@ pub enum InboxRow {
     },
 }
 
+/// Reference to a runtime subagent rendered inline within a chat timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineSubagentEntry {
+    pub id: String,
+    pub fallback_name: String,
+    pub fallback_role: String,
+}
+
 /// Flattened virtualized row entry for the Chat Stream `gpui::list`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatRow {
@@ -102,6 +110,8 @@ pub enum ChatRow {
     BranchDivider,
     Message { message_index: usize },
     ToolGroup { message_indices: Vec<usize> },
+    SubagentGroup { entries: Vec<InlineSubagentEntry> },
+    SubagentsFallback { subagent_ids: Vec<String> },
     StreamingTurn,
 }
 
@@ -2878,14 +2888,14 @@ impl WorkspaceState {
     }
 
     /// Flattens visible messages (plus optional `LoadMore`, inline `BranchDivider`,
-    /// grouped `ToolGroup` rows, and live `StreamingTurn`) for virtualized `gpui::list`.
+    /// grouped `ToolGroup` rows, chronological subagent rows, and live `StreamingTurn`)
+    /// for virtualized `gpui::list`.
     pub fn build_chat_rows(&self) -> Vec<ChatRow> {
         let (visible, hidden_older) = self.visible_messages();
         let is_subagent = matches!(self.chat_view_mode, ChatViewMode::Subagent { .. });
         let active_streaming_turn = (!is_subagent)
             .then(|| self.active_streaming_turn())
             .flatten();
-        let has_streaming = active_streaming_turn.is_some();
         let all_session_messages: &[ChatMessage] = if is_subagent {
             &[]
         } else {
@@ -2895,78 +2905,27 @@ impl WorkspaceState {
                 .map(Vec::as_slice)
                 .unwrap_or(&[])
         };
-        if visible.is_empty() && !has_streaming {
-            return Vec::new();
-        }
+        let session_subagents: &[SubagentInfo] = if is_subagent {
+            &[]
+        } else {
+            self.active_session()
+                .map(|sess| sess.subagents.as_slice())
+                .unwrap_or(&[])
+        };
         let has_branch_origin = !is_subagent
             && self
                 .active_session()
                 .is_some_and(|sess| sess.branch_origin.is_some());
-        let has_any_branch_context =
-            has_branch_origin && visible.iter().any(|msg| msg.is_branch_context);
-        let mut saw_branch_context = false;
-        let mut branch_divider_inserted = false;
-        let mut pending_tools: Vec<usize> = Vec::new();
 
-        let mut rows = Vec::with_capacity(
-            visible.len()
-                + usize::from(hidden_older > 0)
-                + usize::from(has_branch_origin)
-                + usize::from(has_streaming),
-        );
-        if hidden_older > 0 {
-            rows.push(ChatRow::LoadMore { hidden_older });
-        }
-
-        let flush_tools = |rows: &mut Vec<ChatRow>, pending: &mut Vec<usize>| {
-            if !pending.is_empty() {
-                rows.push(ChatRow::ToolGroup {
-                    message_indices: std::mem::take(pending),
-                });
-            }
-        };
-
-        if has_branch_origin && !visible.is_empty() && !has_any_branch_context && hidden_older == 0
-        {
-            rows.push(ChatRow::BranchDivider);
-            branch_divider_inserted = true;
-        }
-
-        for (offset, msg) in visible.iter().enumerate() {
-            let is_context = msg.is_branch_context;
-            if has_branch_origin && saw_branch_context && !is_context && !branch_divider_inserted {
-                flush_tools(&mut rows, &mut pending_tools);
-                rows.push(ChatRow::BranchDivider);
-                branch_divider_inserted = true;
-            }
-            if is_context {
-                saw_branch_context = true;
-            }
-
-            let abs_index = hidden_older.saturating_add(offset);
-            if let Some(turn) = active_streaming_turn
-                && is_in_progress_streaming_assistant_message(all_session_messages, abs_index, turn)
-            {
-                continue;
-            }
-            if is_tool_only_message(msg) {
-                pending_tools.push(abs_index);
-            } else {
-                flush_tools(&mut rows, &mut pending_tools);
-                rows.push(ChatRow::Message {
-                    message_index: abs_index,
-                });
-            }
-        }
-
-        flush_tools(&mut rows, &mut pending_tools);
-        if has_branch_origin && saw_branch_context && !branch_divider_inserted {
-            rows.push(ChatRow::BranchDivider);
-        }
-        if has_streaming {
-            rows.push(ChatRow::StreamingTurn);
-        }
-        rows
+        build_chat_rows_with_subagents(
+            visible,
+            hidden_older,
+            all_session_messages,
+            session_subagents,
+            has_branch_origin,
+            active_streaming_turn,
+            is_subagent,
+        )
     }
 
     fn project_scoped_sessions(&self) -> impl Iterator<Item = &Session> {
@@ -6708,6 +6667,284 @@ fn reset_session_diff_cache(diff: &mut SessionDiffState) {
     for generation in diff.file_generations.values_mut() {
         *generation = generation.saturating_add(1);
     }
+}
+
+/// Returns `true` when a runtime subagent is currently running or awaiting permission.
+pub(crate) fn is_subagent_info_active(sub: &SubagentInfo) -> bool {
+    sub.has_pending_permission
+        || matches!(
+            sub.status,
+            SessionStatus::Running | SessionStatus::WaitingPermission
+        )
+}
+
+/// Normalizes a subagent ID for case-insensitive deduplication and lookup.
+pub(crate) fn normalize_subagent_id(id: &str) -> String {
+    id.trim().to_ascii_lowercase()
+}
+
+/// Returns `true` for Antigravity tool names that launch runtime subagents.
+pub(crate) fn matches_subagent_tool_name(tool_name: &str) -> bool {
+    let trimmed = tool_name.trim();
+    trimmed.eq_ignore_ascii_case("invoke_subagent") || trimmed.eq_ignore_ascii_case("swarm")
+}
+
+/// Returns `true` iff a message is purely a synthetic subagent launch step
+/// whose placeholder bubble should be replaced by `ChatRow::SubagentGroup`.
+pub fn is_subagent_launch_only_message(msg: &ChatMessage) -> bool {
+    !msg.is_branch_context
+        && !msg.spawned_subagents.is_empty()
+        && is_tool_only_message(msg)
+        && matches_subagent_tool_name(&msg.tool_name)
+}
+
+/// Returns `true` iff a message has inline spawned subagents and its redundant
+/// subagent tool JSON block should be hidden on the message bubble.
+// Wired into chat_view.rs message rendering in Task 5.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn should_hide_redundant_subagent_tool_block(msg: &ChatMessage) -> bool {
+    !msg.is_branch_context
+        && !msg.spawned_subagents.is_empty()
+        && matches_subagent_tool_name(&msg.tool_name)
+}
+
+/// Flattens visible chat messages and interleaves runtime subagents chronologically
+/// using the shared §5.3 algorithm (reused by `WorkspaceState::build_chat_rows`
+/// and secondary split panes).
+pub fn build_chat_rows_with_subagents(
+    visible: &[ChatMessage],
+    hidden_older: usize,
+    all_session_messages: &[ChatMessage],
+    session_subagents: &[SubagentInfo],
+    has_branch_origin: bool,
+    active_streaming_turn: Option<&StreamingTurn>,
+    is_subagent_view: bool,
+) -> Vec<ChatRow> {
+    let has_streaming = active_streaming_turn.is_some();
+    let mut live_by_id: HashMap<String, &SubagentInfo> = HashMap::new();
+    let mut anchored_by_step: BTreeMap<i64, Vec<&SubagentInfo>> = BTreeMap::new();
+    let mut rendered_ids: HashSet<String> = HashSet::new();
+    let mut first_visible_step: Option<i64> = None;
+    let mut last_visible_step: Option<i64> = None;
+
+    if !is_subagent_view {
+        for sub in session_subagents {
+            let norm = normalize_subagent_id(&sub.id);
+            if norm.is_empty() {
+                continue;
+            }
+            live_by_id.entry(norm).or_insert(sub);
+            if let Some(step) = sub.parent_step_index {
+                anchored_by_step.entry(step).or_default().push(sub);
+            }
+        }
+        for bucket in anchored_by_step.values_mut() {
+            bucket.sort_by(|a, b| {
+                a.spawn_order
+                    .cmp(&b.spawn_order)
+                    .then_with(|| normalize_subagent_id(&a.id).cmp(&normalize_subagent_id(&b.id)))
+            });
+        }
+        for msg in visible.iter().filter(|m| !m.is_branch_context) {
+            first_visible_step =
+                Some(first_visible_step.map_or(msg.step_index, |cur| cur.min(msg.step_index)));
+            last_visible_step =
+                Some(last_visible_step.map_or(msg.step_index, |cur| cur.max(msg.step_index)));
+        }
+    }
+
+    let has_any_branch_context =
+        has_branch_origin && visible.iter().any(|msg| msg.is_branch_context);
+    let mut saw_branch_context = false;
+    let mut branch_divider_inserted = false;
+    let mut pending_tools: Vec<usize> = Vec::new();
+
+    let mut rows = Vec::with_capacity(
+        visible
+            .len()
+            .saturating_add(usize::from(hidden_older > 0))
+            .saturating_add(usize::from(has_branch_origin))
+            .saturating_add(usize::from(has_streaming)),
+    );
+    if hidden_older > 0 {
+        rows.push(ChatRow::LoadMore { hidden_older });
+    }
+
+    let flush_tools = |rows: &mut Vec<ChatRow>, pending: &mut Vec<usize>| {
+        if !pending.is_empty() {
+            rows.push(ChatRow::ToolGroup {
+                message_indices: std::mem::take(pending),
+            });
+        }
+    };
+
+    if has_branch_origin && !visible.is_empty() && !has_any_branch_context && hidden_older == 0 {
+        rows.push(ChatRow::BranchDivider);
+        branch_divider_inserted = true;
+    }
+
+    for (offset, msg) in visible.iter().enumerate() {
+        let is_context = msg.is_branch_context;
+        if has_branch_origin && saw_branch_context && !is_context && !branch_divider_inserted {
+            flush_tools(&mut rows, &mut pending_tools);
+            rows.push(ChatRow::BranchDivider);
+            branch_divider_inserted = true;
+        }
+        if is_context {
+            saw_branch_context = true;
+        }
+
+        if !is_subagent_view
+            && !is_context
+            && let Some(first_step) = first_visible_step
+            && first_step < msg.step_index
+        {
+            for (_, bucket) in anchored_by_step.range(first_step..msg.step_index) {
+                let mut entries = Vec::new();
+                for sub in bucket {
+                    let norm = normalize_subagent_id(&sub.id);
+                    if norm.is_empty() || !rendered_ids.insert(norm) {
+                        continue;
+                    }
+                    entries.push(InlineSubagentEntry {
+                        id: sub.id.clone(),
+                        fallback_name: sub.name.clone(),
+                        fallback_role: sub.role.clone(),
+                    });
+                }
+                if !entries.is_empty() {
+                    flush_tools(&mut rows, &mut pending_tools);
+                    rows.push(ChatRow::SubagentGroup { entries });
+                }
+            }
+        }
+
+        let abs_index = hidden_older.saturating_add(offset);
+        if let Some(turn) = active_streaming_turn
+            && is_in_progress_streaming_assistant_message(all_session_messages, abs_index, turn)
+        {
+            continue;
+        }
+
+        if !is_subagent_view && !is_context {
+            let mut step_entries = Vec::new();
+            let mut step_seen: HashSet<String> = HashSet::new();
+
+            for spawn_ref in &msg.spawned_subagents {
+                let norm = normalize_subagent_id(&spawn_ref.id);
+                if norm.is_empty()
+                    || rendered_ids.contains(&norm)
+                    || !step_seen.insert(norm.clone())
+                {
+                    continue;
+                }
+                let id = live_by_id
+                    .get(&norm)
+                    .map_or_else(|| spawn_ref.id.clone(), |live| live.id.clone());
+                step_entries.push(InlineSubagentEntry {
+                    id,
+                    fallback_name: spawn_ref.name.clone(),
+                    fallback_role: spawn_ref.role.clone(),
+                });
+            }
+            if let Some(bucket) = anchored_by_step.get(&msg.step_index) {
+                for sub in bucket {
+                    let norm = normalize_subagent_id(&sub.id);
+                    if norm.is_empty() || rendered_ids.contains(&norm) || !step_seen.insert(norm) {
+                        continue;
+                    }
+                    step_entries.push(InlineSubagentEntry {
+                        id: sub.id.clone(),
+                        fallback_name: sub.name.clone(),
+                        fallback_role: sub.role.clone(),
+                    });
+                }
+            }
+
+            if !step_entries.is_empty() {
+                if is_subagent_launch_only_message(msg) {
+                    flush_tools(&mut rows, &mut pending_tools);
+                } else if is_tool_only_message(msg) {
+                    pending_tools.push(abs_index);
+                    flush_tools(&mut rows, &mut pending_tools);
+                } else {
+                    flush_tools(&mut rows, &mut pending_tools);
+                    rows.push(ChatRow::Message {
+                        message_index: abs_index,
+                    });
+                }
+                rows.push(ChatRow::SubagentGroup {
+                    entries: step_entries,
+                });
+                rendered_ids.extend(step_seen);
+                continue;
+            }
+        }
+
+        if is_tool_only_message(msg) {
+            pending_tools.push(abs_index);
+        } else {
+            flush_tools(&mut rows, &mut pending_tools);
+            rows.push(ChatRow::Message {
+                message_index: abs_index,
+            });
+        }
+    }
+
+    flush_tools(&mut rows, &mut pending_tools);
+    if has_branch_origin && saw_branch_context && !branch_divider_inserted {
+        rows.push(ChatRow::BranchDivider);
+    }
+
+    if !is_subagent_view {
+        if let Some(last_step) = last_visible_step {
+            for (_, bucket) in anchored_by_step.range((
+                std::ops::Bound::Excluded(last_step),
+                std::ops::Bound::Unbounded,
+            )) {
+                let mut entries = Vec::new();
+                for sub in bucket {
+                    let norm = normalize_subagent_id(&sub.id);
+                    if norm.is_empty() || !rendered_ids.insert(norm) {
+                        continue;
+                    }
+                    entries.push(InlineSubagentEntry {
+                        id: sub.id.clone(),
+                        fallback_name: sub.name.clone(),
+                        fallback_role: sub.role.clone(),
+                    });
+                }
+                if !entries.is_empty() {
+                    rows.push(ChatRow::SubagentGroup { entries });
+                }
+            }
+        }
+
+        let mut fallback_ids = Vec::new();
+        for sub in session_subagents {
+            let norm = normalize_subagent_id(&sub.id);
+            if norm.is_empty() || rendered_ids.contains(&norm) {
+                continue;
+            }
+            if is_subagent_info_active(sub)
+                || sub.parent_step_index.is_none()
+                || first_visible_step.is_none()
+            {
+                rendered_ids.insert(norm);
+                fallback_ids.push(sub.id.clone());
+            }
+        }
+        if !fallback_ids.is_empty() {
+            rows.push(ChatRow::SubagentsFallback {
+                subagent_ids: fallback_ids,
+            });
+        }
+    }
+
+    if has_streaming {
+        rows.push(ChatRow::StreamingTurn);
+    }
+    rows
 }
 
 /// Returns `true` for pure tool-step messages that collapse into `ChatRow::ToolGroup`
@@ -16129,5 +16366,438 @@ mod tests {
             std::slice::from_ref(&persisted_before_rehydrate),
             &turn
         ));
+    }
+
+    #[test]
+    fn build_chat_rows_interleaves_subagents_chronologically_and_handles_edge_cases() {
+        use agent_desk_core::models::{SpawnedSubagentRef, SubagentInfo};
+
+        let make_sub = |id: &str,
+                        name: &str,
+                        role: &str,
+                        status: SessionStatus,
+                        parent_step_index: Option<i64>,
+                        spawn_order: usize| SubagentInfo {
+            id: id.into(),
+            parent_id: "p1".into(),
+            name: name.into(),
+            role: role.into(),
+            status,
+            parent_step_index,
+            spawn_order,
+            ..SubagentInfo::default()
+        };
+
+        let make_chat = |id: &str,
+                         step: i64,
+                         role: &str,
+                         content: &str,
+                         tool_name: &str,
+                         spawned: Vec<SpawnedSubagentRef>| ChatMessage {
+            id: id.into(),
+            session_id: "p1".into(),
+            step_index: step,
+            role: role.into(),
+            content: content.into(),
+            tool_name: tool_name.into(),
+            spawned_subagents: spawned,
+            ..ChatMessage::default()
+        };
+
+        let pure_launch = make_chat(
+            "m-pure",
+            10,
+            "assistant",
+            "Tool: invoke_subagent",
+            "invoke_subagent",
+            vec![
+                SpawnedSubagentRef {
+                    id: "SUB-A".into(),
+                    name: "Alpha".into(),
+                    role: "research".into(),
+                },
+                SpawnedSubagentRef {
+                    id: "sub-b".into(),
+                    name: "Beta".into(),
+                    role: "coder".into(),
+                },
+            ],
+        );
+        let mixed_step = make_chat(
+            "m-mix",
+            11,
+            "assistant",
+            "read_file: a.rs",
+            "read_file",
+            vec![SpawnedSubagentRef {
+                id: "sub-mix".into(),
+                name: "Mixer".into(),
+                role: "worker".into(),
+            }],
+        );
+        let prose_step = make_chat(
+            "m-prose",
+            14,
+            "assistant",
+            "Launching worker",
+            "invoke_subagent",
+            vec![SpawnedSubagentRef {
+                id: "sub-prose".into(),
+                name: "Proser".into(),
+                role: "helper".into(),
+            }],
+        );
+        let midflight_step = make_chat(
+            "m-mid",
+            15,
+            "assistant",
+            "Tool: invoke_subagent",
+            "invoke_subagent",
+            Vec::new(),
+        );
+        let mut branch_ctx = make_chat(
+            "m-ctx",
+            -1,
+            "assistant",
+            "Tool: invoke_subagent",
+            "invoke_subagent",
+            vec![SpawnedSubagentRef {
+                id: "sub-branch".into(),
+                name: "BranchSub".into(),
+                role: "old".into(),
+            }],
+        );
+        branch_ctx.is_branch_context = true;
+
+        assert!(is_subagent_launch_only_message(&pure_launch));
+        assert!(should_hide_redundant_subagent_tool_block(&pure_launch));
+        assert!(!is_subagent_launch_only_message(&mixed_step));
+        assert!(!should_hide_redundant_subagent_tool_block(&mixed_step));
+        assert!(!is_subagent_launch_only_message(&prose_step));
+        assert!(should_hide_redundant_subagent_tool_block(&prose_step));
+        assert!(!is_subagent_launch_only_message(&midflight_step));
+        assert!(!is_subagent_launch_only_message(&branch_ctx));
+        assert!(!should_hide_redundant_subagent_tool_block(&branch_ctx));
+
+        let mut sess = make_session("p1");
+        sess.branch_origin = Some(SessionBranchOrigin {
+            source_session_id: "src".into(),
+            source_session_title: "Source".into(),
+            source_step_index: 0,
+            snapshot_count: 1,
+            created_at_ms: 1_000,
+        });
+        sess.subagents = vec![
+            make_sub(
+                "sub-a",
+                "Alpha",
+                "research",
+                SessionStatus::Idle,
+                Some(10),
+                0,
+            ),
+            make_sub(
+                "sub-b",
+                "Beta",
+                "coder",
+                SessionStatus::Running,
+                Some(10),
+                1,
+            ),
+            make_sub(
+                "sub-mix",
+                "Mixer",
+                "worker",
+                SessionStatus::Idle,
+                Some(11),
+                0,
+            ),
+            make_sub(
+                "sub-gap",
+                "Gapper",
+                "scout",
+                SessionStatus::Idle,
+                Some(12),
+                0,
+            ),
+            make_sub(
+                "sub-prose",
+                "Proser",
+                "helper",
+                SessionStatus::Idle,
+                Some(14),
+                0,
+            ),
+            make_sub(
+                "sub-branch-anchor",
+                "NegAnchor",
+                "old",
+                SessionStatus::Idle,
+                Some(-1),
+                0,
+            ),
+            make_sub(
+                "sub-unanchored",
+                "Unanchored",
+                "misc",
+                SessionStatus::Idle,
+                None,
+                0,
+            ),
+            make_sub(
+                "sub-tail",
+                "Tailer",
+                "scout",
+                SessionStatus::Idle,
+                Some(20),
+                0,
+            ),
+        ];
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![sess],
+            ..WorkspaceSnapshot::default()
+        });
+        state.selected_session_id = Some("p1".into());
+        state.set_messages(
+            "p1".into(),
+            vec![
+                branch_ctx,
+                pure_launch,
+                mixed_step,
+                prose_step,
+                midflight_step,
+            ],
+        );
+
+        let rows = state.build_chat_rows();
+        assert_eq!(
+            rows,
+            vec![
+                ChatRow::ToolGroup {
+                    message_indices: vec![0],
+                },
+                ChatRow::BranchDivider,
+                ChatRow::SubagentGroup {
+                    entries: vec![
+                        InlineSubagentEntry {
+                            id: "sub-a".into(),
+                            fallback_name: "Alpha".into(),
+                            fallback_role: "research".into(),
+                        },
+                        InlineSubagentEntry {
+                            id: "sub-b".into(),
+                            fallback_name: "Beta".into(),
+                            fallback_role: "coder".into(),
+                        },
+                    ],
+                },
+                ChatRow::ToolGroup {
+                    message_indices: vec![2],
+                },
+                ChatRow::SubagentGroup {
+                    entries: vec![InlineSubagentEntry {
+                        id: "sub-mix".into(),
+                        fallback_name: "Mixer".into(),
+                        fallback_role: "worker".into(),
+                    }],
+                },
+                ChatRow::SubagentGroup {
+                    entries: vec![InlineSubagentEntry {
+                        id: "sub-gap".into(),
+                        fallback_name: "Gapper".into(),
+                        fallback_role: "scout".into(),
+                    }],
+                },
+                ChatRow::Message { message_index: 3 },
+                ChatRow::SubagentGroup {
+                    entries: vec![InlineSubagentEntry {
+                        id: "sub-prose".into(),
+                        fallback_name: "Proser".into(),
+                        fallback_role: "helper".into(),
+                    }],
+                },
+                ChatRow::ToolGroup {
+                    message_indices: vec![4],
+                },
+                ChatRow::SubagentGroup {
+                    entries: vec![InlineSubagentEntry {
+                        id: "sub-tail".into(),
+                        fallback_name: "Tailer".into(),
+                        fallback_role: "scout".into(),
+                    }],
+                },
+                ChatRow::SubagentsFallback {
+                    subagent_ids: vec!["sub-unanchored".into()],
+                },
+            ]
+        );
+
+        // LoadMore pagination + evicted historical subagent + active older subagent + StreamingTurn ordering.
+        let mut paged_sess = make_session("p2");
+        paged_sess.status = SessionStatus::Running;
+        paged_sess.subagents = vec![
+            make_sub(
+                "sub-old-active",
+                "OldActive",
+                "worker",
+                SessionStatus::Running,
+                Some(2),
+                0,
+            ),
+            make_sub(
+                "sub-old-finished",
+                "OldFinished",
+                "worker",
+                SessionStatus::Idle,
+                Some(3),
+                0,
+            ),
+            make_sub(
+                "sub-no-anchor",
+                "NoAnchor",
+                "misc",
+                SessionStatus::Idle,
+                None,
+                0,
+            ),
+        ];
+        let mut paged_msgs = Vec::new();
+        for i in 0..35i64 {
+            if i == 2 {
+                paged_msgs.push(make_chat(
+                    "pm-2",
+                    2,
+                    "assistant",
+                    "Tool: invoke_subagent",
+                    "invoke_subagent",
+                    vec![
+                        SpawnedSubagentRef {
+                            id: "sub-old-active".into(),
+                            name: "OldActive".into(),
+                            role: "worker".into(),
+                        },
+                        SpawnedSubagentRef {
+                            id: "sub-evicted-top10".into(),
+                            name: "EvictedHist".into(),
+                            role: "archivist".into(),
+                        },
+                    ],
+                ));
+            } else {
+                paged_msgs.push(make_chat(
+                    &format!("pm-{i}"),
+                    i,
+                    "user",
+                    &format!("msg {i}"),
+                    "",
+                    Vec::new(),
+                ));
+            }
+        }
+        let mut paged_state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![paged_sess],
+            ..WorkspaceSnapshot::default()
+        });
+        paged_state.selected_session_id = Some("p2".into());
+        paged_state.set_messages("p2".into(), paged_msgs);
+        paged_state.apply_acp_event(
+            AcpEvent::TurnStarted {
+                session_id: "p2".into(),
+                prompt: "live".into(),
+                attachments: Vec::new(),
+            },
+            5_000,
+        );
+        let before_load = paged_state.build_chat_rows();
+        assert_eq!(before_load[0], ChatRow::LoadMore { hidden_older: 5 });
+        let fallback_idx = before_load
+            .iter()
+            .position(|r| matches!(r, ChatRow::SubagentsFallback { .. }))
+            .expect("fallback row before load more");
+        let stream_idx = before_load
+            .iter()
+            .position(|r| matches!(r, ChatRow::StreamingTurn))
+            .expect("streaming turn row");
+        assert!(fallback_idx < stream_idx);
+        assert_eq!(
+            before_load[fallback_idx],
+            ChatRow::SubagentsFallback {
+                subagent_ids: vec!["sub-old-active".into(), "sub-no-anchor".into()],
+            }
+        );
+
+        paged_state.load_more_messages();
+        let after_load = paged_state.build_chat_rows();
+        assert_eq!(
+            after_load[2],
+            ChatRow::SubagentGroup {
+                entries: vec![
+                    InlineSubagentEntry {
+                        id: "sub-old-active".into(),
+                        fallback_name: "OldActive".into(),
+                        fallback_role: "worker".into(),
+                    },
+                    InlineSubagentEntry {
+                        id: "sub-evicted-top10".into(),
+                        fallback_name: "EvictedHist".into(),
+                        fallback_role: "archivist".into(),
+                    },
+                ],
+            }
+        );
+        assert_eq!(
+            after_load[after_load.len() - 2],
+            ChatRow::SubagentsFallback {
+                subagent_ids: vec!["sub-no-anchor".into()],
+            }
+        );
+        assert_eq!(after_load.last(), Some(&ChatRow::StreamingTurn));
+
+        // Empty visible messages + non-empty session.subagents -> SubagentsFallback.
+        let mut empty_sess = make_session("p3");
+        empty_sess.subagents = vec![make_sub(
+            "sub-empty",
+            "Waiting",
+            "worker",
+            SessionStatus::Idle,
+            Some(5),
+            0,
+        )];
+        let mut empty_state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![empty_sess],
+            ..WorkspaceSnapshot::default()
+        });
+        empty_state.selected_session_id = Some("p3".into());
+        assert_eq!(
+            empty_state.build_chat_rows(),
+            vec![ChatRow::SubagentsFallback {
+                subagent_ids: vec!["sub-empty".into()],
+            }]
+        );
+
+        // ChatViewMode::Subagent -> emits NO SubagentGroup and NO SubagentsFallback.
+        empty_state.set_subagent_messages(
+            "sub-empty".into(),
+            vec![make_chat(
+                "sm-1",
+                0,
+                "assistant",
+                "Tool: invoke_subagent",
+                "invoke_subagent",
+                vec![SpawnedSubagentRef {
+                    id: "sub-child".into(),
+                    name: "Child".into(),
+                    role: "worker".into(),
+                }],
+            )],
+        );
+        empty_state.open_subagent("p3".into(), "sub-empty".into());
+        assert_eq!(
+            empty_state.build_chat_rows(),
+            vec![ChatRow::ToolGroup {
+                message_indices: vec![0],
+            }]
+        );
     }
 }
