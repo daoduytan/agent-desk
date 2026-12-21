@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { matchesSearchQuery } from "../lib/search";
 import { CodingAgentIcon } from "./CodingAgentIcon";
+import { StatusSpinner } from "./StatusSpinner";
 import { formatActiveSubagentsSummary } from "../lib/subagents";
 import {
   countActiveWorkflowRuns,
@@ -83,20 +84,6 @@ function wsLabel(status: WsConnectionStatus): string {
       return "Đang kết nối...";
     case "disconnected":
       return "Mất kết nối";
-  }
-}
-
-function statusLabel(status: SessionStatus): string {
-  switch (status) {
-    case "running":
-      return "Đang chạy";
-    case "waiting_permission":
-      return "Cần duyệt";
-    case "error":
-      return "Lỗi";
-    case "idle":
-    default:
-      return "Chờ";
   }
 }
 
@@ -646,14 +633,10 @@ export function SessionInbox({
                 </span>
               </button>
             )}
-            <span
-              className={`status-pill status-pill--${st}${
-                isWaitingSubagent ? " badge-subagent" : ""
-              }`}
-            >
-              <span className="status-dot" />
-              {isWaitingSubagent ? "Chờ subagent" : statusLabel(st)}
-            </span>
+            <StatusSpinner
+              status={st}
+              waitingSubagents={isWaitingSubagent}
+            />
           </div>
         </div>
 

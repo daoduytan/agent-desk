@@ -302,6 +302,50 @@ button:disabled {
   }
 }
 
+/* Compact color-coded processing spinner for session & subagent status */
+@keyframes session-status-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.status-spinner {
+  --spinner-color: var(--status-positive);
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  border: 2px solid color-mix(in srgb, var(--spinner-color) 20%, transparent);
+  border-top-color: var(--spinner-color);
+  border-right-color: var(--spinner-color);
+  flex-shrink: 0;
+  animation: session-status-spin 0.75s linear infinite;
+}
+
+.status-spinner--sm {
+  width: 12px;
+  height: 12px;
+}
+
+.status-spinner-run {
+  --spinner-color: var(--status-positive);
+}
+
+.status-spinner-subagent {
+  --spinner-color: var(--accent-primary);
+}
+
+.status-spinner-warn {
+  --spinner-color: var(--accent-amber);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-spinner {
+    animation: pulse 1.8s ease-in-out infinite;
+    border-color: var(--spinner-color);
+  }
+}
+
 /* Loading & PIN Gate */
 .center-screen {
   flex: 1;
@@ -4543,19 +4587,9 @@ button:disabled {
   margin-left: 6px;
 }
 
-.status-spinner.status-spinner-run {
+.composer-attachment-uploading .status-spinner {
   width: 16px;
   height: 16px;
-  border-radius: 50%;
-  border: 2px solid var(--border-strong);
-  border-top-color: var(--accent-primary);
-  animation: composer-attachment-spin 0.8s linear infinite;
-}
-
-@keyframes composer-attachment-spin {
-  to {
-    transform: rotate(360deg);
-  }
 }
 
 .composer-attachment-remove {
