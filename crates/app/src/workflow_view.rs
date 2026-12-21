@@ -869,6 +869,7 @@ impl AgentDeskView {
         self.state.open_workflows(tab, run_id);
         self.sync_workflow_checkpoint_note_input(cx);
         self.sync_composer_state(cx);
+        self.handle_voice_target_changed(cx);
         self.refresh_workflows_from_engine(cx);
         window.focus(&self.focus_handle);
         cx.notify();

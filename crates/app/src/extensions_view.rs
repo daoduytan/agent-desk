@@ -78,6 +78,7 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) {
         self.state.open_extensions(tab);
+        self.handle_voice_target_changed(cx);
         self.load_extensions_snapshot(rescan, cx);
         cx.notify();
     }

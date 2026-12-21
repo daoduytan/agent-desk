@@ -229,11 +229,14 @@ impl AgentDeskView {
         trimmed: String,
         priority: SpeechPriority,
         message_key: Option<String>,
-    ) {
+    ) -> Option<String> {
+        if trimmed.is_empty() {
+            return None;
+        }
         self.voice_req_seq = self.voice_req_seq.saturating_add(1);
         let id = format!("desktop-voice-{}", self.voice_req_seq);
         self.voice_runtime.enqueue(SpeechRequest {
-            id,
+            id: id.clone(),
             text: trimmed,
             priority,
             message_key,
@@ -241,6 +244,7 @@ impl AgentDeskView {
             voice_id: self.state.voice.settings.voice_uri.clone(),
             rate: self.state.voice.settings.rate,
         });
+        Some(id)
     }
 
     pub(crate) fn handle_speak_message(
@@ -448,17 +452,18 @@ impl AgentDeskView {
 
         let lang = self.state.voice.settings.lang;
         let runtime = std::sync::Arc::clone(&self.voice_runtime);
+        let expected_epoch = runtime.stt_cancel_epoch();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { runtime.start_listening(lang) })
+                .spawn(async move { runtime.start_listening_if_epoch(lang, expected_epoch) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.voice_stt_starting = false;
                 let cancelled = view.voice_stt_cancel_pending;
                 view.voice_stt_cancel_pending = false;
                 match result {
-                    Ok(generation) => {
+                    Ok(Some(generation)) => {
                         if cancelled || !view.state.voice.settings.enabled {
                             view.voice_stt_ended_gen = view.voice_stt_ended_gen.max(generation);
                             view.state.voice.listening = false;
@@ -467,6 +472,10 @@ impl AgentDeskView {
                         } else if generation > view.voice_stt_ended_gen {
                             let _ = view.state.voice.begin_listening(generation, origin);
                         }
+                    }
+                    Ok(None) => {
+                        view.state.voice.listening = false;
+                        view.state.voice.interim_transcript.clear();
                     }
                     Err(message) => {
                         view.state.voice.listening = false;
@@ -579,10 +588,13 @@ impl AgentDeskView {
         // Cancel active/starting STT and stale auto-listen timers BEFORE arming the
         // confirmation utterance so `auto_listen_armed` is preserved cleanly.
         let _ = self.cancel_voice_listening_and_auto_listen_inner();
-        if auto_listen_after && self.state.voice.settings.input_mode == VoiceInputMode::AutoListen {
-            self.state.voice.arm_auto_listen_for_next_tts();
+        if let Some(speech_id) =
+            self.enqueue_voice_text_raw(trimmed.to_string(), SpeechPriority::High, None)
+            && auto_listen_after
+            && self.state.voice.settings.input_mode == VoiceInputMode::AutoListen
+        {
+            self.state.voice.arm_auto_listen_for_speech(speech_id);
         }
-        self.enqueue_voice_text_raw(trimmed.to_string(), SpeechPriority::High, None);
     }
 
     fn handle_voice_final_transcript(
@@ -803,10 +815,11 @@ impl AgentDeskView {
                 self.state.voice.invalidate_auto_listen_timer();
                 self.state.voice.set_speaking(true, message_key);
             }
-            VoiceRuntimeEvent::SpeechFinished { completed, .. } => {
+            VoiceRuntimeEvent::SpeechFinished { id, completed } => {
                 self.state.voice.set_speaking(false, None);
                 if self.state.voice.settings.input_mode == VoiceInputMode::AutoListen {
                     if let Some(timer_seq) = self.state.voice.consume_auto_listen_on_tts_finished(
+                        &id,
                         completed,
                         self.state.voice.settings.enabled,
                         self.state.voice.stt_supported,
