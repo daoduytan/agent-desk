@@ -152,6 +152,7 @@ import {
   WorkflowAttachTrigger,
 } from "./WorkflowAttachBar";
 import { WorkflowCheckpointCard } from "./WorkflowCheckpointCard";
+import { StatusSpinner } from "./StatusSpinner";
 import { VoiceStatusStrip } from "./VoiceStatusStrip";
 import { useVoiceRuntime } from "../lib/useVoiceRuntime";
 import {
@@ -2117,6 +2118,13 @@ export function SessionDetail({
     return "Phiên này không có đường dẫn workspace để gửi prompt.";
   }, [session.agentType]);
 
+  const headerStatus: Session["status"] =
+    pendingPermissions.length > 0
+      ? "waiting_permission"
+      : isRunning
+        ? "running"
+        : session.status;
+
   return (
     <>
       <header className="detail-header">
@@ -2134,18 +2142,11 @@ export function SessionDetail({
             <span className="detail-title">{headerTitle}</span>
             <span className="detail-subtitle">
               {session.projectName && <span>{session.projectName}</span>}
-              {session.projectName && <span>·</span>}
-              <span>
-                {pendingPermissions.length > 0
-                  ? "Cần duyệt"
-                  : isRunning
-                    ? session.waitingSubagents
-                      ? "Chờ subagent"
-                      : "Đang chạy"
-                    : session.status === "error"
-                      ? "Lỗi"
-                      : "Sẵn sàng"}
-              </span>
+              <StatusSpinner
+                status={headerStatus}
+                waitingSubagents={Boolean(session.waitingSubagents)}
+                size="sm"
+              />
             </span>
           </div>
 

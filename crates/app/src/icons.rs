@@ -102,10 +102,12 @@ pub enum IconName {
     Mic,
     RotateCcw,
     Volume2,
+    // Session status spinner
+    StatusSpinner,
 }
 
 impl IconName {
-    pub const ALL: [Self; 69] = [
+    pub const ALL: [Self; 70] = [
         Self::Terminal,
         Self::Settings,
         Self::Search,
@@ -175,6 +177,7 @@ impl IconName {
         Self::Mic,
         Self::RotateCcw,
         Self::Volume2,
+        Self::StatusSpinner,
     ];
 
     /// Asset path looked up by [`AgentDeskAssets`], e.g. `"icons/terminal.svg"`.
@@ -249,6 +252,7 @@ impl IconName {
             Self::Mic => "icons/mic.svg",
             Self::RotateCcw => "icons/rotate-ccw.svg",
             Self::Volume2 => "icons/volume-2.svg",
+            Self::StatusSpinner => "icons/status-spinner.svg",
         }
     }
 
@@ -329,6 +333,7 @@ fn icon_bytes(name: IconName) -> &'static [u8] {
         IconName::Mic => include_bytes!("../assets/icons/mic.svg"),
         IconName::RotateCcw => include_bytes!("../assets/icons/rotate-ccw.svg"),
         IconName::Volume2 => include_bytes!("../assets/icons/volume-2.svg"),
+        IconName::StatusSpinner => include_bytes!("../assets/icons/status-spinner.svg"),
     }
 }
 
@@ -558,6 +563,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn status_spinner_icon_is_present_and_has_track_and_arc() {
+        let assets = AgentDeskAssets;
+        assert!(IconName::ALL.contains(&IconName::StatusSpinner));
+        let bytes = assets
+            .load(IconName::StatusSpinner.asset_path())
+            .expect("load")
+            .expect("status-spinner.svg bytes");
+        let svg = std::str::from_utf8(&bytes).expect("utf8");
+        assert!(svg.contains("viewBox=\"0 0 24 24\""));
+        assert!(svg.contains("stroke=\"currentColor\""));
+        assert!(svg.contains("stroke-opacity=\"0.2\""));
+        assert!(svg.contains("<circle"));
+        assert!(svg.contains("<path"));
     }
 
     #[test]

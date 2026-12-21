@@ -23,6 +23,8 @@ pub const MODAL_MS: u64 = 160;
 pub const LAYOUT_MS: u64 = 190;
 /// Subtle repeating pulse period for running-agent status dots.
 pub const PULSE_MS: u64 = 1400;
+/// Repeating rotation period for session status spinners (matches Go reference).
+pub const SPINNER_MS: u64 = 750;
 
 /// Restrained vertical offset for dropdown/popover enter motion (px).
 pub const OVERLAY_OFFSET_Y: f32 = 4.0;
@@ -174,10 +176,20 @@ pub fn micro_animation() -> Animation {
     Animation::new(Duration::from_millis(MICRO_MS)).with_easing(ease_out_quint_f32)
 }
 
+/// Maps a normalized animation delta in `[0.0, 1.0]` to radians in `[0.0, TAU]`.
+/// Non-finite (`NaN`) or out-of-range deltas are clamped safely.
+pub fn spinner_rotation_radians(delta: f32) -> f32 {
+    clamp_unit(delta) * std::f32::consts::TAU
+}
+
 pub fn running_pulse_animation() -> Animation {
     Animation::new(Duration::from_millis(PULSE_MS))
         .repeat()
         .with_easing(pulsating_between(0.45, 1.0))
+}
+
+pub fn spinner_rotation_animation() -> Animation {
+    Animation::new(Duration::from_millis(SPINNER_MS)).repeat()
 }
 
 /// Crisp enter animation for dropdowns, popovers, context menus, and reveals.
@@ -315,5 +327,17 @@ mod tests {
         assert!(tr.finish_if_current(open_gen));
         assert_eq!(tr.phase, SidebarTransitionPhase::Idle);
         assert!(!tr.is_animating());
+    }
+
+    #[test]
+    fn spinner_rotation_radians_maps_unit_interval_and_clamps_invalid_deltas() {
+        use std::f32::consts::{PI, TAU};
+        assert_eq!(SPINNER_MS, 750);
+        assert!((spinner_rotation_radians(0.0) - 0.0).abs() < 1e-6);
+        assert!((spinner_rotation_radians(0.5) - PI).abs() < 1e-5);
+        assert!((spinner_rotation_radians(1.0) - TAU).abs() < 1e-5);
+        assert_eq!(spinner_rotation_radians(-0.25), 0.0);
+        assert!((spinner_rotation_radians(2.5) - TAU).abs() < 1e-5);
+        assert_eq!(spinner_rotation_radians(f32::NAN), 0.0);
     }
 }
