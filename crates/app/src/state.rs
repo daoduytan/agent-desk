@@ -6700,8 +6700,6 @@ pub fn is_subagent_launch_only_message(msg: &ChatMessage) -> bool {
 
 /// Returns `true` iff a message has inline spawned subagents and its redundant
 /// subagent tool JSON block should be hidden on the message bubble.
-// Wired into chat_view.rs message rendering in Task 5.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn should_hide_redundant_subagent_tool_block(msg: &ChatMessage) -> bool {
     !msg.is_branch_context
         && !msg.spawned_subagents.is_empty()
@@ -6945,6 +6943,56 @@ pub fn build_chat_rows_with_subagents(
         rows.push(ChatRow::StreamingTurn);
     }
     rows
+}
+
+/// Ordered display slot for a secondary split pane's visible message slice,
+/// reusing [`build_chat_rows_with_subagents`] so interleaving and fallback
+/// deduplication stay identical to the primary chat timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecondaryPaneChatSlot {
+    Message { message_index: usize },
+    SubagentGroup { entries: Vec<InlineSubagentEntry> },
+    SubagentsFallback { subagent_ids: Vec<String> },
+}
+
+/// Flattens a secondary split pane's `visible_msgs` slice and `subagents` into
+/// chronological message/subagent slots using [`build_chat_rows_with_subagents`].
+/// Pure subagent launch-only messages are suppressed, while consecutive tool
+/// steps remain expanded in order as individual `Message` slots.
+pub fn build_secondary_pane_subagent_slots(
+    visible_msgs: &[ChatMessage],
+    subagents: &[SubagentInfo],
+) -> Vec<SecondaryPaneChatSlot> {
+    let rows = build_chat_rows_with_subagents(
+        visible_msgs,
+        0,
+        visible_msgs,
+        subagents,
+        false,
+        None,
+        false,
+    );
+    let mut slots = Vec::with_capacity(rows.len());
+    for row in rows {
+        match row {
+            ChatRow::Message { message_index } => {
+                slots.push(SecondaryPaneChatSlot::Message { message_index });
+            }
+            ChatRow::ToolGroup { message_indices } => {
+                for message_index in message_indices {
+                    slots.push(SecondaryPaneChatSlot::Message { message_index });
+                }
+            }
+            ChatRow::SubagentGroup { entries } => {
+                slots.push(SecondaryPaneChatSlot::SubagentGroup { entries });
+            }
+            ChatRow::SubagentsFallback { subagent_ids } => {
+                slots.push(SecondaryPaneChatSlot::SubagentsFallback { subagent_ids });
+            }
+            ChatRow::LoadMore { .. } | ChatRow::BranchDivider | ChatRow::StreamingTurn => {}
+        }
+    }
+    slots
 }
 
 /// Returns `true` for pure tool-step messages that collapse into `ChatRow::ToolGroup`
@@ -16797,6 +16845,213 @@ mod tests {
             empty_state.build_chat_rows(),
             vec![ChatRow::ToolGroup {
                 message_indices: vec![0],
+            }]
+        );
+    }
+
+    #[test]
+    fn secondary_pane_subagent_slots_match_primary_interleaving() {
+        use agent_desk_core::models::SpawnedSubagentRef;
+
+        let make_sub = |id: &str,
+                        name: &str,
+                        role: &str,
+                        status: SessionStatus,
+                        parent_step: Option<i64>,
+                        spawn_order: usize| SubagentInfo {
+            id: id.into(),
+            parent_id: "p1".into(),
+            name: name.into(),
+            role: role.into(),
+            status,
+            parent_step_index: parent_step,
+            spawn_order,
+            ..SubagentInfo::default()
+        };
+        let make_chat = |id: &str,
+                         step_index: i64,
+                         role: &str,
+                         content: &str,
+                         tool_name: &str,
+                         spawned: Vec<SpawnedSubagentRef>| ChatMessage {
+            id: id.into(),
+            session_id: "p1".into(),
+            step_index,
+            role: role.into(),
+            content: content.into(),
+            tool_name: tool_name.into(),
+            spawned_subagents: spawned,
+            ..ChatMessage::default()
+        };
+
+        let visible_msgs = vec![
+            make_chat(
+                "m-pure",
+                10,
+                "assistant",
+                "Tool: invoke_subagent",
+                "invoke_subagent",
+                vec![SpawnedSubagentRef {
+                    id: "SUB-A".into(),
+                    name: "Alpha".into(),
+                    role: "research".into(),
+                }],
+            ),
+            make_chat(
+                "m-mix",
+                11,
+                "assistant",
+                "read_file: a.rs",
+                "read_file",
+                vec![SpawnedSubagentRef {
+                    id: "sub-mix".into(),
+                    name: "Mixer".into(),
+                    role: "worker".into(),
+                }],
+            ),
+            make_chat(
+                "m-tool-1",
+                12,
+                "assistant",
+                "read_file: b.rs",
+                "read_file",
+                Vec::new(),
+            ),
+            make_chat(
+                "m-tool-2",
+                13,
+                "assistant",
+                "read_file: c.rs",
+                "read_file",
+                Vec::new(),
+            ),
+            make_chat(
+                "m-prose",
+                14,
+                "assistant",
+                "Starting reviewer",
+                "invoke_subagent",
+                vec![SpawnedSubagentRef {
+                    id: "sub-prose".into(),
+                    name: "Reviewer".into(),
+                    role: "review".into(),
+                }],
+            ),
+        ];
+
+        let subagents = vec![
+            make_sub(
+                "sub-old-active",
+                "OldActive",
+                "worker",
+                SessionStatus::Running,
+                Some(2),
+                0,
+            ),
+            make_sub(
+                "sub-old-done",
+                "OldDone",
+                "worker",
+                SessionStatus::Idle,
+                Some(3),
+                0,
+            ),
+            make_sub(
+                "sub-a",
+                "Alpha",
+                "research",
+                SessionStatus::Running,
+                Some(10),
+                0,
+            ),
+            make_sub(
+                "sub-mix",
+                "Mixer",
+                "worker",
+                SessionStatus::Idle,
+                Some(11),
+                0,
+            ),
+            make_sub(
+                "sub-prose",
+                "Reviewer",
+                "review",
+                SessionStatus::Idle,
+                Some(14),
+                0,
+            ),
+            make_sub(
+                "sub-tail",
+                "Tailer",
+                "scout",
+                SessionStatus::Idle,
+                Some(20),
+                0,
+            ),
+            make_sub(
+                "sub-unanchored",
+                "Legacy",
+                "helper",
+                SessionStatus::Idle,
+                None,
+                0,
+            ),
+        ];
+
+        let slots = build_secondary_pane_subagent_slots(&visible_msgs, &subagents);
+        assert_eq!(
+            slots,
+            vec![
+                // Pure launch step (index 0) is suppressed; its subagent group renders inline.
+                SecondaryPaneChatSlot::SubagentGroup {
+                    entries: vec![InlineSubagentEntry {
+                        id: "sub-a".into(),
+                        fallback_name: "Alpha".into(),
+                        fallback_role: "research".into(),
+                    }],
+                },
+                // Mixed tool step (index 1) stays visible, followed by its inline subagent.
+                SecondaryPaneChatSlot::Message { message_index: 1 },
+                SecondaryPaneChatSlot::SubagentGroup {
+                    entries: vec![InlineSubagentEntry {
+                        id: "sub-mix".into(),
+                        fallback_name: "Mixer".into(),
+                        fallback_role: "worker".into(),
+                    }],
+                },
+                // Consecutive pure tool steps stay expanded in order as Message slots.
+                SecondaryPaneChatSlot::Message { message_index: 2 },
+                SecondaryPaneChatSlot::Message { message_index: 3 },
+                // Prose launch step (index 4) stays visible, followed by its inline subagent.
+                SecondaryPaneChatSlot::Message { message_index: 4 },
+                SecondaryPaneChatSlot::SubagentGroup {
+                    entries: vec![InlineSubagentEntry {
+                        id: "sub-prose".into(),
+                        fallback_name: "Reviewer".into(),
+                        fallback_role: "review".into(),
+                    }],
+                },
+                // Trailing anchored subagent renders after last visible turn.
+                SecondaryPaneChatSlot::SubagentGroup {
+                    entries: vec![InlineSubagentEntry {
+                        id: "sub-tail".into(),
+                        fallback_name: "Tailer".into(),
+                        fallback_role: "scout".into(),
+                    }],
+                },
+                // Fallback deduplicates inline IDs and omits evicted finished sub-old-done.
+                SecondaryPaneChatSlot::SubagentsFallback {
+                    subagent_ids: vec!["sub-old-active".into(), "sub-unanchored".into()],
+                },
+            ]
+        );
+
+        // Empty message window falls back cleanly to all subagents.
+        let empty_slots = build_secondary_pane_subagent_slots(&[], &subagents[..2]);
+        assert_eq!(
+            empty_slots,
+            vec![SecondaryPaneChatSlot::SubagentsFallback {
+                subagent_ids: vec!["sub-old-active".into(), "sub-old-done".into()],
             }]
         );
     }
