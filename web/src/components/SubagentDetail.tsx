@@ -603,11 +603,11 @@ export function SubagentDetail({
             </p>
           </div>
         ) : (
-          buildChatStreamItems(messages).map((streamItem) => {
+          buildChatStreamItems(messages, { isSubagentView: true }).map((streamItem) => {
             if (streamItem.type === "tool_group") {
               return <ToolGroup key={streamItem.key} steps={streamItem.steps} />;
             }
-            if (streamItem.type === "branch_divider") {
+            if (streamItem.type !== "message") {
               return null;
             }
             const msg = streamItem.message;

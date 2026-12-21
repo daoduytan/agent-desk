@@ -266,6 +266,12 @@ export function formatBranchOriginBanner(origin: SessionBranchOrigin): string {
   return `Nhánh từ ${sourceTitle} (bước #${origin.sourceStepIndex}, ${origin.snapshotCount} tin nhắn)`;
 }
 
+export interface SpawnedSubagentRef {
+  id: string;
+  name: string;
+  role?: string;
+}
+
 export interface SubagentInfo {
   id: string;
   parentId: string;
@@ -276,6 +282,8 @@ export interface SubagentInfo {
   activity?: string;
   nestingDepth?: number;
   hasPendingPermission?: boolean;
+  parentStepIndex?: number;
+  spawnOrder?: number;
   updatedAt: number;
 }
 
@@ -426,6 +434,7 @@ export interface ChatMessage {
   backendSessionId?: string;
   sourceStepIndex?: number;
   isBranchContext: boolean;
+  spawnedSubagents?: SpawnedSubagentRef[];
   createdAt: number;
 }
 
