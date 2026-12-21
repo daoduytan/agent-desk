@@ -72,14 +72,41 @@ pub trait DesktopTtsBackend: Send + Sync {
     fn stop(&self);
 }
 
-/// Boundary trait reserved for Stage 5D-2 native desktop STT (`Speech.framework`).
-pub trait DesktopSttBackend: Send + Sync {
-    fn is_supported(&self) -> bool;
-    fn start(&self, lang: VoiceLang) -> Result<(), String>;
-    fn stop(&self);
+/// Combined macOS Microphone + Speech Recognition permission status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SttPermissionStatus {
+    NotDetermined,
+    Authorized,
+    MicDenied,
+    SpeechDenied,
+    Restricted,
+    Unavailable,
 }
 
-/// Placeholder STT backend used in Stage 5D-1 before macOS `Speech.framework` integration.
+/// Asynchronous events emitted by a [`DesktopSttBackend`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SttEvent {
+    PermissionUpdated(SttPermissionStatus),
+    ListeningChanged(bool),
+    Interim { generation: u64, text: String },
+    Final { generation: u64, text: String },
+    Error { generation: u64, message: String },
+}
+
+/// Thread-safe callback sink receiving events from a [`DesktopSttBackend`].
+pub type SttEventSink = Arc<dyn Fn(SttEvent) + Send + Sync>;
+
+/// Platform abstraction for native desktop STT (`Speech.framework` on macOS).
+pub trait DesktopSttBackend: Send + Sync {
+    fn is_supported(&self) -> bool;
+    fn permission_status(&self) -> SttPermissionStatus;
+    fn set_event_sink(&self, sink: SttEventSink);
+    fn request_permissions(&self);
+    fn start(&self, generation: u64, lang: VoiceLang) -> Result<(), String>;
+    fn stop(&self, discard_result: bool);
+}
+
+/// Placeholder STT backend used on non-macOS targets and hardware-free tests.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoopSttBackend;
 
@@ -88,11 +115,19 @@ impl DesktopSttBackend for NoopSttBackend {
         false
     }
 
-    fn start(&self, _lang: VoiceLang) -> Result<(), String> {
-        Err("Nhập giọng nói trực tiếp trên Desktop sẽ được kích hoạt ở nhịp 5D-2.".to_string())
+    fn permission_status(&self) -> SttPermissionStatus {
+        SttPermissionStatus::Unavailable
     }
 
-    fn stop(&self) {}
+    fn set_event_sink(&self, _sink: SttEventSink) {}
+
+    fn request_permissions(&self) {}
+
+    fn start(&self, _generation: u64, _lang: VoiceLang) -> Result<(), String> {
+        Err("Native speech recognition is only available on macOS.".to_string())
+    }
+
+    fn stop(&self, _discard_result: bool) {}
 }
 
 /// Parses `say -v '?'` stdout lines into normalized [`SystemVoiceInfo`] entries.
@@ -964,6 +999,9 @@ malformed line without locale
 
         let noop = NoopSttBackend;
         assert!(!noop.is_supported());
+        assert_eq!(noop.permission_status(), SttPermissionStatus::Unavailable);
+        assert!(noop.start(1, VoiceLang::EnUs).is_err());
+        noop.stop(true);
         drop(rt);
     }
 }
