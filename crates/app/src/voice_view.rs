@@ -218,11 +218,23 @@ impl AgentDeskView {
         if trimmed.is_empty() {
             return;
         }
+        // Echo prevention: synchronously cancel active/starting STT and pending auto-listen
+        // timers before enqueueing TTS playback.
+        let _ = self.cancel_voice_listening_and_auto_listen_inner();
+        self.enqueue_voice_text_raw(trimmed.to_string(), priority, message_key);
+    }
+
+    fn enqueue_voice_text_raw(
+        &mut self,
+        trimmed: String,
+        priority: SpeechPriority,
+        message_key: Option<String>,
+    ) {
         self.voice_req_seq = self.voice_req_seq.saturating_add(1);
         let id = format!("desktop-voice-{}", self.voice_req_seq);
         self.voice_runtime.enqueue(SpeechRequest {
             id,
-            text: trimmed.to_string(),
+            text: trimmed,
             priority,
             message_key,
             lang: self.state.voice.settings.lang,
@@ -322,7 +334,9 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    pub(crate) fn cancel_voice_listening_and_auto_listen(&mut self, cx: &mut Context<Self>) {
+    /// Synchronously cancels active/starting STT and invalidates any pending `auto_listen` timer.
+    /// Returns `true` when listening state changed so UI callers can notify.
+    fn cancel_voice_listening_and_auto_listen_inner(&mut self) -> bool {
         self.state.voice.pending_start_origin = None;
         self.state.voice.cancel_pending_auto_listen();
         if self.voice_stt_starting {
@@ -338,6 +352,13 @@ impl AgentDeskView {
             self.state.voice.listening = false;
             self.state.voice.interim_transcript.clear();
             self.voice_runtime.stop_listening(true);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn cancel_voice_listening_and_auto_listen(&mut self, cx: &mut Context<Self>) {
+        if self.cancel_voice_listening_and_auto_listen_inner() {
             cx.notify();
         }
     }
@@ -551,13 +572,17 @@ impl AgentDeskView {
     }
 
     fn enqueue_voice_confirmation(&mut self, confirmation: String, auto_listen_after: bool) {
-        if confirmation.trim().is_empty() {
+        let trimmed = confirmation.trim();
+        if trimmed.is_empty() {
             return;
         }
+        // Cancel active/starting STT and stale auto-listen timers BEFORE arming the
+        // confirmation utterance so `auto_listen_armed` is preserved cleanly.
+        let _ = self.cancel_voice_listening_and_auto_listen_inner();
         if auto_listen_after && self.state.voice.settings.input_mode == VoiceInputMode::AutoListen {
             self.state.voice.arm_auto_listen_for_next_tts();
         }
-        self.enqueue_voice_text(confirmation, SpeechPriority::High, None);
+        self.enqueue_voice_text_raw(trimmed.to_string(), SpeechPriority::High, None);
     }
 
     fn handle_voice_final_transcript(
@@ -729,6 +754,11 @@ impl AgentDeskView {
                         && self.state.new_session_draft.is_none();
                     if can_auto_send {
                         if !self.state.composer_eligibility().is_editable() {
+                            self.composer_preview_mode = false;
+                            self.composer.update(cx, |composer, cx| {
+                                composer.restore_text(merged, cx);
+                            });
+                            self.sync_composer_state(cx);
                             self.state.voice.set_status_hint(Some(
                                 "Cannot send right now in the current session state.".to_string(),
                             ));
@@ -770,6 +800,7 @@ impl AgentDeskView {
                 self.state.voice.set_available_voices(voices);
             }
             VoiceRuntimeEvent::SpeechStarted { message_key, .. } => {
+                self.state.voice.invalidate_auto_listen_timer();
                 self.state.voice.set_speaking(true, message_key);
             }
             VoiceRuntimeEvent::SpeechFinished { completed, .. } => {
@@ -827,6 +858,7 @@ impl AgentDeskView {
             VoiceRuntimeEvent::SttFinal { generation, text } => {
                 if generation == 0
                     || generation <= self.voice_stt_last_final_gen
+                    || generation <= self.voice_stt_ended_gen
                     || generation < self.state.voice.listening_generation
                     || self.voice_stt_cancel_pending
                     || !self.state.voice.settings.enabled

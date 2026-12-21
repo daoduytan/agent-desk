@@ -4563,6 +4563,11 @@ impl AgentDeskView {
                         self.restore_previous_focus(window, cx);
                         let origin = if self.state.new_session_draft.is_some() {
                             crate::voice_state::VoiceSttOrigin::NewSession
+                        } else if matches!(
+                            resolve_active_voice_target(&self.state),
+                            Some(VoiceTarget::Subagent { .. })
+                        ) {
+                            crate::voice_state::VoiceSttOrigin::Subagent
                         } else {
                             crate::voice_state::VoiceSttOrigin::Chat
                         };
@@ -6406,6 +6411,7 @@ impl AgentDeskView {
                 self.state.load_error = None;
                 self.sync_composer_state(cx);
                 self.sync_wizard_input_to_active_step(cx);
+                self.handle_voice_target_changed(cx);
                 let focus_handle = self.composer.read(cx).focus_handle().clone();
                 window.focus(&focus_handle);
             }
@@ -6436,6 +6442,7 @@ impl AgentDeskView {
         if self.state.begin_sub_session_draft(&parent_session_id) {
             self.sync_composer_state(cx);
             self.sync_wizard_input_to_active_step(cx);
+            self.handle_voice_target_changed(cx);
             let focus_handle = self.composer.read(cx).focus_handle().clone();
             window.focus(&focus_handle);
         } else {
@@ -6473,6 +6480,7 @@ impl AgentDeskView {
         ) {
             self.sync_composer_state(cx);
             self.sync_wizard_input_to_active_step(cx);
+            self.handle_voice_target_changed(cx);
             let focus_handle = self.composer.read(cx).focus_handle().clone();
             window.focus(&focus_handle);
         } else {
