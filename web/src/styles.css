@@ -2643,12 +2643,54 @@ button:disabled {
 
 .subagents-card {
   flex-shrink: 0;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--border-hairline);
-  background: #0d1016;
+  width: 100%;
+  margin: 4px 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-card);
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.inline-subagents-group {
+  flex-shrink: 0;
+  width: 100%;
+  margin: 2px 0;
+  padding: 8px;
+  border-radius: 12px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-card);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.inline-subagents-group--single {
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+
+.inline-subagents-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+
+.inline-subagents-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.inline-subagents-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .subagents-card-head {
@@ -2846,6 +2888,18 @@ button:disabled {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.subagent-depth-badge {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--accent-cyan-surface);
+  border: 1px solid var(--accent-cyan-border);
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-cyan-ink);
 }
 
 .subagent-row-summary {
