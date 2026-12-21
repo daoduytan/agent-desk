@@ -479,6 +479,39 @@ export interface AgentModelCatalog {
   updatedAtMs?: number | null;
 }
 
+export type ModelDiscoverySource =
+  | "none"
+  | "cli"
+  | "rpc"
+  | "acp_session_probe"
+  | "cache_file"
+  | "cached";
+
+export interface AgentDiscoveryStatus {
+  agentType: AgentType;
+  installed: boolean;
+  binaryPath?: string | null;
+  source: ModelDiscoverySource;
+  lastError?: string | null;
+  updatedAtMs?: number | null;
+}
+
+export interface CodingAgentSettings {
+  defaultAgent: AgentType;
+  disabledAgents?: AgentType[];
+  defaultModels?: Record<string, string>;
+}
+
+export interface CodingAgentsSettingsResponse {
+  settings: CodingAgentSettings;
+  statuses: AgentDiscoveryStatus[];
+  activeSessionCounts: Record<string, number>;
+}
+
+export interface RefreshModelsResponse extends AgentModelCatalog {
+  statuses?: AgentDiscoveryStatus[];
+}
+
 export interface ServerStreamingTurn {
   sessionId: string;
   userPrompt: string;
@@ -655,6 +688,8 @@ export type WsServerMessage =
       availableModels: AgentModelInfo[];
       defaultModelId: string | null;
       modelsCatalog?: AgentModelCatalog;
+      codingAgentSettings?: CodingAgentSettings;
+      agentDiscoveryStatuses?: AgentDiscoveryStatus[];
       sessionErrors: Record<string, string>;
       keepAwake?: boolean;
       remoteIntercept: boolean;
@@ -663,7 +698,13 @@ export type WsServerMessage =
   | {
       type: "modelsCatalogUpdated";
       modelsCatalog: AgentModelCatalog;
+      agentDiscoveryStatuses?: AgentDiscoveryStatus[];
       availableModels: AgentModelInfo[];
+      defaultModelId: string | null;
+    }
+  | {
+      type: "codingAgentSettingsUpdated";
+      codingAgentSettings: CodingAgentSettings;
       defaultModelId: string | null;
     }
   | {
@@ -720,6 +761,8 @@ export interface StateResponse {
   availableModels: AgentModelInfo[];
   defaultModelId: string | null;
   modelsCatalog?: AgentModelCatalog;
+  codingAgentSettings?: CodingAgentSettings;
+  agentDiscoveryStatuses?: AgentDiscoveryStatus[];
   sessionErrors: Record<string, string>;
   warnings: string[];
   keepAwake: boolean;

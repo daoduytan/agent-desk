@@ -3,10 +3,7 @@
 use agent_desk_core::tunnel::TunnelState;
 use agent_desk_core::workflow::WorkflowRunStatus;
 use agent_desk_server::ServerRuntimeStatus;
-use gpui::{
-    Context, Div, FontWeight, MouseButton, Rgba, Stateful, WindowControlArea, div, prelude::*, px,
-    rgba,
-};
+use gpui::{Context, Div, MouseButton, Rgba, Stateful, WindowControlArea, div, prelude::*, px};
 
 use crate::icons::{IconName, icon};
 use crate::remote_access_state::SettingsTab;
@@ -223,50 +220,26 @@ impl AgentDeskView {
         let tools_model = self.top_bar_tools_model();
         let tools_open = self.state.tools_dropdown_open;
         let tools_lit = tools_model.trigger_active || tools_open;
-        let trigger_bg = if tools_lit {
-            p.bg_raised
-        } else {
-            rgba(0x0000_0000)
-        };
-        let trigger_border = if tools_lit {
-            p.border_strong
-        } else {
-            rgba(0x0000_0000)
-        };
-        let trigger_ink = if tools_lit {
-            p.text_primary
-        } else {
-            p.text_secondary
-        };
 
-        let tools_btn = div()
-            .id("top-bar-tools-btn")
-            .w(px(26.0))
-            .h(px(26.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(trigger_border)
-            .bg(trigger_bg)
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(|style| style.bg(p.bg_hover))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.state.tools_dropdown_open = !this.state.tools_dropdown_open;
-                if this.state.tools_dropdown_open {
-                    this.close_sidebar_popover(cx);
-                    this.close_inbox_overlays(cx);
-                }
-                cx.notify();
-            }))
-            .text_size(px(14.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(trigger_ink)
-            .child(tools_model.trigger_label);
+        let tools_btn = ui_kit::icon_button(
+            "top-bar-tools-btn",
+            IconName::MoreHorizontal,
+            px(26.0),
+            px(15.0),
+            tools_lit,
+            p,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.state.tools_dropdown_open = !this.state.tools_dropdown_open;
+            if this.state.tools_dropdown_open {
+                this.close_sidebar_popover(cx);
+                this.close_inbox_overlays(cx);
+            }
+            cx.notify();
+        }));
 
         let settings_active = self.state.active_modal == ActiveModal::Settings;
         let indicator = settings_indicator(

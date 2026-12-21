@@ -2615,12 +2615,13 @@ impl AgentDeskView {
         Some(
             div()
                 .id("ext-modal-backdrop")
+                .occlude()
                 .absolute()
                 .top(px(0.0))
                 .left(px(0.0))
                 .w_full()
                 .h_full()
-                .bg(crate::theme::status_tint_for_hex(0x000000, 0.667, p))
+                .bg(crate::theme::modal_backdrop_color(self.state.theme.mode, p))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2639,6 +2640,7 @@ impl AgentDeskView {
                             cx.stop_propagation();
                         })
                         .w(px(560.0))
+                        .max_w_full()
                         .max_h(px(620.0))
                         .rounded(px(10.0))
                         .border_1()

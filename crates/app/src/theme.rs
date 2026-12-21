@@ -378,6 +378,19 @@ pub fn status_tint_for_hex(hex: u32, alpha: f32, p: &ThemeTokens) -> Rgba {
     }
 }
 
+/// Translucent scrim painted behind full-window modals and the image lightbox.
+/// Dark mode tints the active scheme's deepest surface (`bg_deep`); Light mode
+/// uses a subtle slate dim matching the Go reference (`.chat-wf-modal-backdrop`).
+pub fn modal_backdrop_color(mode: ThemeMode, p: &ThemeTokens) -> Rgba {
+    match mode {
+        ThemeMode::Dark => Rgba {
+            a: 0.68,
+            ..p.bg_deep
+        },
+        ThemeMode::Light => rgba_u8(0x0f172a, 0.32),
+    }
+}
+
 /// Swatch preview metadata for one polarity of a color scheme (port of
 /// `ColorSchemeMeta`/`VariantMeta` in `lib/theme.ts`).
 #[derive(Debug, Clone, Copy)]
@@ -864,6 +877,32 @@ mod tests {
                 assert!((tint.a - 0.2).abs() < 1e-4);
                 assert_eq!(tint.r, p.status_positive_ink.r);
             }
+        }
+    }
+
+    #[test]
+    fn modal_backdrop_color_uses_dark_scrim_in_dark_mode_and_subtle_dim_in_light_mode() {
+        for scheme in ColorSchemeId::ALL {
+            let dark_p = palette(scheme, ThemeMode::Dark);
+            let dark = modal_backdrop_color(ThemeMode::Dark, dark_p);
+            assert!((dark.a - 0.68).abs() < 1e-4, "{scheme:?} dark alpha");
+            assert_eq!(dark.r, dark_p.bg_deep.r, "{scheme:?} dark r");
+            assert_eq!(dark.g, dark_p.bg_deep.g, "{scheme:?} dark g");
+            assert_eq!(dark.b, dark_p.bg_deep.b, "{scheme:?} dark b");
+            let dark_luma = 0.2126 * dark.r + 0.7152 * dark.g + 0.0722 * dark.b;
+            assert!(
+                dark_luma < 0.25,
+                "{scheme:?} dark backdrop must be dark, got luma {dark_luma}"
+            );
+
+            let light_p = palette(scheme, ThemeMode::Light);
+            let light = modal_backdrop_color(ThemeMode::Light, light_p);
+            assert!((light.a - 0.32).abs() < 1e-4, "{scheme:?} light alpha");
+            let light_luma = 0.2126 * light.r + 0.7152 * light.g + 0.0722 * light.b;
+            assert!(
+                light_luma < 0.2,
+                "{scheme:?} light backdrop should use a dark translucent slate tint"
+            );
         }
     }
 }

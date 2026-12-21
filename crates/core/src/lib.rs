@@ -8,6 +8,7 @@ pub mod auto_approve;
 pub mod automation;
 pub mod branch;
 pub mod codex;
+pub mod coding_agents;
 pub mod editors;
 pub mod extensions;
 pub mod gitdiff;

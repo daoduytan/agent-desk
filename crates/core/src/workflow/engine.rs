@@ -2794,7 +2794,9 @@ impl WorkflowEngine {
         }
 
         enum PostNewAction {
-            NotifyOnly,
+            NotifyOnly {
+                sweep_auto_approve: bool,
+            },
             NotifyAndPush(Vec<WorkflowPushAlert>),
             Advance {
                 eff: Option<AdvanceEffects>,
@@ -2803,6 +2805,7 @@ impl WorkflowEngine {
         }
 
         let action = {
+            let mut bound_new_sid = false;
             let mut guard = self.lock_mu();
             if guard.closed {
                 if guard
@@ -2856,6 +2859,7 @@ impl WorkflowEngine {
                     run.updated_at_ms = now_ms;
                     let _ = upsert_workflow_run(store, &run);
                     self.rebuild_auto_approve_sessions_locked(store);
+                    bound_new_sid = true;
                 }
             }
 
@@ -2872,7 +2876,9 @@ impl WorkflowEngine {
                 run.updated_at_ms = now_ms;
                 let _ = upsert_workflow_run(store, &run);
                 self.rebuild_auto_approve_sessions_locked(store);
-                PostNewAction::NotifyOnly
+                PostNewAction::NotifyOnly {
+                    sweep_auto_approve: false,
+                }
             } else if result.is_err() || in_flight.early_error.is_some() {
                 if run.status == WorkflowRunStatus::Cancelled {
                     return;
@@ -2909,7 +2915,9 @@ impl WorkflowEngine {
                         let _ = upsert_workflow_run(store, &run);
                     }
                     self.rebuild_auto_approve_sessions_locked(store);
-                    PostNewAction::NotifyOnly
+                    PostNewAction::NotifyOnly {
+                        sweep_auto_approve: false,
+                    }
                 } else {
                     let sess_opt = cache.get_session(&new_sid);
                     if let Some(ref sess) = sess_opt
@@ -2960,7 +2968,11 @@ impl WorkflowEngine {
                             run.updated_at_ms = now_ms;
                             let _ = upsert_workflow_run(store, &run);
                             self.rebuild_auto_approve_sessions_locked(store);
-                            PostNewAction::NotifyOnly
+                            PostNewAction::NotifyOnly {
+                                sweep_auto_approve: bound_new_sid
+                                    && run.status.is_active()
+                                    && run.auto_approve,
+                            }
                         }
                     }
                 }
@@ -2968,7 +2980,12 @@ impl WorkflowEngine {
         };
 
         match action {
-            PostNewAction::NotifyOnly => self.notify_state_changed(),
+            PostNewAction::NotifyOnly { sweep_auto_approve } => {
+                self.notify_state_changed();
+                if sweep_auto_approve {
+                    self.sweep_auto_approve();
+                }
+            }
             PostNewAction::NotifyAndPush(pushes) => {
                 self.notify_state_changed();
                 for alert in pushes {
@@ -7424,6 +7441,79 @@ mod tests {
             )
             .unwrap();
         assert_eq!(run2.node_id, DEFAULT_WORKFLOW_NODE_ID);
+
+        engine.shutdown();
+    }
+
+    #[test]
+    fn finish_new_session_dispatch_sweeps_auto_approve_when_enabled_in_flight() {
+        let env = TestEnv::new("wf-new-session-auto-approve-sweep");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, Arc::clone(&runner), Arc::clone(&notifier));
+
+        let ws = env.dir.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_str = ws.to_string_lossy().into_owned();
+
+        let (hook_tx, hook_rx) = std::sync::mpsc::channel::<String>();
+        let (rid_tx, rid_rx) = std::sync::mpsc::channel::<String>();
+        let rid_rx = Arc::new(Mutex::new(rid_rx));
+        runner.set_on_start_hook(Box::new(move |sid, eng| {
+            let rid = rid_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .expect("run id should be sent");
+            let _ = eng.set_run_auto_approve(&rid, true, BASE_TS + 1_500);
+            let _ = hook_tx.send(sid.to_string());
+        }));
+
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "In-flight Auto Approve".into(),
+                    workspace_path: ws_str,
+                    auto_approve: Some(false),
+                    steps: vec![WorkflowStepSpec {
+                        title: "Step 0".into(),
+                        kind: WorkflowStepKind::AgentPrompt,
+                        session_mode: Some(WorkflowSessionMode::New),
+                        prompt: "Spawn subagent".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        rid_tx.send(run.id.clone()).unwrap();
+
+        // Wait for start_new_session hook to enable auto_approve before finish_new_session_dispatch binds sid.
+        let sid = hook_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("on_start_hook should fire");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let current = engine.get_run(&run.id).unwrap();
+            if current.current_session_id == sid {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected new session id bound, got {current:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(engine.auto_approve_session_snapshot().contains(&sid));
+        // Sweep 1 ran inside set_run_auto_approve before `sid` was bound;
+        // Sweep 2 must run after finish_new_session_dispatch binds `sid`.
+        assert!(
+            notifier.sweeps() >= 2,
+            "expected a post-bind auto-approve sweep, got {}",
+            notifier.sweeps()
+        );
 
         engine.shutdown();
     }

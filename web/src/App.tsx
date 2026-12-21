@@ -73,12 +73,14 @@ import {
   resolveRootSession,
   type AccessEndpoint,
   type AcpEvent,
+  type AgentDiscoveryStatus,
   type AgentModelCatalog,
   type AgentModelInfo,
   type AppInfo,
   type AutoApproveConfig,
   type AutomationJob,
   type AutomationRun,
+  type CodingAgentSettings,
   type EditorsSnapshot,
   type ExtensionsSummary,
   type GitAccountPublic,
@@ -210,6 +212,11 @@ export function App() {
   const [availableModels, setAvailableModels] = useState<AgentModelInfo[]>([]);
   const [defaultModelId, setDefaultModelId] = useState<string | null>(null);
   const [modelsCatalog, setModelsCatalog] = useState<AgentModelCatalog>({});
+  const [codingAgentSettings, setCodingAgentSettings] =
+    useState<CodingAgentSettings>({ defaultAgent: "antigravity" });
+  const [agentDiscoveryStatuses, setAgentDiscoveryStatuses] = useState<
+    AgentDiscoveryStatus[]
+  >([]);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [sessionErrors, setSessionErrors] = useState<Record<string, string>>(
     {}
@@ -343,6 +350,12 @@ export function App() {
       setAvailableModels(state.availableModels);
       setDefaultModelId(state.defaultModelId);
       setModelsCatalog(state.modelsCatalog ?? {});
+      if (state.codingAgentSettings) {
+        setCodingAgentSettings(state.codingAgentSettings);
+      }
+      if (state.agentDiscoveryStatuses) {
+        setAgentDiscoveryStatuses(state.agentDiscoveryStatuses);
+      }
       setSessionErrors(state.sessionErrors);
       sessionErrorsRef.current = state.sessionErrors;
       if (!voiceInitializedRef.current) {
@@ -886,6 +899,12 @@ export function App() {
             setAvailableModels(msg.availableModels);
             setDefaultModelId(msg.defaultModelId);
             setModelsCatalog(msg.modelsCatalog ?? {});
+            if (msg.codingAgentSettings) {
+              setCodingAgentSettings(msg.codingAgentSettings);
+            }
+            if (msg.agentDiscoveryStatuses) {
+              setAgentDiscoveryStatuses(msg.agentDiscoveryStatuses);
+            }
             setSessionErrors(msg.sessionErrors);
             if (typeof msg.keepAwake === "boolean") {
               setKeepAwake(msg.keepAwake);
@@ -900,7 +919,14 @@ export function App() {
           }
           case "modelsCatalogUpdated":
             setModelsCatalog(msg.modelsCatalog ?? {});
+            if (msg.agentDiscoveryStatuses) {
+              setAgentDiscoveryStatuses(msg.agentDiscoveryStatuses);
+            }
             setAvailableModels(msg.availableModels);
+            setDefaultModelId(msg.defaultModelId);
+            break;
+          case "codingAgentSettingsUpdated":
+            setCodingAgentSettings(msg.codingAgentSettings);
             setDefaultModelId(msg.defaultModelId);
             break;
           case "acpEvent":
@@ -944,30 +970,41 @@ export function App() {
     };
   }, [authenticated, applyAcpEvent, loadState]);
 
-  const handleRefreshModels = useCallback(async () => {
-    if (refreshingModels) return;
-    setRefreshingModels(true);
-    try {
-      const nextCatalog = await refreshModels();
-      setModelsCatalog(nextCatalog ?? {});
-      const agy = nextCatalog?.antigravity;
-      if (Array.isArray(agy)) {
-        setAvailableModels(agy);
-        const marked = agy.find((m) => m.isDefault);
-        if (marked) {
-          setDefaultModelId(marked.id);
+  const handleRefreshModels = useCallback(
+    async (agentType?: string) => {
+      if (refreshingModels) return;
+      setRefreshingModels(true);
+      try {
+        const res = await refreshModels(agentType);
+        const { statuses, ...nextCatalog } = res ?? {};
+        setModelsCatalog(nextCatalog);
+        if (Array.isArray(statuses)) {
+          setAgentDiscoveryStatuses(statuses);
         }
+        const agy = nextCatalog?.antigravity;
+        if (Array.isArray(agy)) {
+          setAvailableModels(agy);
+          const userAgyDefault =
+            codingAgentSettings.defaultModels?.antigravity?.trim();
+          const marked = agy.find((m) => m.isDefault);
+          if (userAgyDefault) {
+            setDefaultModelId(userAgyDefault);
+          } else if (marked) {
+            setDefaultModelId(marked.id);
+          }
+        }
+      } catch (err) {
+        setGlobalError(
+          err instanceof Error
+            ? err.message
+            : "Không thể làm mới danh sách model."
+        );
+      } finally {
+        setRefreshingModels(false);
       }
-    } catch (err) {
-      setGlobalError(
-        err instanceof Error
-          ? err.message
-          : "Không thể làm mới danh sách model."
-      );
-    } finally {
-      setRefreshingModels(false);
-    }
-  }, [refreshingModels]);
+    },
+    [refreshingModels, codingAgentSettings.defaultModels]
+  );
 
   // Check existing browser PushManager subscription on mount/auth
   useEffect(() => {
@@ -1710,6 +1747,18 @@ export function App() {
         accessUrls={accessUrls}
         nodeName={nodeName}
         authRequired={authRequired}
+        modelsCatalog={modelsCatalog}
+        codingAgentSettings={codingAgentSettings}
+        agentDiscoveryStatuses={agentDiscoveryStatuses}
+        refreshingModels={refreshingModels}
+        onRefreshModels={handleRefreshModels}
+        onCodingAgentSettingsUpdated={(next, statuses) => {
+          setCodingAgentSettings(next);
+          if (statuses) setAgentDiscoveryStatuses(statuses);
+          const userAgy = next.defaultModels?.antigravity?.trim();
+          const agyDef = modelsCatalog.antigravity?.find((m) => m.isDefault);
+          setDefaultModelId(userAgy || agyDef?.id || null);
+        }}
         onKeepAwakeUpdated={setKeepAwake}
         onAutoApproveUpdated={(next) =>
           setAutoApprove(normalizeAutoApprove(next))

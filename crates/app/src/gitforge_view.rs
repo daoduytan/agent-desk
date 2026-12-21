@@ -2281,6 +2281,7 @@ impl AgentDeskView {
         let mut modal = div()
             .id("gitforge-accounts-modal-dialog")
             .w(px(680.0))
+            .max_w_full()
             .max_h(px(620.0))
             .rounded(px(12.0))
             .border_1()
@@ -2380,9 +2381,8 @@ impl AgentDeskView {
             );
 
         let mut body = div()
-            .id("gf-accounts-modal-body")
-            .flex_1()
-            .overflow_y_scroll()
+            .w_full()
+            .min_w_0()
             .p(px(16.0))
             .flex()
             .flex_col()
@@ -2796,7 +2796,15 @@ impl AgentDeskView {
             }
         }
 
-        modal = modal.child(body);
+        modal = modal.child(
+            div()
+                .id("gf-accounts-modal-body")
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .overflow_x_hidden()
+                .child(body),
+        );
         modal
     }
 
@@ -2960,6 +2968,7 @@ impl AgentDeskView {
         div()
             .id("gitforge-merge-modal-dialog")
             .w(px(460.0))
+            .max_w_full()
             .rounded(px(12.0))
             .border_1()
             .border_color(p.border_strong)
@@ -3021,13 +3030,7 @@ impl AgentDeskView {
                 .child(self.gf_branch_search_input.clone()),
         );
 
-        let mut list = div()
-            .id("gf-cp-branch-list")
-            .max_h(px(200.0))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(4.0));
+        let mut list = div().w_full().min_w_0().flex().flex_col().gap(px(4.0));
         if dialog.branches_loading {
             list = list.child(
                 div()
@@ -3088,7 +3091,15 @@ impl AgentDeskView {
             }
         }
         body = body
-            .child(list)
+            .child(
+                div()
+                    .id("gf-cp-branch-list")
+                    .w_full()
+                    .max_h(px(200.0))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .child(list),
+            )
             .child(
                 div()
                     .id("gf-cp-create-mr-toggle")
@@ -3158,6 +3169,7 @@ impl AgentDeskView {
         div()
             .id("gitforge-cp-modal-dialog")
             .w(px(460.0))
+            .max_w_full()
             .rounded(px(12.0))
             .border_1()
             .border_color(p.border_strong)
