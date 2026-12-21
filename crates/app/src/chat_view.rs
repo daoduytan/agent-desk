@@ -33,8 +33,7 @@ use crate::theme::{ThemeMode, ThemeTokens};
 use crate::view::{
     AgentDeskView, attachment_display_name, branch_origin_banner_text, branch_preview_snippet,
     chat_empty_state_text, find_session_workspace_path, is_subagent_active, lifecycle_label,
-    new_session_header_subtitle, role_display_name, status_badge_meta, subagent_display_name,
-    subagent_status_badge_meta, truncate_chars,
+    new_session_header_subtitle, role_display_name, subagent_display_name, truncate_chars,
 };
 
 const THINKING_PREVIEW_MAX_CHARS: usize = 80;
@@ -2473,8 +2472,22 @@ impl AgentDeskView {
     ) -> Stateful<Div> {
         let active = is_subagent_active(sub);
         let is_stopping = self.state.subagent_stopping_ids.contains(&sub.id);
-        let (status_label, status_hex) = subagent_status_badge_meta(sub);
-        let (status_ink, status_bg, status_border) = status_pill_colors(status_hex, p);
+        let indicator = crate::ui_kit::resolve_subagent_status_indicator(sub, false);
+        let (status_ink, status_border) = match indicator {
+            crate::ui_kit::SessionStatusIndicator::Spinner(
+                crate::ui_kit::StatusSpinnerTone::Warn,
+            ) => (p.accent_amber_ink, p.accent_amber_border),
+            crate::ui_kit::SessionStatusIndicator::Spinner(
+                crate::ui_kit::StatusSpinnerTone::Subagent,
+            ) => (p.accent_primary, tinted(p.accent_primary, 0.42)),
+            crate::ui_kit::SessionStatusIndicator::Spinner(
+                crate::ui_kit::StatusSpinnerTone::Running,
+            ) => (p.status_positive_ink, p.status_positive_border),
+            crate::ui_kit::SessionStatusIndicator::ErrorBadge => {
+                (p.status_negative_ink, p.status_negative_border)
+            }
+            crate::ui_kit::SessionStatusIndicator::Hidden => (p.text_muted, p.border_hairline),
+        };
         let detail_raw = if sub.status == SessionStatus::Running && !sub.activity.trim().is_empty()
         {
             sub.activity.trim()
@@ -2547,58 +2560,50 @@ impl AgentDeskView {
 
         let hover_bg = p.bg_hover;
         let view_click_entity = view_entity.clone();
-        let mut right = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .flex_shrink_0()
-            .child(
-                div()
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(999.0))
-                    .border_1()
-                    .border_color(status_border)
-                    .bg(status_bg)
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(status_ink)
-                    .child(status_label),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!(
-                        "{id_prefix}-subagent-view-{}",
-                        sub.id
-                    )))
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(px(5.0))
-                    .border_1()
-                    .border_color(p.border_hairline)
-                    .bg(p.bg_raised)
-                    .hover(move |style| style.bg(hover_bg))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text_primary)
-                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(move |_event, window, cx| {
-                        cx.stop_propagation();
-                        let pid = view_pid.clone();
-                        let sid = view_sid.clone();
-                        view_click_entity.update(cx, |this, cx| {
-                            this.handle_open_subagent_in_split(pid, sid, window, cx);
-                        });
-                    })
-                    .child(icon(IconName::Eye, p.text_muted, px(11.0)))
-                    .child("View"),
-            );
+        let mut right = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+        if let Some(el) = crate::ui_kit::session_status_indicator(
+            gpui::ElementId::Name(format!("{id_prefix}-sub-row-spin-{}", sub.id).into()),
+            indicator,
+            px(13.0),
+            true,
+            p,
+        ) {
+            right = right.child(el);
+        }
+        right = right.child(
+            div()
+                .id(SharedString::from(format!(
+                    "{id_prefix}-subagent-view-{}",
+                    sub.id
+                )))
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(p.border_hairline)
+                .bg(p.bg_raised)
+                .hover(move |style| style.bg(hover_bg))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_primary)
+                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_event, window, cx| {
+                    cx.stop_propagation();
+                    let pid = view_pid.clone();
+                    let sid = view_sid.clone();
+                    view_click_entity.update(cx, |this, cx| {
+                        this.handle_open_subagent_in_split(pid, sid, window, cx);
+                    });
+                })
+                .child(icon(IconName::Eye, p.text_muted, px(11.0)))
+                .child("View"),
+        );
 
         if active {
             let stop_pid = parent_id.to_string();
@@ -3165,14 +3170,15 @@ impl AgentDeskView {
                 .pending_permissions
                 .values()
                 .any(|perm| perm.session_id == *subagent_id);
-            let (status_text, status_hex) = if has_live_perm {
-                ("Approval", 0xf59e0b)
-            } else if let Some(sub) = sub_info {
-                subagent_status_badge_meta(sub)
+            let indicator = if let Some(sub) = sub_info {
+                crate::ui_kit::resolve_subagent_status_indicator(sub, has_live_perm)
+            } else if has_live_perm {
+                crate::ui_kit::SessionStatusIndicator::Spinner(
+                    crate::ui_kit::StatusSpinnerTone::Warn,
+                )
             } else {
-                ("Idle", 0x71717a)
+                crate::ui_kit::SessionStatusIndicator::Hidden
             };
-            let (status_ink, status_bg, status_border) = status_pill_colors(status_hex, p);
             let can_stop = has_live_perm || sub_info.is_some_and(is_subagent_active);
             let is_stopping = self.state.subagent_stopping_ids.contains(subagent_id);
             let refresh_pid = parent_session_id.clone();
@@ -3180,20 +3186,16 @@ impl AgentDeskView {
             let stop_pid = parent_session_id.clone();
             let stop_sid = subagent_id.clone();
 
+            if let Some(el) = crate::ui_kit::session_status_indicator(
+                gpui::ElementId::Name(format!("sub-hdr-spin-{subagent_id}").into()),
+                indicator,
+                px(14.0),
+                false,
+                p,
+            ) {
+                header_right = header_right.child(el);
+            }
             header_right = header_right
-                .child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(999.0))
-                        .border_1()
-                        .border_color(status_border)
-                        .bg(status_bg)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(status_ink)
-                        .child(status_text),
-                )
                 .child(
                     themed_header_button(
                         "toggle-all-thinking-btn",
@@ -3262,22 +3264,19 @@ impl AgentDeskView {
             }
         } else if let Some(sess) = active_session {
             let effective_status = self.state.effective_session_status(sess);
-            let (status_text, status_hex) = status_badge_meta(&effective_status);
-            let (status_ink, status_bg, status_border) = status_pill_colors(status_hex, p);
-            if effective_status != SessionStatus::Idle {
-                header_right = header_right.child(
-                    div()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(999.0))
-                        .border_1()
-                        .border_color(status_border)
-                        .bg(status_bg)
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(status_ink)
-                        .child(status_text),
-                );
+            let waiting_subagents = self.state.effective_waiting_subagents(sess);
+            let indicator = crate::ui_kit::resolve_session_status_indicator(
+                effective_status,
+                waiting_subagents,
+            );
+            if let Some(el) = crate::ui_kit::session_status_indicator(
+                gpui::ElementId::Name(format!("chat-hdr-spin-{}", sess.id).into()),
+                indicator,
+                px(14.0),
+                false,
+                p,
+            ) {
+                header_right = header_right.child(el);
             }
 
             let lifecycle_open = self.state.active_header_popover == ActiveHeaderPopover::Lifecycle;
