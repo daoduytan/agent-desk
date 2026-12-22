@@ -428,6 +428,40 @@ impl SettingsStore {
         self.set_kv(SETTING_BUCKET, CODING_AGENT_SETTINGS_KEY, &payload)
     }
 
+    /// Reads persisted app updater settings, recovering to defaults when missing or corrupt.
+    pub fn get_update_settings(&self) -> Result<crate::updater::UpdateSettings, CoreError> {
+        let Some(raw) = self.get_kv(SETTING_BUCKET, crate::updater::UPDATE_SETTINGS_KEY)? else {
+            return Ok(crate::updater::UpdateSettings::default());
+        };
+        match serde_json::from_str::<crate::updater::UpdateSettings>(raw.trim()) {
+            Ok(mut settings) => {
+                settings.normalize();
+                Ok(settings)
+            }
+            Err(err) => {
+                eprintln!("[agent-desk] warning: ignoring corrupt app_update_settings_v1: {err}");
+                Ok(crate::updater::UpdateSettings::default())
+            }
+        }
+    }
+
+    /// Normalizes and persists app updater settings into `setting/app_update_settings_v1`.
+    pub fn set_update_settings(
+        &self,
+        settings: &crate::updater::UpdateSettings,
+    ) -> Result<(), CoreError> {
+        let mut normalized = settings.clone();
+        normalized.normalize();
+        let payload = serde_json::to_string(&normalized).map_err(|err| {
+            CoreError::Parse(format!("failed to serialize app_update_settings_v1: {err}"))
+        })?;
+        self.set_kv(
+            SETTING_BUCKET,
+            crate::updater::UPDATE_SETTINGS_KEY,
+            &payload,
+        )
+    }
+
     fn get_optional_string_setting(&self, key: &str) -> Result<Option<String>, CoreError> {
         let Some(raw) = self.get_kv(SETTING_BUCKET, key)? else {
             return Ok(None);
@@ -1004,6 +1038,52 @@ mod tests {
         assert_eq!(
             store.get_coding_agent_settings().unwrap(),
             CodingAgentSettings::default()
+        );
+    }
+
+    #[test]
+    fn settings_store_update_settings_round_trip_and_corrupt_recovery() {
+        use crate::updater::{UPDATE_SETTINGS_KEY, UpdateSettings};
+
+        let dir = TempDir::new("update-settings");
+        let store = SettingsStore::open(dir.path().join("state.db")).unwrap();
+
+        let initial = store.get_update_settings().unwrap();
+        assert_eq!(initial, UpdateSettings::default());
+        assert_eq!(initial.repo, "");
+        assert!(initial.auto_check);
+        assert_eq!(initial.dismissed_version, None);
+
+        let dirty = UpdateSettings {
+            repo: "  owner/agent-desk  ".to_string(),
+            auto_check: false,
+            dismissed_version: Some("  0.2.0  ".to_string()),
+        };
+        store.set_update_settings(&dirty).unwrap();
+
+        let loaded = store.get_update_settings().unwrap();
+        assert_eq!(loaded.repo, "owner/agent-desk");
+        assert!(!loaded.auto_check);
+        assert_eq!(loaded.dismissed_version.as_deref(), Some("0.2.0"));
+
+        // Verify blank dismissedVersion normalizes to None.
+        let cleared = UpdateSettings {
+            repo: "owner/agent-desk".to_string(),
+            auto_check: true,
+            dismissed_version: Some("   ".to_string()),
+        };
+        store.set_update_settings(&cleared).unwrap();
+        let loaded = store.get_update_settings().unwrap();
+        assert!(loaded.auto_check);
+        assert_eq!(loaded.dismissed_version, None);
+
+        // Corrupt JSON falls back cleanly to defaults.
+        store
+            .set_kv(SETTING_BUCKET, UPDATE_SETTINGS_KEY, "{corrupt json")
+            .unwrap();
+        assert_eq!(
+            store.get_update_settings().unwrap(),
+            UpdateSettings::default()
         );
     }
 }
