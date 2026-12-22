@@ -14435,3 +14435,248 @@ async fn stage5_unregister_hide_unhide_clean_and_local_editor_guard() {
     handle.shutdown();
     runtime.shutdown();
 }
+
+#[tokio::test]
+async fn session_markdown_list_read_save_conflict_and_guards() {
+    let temp = TempDir::new("session-markdown-routes");
+    let home = temp.path();
+    let ws = home.join("ws/demo-proj");
+    std::fs::create_dir_all(ws.join("docs")).unwrap();
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("docs/plan.md"), "# Plan\n\nInitial\n").unwrap();
+    std::fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+
+    let paths = WorkspacePaths::from_home(home);
+    let brain_sess = paths.antigravity_brain_dir.join("s-md-1");
+    std::fs::create_dir_all(&brain_sess).unwrap();
+    std::fs::write(brain_sess.join("notes.md"), "# Artifact Notes\n").unwrap();
+
+    seed_stage5_hub_db(&paths.hub_db);
+    {
+        let hub_store = SettingsStore::open(paths.hub_db.clone()).unwrap();
+        hub_store
+            .set_kv(
+                "session",
+                "s-md-1",
+                &json!({
+                    "id": "s-md-1",
+                    "projectName": "demo-proj",
+                    "workspacePath": ws.to_string_lossy(),
+                    "status": "idle"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        hub_store
+            .set_kv(
+                "message",
+                "s-md-1:m1",
+                &json!({
+                    "id": "m1",
+                    "sessionId": "s-md-1",
+                    "role": "assistant",
+                    "content": "Check [plan](docs/plan.md#L1) and [main](src/main.rs#L1)."
+                })
+                .to_string(),
+            )
+            .unwrap();
+    }
+
+    let store = Arc::new(SettingsStore::open(home.join(".agent-desk/state.db")).unwrap());
+    let (runtime, _rx) = AgentRuntime::new(AcpConfig::default_antigravity(Some(home)));
+    let runtime = Arc::new(runtime);
+    let keep_awake = Arc::new(KeepAwakeManager::with_inhibitor(Arc::new(
+        FakeSleepInhibitor::new(),
+    )));
+    let editor_env = Arc::new(MockStage5EditorEnv {
+        home: home.to_path_buf(),
+        launched: Mutex::new(Vec::new()),
+        has_zed: AtomicBool::new(false),
+    });
+    let clone_runner = Arc::new(MockStage5CloneRunner {
+        fail_with: Mutex::new(None),
+        delay: Duration::ZERO,
+    });
+    let handle = agent_desk_server::start_embedded_server_on_ephemeral_port_for_stage5_test(
+        ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            home_dir: Some(home.to_path_buf()),
+            ..Default::default()
+        },
+        paths,
+        Arc::clone(&runtime),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+        Arc::clone(&editor_env) as Arc<dyn agent_desk_core::editors::EditorEnv>,
+        clone_runner,
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+    let json_hdr = [("Content-Type", "application/json")];
+
+    // 1. List all / markdown / code / invalid kind
+    let list_all = send_http(addr, "GET", "/api/sessions/s-md-1/markdown", &[], None).await;
+    assert_eq!(list_all.status, 200, "body={}", list_all.body);
+    let all_paths: Vec<String> = list_all.json()["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().to_string())
+        .collect();
+    assert!(all_paths.contains(&"docs/plan.md".to_string()));
+    assert!(all_paths.contains(&"src/main.rs".to_string()));
+    assert!(all_paths.contains(&"@artifact/notes.md".to_string()));
+
+    let list_code = send_http(
+        addr,
+        "GET",
+        "/api/sessions/s-md-1/markdown?kind=code",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(list_code.status, 200);
+    assert_eq!(list_code.json()["files"].as_array().unwrap().len(), 1);
+    assert_eq!(list_code.json()["files"][0]["path"], "src/main.rs");
+
+    let list_bad = send_http(
+        addr,
+        "GET",
+        "/api/sessions/s-md-1/markdown?kind=invalid",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(list_bad.status, 400);
+
+    // 2. Read markdown + 304 Not Modified + Read code + Read secret 403
+    let read_md = send_http(
+        addr,
+        "GET",
+        "/api/sessions/s-md-1/markdown/file?path=docs/plan.md",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(read_md.status, 200);
+    let md_json = read_md.json();
+    assert_eq!(md_json["kind"], "markdown");
+    assert_eq!(md_json["readOnly"], false);
+    let hash1 = md_json["hash"].as_str().unwrap().to_string();
+
+    let not_mod = send_http(
+        addr,
+        "GET",
+        &format!("/api/sessions/s-md-1/markdown/file?path=docs/plan.md&ifNoneMatch={hash1}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(not_mod.status, 304);
+
+    let read_code = send_http(
+        addr,
+        "GET",
+        "/api/sessions/s-md-1/markdown/file?path=src/main.rs",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(read_code.status, 200);
+    assert_eq!(read_code.json()["kind"], "code");
+    assert_eq!(read_code.json()["readOnly"], true);
+    assert_eq!(read_code.json()["language"], "rust");
+
+    let read_secret = send_http(
+        addr,
+        "GET",
+        "/api/sessions/s-md-1/markdown/file?path=.env",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(read_secret.status, 403);
+
+    // 3. Save markdown, stale hash 409 conflict with current doc, force overwrite, reject code save 400
+    let saved = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-md-1/markdown/file",
+        &json_hdr,
+        Some(
+            &json!({
+                "path": "docs/plan.md",
+                "content": "# Plan\n\nUpdated\n",
+                "expectedHash": hash1
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(saved.status, 200, "body={}", saved.body);
+    let hash2 = saved.json()["hash"].as_str().unwrap().to_string();
+    assert_ne!(hash2, hash1);
+
+    let conflict = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-md-1/markdown/file",
+        &json_hdr,
+        Some(
+            &json!({
+                "path": "docs/plan.md",
+                "content": "# Stale\n",
+                "expectedHash": hash1
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(conflict.status, 409, "body={}", conflict.body);
+    let conflict_json = conflict.json();
+    assert_eq!(conflict_json["code"], "conflict");
+    assert_eq!(conflict_json["current"]["hash"], hash2);
+
+    let forced = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-md-1/markdown/file",
+        &json_hdr,
+        Some(
+            &json!({
+                "path": "docs/plan.md",
+                "content": "# Forced\n",
+                "expectedHash": "stale",
+                "force": true
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(forced.status, 200);
+
+    let save_code = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-md-1/markdown/file",
+        &json_hdr,
+        Some(
+            &json!({
+                "path": "src/main.rs",
+                "content": "fn hacked() {}",
+                "expectedHash": "",
+                "force": true
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(save_code.status, 400);
+
+    handle.shutdown();
+    runtime.shutdown();
+}

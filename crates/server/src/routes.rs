@@ -78,6 +78,10 @@ use agent_desk_core::questions::{
     AskQuestionAnswer, AskQuestionItem, format_ask_question_hook_reason, is_ask_tool,
     parse_ask_question_items,
 };
+use agent_desk_core::session_files::{
+    MAX_SESSION_FILE_SAVE_BODY_BYTES, SaveSessionFileRequest, SessionFileContext, SessionFileError,
+    SessionFileKind, list_session_files, read_session_file, save_session_file,
+};
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::skills::{SkillInfo, discover_installed_skills, skills_for_workspace};
 use agent_desk_core::tunnel::TunnelState;
@@ -386,6 +390,16 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
         )
         .route("/api/sessions/{id}/diff", get(get_session_diff))
         .route("/api/sessions/{id}/diff/file", get(get_session_diff_file))
+        .route(
+            "/api/sessions/{id}/markdown",
+            get(list_session_markdown_files_handler),
+        )
+        .route(
+            "/api/sessions/{id}/markdown/file",
+            get(get_session_markdown_file_handler)
+                .put(save_session_markdown_file_handler)
+                .layer(DefaultBodyLimit::max(MAX_SESSION_FILE_SAVE_BODY_BYTES)),
+        )
         .route("/api/permissions/{id}/decide", post(decide_permission))
         .route(
             "/api/attachments",
@@ -3973,6 +3987,167 @@ async fn get_session_diff_file(
     .map_err(map_git_error)?;
 
     Ok(Json(file_diff).into_response())
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionMarkdownListQuery {
+    kind: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionMarkdownFileQuery {
+    path: Option<String>,
+    if_none_match: Option<String>,
+}
+
+fn map_session_file_error_response(err: SessionFileError) -> Response {
+    match err {
+        SessionFileError::Conflict { current } => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "file modified on disk",
+                "code": "conflict",
+                "current": current,
+            })),
+        )
+            .into_response(),
+        SessionFileError::NotFound(msg) => ApiError::not_found(msg).into_response(),
+        SessionFileError::Forbidden(msg) => {
+            ApiError::new(StatusCode::FORBIDDEN, msg).into_response()
+        }
+        SessionFileError::TooLarge(msg) => {
+            ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, msg).into_response()
+        }
+        SessionFileError::InvalidPath(msg)
+        | SessionFileError::UnsupportedExt(msg)
+        | SessionFileError::Binary(msg) => ApiError::bad_request(msg).into_response(),
+        SessionFileError::Io(msg) => ApiError::internal(msg).into_response(),
+    }
+}
+
+async fn list_session_markdown_files_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(session_id): AxumPath<String>,
+    query: Result<Query<SessionMarkdownListQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(params) = query.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let kind_filter = match params
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "all" => None,
+        "markdown" => Some(SessionFileKind::Markdown),
+        "code" => Some(SessionFileKind::Code),
+        _ => return Err(ApiError::bad_request("invalid kind filter")),
+    };
+
+    let session = resolve_session(&state, &session_id).await?;
+    let paths = state.paths.clone();
+    let store = state.settings_store.clone();
+    let allowed_roots = state.live_allowed_roots();
+    let home_dir = state.config.home_dir.clone();
+
+    let result = tokio::task::spawn_blocking(move || {
+        let messages = load_session_messages_with_store(&paths, &session, store.as_deref())
+            .unwrap_or_default();
+        let ctx = SessionFileContext {
+            paths: &paths,
+            session: &session,
+            messages: &messages,
+            allowed_workspace_roots: allowed_roots.as_deref(),
+            home_dir: home_dir.as_deref(),
+        };
+        list_session_files(&ctx, kind_filter)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("session files list task failed: {err}")))?;
+
+    match result {
+        Ok(resp) => Ok(Json(resp).into_response()),
+        Err(err) => Ok(map_session_file_error_response(err)),
+    }
+}
+
+async fn get_session_markdown_file_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(session_id): AxumPath<String>,
+    query: Result<Query<SessionMarkdownFileQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(params) = query.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let raw_path = params
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad_request("path required"))?
+        .to_string();
+    let if_none_match = params.if_none_match;
+
+    let session = resolve_session(&state, &session_id).await?;
+    let paths = state.paths.clone();
+    let allowed_roots = state.live_allowed_roots();
+    let home_dir = state.config.home_dir.clone();
+
+    let result = tokio::task::spawn_blocking(move || {
+        let ctx = SessionFileContext {
+            paths: &paths,
+            session: &session,
+            messages: &[],
+            allowed_workspace_roots: allowed_roots.as_deref(),
+            home_dir: home_dir.as_deref(),
+        };
+        read_session_file(&ctx, &raw_path, if_none_match.as_deref())
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("session file read task failed: {err}")))?;
+
+    match result {
+        Ok(Some(doc)) => Ok(Json(doc).into_response()),
+        Ok(None) => Ok(StatusCode::NOT_MODIFIED.into_response()),
+        Err(err) => Ok(map_session_file_error_response(err)),
+    }
+}
+
+async fn save_session_markdown_file_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(session_id): AxumPath<String>,
+    payload: Result<Json<SaveSessionFileRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(req) = payload.map_err(|err| match err {
+        JsonRejection::BytesRejection(BytesRejection::FailedToBufferBody(_)) => {
+            ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "payload too large")
+        }
+        other => ApiError::bad_request(other.body_text()),
+    })?;
+
+    let session = resolve_session(&state, &session_id).await?;
+    let paths = state.paths.clone();
+    let allowed_roots = state.live_allowed_roots();
+    let home_dir = state.config.home_dir.clone();
+
+    let result = tokio::task::spawn_blocking(move || {
+        let ctx = SessionFileContext {
+            paths: &paths,
+            session: &session,
+            messages: &[],
+            allowed_workspace_roots: allowed_roots.as_deref(),
+            home_dir: home_dir.as_deref(),
+        };
+        save_session_file(&ctx, &req)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("session file save task failed: {err}")))?;
+
+    match result {
+        Ok(saved) => Ok(Json(saved).into_response()),
+        Err(err) => Ok(map_session_file_error_response(err)),
+    }
 }
 
 #[derive(Debug, Deserialize)]
