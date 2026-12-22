@@ -186,6 +186,49 @@ impl Default for RemoteAccessModalState {
     }
 }
 
+pub const AGENT_MODEL_LIST_MAX_HEIGHT_PX: f32 = 240.0;
+const AGENT_MODEL_LIST_ROW_HEIGHT_ESTIMATE_PX: f32 = 29.0;
+const AGENT_MODEL_LIST_MIN_THUMB_PX: f32 = 24.0;
+
+/// Returns whether the Coding Agents default model list should occlude scroll
+/// events so wheel/trackpad scrolling stays inside the dropdown instead of
+/// bubbling to the outer Settings pane.
+pub fn agent_model_list_should_occlude_scroll(row_count: usize, tracked_max_offset_y: f32) -> bool {
+    if tracked_max_offset_y.is_finite() && tracked_max_offset_y > 0.5 {
+        return true;
+    }
+    (row_count as f32) * AGENT_MODEL_LIST_ROW_HEIGHT_ESTIMATE_PX > AGENT_MODEL_LIST_MAX_HEIGHT_PX
+}
+
+/// Computes `(thumb_top_px, thumb_height_px)` for the Coding Agents default
+/// model list scrollbar indicator. `offset_y` follows GPUI's convention
+/// (`0.0` at top, negative when scrolled down).
+pub fn agent_model_list_scrollbar_thumb(
+    viewport_height_px: f32,
+    max_offset_y_px: f32,
+    offset_y_px: f32,
+) -> Option<(f32, f32)> {
+    if !viewport_height_px.is_finite()
+        || !max_offset_y_px.is_finite()
+        || viewport_height_px <= 0.0
+        || max_offset_y_px <= 0.5
+    {
+        return None;
+    }
+
+    let content_height_px = viewport_height_px + max_offset_y_px;
+    let raw_thumb_h = viewport_height_px * (viewport_height_px / content_height_px);
+    let thumb_h = raw_thumb_h.clamp(
+        AGENT_MODEL_LIST_MIN_THUMB_PX.min(viewport_height_px),
+        viewport_height_px,
+    );
+    let max_thumb_top = (viewport_height_px - thumb_h).max(0.0);
+    let scrolled_px = (-offset_y_px).clamp(0.0, max_offset_y_px);
+    let progress = scrolled_px / max_offset_y_px;
+    let thumb_top = progress * max_thumb_top;
+    Some((thumb_top, thumb_h))
+}
+
 impl RemoteAccessModalState {
     /// Synchronizes form drafts from the server's active [`LiveServerSettings`].
     pub fn populate_from_live(&mut self, live: &LiveServerSettings, running_port: u16) {
@@ -514,5 +557,31 @@ mod tests {
         });
         assert!(!state.hooks_port_mismatch(7420));
         assert!(state.hooks_port_mismatch(8420));
+    }
+
+    #[test]
+    fn agent_model_list_scroll_helpers_detect_overflow_and_compute_thumb() {
+        assert!(!agent_model_list_should_occlude_scroll(3, 0.0));
+        assert!(agent_model_list_should_occlude_scroll(10, 0.0));
+        assert!(agent_model_list_should_occlude_scroll(3, 42.0));
+
+        assert_eq!(agent_model_list_scrollbar_thumb(240.0, 0.0, 0.0), None);
+        assert_eq!(agent_model_list_scrollbar_thumb(0.0, 120.0, 0.0), None);
+
+        let (top_start, height) =
+            agent_model_list_scrollbar_thumb(240.0, 240.0, 0.0).expect("thumb expected");
+        assert!((top_start - 0.0).abs() < 0.01);
+        assert!((height - 120.0).abs() < 0.01);
+
+        let (top_end, height_end) =
+            agent_model_list_scrollbar_thumb(240.0, 240.0, -240.0).expect("thumb expected");
+        assert!((height_end - 120.0).abs() < 0.01);
+        assert!((top_end + height_end - 240.0).abs() < 0.01);
+
+        // Very long list clamps thumb to minimum visible height.
+        let (top_clamped, height_clamped) =
+            agent_model_list_scrollbar_thumb(240.0, 4000.0, -9999.0).expect("thumb expected");
+        assert!(height_clamped >= 24.0);
+        assert!((top_clamped + height_clamped - 240.0).abs() < 0.01);
     }
 }

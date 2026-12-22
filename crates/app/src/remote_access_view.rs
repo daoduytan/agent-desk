@@ -21,7 +21,10 @@ use gpui::{
 };
 
 use crate::icons::{IconName, agent_logo, icon};
-use crate::remote_access_state::{SettingsNavGroup, SettingsTab};
+use crate::remote_access_state::{
+    AGENT_MODEL_LIST_MAX_HEIGHT_PX, SettingsNavGroup, SettingsTab,
+    agent_model_list_scrollbar_thumb, agent_model_list_should_occlude_scroll,
+};
 use crate::shortcuts::{
     SHORTCUT_CATEGORY_ORDER, SHORTCUT_DEFINITIONS, definition_for, format_binding_mac,
     is_system_reserved_binding, resolve_effective_bindings,
@@ -2350,6 +2353,8 @@ impl AgentDeskView {
                                 } else {
                                     Some(agent_for_picker.clone())
                                 };
+                            this.agent_model_list_scroll
+                                .set_offset(point(px(0.0), px(0.0)));
                             cx.notify();
                         }))
                         .child(model_button_label),
@@ -2357,6 +2362,19 @@ impl AgentDeskView {
             block = block.child(model_row);
 
             if picker_open {
+                let row_count = models.len().saturating_add(1);
+                let tracked_max_offset_y =
+                    f32::from(self.agent_model_list_scroll.max_offset().height);
+                let tracked_viewport_h =
+                    f32::from(self.agent_model_list_scroll.bounds().size.height);
+                let tracked_offset_y = f32::from(self.agent_model_list_scroll.offset().y);
+                let should_occlude_scroll =
+                    agent_model_list_should_occlude_scroll(row_count, tracked_max_offset_y);
+                let row_pr = if should_occlude_scroll {
+                    px(18.0)
+                } else {
+                    px(10.0)
+                };
                 let mut options_inner = div().w_full().min_w_0().flex().flex_col();
                 let auto_agent = agent.clone();
                 let auto_selected = saved_default_model.is_none();
@@ -2367,7 +2385,8 @@ impl AgentDeskView {
                             agent.as_str()
                         )))
                         .w_full()
-                        .px(px(10.0))
+                        .pl(px(10.0))
+                        .pr(row_pr)
                         .py(px(7.0))
                         .cursor_pointer()
                         .bg(if auto_selected {
@@ -2404,7 +2423,8 @@ impl AgentDeskView {
                                 model.id
                             )))
                             .w_full()
-                            .px(px(10.0))
+                            .pl(px(10.0))
+                            .pr(row_pr)
                             .py(px(7.0))
                             .border_t_1()
                             .border_color(p.border_hairline)
@@ -2437,15 +2457,43 @@ impl AgentDeskView {
                         agent.as_str()
                     )))
                     .w_full()
-                    .max_h(px(190.0))
+                    .max_h(px(AGENT_MODEL_LIST_MAX_HEIGHT_PX))
                     .overflow_y_scroll()
                     .overflow_x_hidden()
+                    .track_scroll(&self.agent_model_list_scroll)
+                    .when(should_occlude_scroll, |el| el.occlude())
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(p.border_hairline)
                     .bg(p.bg_card)
                     .child(options_inner);
-                block = block.child(options);
+                let scrollbar_thumb = agent_model_list_scrollbar_thumb(
+                    (tracked_viewport_h - 8.0).max(0.0),
+                    tracked_max_offset_y,
+                    tracked_offset_y,
+                );
+                let options_container = div().relative().w_full().child(options).when_some(
+                    scrollbar_thumb,
+                    |el, (thumb_top, thumb_h)| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(4.0))
+                                .bottom(px(4.0))
+                                .right(px(4.0))
+                                .w(px(4.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(thumb_h))
+                                        .mt(px(thumb_top))
+                                        .rounded(px(999.0))
+                                        .bg(token_alpha(p.text_muted, 0.45)),
+                                ),
+                        )
+                    },
+                );
+                block = block.child(options_container);
             }
 
             if agent_desk_core::coding_agent_quota::agent_supports_quota(agent) {
