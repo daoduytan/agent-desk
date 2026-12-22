@@ -238,7 +238,9 @@ const EDITOR_CATALOG: &[EditorSpec] = &[
     EditorSpec {
         id: "antigravity",
         name: "Antigravity",
-        cli_names: &["agy", "antigravity"],
+        // Do not probe bare `agy` on PATH: standalone `~/.local/bin/agy` is the
+        // Antigravity CLI agent, not a VS Code-style GUI launcher.
+        cli_names: &["antigravity"],
         macos_embedded_clis: &[
             "Contents/Resources/app/bin/agy",
             "Contents/Resources/app/bin/antigravity",
@@ -809,5 +811,98 @@ mod tests {
             fail_mgr.open("vscode", Path::new("/tmp/a"), true, None),
             Err(EditorError::LaunchFailed(_))
         ));
+    }
+
+    #[test]
+    fn antigravity_ignores_standalone_agy_cli_agent_and_uses_app_bundle_or_embedded_cli() {
+        // Case 1: macOS with standalone `agy` CLI agent + Antigravity.app without embedded editor CLI.
+        let mut mac_env = FakeEditorEnv::new("macos", "/Users/dev");
+        mac_env
+            .bins
+            .insert("agy".into(), PathBuf::from("/Users/dev/.local/bin/agy"));
+        mac_env
+            .dirs
+            .insert(PathBuf::from("/Applications/Antigravity.app"));
+
+        let mac_env = Arc::new(mac_env);
+        let mac_mgr = EditorManager::new(mac_env.clone());
+        let ag = mac_mgr
+            .find("antigravity")
+            .expect("should detect app bundle");
+        assert!(!ag.supports_line_jump);
+
+        mac_mgr
+            .open("antigravity", Path::new("/tmp/project"), true, None)
+            .unwrap();
+        mac_mgr
+            .open(
+                "antigravity",
+                Path::new("/tmp/project/main.rs"),
+                false,
+                Some(12),
+            )
+            .unwrap();
+        let cmds = mac_env.launched.lock().unwrap().clone();
+        assert_eq!(
+            cmds[0],
+            LaunchCommand {
+                program: "open".into(),
+                args: vec![
+                    "-a".into(),
+                    "/Applications/Antigravity.app".into(),
+                    "/tmp/project".into(),
+                ],
+            }
+        );
+        assert_eq!(
+            cmds[1],
+            LaunchCommand {
+                program: "open".into(),
+                args: vec![
+                    "-a".into(),
+                    "/Applications/Antigravity.app".into(),
+                    "/tmp/project/main.rs".into(),
+                ],
+            }
+        );
+
+        // Case 2: macOS with embedded IDE CLI inside Antigravity.app still uses --goto.
+        let mut ide_env = FakeEditorEnv::new("macos", "/Users/dev");
+        ide_env
+            .bins
+            .insert("agy".into(), PathBuf::from("/Users/dev/.local/bin/agy"));
+        ide_env
+            .dirs
+            .insert(PathBuf::from("/Applications/Antigravity.app"));
+        ide_env.files.insert(PathBuf::from(
+            "/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
+        ));
+
+        let ide_env = Arc::new(ide_env);
+        let ide_mgr = EditorManager::new(ide_env.clone());
+        assert!(ide_mgr.find("antigravity").unwrap().supports_line_jump);
+        ide_mgr
+            .open(
+                "antigravity",
+                Path::new("/tmp/project/main.rs"),
+                false,
+                Some(12),
+            )
+            .unwrap();
+        assert_eq!(
+            ide_env.launched.lock().unwrap()[0],
+            LaunchCommand {
+                program: "/Applications/Antigravity.app/Contents/Resources/app/bin/agy".into(),
+                args: vec!["--goto".into(), "/tmp/project/main.rs:12".into()],
+            }
+        );
+
+        // Case 3: Linux with standalone `agy` CLI agent only does not falsely detect Antigravity.
+        let mut linux_env = FakeEditorEnv::new("linux", "/home/dev");
+        linux_env
+            .bins
+            .insert("agy".into(), PathBuf::from("/home/dev/.local/bin/agy"));
+        let linux_mgr = EditorManager::new(Arc::new(linux_env));
+        assert!(linux_mgr.find("antigravity").is_none());
     }
 }
