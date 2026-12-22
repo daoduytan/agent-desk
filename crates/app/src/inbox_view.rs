@@ -18,8 +18,8 @@ use crate::inbox_state::{
     SessionContextMenuState, SessionMenuAction, SessionMenuItem, SessionMenuSource,
     active_filter_count, active_filter_pills, build_inbox_header_model,
     build_inbox_view_switcher_model, build_session_context_menu_items,
-    collect_needs_approval_items, session_menu_height_px, strip_markdown_summary,
-    switcher_popover_estimate_height,
+    collect_needs_approval_items, format_single_line_activity, session_menu_height_px,
+    strip_markdown_summary, switcher_popover_estimate_height,
 };
 use crate::sidebar_view::{
     LifecycleColor, lifecycle_meta_en, project_color_name, project_icon_name,
@@ -2282,7 +2282,8 @@ impl AgentDeskView {
             .child(top_left)
             .child(top_trailing);
 
-        let activity_text = self.state.effective_session_activity(sess);
+        let activity_text =
+            format_single_line_activity(self.state.effective_session_activity(sess));
         let summary_text = if activity_text.is_empty() {
             let cleaned = strip_markdown_summary(&sess.summary);
             if !cleaned.is_empty() && !cleaned.eq_ignore_ascii_case(sess.title.trim()) {
@@ -2604,7 +2605,9 @@ impl AgentDeskView {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .w_full()
                     .min_w(px(0.0))
+                    .overflow_hidden()
                     .child(if effective_status == SessionStatus::Running {
                         let dot_id = ElementId::Name(
                             format!("anim-run-dot-{section_prefix}-{idx}-{}", sess.id).into(),
@@ -2626,7 +2629,7 @@ impl AgentDeskView {
                             .truncate()
                             .text_size(px(SESSION_CARD_SUMMARY_SIZE_PX))
                             .text_color(p.status_positive_ink)
-                            .child(activity_text.to_string()),
+                            .child(activity_text),
                     ),
             );
         } else if let Some(summary) = summary_text {
@@ -2953,7 +2956,8 @@ impl AgentDeskView {
         let ctx_sid = sess.id.clone();
         let ctx_entity = view_entity;
 
-        let activity_text = self.state.effective_session_activity(sess);
+        let activity_text =
+            format_single_line_activity(self.state.effective_session_activity(sess));
         let summary_text = if activity_text.is_empty() {
             let cleaned = strip_markdown_summary(&sess.summary);
             if !cleaned.is_empty() && !cleaned.eq_ignore_ascii_case(sess.title.trim()) {
@@ -3055,7 +3059,9 @@ impl AgentDeskView {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .w_full()
                     .min_w(px(0.0))
+                    .overflow_hidden()
                     .child(if effective_status == SessionStatus::Running {
                         let dot_id =
                             ElementId::Name(format!("anim-sub-run-dot-{}", sess.id).into());
@@ -3076,7 +3082,7 @@ impl AgentDeskView {
                             .truncate()
                             .text_size(px(11.0))
                             .text_color(p.status_positive_ink)
-                            .child(activity_text.to_string()),
+                            .child(activity_text),
                     ),
             );
         } else if let Some(summary) = summary_text {

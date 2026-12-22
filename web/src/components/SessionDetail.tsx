@@ -2299,7 +2299,19 @@ export function SessionDetail({
             </span>
           </div>
 
-          <div className="segmented" role="tablist" aria-label="Chế độ xem phiên">
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Thao tác phiên"
+            title="Thao tác phiên"
+            onClick={() => openActionsSheet("overview")}
+          >
+            ⋯
+          </button>
+        </div>
+
+        <div className="detail-header-tabs">
+          <div className="segmented segmented--full" role="tablist" aria-label="Chế độ xem phiên">
             <button
               type="button"
               className={`segmented-btn ${
@@ -2337,16 +2349,6 @@ export function SessionDetail({
               {filesBadge.hasDirtyOrComments ? " •" : ""}
             </button>
           </div>
-
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label="Thao tác phiên"
-            title="Thao tác phiên"
-            onClick={() => openActionsSheet("overview")}
-          >
-            ⋯
-          </button>
         </div>
 
         <div className="detail-header-bar">

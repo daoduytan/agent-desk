@@ -185,9 +185,16 @@ export function SessionInbox({
     "all" | SessionLifecycleState
   >("all");
   const [selectedLabelId, setSelectedLabelId] = useState<string>("all");
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [collapsedParentIds, setCollapsedParentIds] = useState<Set<string>>(
     () => new Set()
   );
+
+  const activeSecondaryFilterCount =
+    (selectedLifecycle !== "all" ? 1 : 0) +
+    (selectedLabelId !== "all" ? 1 : 0) +
+    (selectedProject !== "all" ? 1 : 0) +
+    (selectedGroupId !== "all" ? 1 : 0);
 
   const labelsById = useMemo(() => {
     const map = new Map<string, SessionLabel>();
@@ -769,19 +776,42 @@ export function SessionInbox({
 
   return (
     <>
-      <header className="top-header">
-        <div className="brand-row">
-          <img className="brand-icon" src="/favicon.svg" alt={appName} />
-          <div className="brand-text">
-            <span className="brand-title">{appName}</span>
-            <span className="brand-ws">
-              <span className={`ws-dot ws-dot--${wsStatus}`} />
-              <span>{wsLabel(wsStatus)}</span>
-            </span>
+      <header className="top-header top-header--inbox">
+        <div className="top-header-row">
+          <div className="brand-row">
+            <img className="brand-icon" src="/favicon.svg" alt={appName} />
+            <div className="brand-text">
+              <span className="brand-title">{appName}</span>
+              <span className="brand-ws">
+                <span className={`ws-dot ws-dot--${wsStatus}`} />
+                <span>{wsLabel(wsStatus)}</span>
+              </span>
+            </div>
+          </div>
+
+          <div className="header-actions">
+            <button
+              type="button"
+              className="icon-btn icon-btn--primary"
+              aria-label="Tạo phiên mới"
+              title="Tạo phiên mới"
+              onClick={handleOpenCreateSession}
+            >
+              +
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Cài đặt"
+              title="Cài đặt"
+              onClick={onOpenSettings}
+            >
+              ⚙
+            </button>
           </div>
         </div>
 
-        <div className="header-actions">
+        <nav className="top-nav-row" aria-label="Điều hướng chính">
           <button
             type="button"
             className={`wf-header-btn ${
@@ -840,25 +870,7 @@ export function SessionInbox({
               <span className="wf-header-badge">{activeWorkflowCount}</span>
             )}
           </button>
-          <button
-            type="button"
-            className="icon-btn icon-btn--primary"
-            aria-label="Tạo phiên mới"
-            title="Tạo phiên mới"
-            onClick={handleOpenCreateSession}
-          >
-            +
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label="Cài đặt"
-            title="Cài đặt"
-            onClick={onOpenSettings}
-          >
-            ⚙
-          </button>
-        </div>
+        </nav>
       </header>
 
       {error && (
@@ -921,112 +933,161 @@ export function SessionInbox({
           >
             Đang chạy <span className="chip-count">{counts.running}</span>
           </button>
-        </div>
-
-        <div className="chip-row" aria-label="Lọc theo tiến độ">
           <button
             type="button"
-            className={`chip ${selectedLifecycle === "all" ? "chip--active" : ""}`}
-            onClick={() => setSelectedLifecycle("all")}
+            className={`chip chip--filter-toggle ${
+              filtersOpen || activeSecondaryFilterCount > 0
+                ? "chip--filter-active"
+                : ""
+            }`}
+            aria-expanded={filtersOpen}
+            onClick={() => setFiltersOpen((prev) => !prev)}
           >
-            Mọi tiến độ
+            <span>Lọc</span>
+            {activeSecondaryFilterCount > 0 && (
+              <span className="chip-count">{activeSecondaryFilterCount}</span>
+            )}
           </button>
-          {SESSION_LIFECYCLE_ORDER.map((lc) => (
-            <button
-              key={lc}
-              type="button"
-              className={`chip ${selectedLifecycle === lc ? "chip--active" : ""}`}
-              onClick={() =>
-                setSelectedLifecycle((prev) => (prev === lc ? "all" : lc))
-              }
-            >
-              <span>{getLifecycleLabel(lc)}</span>
-              {counts.lifecycle[lc] > 0 && (
-                <span className="chip-count">{counts.lifecycle[lc]}</span>
-              )}
-            </button>
-          ))}
         </div>
 
-        {labels.length > 0 && (
-          <div className="chip-row" aria-label="Lọc theo nhãn">
+        {!filtersOpen && activeSecondaryFilterCount > 0 && (
+          <div className="inbox-active-filters">
+            {selectedLifecycle !== "all" && (
+              <span className="inbox-active-filter-tag">
+                {getLifecycleLabel(selectedLifecycle)}
+              </span>
+            )}
+            {selectedLabelId !== "all" && (
+              <span className="inbox-active-filter-tag">
+                {labelsById.get(selectedLabelId)?.name ?? "Nhãn"}
+              </span>
+            )}
+            {selectedProject !== "all" && (
+              <span className="inbox-active-filter-tag">{selectedProject}</span>
+            )}
+            {selectedGroupId !== "all" && (
+              <span className="inbox-active-filter-tag">
+                {groupsById.get(selectedGroupId)?.name ?? "Nhóm"}
+              </span>
+            )}
             <button
               type="button"
-              className={`chip ${selectedLabelId === "all" ? "chip--active" : ""}`}
-              onClick={() => setSelectedLabelId("all")}
+              className="inbox-clear-filters-btn"
+              onClick={clearAllFilters}
             >
-              Mọi nhãn
+              Xóa lọc
             </button>
-            {labels.map((label) => (
-              <button
-                key={label.id}
-                type="button"
-                className={`chip chip--label ${getLabelColorClass(label.color)} ${
-                  selectedLabelId === label.id ? "chip--active" : ""
-                }`}
-                onClick={() =>
-                  setSelectedLabelId((prev) =>
-                    prev === label.id ? "all" : label.id
-                  )
-                }
-              >
-                <span className="label-dot" aria-hidden="true" />
-                <span>{label.name}</span>
-              </button>
-            ))}
           </div>
         )}
 
-        {projectNames.length > 0 && (
-          <div className="chip-row" aria-label="Lọc theo dự án">
-            <button
-              type="button"
-              className={`chip ${selectedProject === "all" ? "chip--active" : ""}`}
-              onClick={() => setSelectedProject("all")}
-            >
-              Mọi dự án
-            </button>
-            {projectNames.map((name) => (
+        {filtersOpen && (
+          <div className="inbox-secondary-filters">
+            <div className="chip-row" aria-label="Lọc theo tiến độ">
               <button
-                key={name}
                 type="button"
-                className={`chip ${selectedProject === name ? "chip--active" : ""}`}
-                onClick={() =>
-                  setSelectedProject((prev) => (prev === name ? "all" : name))
-                }
+                className={`chip ${selectedLifecycle === "all" ? "chip--active" : ""}`}
+                onClick={() => setSelectedLifecycle("all")}
               >
-                {name}
+                Mọi tiến độ
               </button>
-            ))}
-          </div>
-        )}
+              {SESSION_LIFECYCLE_ORDER.map((lc) => (
+                <button
+                  key={lc}
+                  type="button"
+                  className={`chip ${selectedLifecycle === lc ? "chip--active" : ""}`}
+                  onClick={() =>
+                    setSelectedLifecycle((prev) => (prev === lc ? "all" : lc))
+                  }
+                >
+                  <span>{getLifecycleLabel(lc)}</span>
+                  {counts.lifecycle[lc] > 0 && (
+                    <span className="chip-count">{counts.lifecycle[lc]}</span>
+                  )}
+                </button>
+              ))}
+            </div>
 
-        {selectedProject !== "all" && selectedProjectGroups.length > 0 && (
-          <div className="chip-row" aria-label="Lọc theo nhóm">
-            <button
-              type="button"
-              className={`chip ${selectedGroupId === "all" ? "chip--active" : ""}`}
-              onClick={() => setSelectedGroupId("all")}
-            >
-              Mọi nhóm
-            </button>
-            {selectedProjectGroups.map((grp) => (
-              <button
-                key={grp.id}
-                type="button"
-                className={`chip chip--group ${
-                  selectedGroupId === grp.id ? "chip--active" : ""
-                }`}
-                onClick={() =>
-                  setSelectedGroupId((prev) =>
-                    prev === grp.id ? "all" : grp.id
-                  )
-                }
-              >
-                <span className="group-dot" aria-hidden="true" />
-                <span>{grp.name}</span>
-              </button>
-            ))}
+            {labels.length > 0 && (
+              <div className="chip-row" aria-label="Lọc theo nhãn">
+                <button
+                  type="button"
+                  className={`chip ${selectedLabelId === "all" ? "chip--active" : ""}`}
+                  onClick={() => setSelectedLabelId("all")}
+                >
+                  Mọi nhãn
+                </button>
+                {labels.map((label) => (
+                  <button
+                    key={label.id}
+                    type="button"
+                    className={`chip chip--label ${getLabelColorClass(label.color)} ${
+                      selectedLabelId === label.id ? "chip--active" : ""
+                    }`}
+                    onClick={() =>
+                      setSelectedLabelId((prev) =>
+                        prev === label.id ? "all" : label.id
+                      )
+                    }
+                  >
+                    <span className="label-dot" aria-hidden="true" />
+                    <span>{label.name}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {projectNames.length > 0 && (
+              <div className="chip-row" aria-label="Lọc theo dự án">
+                <button
+                  type="button"
+                  className={`chip ${selectedProject === "all" ? "chip--active" : ""}`}
+                  onClick={() => setSelectedProject("all")}
+                >
+                  Mọi dự án
+                </button>
+                {projectNames.map((name) => (
+                  <button
+                    key={name}
+                    type="button"
+                    className={`chip ${selectedProject === name ? "chip--active" : ""}`}
+                    onClick={() =>
+                      setSelectedProject((prev) => (prev === name ? "all" : name))
+                    }
+                  >
+                    {name}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {selectedProject !== "all" && selectedProjectGroups.length > 0 && (
+              <div className="chip-row" aria-label="Lọc theo nhóm">
+                <button
+                  type="button"
+                  className={`chip ${selectedGroupId === "all" ? "chip--active" : ""}`}
+                  onClick={() => setSelectedGroupId("all")}
+                >
+                  Mọi nhóm
+                </button>
+                {selectedProjectGroups.map((grp) => (
+                  <button
+                    key={grp.id}
+                    type="button"
+                    className={`chip chip--group ${
+                      selectedGroupId === grp.id ? "chip--active" : ""
+                    }`}
+                    onClick={() =>
+                      setSelectedGroupId((prev) =>
+                        prev === grp.id ? "all" : grp.id
+                      )
+                    }
+                  >
+                    <span className="group-dot" aria-hidden="true" />
+                    <span>{grp.name}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>
