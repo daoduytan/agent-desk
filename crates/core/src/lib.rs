@@ -30,6 +30,7 @@ pub mod questions;
 pub mod settings_store;
 pub mod skills;
 pub mod spotlight;
+pub mod streaming;
 pub mod time_parse;
 pub mod tunnel;
 pub mod voice;
