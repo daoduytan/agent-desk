@@ -10,12 +10,24 @@
 	<string>Agent Desk</string>
 	<key>CFBundleDisplayName</key>
 	<string>Agent Desk</string>
+	<key>CFBundleExecutable</key>
+	<string>agent-desk</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>0.1.0</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Agent Desk runs a local server so your phone and local tools can connect on your network.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Agent Desk uses the microphone for voice dictation and voice commands.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
