@@ -18,6 +18,7 @@ use agent_desk_core::attachments::{
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveScope};
 use agent_desk_core::automation::AutomationJob;
 use agent_desk_core::branch::strip_nested_handoff_blocks;
+use agent_desk_core::coding_agent_quota::CodingAgentQuota;
 use agent_desk_core::coding_agents::{
     AgentDiscoveryStatus, CodingAgentSettings, INTEGRATED_CODING_AGENTS,
 };
@@ -1155,6 +1156,9 @@ pub struct WorkspaceState {
     pub models_catalog: AgentModelCatalog,
     pub coding_agent_settings: CodingAgentSettings,
     pub agent_discovery_statuses: Vec<AgentDiscoveryStatus>,
+    pub coding_agent_quotas: BTreeMap<String, CodingAgentQuota>,
+    pub quotas_refreshing: bool,
+    pub refreshing_quota_agent: Option<AgentType>,
     pub refreshing_agent: Option<AgentType>,
     pub models_refreshing: bool,
     pub models_refresh_error: Option<String>,
@@ -1277,6 +1281,9 @@ impl WorkspaceState {
             models_catalog: AgentModelCatalog::default(),
             coding_agent_settings: CodingAgentSettings::default(),
             agent_discovery_statuses: Vec::new(),
+            coding_agent_quotas: BTreeMap::new(),
+            quotas_refreshing: false,
+            refreshing_quota_agent: None,
             refreshing_agent: None,
             models_refreshing: false,
             models_refresh_error: None,
@@ -3271,6 +3278,22 @@ impl WorkspaceState {
         true
     }
 
+    /// Clears the assigned group from a plain, non-submitting new-session draft.
+    pub fn clear_draft_group(&mut self) -> bool {
+        let Some(draft) = self.new_session_draft.as_mut() else {
+            return false;
+        };
+        if draft.submitting || draft.parent_session_id.is_some() || draft.branch_source.is_some() {
+            return false;
+        }
+        if draft.group_id.is_none() && draft.group_name.is_none() {
+            return false;
+        }
+        draft.group_id = None;
+        draft.group_name = None;
+        true
+    }
+
     /// Selects the agent for the active new-session draft (only for plain new sessions, not sub/branch drafts).
     pub fn set_draft_agent_type(&mut self, agent: AgentType) {
         if let Some(draft) = &mut self.new_session_draft
@@ -4867,6 +4890,18 @@ impl WorkspaceState {
         settings.normalize();
         self.coding_agent_settings = settings;
         self.recompute_legacy_default_model_id();
+    }
+
+    /// Merges updated coding agent quota snapshots into desktop state.
+    pub fn apply_coding_agent_quotas(&mut self, quotas: BTreeMap<String, CodingAgentQuota>) {
+        for (key, quota) in quotas {
+            self.coding_agent_quotas.insert(key, quota);
+        }
+    }
+
+    /// Returns the latest quota/usage snapshot for `agent`, if available.
+    pub fn quota_for(&self, agent: &AgentType) -> Option<&CodingAgentQuota> {
+        self.coding_agent_quotas.get(agent.as_str())
     }
 
     fn recompute_legacy_default_model_id(&mut self) {
@@ -17665,6 +17700,48 @@ mod tests {
             state
                 .begin_new_session_draft_for_group("alpha", "missing")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn clear_draft_group_removes_group_from_editable_draft() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![Project {
+                id: "proj-1".into(),
+                name: "alpha".into(),
+                path: "/tmp/alpha".into(),
+                ..Project::default()
+            }],
+            groups: vec![SessionGroup {
+                id: "grp-1".into(),
+                project_id: "proj-1".into(),
+                name: "UI/UX".into(),
+            }],
+            ..WorkspaceSnapshot::default()
+        });
+
+        assert!(!state.clear_draft_group());
+
+        state
+            .begin_new_session_draft_for_group("alpha", "grp-1")
+            .expect("draft for group should open");
+        assert!(state.clear_draft_group());
+        let draft = state.new_session_draft.as_ref().expect("draft remains");
+        assert_eq!(draft.group_id, None);
+        assert_eq!(draft.group_name, None);
+        assert!(!state.clear_draft_group());
+
+        state
+            .begin_new_session_draft_for_group("alpha", "grp-1")
+            .expect("draft for group should reopen");
+        state.new_session_draft.as_mut().expect("draft").submitting = true;
+        assert!(!state.clear_draft_group());
+        assert_eq!(
+            state
+                .new_session_draft
+                .as_ref()
+                .and_then(|d| d.group_id.as_deref()),
+            Some("grp-1")
         );
     }
 }

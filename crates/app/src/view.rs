@@ -406,18 +406,6 @@ pub fn new_session_header_subtitle(draft: &NewSessionDraft) -> String {
     }
 }
 
-/// Returns whether `agent` is an app-managed ACP agent (Cline, Cursor, Devin, OpenCode, Codex).
-fn is_app_managed_agent(agent: &AgentType) -> bool {
-    matches!(
-        agent,
-        AgentType::Cline
-            | AgentType::Cursor
-            | AgentType::Devin
-            | AgentType::OpenCode
-            | AgentType::Codex
-    )
-}
-
 /// Returns whether `agent` accepts raster image attachments (all except Cline).
 fn agent_supports_images(agent: &AgentType) -> bool {
     *agent != AgentType::Cline
@@ -3635,6 +3623,10 @@ impl AgentDeskView {
             }
             ServerUiEvent::CodingAgentSettingsUpdated(settings) => {
                 self.state.apply_coding_agent_settings(settings);
+                cx.notify();
+            }
+            ServerUiEvent::CodingAgentQuotasUpdated(quotas) => {
+                self.state.apply_coding_agent_quotas(quotas);
                 cx.notify();
             }
             ServerUiEvent::ProjectCloneJobsUpdated(jobs) => {
@@ -9306,9 +9298,10 @@ impl AgentDeskView {
     }
 
     fn handle_toggle_agent_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.state.composer_eligibility().is_editable()
-            || self.state.new_session_draft.is_some()
-        {
+        let is_locked_draft = self.state.new_session_draft.as_ref().is_some_and(|draft| {
+            draft.parent_session_id.is_some() || draft.branch_source.is_some()
+        });
+        if !self.state.composer_eligibility().is_editable() || is_locked_draft {
             return;
         }
         self.composer_plus_menu_open = false;
@@ -9329,6 +9322,17 @@ impl AgentDeskView {
     }
 
     fn handle_set_session_target_agent(&mut self, agent: AgentType, cx: &mut Context<Self>) {
+        if self.state.new_session_draft.is_some() {
+            let keep_open = self.state.agent_picker_open || self.state.model_picker_open;
+            self.handle_set_draft_agent_type(agent, cx);
+            if keep_open && !agent_model_locked(&self.active_composer_agent_type()) {
+                self.state.agent_picker_open = true;
+                self.state.model_picker_open = false;
+            }
+            self.clear_model_search_input(cx);
+            cx.notify();
+            return;
+        }
         let Some(sid) = self.state.selected_session_id.clone() else {
             return;
         };
@@ -9504,6 +9508,48 @@ impl AgentDeskView {
             handle.update_coding_agent_settings(next);
         }
         cx.notify();
+    }
+
+    pub(crate) fn handle_refresh_coding_agent_quotas(
+        &mut self,
+        only_agent: Option<AgentType>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.quotas_refreshing || self.state.refreshing_quota_agent.is_some() {
+            return;
+        }
+        if let Some(ref agent) = only_agent {
+            self.state.refreshing_quota_agent = Some(agent.clone());
+        } else {
+            self.state.quotas_refreshing = true;
+        }
+        cx.notify();
+
+        let server_handle = self.server_handle.clone();
+        let task = cx.background_executor().spawn(async move {
+            let home_dir = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let path_env = std::env::var_os("PATH");
+            let probed = agent_desk_core::coding_agent_quota::probe_coding_agent_quotas(
+                home_dir.as_deref(),
+                path_env.as_deref(),
+                only_agent.as_ref(),
+                agent_desk_core::coding_agent_quota::current_time_ms(),
+            );
+            if let Some(handle) = server_handle.as_deref() {
+                handle.update_coding_agent_quotas(probed.clone());
+            }
+            probed
+        });
+        cx.spawn(async move |this, cx| {
+            let probed = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.quotas_refreshing = false;
+                view.state.refreshing_quota_agent = None;
+                view.state.apply_coding_agent_quotas(probed);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn handle_set_default_agent(&mut self, agent: AgentType, cx: &mut Context<Self>) {
@@ -10504,25 +10550,15 @@ impl AgentDeskView {
     pub(crate) fn render_draft_empty_state(&self, draft: &NewSessionDraft) -> Div {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let subtitle = new_session_header_subtitle(draft);
-        let agent_name = draft.agent_type.display_name();
+        let is_special_draft = draft.branch_source.is_some() || draft.parent_session_id.is_some();
+        if !is_special_draft {
+            return div().flex_1().min_h(px(0.0));
+        }
+
         let heading = if draft.branch_source.is_some() {
             "Branch new conversation".to_string()
-        } else if draft.parent_session_id.is_some() {
+        } else {
             "New Antigravity sub-session".to_string()
-        } else {
-            format!("New {agent_name} session")
-        };
-        let status_note = if draft.submitting {
-            format!("Starting {agent_name} session...")
-        } else if draft.agent_type == AgentType::Cline {
-            "Enter a prompt below and press Enter (or Send) to start a new Cline session. Cline supports text files only, not images.".to_string()
-        } else if is_app_managed_agent(&draft.agent_type) {
-            format!(
-                "Enter a prompt below and press Enter (or Send) to start a new {agent_name} session."
-            )
-        } else {
-            "Enter a prompt below and press Enter (or Send) to start a new Antigravity session."
-                .to_string()
         };
         let mut card = div()
             .w_full()
@@ -10580,19 +10616,6 @@ impl AgentDeskView {
                     .text_color(p.text_secondary)
                     .child(format!("Sub-session of \"{parent_title}\"")),
             );
-        } else if let Some(group_name) = draft.group_name.as_deref() {
-            card = card.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(crate::theme::status_tint_for_hex(0x06b6d4, 0.267, p))
-                    .bg(crate::theme::status_tint_for_hex(0x06b6d4, 0.078, p))
-                    .text_xs()
-                    .text_color(crate::theme::status_ink_for_hex(0xa5f3fc, p))
-                    .child(format!("Group: \"{group_name}\"")),
-            );
         }
         div()
             .flex_1()
@@ -10602,7 +10625,7 @@ impl AgentDeskView {
             .flex_col()
             .justify_center()
             .items_center()
-            .child(card.child(div().text_sm().text_color(p.text_muted).child(status_note)))
+            .child(card)
     }
 
     pub(crate) fn render_header_popover(
@@ -14450,12 +14473,16 @@ impl AgentDeskView {
             });
 
         // Go-style single compact `Agent · Model ▾` capsule pill.
-        let show_agent_segment =
-            self.state.new_session_draft.is_none() && self.state.active_session().is_some();
-        let is_handoff = self
-            .state
-            .active_session()
-            .is_some_and(|sess| active_agent != sess.agent_type);
+        let is_plain_draft = self.state.new_session_draft.as_ref().is_some_and(|draft| {
+            draft.parent_session_id.is_none() && draft.branch_source.is_none()
+        });
+        let show_agent_segment = is_plain_draft
+            || (self.state.new_session_draft.is_none() && self.state.active_session().is_some());
+        let is_handoff = self.state.new_session_draft.is_none()
+            && self
+                .state
+                .active_session()
+                .is_some_and(|sess| active_agent != sess.agent_type);
         let model_picker_open_any =
             editable && ((show_agent_segment && self.state.agent_picker_open) || model_open);
         let pill_border = if is_handoff {
@@ -14728,9 +14755,7 @@ impl AgentDeskView {
             .gap(px(7.0));
 
         if let Some(draft) = self.state.new_session_draft.as_ref()
-            && (draft.branch_source.is_some()
-                || draft.parent_session_id.is_some()
-                || draft.group_id.is_some())
+            && (draft.branch_source.is_some() || draft.parent_session_id.is_some())
         {
             let (badge_text, detail_text, cancel_text, cancel_id) =
                 if let Some(branch) = draft.branch_source.as_ref() {
@@ -15072,15 +15097,78 @@ impl AgentDeskView {
                         )
                     });
 
+            let group_pill = if draft.branch_source.is_none()
+                && draft.parent_session_id.is_none()
+                && draft.group_id.is_some()
+            {
+                let group_label = draft.group_name.as_deref().unwrap_or("Group").to_string();
+                let can_clear = !draft.submitting;
+                let clear_btn = div()
+                    .id("composer-draft-group-clear-btn")
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(can_clear, |el| {
+                        el.hover(move |s| s.bg(chip_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                if this.state.clear_draft_group() {
+                                    cx.notify();
+                                }
+                            }))
+                    })
+                    .child(crate::icons::icon(
+                        crate::icons::IconName::X,
+                        p.text_muted,
+                        px(10.0),
+                    ));
+                Some(
+                    div()
+                        .id("composer-draft-group-pill")
+                        .h(px(24.0))
+                        .pl(px(8.0))
+                        .pr(px(4.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_raised)
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_primary)
+                        .child(crate::icons::icon(
+                            crate::icons::IconName::Layers,
+                            p.text_secondary,
+                            px(12.0),
+                        ))
+                        .child(
+                            div()
+                                .max_w(px(180.0))
+                                .truncate()
+                                .child(format!("Group: {group_label}")),
+                        )
+                        .child(clear_btn),
+                )
+            } else {
+                None
+            };
+
             Some(
                 div()
                     .w_full()
                     .max_w(px(860.0))
                     .mx_auto()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(6.0))
-                    .child(pill_wrap),
+                    .child(pill_wrap)
+                    .when_some(group_pill, |el, pill| el.child(pill)),
             )
         } else if let Some(sess) = self.state.active_session() {
             use crate::icons::IconName;
@@ -21727,5 +21815,30 @@ mod tests {
         assert_eq!(clamp_composer_popover_width(320.0, 34.0, 360.0), 246.0);
         assert_eq!(clamp_composer_popover_width(360.0, 0.0, 240.0), 200.0);
         assert_eq!(clamp_composer_popover_width(320.0, 34.0, 0.0), 320.0);
+    }
+
+    #[test]
+    fn should_render_composer_popovers_hides_behind_modals_and_root_overlays() {
+        assert!(should_render_composer_popovers(
+            false, false, false, false, false, false,
+        ));
+        assert!(!should_render_composer_popovers(
+            true, false, false, false, false, false,
+        ));
+        assert!(!should_render_composer_popovers(
+            false, true, false, false, false, false,
+        ));
+        assert!(!should_render_composer_popovers(
+            false, false, true, false, false, false,
+        ));
+        assert!(!should_render_composer_popovers(
+            false, false, false, true, false, false,
+        ));
+        assert!(!should_render_composer_popovers(
+            false, false, false, false, true, false,
+        ));
+        assert!(!should_render_composer_popovers(
+            false, false, false, false, false, true,
+        ));
     }
 }

@@ -23,6 +23,7 @@ import {
   type AppInfo,
   type AutoApproveConfig,
   type AutoApproveScope,
+  type CodingAgentQuota,
   type CodingAgentSettings,
   type GitAccountPublic,
   type LabelColor,
@@ -67,8 +68,11 @@ interface SettingsSheetProps {
   modelsCatalog?: AgentModelCatalog;
   codingAgentSettings?: CodingAgentSettings;
   agentDiscoveryStatuses?: AgentDiscoveryStatus[];
+  codingAgentQuotas?: Record<string, CodingAgentQuota>;
   refreshingModels?: boolean;
+  refreshingQuotas?: boolean;
   onRefreshModels?: (agentType?: string) => Promise<void> | void;
+  onRefreshQuotas?: (agentType?: string) => Promise<void> | void;
   onCodingAgentSettingsUpdated?: (
     next: CodingAgentSettings,
     statuses?: AgentDiscoveryStatus[]
@@ -174,8 +178,11 @@ export function SettingsSheet({
   modelsCatalog = {},
   codingAgentSettings = { defaultAgent: "antigravity" },
   agentDiscoveryStatuses = [],
+  codingAgentQuotas = {},
   refreshingModels = false,
+  refreshingQuotas = false,
   onRefreshModels,
+  onRefreshQuotas,
   onCodingAgentSettingsUpdated,
   onKeepAwakeUpdated,
   onAutoApproveUpdated,
@@ -1293,8 +1300,11 @@ export function SettingsSheet({
               modelsCatalog={modelsCatalog}
               settings={codingAgentSettings}
               statuses={agentDiscoveryStatuses}
+              quotas={codingAgentQuotas}
               refreshingModels={refreshingModels}
+              refreshingQuotas={refreshingQuotas}
               onRefreshModels={onRefreshModels}
+              onRefreshQuotas={onRefreshQuotas}
               onSettingsUpdated={onCodingAgentSettingsUpdated}
             />
           )}

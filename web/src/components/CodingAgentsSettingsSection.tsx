@@ -7,9 +7,19 @@ import {
   modelsForAgent,
   SUPPORTED_AGENT_OPTIONS,
 } from "../lib/agents";
+import {
+  agentSupportsQuota,
+  clampQuotaFraction,
+  formatBucketLabel,
+  formatCompactTokens,
+  formatQuotaPercent,
+  formatResetTimeRelative,
+  getQuotaSeverity,
+} from "../lib/quota";
 import type {
   AgentDiscoveryStatus,
   AgentModelCatalog,
+  CodingAgentQuota,
   CodingAgentSettings,
 } from "../types";
 import { CodingAgentIcon } from "./CodingAgentIcon";
@@ -18,8 +28,11 @@ interface CodingAgentsSettingsSectionProps {
   modelsCatalog: AgentModelCatalog;
   settings: CodingAgentSettings;
   statuses: AgentDiscoveryStatus[];
+  quotas?: Record<string, CodingAgentQuota>;
   refreshingModels: boolean;
+  refreshingQuotas?: boolean;
   onRefreshModels: (agentType?: string) => Promise<void> | void;
+  onRefreshQuotas?: (agentType?: string) => Promise<void> | void;
   onSettingsUpdated: (
     next: CodingAgentSettings,
     statuses?: AgentDiscoveryStatus[]
@@ -30,8 +43,11 @@ export function CodingAgentsSettingsSection({
   modelsCatalog,
   settings,
   statuses,
+  quotas = {},
   refreshingModels,
+  refreshingQuotas = false,
   onRefreshModels,
+  onRefreshQuotas,
   onSettingsUpdated,
 }: CodingAgentsSettingsSectionProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -66,14 +82,26 @@ export function CodingAgentsSettingsSection({
         }}
       >
         <span className="field-label">Coding Agents</span>
-        <button
-          type="button"
-          className="btn btn--sm"
-          disabled={refreshingModels}
-          onClick={() => void onRefreshModels()}
-        >
-          {refreshingModels ? "Đang quét..." : "Làm mới tất cả"}
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+          {onRefreshQuotas && (
+            <button
+              type="button"
+              className="btn btn--sm"
+              disabled={refreshingQuotas}
+              onClick={() => void onRefreshQuotas()}
+            >
+              {refreshingQuotas ? "Đang tải quota..." : "Làm mới quota"}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn--sm"
+            disabled={refreshingModels}
+            onClick={() => void onRefreshModels()}
+          >
+            {refreshingModels ? "Đang quét..." : "Làm mới tất cả"}
+          </button>
+        </div>
       </div>
 
       {error && <p className="inline-error">{error}</p>}
@@ -199,6 +227,139 @@ export function CodingAgentsSettingsSection({
                   ))}
                 </select>
               </label>
+
+              {agentSupportsQuota(agent) && (() => {
+                const quota = quotas[agent];
+                const barColor = (severity: "good" | "warning" | "critical") =>
+                  severity === "critical"
+                    ? "var(--danger, #e5534b)"
+                    : severity === "warning"
+                      ? "var(--accent, #d29922)"
+                      : "var(--success, #3fb950)";
+                return (
+                  <div
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: "8px",
+                      border: "1px solid var(--border, rgba(128,128,128,0.2))",
+                      background: "var(--surface-raised, rgba(128,128,128,0.06))",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "6px",
+                      fontSize: "12px",
+                    }}
+                  >
+                    {quota?.kind === "quota" && quota.groups && quota.groups.length > 0 ? (
+                      quota.groups.map((group, gIdx) => (
+                        <div key={group.name} style={{ display: "flex", flexDirection: "column", gap: "5px" }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                            <span style={{ fontWeight: 600 }}>{group.name}</span>
+                            {gIdx === 0 && onRefreshQuotas && (
+                              <button
+                                type="button"
+                                className="btn btn--sm"
+                                disabled={!installed || refreshingQuotas}
+                                onClick={() => void onRefreshQuotas(agent)}
+                              >
+                                Quota
+                              </button>
+                            )}
+                          </div>
+                          {group.buckets.map((bucket) => {
+                            const pct = Math.round(clampQuotaFraction(bucket.remainingFraction) * 100);
+                            const severity = getQuotaSeverity(bucket.remainingFraction);
+                            const rel = formatResetTimeRelative(bucket.resetTime);
+                            const meta = rel
+                              ? rel === "refreshed"
+                                ? "Refreshed"
+                                : `Resets in ${rel}`
+                              : bucket.description || "";
+                            return (
+                              <div key={bucket.id || bucket.name} style={{ display: "flex", flexDirection: "column", gap: "3px" }}>
+                                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                                  <span className="option-desc">{formatBucketLabel(bucket)}</span>
+                                  <span style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                                    <span style={{ fontWeight: 600, color: barColor(severity) }}>
+                                      {formatQuotaPercent(bucket.remainingFraction)}
+                                    </span>
+                                    {meta && <span className="option-desc">{meta}</span>}
+                                  </span>
+                                </div>
+                                <div
+                                  style={{
+                                    width: "100%",
+                                    height: "6px",
+                                    borderRadius: "999px",
+                                    background: "rgba(128,128,128,0.18)",
+                                    overflow: "hidden",
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      width: `${pct}%`,
+                                      height: "100%",
+                                      borderRadius: "999px",
+                                      background: barColor(severity),
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ))
+                    ) : quota?.kind === "usage_stats" && quota.usageStats ? (
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                        <span>
+                          {quota.usageStats.periodDays || 30} days:{" "}
+                          {[
+                            `${quota.usageStats.sessions} ${quota.usageStats.sessions === 1 ? "session" : "sessions"}`,
+                            ...(agent !== "cline"
+                              ? [`${quota.usageStats.prompts} ${quota.usageStats.prompts === 1 ? "prompt" : "prompts"}`]
+                              : []),
+                            `${formatCompactTokens(
+                              (quota.usageStats.inputTokens || 0) +
+                                (quota.usageStats.outputTokens || 0) +
+                                (quota.usageStats.reasoningTokens || 0)
+                            )} tokens`,
+                            ...(quota.usageStats.costUsd > 0
+                              ? [`$${quota.usageStats.costUsd.toFixed(2)}`]
+                              : []),
+                          ].join(" · ")}
+                        </span>
+                        {onRefreshQuotas && (
+                          <button
+                            type="button"
+                            className="btn btn--sm"
+                            disabled={!installed || refreshingQuotas}
+                            onClick={() => void onRefreshQuotas(agent)}
+                          >
+                            Quota
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                        <span className="option-desc">
+                          {quota?.summary ||
+                            quota?.error ||
+                            (installed ? "Chưa có dữ liệu quota" : "CLI chưa được cài đặt")}
+                        </span>
+                        {onRefreshQuotas && (
+                          <button
+                            type="button"
+                            className="btn btn--sm"
+                            disabled={!installed || refreshingQuotas}
+                            onClick={() => void onRefreshQuotas(agent)}
+                          >
+                            Quota
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           );
         })}

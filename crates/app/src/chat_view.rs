@@ -20,7 +20,7 @@ use gpui::{
 };
 use serde_json::Value;
 
-use crate::icons::{IconName, agent_logo, icon};
+use crate::icons::{IconName, icon};
 use crate::markdown::{MarkdownSelectionCtx, render_markdown, render_markdown_selectable};
 use crate::quote_reply::{quote_from_chat_message, quote_from_tool_output};
 use crate::shell_layout::{DIFF_SPLIT_DEFAULT_PCT, DiffSplitDrag, ShellLayout};
@@ -33,7 +33,7 @@ use crate::theme::{ThemeMode, ThemeTokens};
 use crate::view::{
     AgentDeskView, attachment_display_name, branch_origin_banner_text, branch_preview_snippet,
     chat_empty_state_text, find_session_workspace_path, is_subagent_active, lifecycle_label,
-    new_session_header_subtitle, role_display_name, subagent_display_name, truncate_chars,
+    role_display_name, subagent_display_name, truncate_chars,
 };
 
 const THINKING_PREVIEW_MAX_CHARS: usize = 80;
@@ -2729,126 +2729,20 @@ impl AgentDeskView {
 
         if let Some(draft) = draft {
             let draft_heading = if draft.branch_source.is_some() {
-                "Branch new conversation".to_string()
+                "Branch new conversation"
             } else if draft.parent_session_id.is_some() {
-                "New Antigravity sub-session".to_string()
+                "New Antigravity sub-session"
             } else {
-                format!("New {} session", draft.agent_type.display_name())
+                "New session"
             };
-            header_left = header_left
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_primary)
-                        .child(draft_heading),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(12.0))
-                        .text_color(p.text_muted)
-                        .child(new_session_header_subtitle(draft)),
-                );
-            if draft.branch_source.is_none() && draft.parent_session_id.is_none() {
-                let entity = cx.entity().clone();
-                let make_btn = |label: &'static str, agent: AgentType, active: bool| {
-                    let entity = entity.clone();
-                    let element_id = match agent {
-                        AgentType::Cline => "new-session-agent-cline",
-                        AgentType::Cursor => "new-session-agent-cursor",
-                        AgentType::Devin => "new-session-agent-devin",
-                        AgentType::OpenCode => "new-session-agent-opencode",
-                        AgentType::Codex => "new-session-agent-codex",
-                        _ => "new-session-agent-antigravity",
-                    };
-                    div()
-                        .id(element_id)
-                        .px(px(9.0))
-                        .py(px(4.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(if active {
-                            p.accent_primary
-                        } else {
-                            p.border_hairline
-                        })
-                        .bg(if active {
-                            tinted(p.accent_primary, 0.16)
-                        } else {
-                            p.bg_raised
-                        })
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(px(12.0))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if active {
-                            p.text_primary
-                        } else {
-                            p.text_secondary
-                        })
-                        .child(agent_logo(
-                            &agent,
-                            if active {
-                                p.text_primary
-                            } else {
-                                p.text_secondary
-                            },
-                            px(14.0),
-                        ))
-                        .child(label)
-                        .on_click(move |_event, _window, cx| {
-                            entity.update(cx, |this, cx| {
-                                this.handle_set_draft_agent_type(agent.clone(), cx);
-                            });
-                        })
-                };
-                header_left = header_left.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.0))
-                        .mt(px(3.0))
-                        .child(make_btn(
-                            "Antigravity",
-                            AgentType::Antigravity,
-                            draft.agent_type == AgentType::Antigravity,
-                        ))
-                        .child(make_btn(
-                            "Cline",
-                            AgentType::Cline,
-                            draft.agent_type == AgentType::Cline,
-                        ))
-                        .child(make_btn(
-                            "Grok Build",
-                            AgentType::Cursor,
-                            draft.agent_type == AgentType::Cursor,
-                        ))
-                        .child(make_btn(
-                            "Devin",
-                            AgentType::Devin,
-                            draft.agent_type == AgentType::Devin,
-                        ))
-                        .child(make_btn(
-                            "OpenCode",
-                            AgentType::OpenCode,
-                            draft.agent_type == AgentType::OpenCode,
-                        ))
-                        .child(make_btn(
-                            "Codex",
-                            AgentType::Codex,
-                            draft.agent_type == AgentType::Codex,
-                        )),
-                );
-            }
+            header_left = header_left.child(
+                div()
+                    .truncate()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child(draft_heading),
+            );
         } else if let ChatViewMode::Subagent {
             parent_session_id,
             subagent_id,
