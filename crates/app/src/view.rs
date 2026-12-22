@@ -1531,14 +1531,14 @@ pub(crate) fn is_session_active_for_metadata(state: &WorkspaceState, session_id:
     state.is_session_active_for_mutation(session_id)
 }
 
-fn session_has_queued_prompts(state: &WorkspaceState, session_id: &str) -> bool {
+pub(crate) fn session_has_queued_prompts(state: &WorkspaceState, session_id: &str) -> bool {
     state
         .queued_prompts
         .get(session_id)
         .is_some_and(|queue| !queue.is_empty())
 }
 
-fn lifecycle_api_value(state: SessionLifecycleState) -> &'static str {
+pub(crate) fn lifecycle_api_value(state: SessionLifecycleState) -> &'static str {
     match state {
         SessionLifecycleState::Active => "active",
         SessionLifecycleState::OnHold => "on_hold",
@@ -2066,10 +2066,11 @@ pub struct AgentDeskView {
     label_manager_scroll: ScrollHandle,
     group_manager_scroll: ScrollHandle,
     group_members_scroll: ScrollHandle,
-    attach_parent_scroll: ScrollHandle,
-    move_project_scroll: ScrollHandle,
-    labels_popover_scroll: ScrollHandle,
-    group_popover_scroll: ScrollHandle,
+    pub(crate) attach_parent_scroll: ScrollHandle,
+    pub(crate) move_project_scroll: ScrollHandle,
+    pub(crate) gf_cherry_pick_scroll: ScrollHandle,
+    pub(crate) labels_popover_scroll: ScrollHandle,
+    pub(crate) group_popover_scroll: ScrollHandle,
     pub(crate) wf_runs_scroll: ScrollHandle,
     pub(crate) wf_run_detail_scroll: ScrollHandle,
     pub(crate) wf_templates_scroll: ScrollHandle,
@@ -2117,6 +2118,18 @@ pub struct AgentDeskView {
     pub(crate) composer_draft_project_menu_open: bool,
     /// Window-space anchor position for the open chat header dropdown (`Lifecycle`, `Labels`, `Group`, `SessionMenu`, `EditorPicker`).
     pub(crate) header_popover_anchor: Option<Point<Pixels>>,
+    /// Active keyboard highlight index for the currently open non-search dropdown/menu.
+    pub(crate) menu_nav_index: Option<usize>,
+    /// Active keyboard highlight index for selection modals (`MoveProject`, `AttachParent`).
+    pub(crate) modal_nav_index: Option<usize>,
+    /// Active keyboard highlight index inside the unified Agent/Model picker.
+    pub(crate) model_picker_nav_index: Option<usize>,
+    /// Scroll handle for the unified Agent/Model picker list.
+    pub(crate) model_picker_scroll: ScrollHandle,
+    /// Scroll handle for the Composer Skill picker list.
+    pub(crate) skill_picker_scroll: ScrollHandle,
+    /// Scroll handle for the Composer Draft Project picker list.
+    pub(crate) draft_project_scroll: ScrollHandle,
     /// Currently hovered tick index on the right-edge user-message bookmark rail.
     pub(crate) toc_hovered_index: Option<usize>,
     /// Active `"Copied"` chip key (cleared automatically after 1.8s).
@@ -2133,6 +2146,8 @@ pub struct AgentDeskView {
     last_text_layout_session_id: Option<String>,
     pub(crate) inbox_list: ListState,
     pub(crate) chat_list: ListState,
+    pub(crate) chat_load_more_in_flight: bool,
+    chat_load_more_gen: u64,
     pub(crate) diff_list: ListState,
     pub(crate) inbox_rows: Vec<InboxRow>,
     pub(crate) chat_rows: Vec<ChatRow>,
@@ -2352,12 +2367,19 @@ impl AgentDeskView {
             this.handle_spotlight_input_changed(&input, cx);
         });
 
+        let md_esc_weak = cx.entity().downgrade();
         let markdown_panel_editor = cx.new(|cx| {
             let mut input = ComposerView::new("Write Markdown...", |_text, _window, _cx| {}, cx);
             input.set_markdown_editing(true);
             input.set_allow_empty_submit(true);
             input.set_clear_on_submit(false);
             input.set_borderless(true);
+            input.set_on_escape(move |window, cx| {
+                let _ = md_esc_weak.update(cx, |this, cx| {
+                    this.handle_close_markdown_panel(cx);
+                    window.focus(&this.focus_handle);
+                });
+            });
             input
         });
         let markdown_editor_observe_subscription =
@@ -2447,6 +2469,7 @@ impl AgentDeskView {
         let make_wf_modal_input =
             |placeholder: &'static str, single_line: bool, cx: &mut Context<Self>| {
                 let esc_weak = cx.entity().downgrade();
+                let tab_weak = cx.entity().downgrade();
                 cx.new(|cx| {
                     let mut input = ComposerView::new(placeholder, |_, _, _| {}, cx);
                     input.set_single_line(single_line);
@@ -2457,10 +2480,16 @@ impl AgentDeskView {
                             this.handle_wf_escape_or_close_modal(window, cx);
                         });
                     });
+                    input.set_on_tab(move |shift, window, cx| {
+                        let _ = tab_weak.update(cx, |this, cx| {
+                            this.handle_modal_tab_cycle(shift, window, cx);
+                        });
+                    });
                     input
                 })
             };
 
+        let wf_cp_esc_weak = cx.entity().downgrade();
         let wf_checkpoint_note_input = cx.new(|cx| {
             let mut input = ComposerView::new(
                 "Nhập ghi chú duyệt / hướng dẫn bổ sung (Shift+Enter xuống dòng)...",
@@ -2470,6 +2499,11 @@ impl AgentDeskView {
             input.set_single_line(false);
             input.set_allow_empty_submit(true);
             input.set_clear_on_submit(false);
+            input.set_on_escape(move |window, cx| {
+                let _ = wf_cp_esc_weak.update(cx, |this, cx| {
+                    this.handle_wf_escape_or_close_modal(window, cx);
+                });
+            });
             input
         });
         let wf_tpl_name_input = make_wf_modal_input("Tên template (bắt buộc)...", true, cx);
@@ -2585,9 +2619,66 @@ impl AgentDeskView {
             false,
             cx,
         );
-        let gf_merge_message_input =
-            make_wf_modal_input("Commit message tùy chọn khi merge...", true, cx);
-        let gf_branch_search_input = make_wf_modal_input("Tìm nhánh đích...", true, cx);
+        let gf_merge_message_input = {
+            let submit_weak = cx.entity().downgrade();
+            let esc_weak = cx.entity().downgrade();
+            let tab_weak = cx.entity().downgrade();
+            cx.new(|cx| {
+                let mut input = ComposerView::new(
+                    "Commit message tùy chọn khi merge...",
+                    move |_msg, window, cx| {
+                        let _ = submit_weak.update(cx, |this, cx| {
+                            this.confirm_gitforge_merge(window, cx);
+                        });
+                    },
+                    cx,
+                );
+                input.set_single_line(true);
+                input.set_allow_empty_submit(true);
+                input.set_clear_on_submit(false);
+                input.set_on_escape(move |window, cx| {
+                    let _ = esc_weak.update(cx, |this, cx| {
+                        this.handle_wf_escape_or_close_modal(window, cx);
+                    });
+                });
+                input.set_on_tab(move |shift, window, cx| {
+                    let _ = tab_weak.update(cx, |this, cx| {
+                        this.handle_modal_tab_cycle(shift, window, cx);
+                    });
+                });
+                input
+            })
+        };
+        let gf_branch_search_input = {
+            let submit_weak = cx.entity().downgrade();
+            let esc_weak = cx.entity().downgrade();
+            let nav_weak = cx.entity().downgrade();
+            cx.new(|cx| {
+                let mut input = ComposerView::new(
+                    "Tìm nhánh đích...",
+                    move |_query, _window, cx| {
+                        let _ = submit_weak.update(cx, |this, cx| {
+                            this.confirm_gitforge_cherry_pick(cx);
+                        });
+                    },
+                    cx,
+                );
+                input.set_single_line(true);
+                input.set_allow_empty_submit(true);
+                input.set_clear_on_submit(false);
+                input.set_on_navigate(move |delta, _window, cx| {
+                    let _ = nav_weak.update(cx, |this, cx| {
+                        this.handle_gitforge_cherry_pick_navigate(delta, cx);
+                    });
+                });
+                input.set_on_escape(move |window, cx| {
+                    let _ = esc_weak.update(cx, |this, cx| {
+                        this.handle_wf_escape_or_close_modal(window, cx);
+                    });
+                });
+                input
+            })
+        };
         let gf_account_label_input = make_wf_modal_input(
             "Tên gợi nhớ (VD: GitHub cá nhân, GitLab Công ty)...",
             true,
@@ -2615,22 +2706,32 @@ impl AgentDeskView {
         let model_search_input = {
             let submit_weak = cx.entity().downgrade();
             let esc_weak = cx.entity().downgrade();
+            let nav_weak = cx.entity().downgrade();
+            let tab_weak = cx.entity().downgrade();
             cx.new(|cx| {
                 let mut input = ComposerView::new(
                     "Search models...",
-                    move |query, window, cx| {
+                    move |_query, window, cx| {
                         let _ = submit_weak.update(cx, |this, cx| {
-                            if !query.trim().is_empty() {
-                                this.handle_submit_model_search(window, cx);
-                            }
+                            this.handle_submit_model_search(window, cx);
                         });
                     },
                     cx,
                 );
                 input.set_single_line(true);
                 input.set_borderless(true);
-                input.set_allow_empty_submit(false);
+                input.set_allow_empty_submit(true);
                 input.set_clear_on_submit(false);
+                input.set_on_navigate(move |delta, _window, cx| {
+                    let _ = nav_weak.update(cx, |this, cx| {
+                        this.handle_model_picker_navigate(delta, cx);
+                    });
+                });
+                input.set_on_tab(move |shift, window, cx| {
+                    let _ = tab_weak.update(cx, |this, cx| {
+                        this.handle_cycle_agent_picker_tab(shift, window, cx);
+                    });
+                });
                 input.set_on_escape(move |window, cx| {
                     let _ = esc_weak.update(cx, |this, cx| {
                         this.handle_close_composer_pickers(cx);
@@ -2650,6 +2751,7 @@ impl AgentDeskView {
                 let text = input.read(cx).content().to_string();
                 if this.state.model_picker_search != text {
                     this.state.model_picker_search = text;
+                    this.reset_model_picker_nav_index();
                     cx.notify();
                 }
             }),
@@ -3232,6 +3334,7 @@ impl AgentDeskView {
             group_members_scroll: ScrollHandle::new(),
             attach_parent_scroll: ScrollHandle::new(),
             move_project_scroll: ScrollHandle::new(),
+            gf_cherry_pick_scroll: ScrollHandle::new(),
             labels_popover_scroll: ScrollHandle::new(),
             group_popover_scroll: ScrollHandle::new(),
             wf_runs_scroll: ScrollHandle::new(),
@@ -3262,6 +3365,12 @@ impl AgentDeskView {
             composer_thread_menu_open: false,
             composer_draft_project_menu_open: false,
             header_popover_anchor: None,
+            menu_nav_index: None,
+            modal_nav_index: None,
+            model_picker_nav_index: None,
+            model_picker_scroll: ScrollHandle::new(),
+            skill_picker_scroll: ScrollHandle::new(),
+            draft_project_scroll: ScrollHandle::new(),
             toc_hovered_index: None,
             copied_feedback_key: None,
             copied_feedback_seq: 0,
@@ -3272,6 +3381,8 @@ impl AgentDeskView {
             last_text_layout_session_id: None,
             inbox_list: ListState::new(0, ListAlignment::Top, px(240.0)),
             chat_list: ListState::new(0, ListAlignment::Bottom, px(320.0)),
+            chat_load_more_in_flight: false,
+            chat_load_more_gen: 0,
             diff_list: ListState::new(0, ListAlignment::Top, px(240.0)),
             inbox_rows: Vec::new(),
             chat_rows: Vec::new(),
@@ -4252,6 +4363,7 @@ impl AgentDeskView {
         if self.state.active_modal == ActiveModal::None {
             return;
         }
+        self.modal_nav_index = None;
         self.state.close_modal();
         self.cleanup_step_attachment_draft_uploads(cx);
         self.spotlight_input.update(cx, |input, cx| {
@@ -5193,7 +5305,7 @@ impl AgentDeskView {
         );
     }
 
-    fn mutate_session_group(
+    pub(crate) fn mutate_session_group(
         &mut self,
         session_id: String,
         group_id: Option<String>,
@@ -5228,6 +5340,7 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) {
         self.capture_previous_focus(window, cx);
+        self.modal_nav_index = None;
         self.state
             .open_modal(ActiveModal::AttachParent { session_id });
         window.focus(&self.focus_handle);
@@ -5360,7 +5473,7 @@ impl AgentDeskView {
         );
     }
 
-    fn mutate_session_lifecycle(
+    pub(crate) fn mutate_session_lifecycle(
         &mut self,
         session_id: String,
         raw_state: &'static str,
@@ -5379,7 +5492,7 @@ impl AgentDeskView {
         );
     }
 
-    fn toggle_session_label(
+    pub(crate) fn toggle_session_label(
         &mut self,
         session_id: String,
         label_id: String,
@@ -5435,13 +5548,14 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) {
         self.capture_previous_focus(window, cx);
+        self.modal_nav_index = None;
         self.state
             .open_modal(ActiveModal::MoveProject { session_id });
         window.focus(&self.focus_handle);
         cx.notify();
     }
 
-    fn confirm_move_project(
+    pub(crate) fn confirm_move_project(
         &mut self,
         session_id: String,
         project_id: String,
@@ -5519,7 +5633,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn confirm_delete_session(
+    pub(crate) fn confirm_delete_session(
         &mut self,
         session_id: String,
         window: &mut Window,
@@ -5749,6 +5863,7 @@ impl AgentDeskView {
                     self.state.tools_dropdown_open,
                 ) {
                     self.state.tools_dropdown_open = false;
+                    self.menu_nav_index = None;
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -5763,6 +5878,8 @@ impl AgentDeskView {
                     || self.state.workflows.attach_popover_open
                 {
                     self.handle_close_composer_pickers(cx);
+                    let handle = self.composer.read(cx).focus_handle().clone();
+                    window.focus(&handle);
                     cx.stop_propagation();
                     return;
                 }
@@ -5853,6 +5970,7 @@ impl AgentDeskView {
                 RootEscapeAction::CloseHeaderPopover => {
                     self.state.close_header_popover();
                     self.state.metadata_error = None;
+                    self.menu_nav_index = None;
                     cx.notify();
                     cx.stop_propagation();
                 }
@@ -5861,6 +5979,14 @@ impl AgentDeskView {
                     cx.stop_propagation();
                 }
             }
+            return;
+        }
+
+        if !focused_composing
+            && (self.handle_active_modal_key_down(&event.keystroke, window, cx)
+                || self.handle_open_menu_key_down(&event.keystroke, window, cx))
+        {
+            cx.stop_propagation();
             return;
         }
 
@@ -5892,6 +6018,8 @@ impl AgentDeskView {
             self.text_layouts.clear();
             self.last_text_layout_session_id = self.state.selected_session_id.clone();
         }
+        self.chat_load_more_in_flight = false;
+        self.chat_load_more_gen = self.chat_load_more_gen.saturating_add(1);
         let next_rows = self.state.build_chat_rows();
         let count = next_rows.len();
         self.chat_rows = next_rows;
@@ -7330,7 +7458,8 @@ impl AgentDeskView {
         };
         let hub_db = self.paths.hub_db.clone();
         let workspace_path = draft.workspace_path.clone();
-        self.state.mark_draft_submitting();
+        self.state
+            .begin_draft_submission(prompt.clone(), attachments.clone(), now_epoch_ms());
         self.sync_composer_state(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -7361,9 +7490,7 @@ impl AgentDeskView {
                     view.dispatch_new_session_draft(prompt, draft, model, resolved, cx);
                 }
                 Err((_permanent, err_msg)) => {
-                    if let Some(active_draft) = &mut view.state.new_session_draft {
-                        active_draft.submitting = false;
-                    }
+                    view.state.clear_draft_submitting();
                     view.state.load_error = Some(err_msg);
                     view.restore_composer_prompt_preserving_draft(&prompt, cx);
                     view.sync_composer_state(cx);
@@ -7393,6 +7520,7 @@ impl AgentDeskView {
                 .iter()
                 .any(|item| item.attachment.is_image)
         {
+            self.state.clear_draft_submitting();
             self.state.load_error =
                 Some("Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.".to_string());
             self.restore_composer_prompt_preserving_draft(&prompt, cx);
@@ -7401,8 +7529,14 @@ impl AgentDeskView {
             return;
         }
 
+        let pending_attachments: Vec<PromptAttachment> = resolved_attachments
+            .iter()
+            .map(|item| item.attachment.clone())
+            .collect();
+
         if let Some(branch_source) = draft.branch_source.clone() {
             let Some(store) = self.settings_store.clone() else {
+                self.state.clear_draft_submitting();
                 self.state.load_error =
                     Some("Không thể mở cơ sở dữ liệu state.db để lưu nhánh hội thoại.".to_string());
                 self.composer.update(cx, |composer, cx| {
@@ -7421,6 +7555,7 @@ impl AgentDeskView {
                 .find(|sess| sess.id == branch_source.session_id)
                 .cloned()
             else {
+                self.state.clear_draft_submitting();
                 self.state.load_error = Some("Không tìm thấy phiên nguồn để rẽ nhánh.".to_string());
                 self.composer.update(cx, |composer, cx| {
                     composer.restore_text(prompt, cx);
@@ -7434,7 +7569,8 @@ impl AgentDeskView {
                     .or(draft.parent_session_id.clone())
                     .unwrap_or_else(|| branch_source.session_id.clone());
 
-            self.state.mark_draft_submitting();
+            self.state
+                .begin_draft_submission(prompt.clone(), pending_attachments, now_epoch_ms());
             self.sync_composer_state(cx);
             cx.notify();
 
@@ -7571,9 +7707,7 @@ impl AgentDeskView {
 
                 if let Err(err_msg) = result {
                     let _ = this.update(cx, |view, cx| {
-                        if let Some(active_draft) = &mut view.state.new_session_draft {
-                            active_draft.submitting = false;
-                        }
+                        view.state.clear_draft_submitting();
                         view.state.load_error = Some(err_msg);
                         view.composer.update(cx, |composer, cx| {
                             composer.restore_text(prompt, cx);
@@ -7602,6 +7736,7 @@ impl AgentDeskView {
 
         let on_created = if let Some(parent_id) = clean_parent_id {
             let Some(store) = self.settings_store.clone() else {
+                self.state.clear_draft_submitting();
                 self.state.load_error =
                     Some("Không thể mở cơ sở dữ liệu state.db để liên kết phiên con.".to_string());
                 self.composer.update(cx, |composer, cx| {
@@ -7614,9 +7749,7 @@ impl AgentDeskView {
             let Some(effective_parent_id) =
                 resolve_root_session_id(&self.state.snapshot.sessions, &parent_id)
             else {
-                if let Some(active_draft) = &mut self.state.new_session_draft {
-                    active_draft.submitting = false;
-                }
+                self.state.clear_draft_submitting();
                 self.state.metadata_error = Some(
                     "Không tìm thấy phiên cha để tạo phiên con (có thể đã bị xóa).".to_string(),
                 );
@@ -7645,6 +7778,7 @@ impl AgentDeskView {
             }) as SessionCreatedCallback)
         } else if let Some(group_id) = clean_group_id {
             let Some(store) = self.settings_store.clone() else {
+                self.state.clear_draft_submitting();
                 self.state.load_error = Some(
                     "Không thể mở cơ sở dữ liệu state.db để gán nhóm cho phiên mới.".to_string(),
                 );
@@ -7703,7 +7837,8 @@ impl AgentDeskView {
             (Some(wrapped), Some(failed))
         };
 
-        self.state.mark_draft_submitting();
+        self.state
+            .begin_draft_submission(prompt.clone(), pending_attachments, now_epoch_ms());
         self.sync_composer_state(cx);
         let start_agent = draft.agent_type.clone();
         let start_model = if agent_model_locked(&start_agent) {
@@ -7728,9 +7863,7 @@ impl AgentDeskView {
             unprotect_upload_ids_for_create(self.server_handle.as_deref(), &protected_ids);
         }
         if let Err(err) = start_result {
-            if let Some(active_draft) = &mut self.state.new_session_draft {
-                active_draft.submitting = false;
-            }
+            self.state.clear_draft_submitting();
             self.state.load_error = Some(err.to_string());
             self.composer.update(cx, |composer, cx| {
                 composer.restore_text(prompt, cx);
@@ -8995,7 +9128,11 @@ impl AgentDeskView {
     }
 
     /// `＋ Tệp` picker: opens the native file dialog and queues selections.
-    fn handle_pick_attachment_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn handle_pick_attachment_files(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.state.composer_eligibility().is_editable() {
             return;
         }
@@ -9023,7 +9160,11 @@ impl AgentDeskView {
     /// separating space when the preceding char needs a boundary, and a
     /// trailing space when the next char would block the query scan) so the
     /// workspace-file mention popup opens immediately.
-    fn handle_insert_at_mention_trigger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn handle_insert_at_mention_trigger(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.state.composer_eligibility().is_editable() {
             return;
         }
@@ -9420,6 +9561,7 @@ impl AgentDeskView {
 
     fn clear_model_search_input(&mut self, cx: &mut Context<Self>) {
         self.state.model_picker_search.clear();
+        self.model_picker_nav_index = None;
         self.model_search_input.update(cx, |input, cx| {
             if !input.content().is_empty() {
                 input.restore_text(String::new(), cx);
@@ -9427,20 +9569,136 @@ impl AgentDeskView {
         });
     }
 
-    fn handle_submit_model_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn current_model_picker_options(&self) -> Vec<crate::menu_nav::ModelPickerOption> {
         let active_agent = self.state.active_composer_agent_type();
-        let query = self.state.model_picker_search.clone();
-        if query.trim().is_empty() || agent_model_locked(&active_agent) {
+        let is_model_locked = agent_model_locked(&active_agent);
+        let search_query = self.state.model_picker_search.as_str();
+        let has_search_query = !search_query.trim().is_empty();
+        let models = self.state.models_for_agent(&active_agent);
+        let filtered_ids: Vec<String> = WorkspaceState::filter_agent_models(models, search_query)
+            .into_iter()
+            .map(|m| m.id.clone())
+            .collect();
+        crate::menu_nav::build_model_picker_options(
+            is_model_locked,
+            has_search_query,
+            &filtered_ids,
+        )
+    }
+
+    fn reset_model_picker_nav_index(&mut self) {
+        let options = self.current_model_picker_options();
+        let has_explicit_override = if self.state.new_session_draft.is_some() {
+            self.state.draft_selected_model.is_some()
+        } else {
+            self.state
+                .selected_session_id
+                .as_deref()
+                .is_some_and(|sid| self.state.selected_model_by_session.contains_key(sid))
+        };
+        let active_effective = self.state.effective_model_for_active();
+        self.model_picker_nav_index = crate::menu_nav::initial_model_picker_index(
+            &options,
+            has_explicit_override,
+            active_effective.as_deref(),
+        );
+        if let Some(ix) = self.model_picker_nav_index {
+            let offset = usize::from(self.state.models_refresh_error.is_some());
+            self.model_picker_scroll
+                .scroll_to_item(ix.saturating_add(offset));
+        }
+    }
+
+    fn focus_model_picker_target(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_agent = self.state.active_composer_agent_type();
+        if !agent_model_locked(&active_agent)
+            && !self.state.models_for_agent(&active_agent).is_empty()
+        {
+            let handle = self.model_search_input.read(cx).focus_handle().clone();
+            window.focus(&handle);
+        } else {
+            window.focus(&self.focus_handle);
+        }
+    }
+
+    pub(crate) fn handle_model_picker_navigate(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if !self.state.agent_picker_open && !self.state.model_picker_open {
             return;
         }
-        let first_id = {
-            let models = self.state.models_for_agent(&active_agent);
-            WorkspaceState::filter_agent_models(models, &query)
-                .first()
-                .map(|m| m.id.clone())
+        let options = self.current_model_picker_options();
+        let mask = vec![true; options.len()];
+        let next =
+            crate::menu_nav::move_selectable_index(self.model_picker_nav_index, &mask, delta);
+        self.model_picker_nav_index = next;
+        if let Some(ix) = next {
+            let offset = usize::from(self.state.models_refresh_error.is_some());
+            self.model_picker_scroll
+                .scroll_to_item(ix.saturating_add(offset));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_cycle_agent_picker_tab(
+        &mut self,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.agent_picker_open {
+            return;
+        }
+        let active_agent = self.state.active_composer_agent_type();
+        let agents: Vec<AgentType> = [
+            AgentType::Antigravity,
+            AgentType::OpenCode,
+            AgentType::Codex,
+            AgentType::Cline,
+            AgentType::Cursor,
+            AgentType::Devin,
+        ]
+        .into_iter()
+        .filter(|a| self.state.is_agent_enabled(a) || *a == active_agent)
+        .collect();
+        let Some(cur_idx) = agents.iter().position(|a| *a == active_agent) else {
+            return;
         };
-        if let Some(id) = first_id {
-            self.handle_select_model(Some(id), window, cx);
+        let delta = if shift { -1 } else { 1 };
+        let Some(next_idx) = crate::menu_nav::cycle_index(agents.len(), cur_idx, delta) else {
+            return;
+        };
+        if next_idx == cur_idx {
+            return;
+        }
+        let next_agent = agents[next_idx].clone();
+        self.handle_set_session_target_agent(next_agent, cx);
+        if self.state.agent_picker_open || self.state.model_picker_open {
+            self.focus_model_picker_target(window, cx);
+        }
+    }
+
+    pub(crate) fn handle_submit_model_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active_agent = self.state.active_composer_agent_type();
+        if agent_model_locked(&active_agent) {
+            return;
+        }
+        let options = self.current_model_picker_options();
+        let mask = vec![true; options.len()];
+        let Some(idx) = crate::menu_nav::clamp_selectable_index(self.model_picker_nav_index, &mask)
+        else {
+            return;
+        };
+        match options.get(idx) {
+            Some(crate::menu_nav::ModelPickerOption::Default) => {
+                self.handle_select_model(None, window, cx);
+            }
+            Some(crate::menu_nav::ModelPickerOption::Model(id)) => {
+                self.handle_select_model(Some(id.clone()), window, cx);
+            }
+            None => {}
         }
     }
 
@@ -9454,16 +9712,12 @@ impl AgentDeskView {
         self.composer_plus_menu_open = false;
         self.composer_thread_menu_open = false;
         self.composer_draft_project_menu_open = false;
+        self.menu_nav_index = None;
         self.state.toggle_agent_picker();
         self.clear_model_search_input(cx);
         if self.state.agent_picker_open {
-            let active_agent = self.state.active_composer_agent_type();
-            if !agent_model_locked(&active_agent)
-                && !self.state.models_for_agent(&active_agent).is_empty()
-            {
-                let handle = self.model_search_input.read(cx).focus_handle().clone();
-                window.focus(&handle);
-            }
+            self.reset_model_picker_nav_index();
+            self.focus_model_picker_target(window, cx);
         }
         cx.notify();
     }
@@ -9477,6 +9731,9 @@ impl AgentDeskView {
                 self.state.model_picker_open = false;
             }
             self.clear_model_search_input(cx);
+            if self.state.agent_picker_open || self.state.model_picker_open {
+                self.reset_model_picker_nav_index();
+            }
             cx.notify();
             return;
         }
@@ -9485,6 +9742,9 @@ impl AgentDeskView {
         };
         self.state.set_session_target_agent(&sid, agent);
         self.clear_model_search_input(cx);
+        if self.state.agent_picker_open || self.state.model_picker_open {
+            self.reset_model_picker_nav_index();
+        }
         self.sync_composer_state(cx);
         cx.notify();
     }
@@ -9498,14 +9758,12 @@ impl AgentDeskView {
         self.composer_plus_menu_open = false;
         self.composer_thread_menu_open = false;
         self.composer_draft_project_menu_open = false;
+        self.menu_nav_index = None;
         self.state.toggle_model_picker();
         self.clear_model_search_input(cx);
         if self.state.model_picker_open {
-            let active_agent = self.state.active_composer_agent_type();
-            if !self.state.models_for_agent(&active_agent).is_empty() {
-                let handle = self.model_search_input.read(cx).focus_handle().clone();
-                window.focus(&handle);
-            }
+            self.reset_model_picker_nav_index();
+            self.focus_model_picker_target(window, cx);
         }
         cx.notify();
     }
@@ -9754,15 +10012,23 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn handle_toggle_skill_picker(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn handle_toggle_skill_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.state.composer_eligibility().is_editable() {
             return;
         }
+        self.menu_nav_index = None;
         self.state.toggle_skill_picker();
+        if self.state.skill_picker_open {
+            window.focus(&self.focus_handle);
+        }
         cx.notify();
     }
 
-    fn handle_select_skill(
+    pub(crate) fn handle_select_skill(
         &mut self,
         skill_name: String,
         window: &mut Window,
@@ -9772,29 +10038,40 @@ impl AgentDeskView {
             composer.insert_skill_command(&skill_name, cx);
         });
         self.apply_skill_model_binding_on_select(&skill_name, cx);
+        self.menu_nav_index = None;
         self.state.close_composer_pickers();
         let focus_handle = self.composer.read(cx).focus_handle().clone();
         window.focus(&focus_handle);
         cx.notify();
     }
 
-    fn handle_close_composer_pickers(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn handle_close_composer_pickers(&mut self, cx: &mut Context<Self>) {
         self.composer_plus_menu_open = false;
         self.composer_thread_menu_open = false;
         self.composer_draft_project_menu_open = false;
+        self.menu_nav_index = None;
+        self.model_picker_nav_index = None;
         self.state.close_composer_pickers();
         self.clear_model_search_input(cx);
         cx.notify();
     }
 
-    fn handle_toggle_workflow_attach_popover(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn handle_toggle_workflow_attach_popover(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if is_workflow_attach_disabled(&self.state) {
             return;
         }
         self.composer_plus_menu_open = false;
         self.composer_thread_menu_open = false;
         self.composer_draft_project_menu_open = false;
+        self.menu_nav_index = None;
         self.state.toggle_workflow_attach_popover();
+        if self.state.workflows.attach_popover_open {
+            window.focus(&self.focus_handle);
+        }
         cx.notify();
     }
 
@@ -10575,18 +10852,65 @@ impl AgentDeskView {
         cx.notify();
     }
 
+    pub(crate) fn maybe_auto_load_more_messages(&mut self, cx: &mut Context<Self>) {
+        let has_more = matches!(
+            self.chat_rows.first(),
+            Some(ChatRow::LoadMore { hidden_older }) if *hidden_older > 0
+        );
+        let max_scroll_y = f32::from(self.chat_list.max_offset_for_scrollbar().height);
+        let scroll_y = -f32::from(self.chat_list.scroll_px_offset_for_scrollbar().y);
+        if !crate::chat_view::should_auto_load_older_messages(
+            has_more,
+            self.chat_load_more_in_flight,
+            max_scroll_y,
+            scroll_y,
+            crate::chat_view::LOAD_MORE_SCROLL_THRESHOLD_PX,
+        ) {
+            return;
+        }
+        self.chat_load_more_in_flight = true;
+        self.chat_load_more_gen = self.chat_load_more_gen.saturating_add(1);
+        let load_gen = self.chat_load_more_gen;
+        if !self.chat_rows.is_empty() {
+            self.chat_list.splice(0..1, 1);
+        }
+        cx.notify();
+
+        let timer = cx.background_executor().timer(Duration::from_millis(90));
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.chat_load_more_gen != load_gen {
+                    return;
+                }
+                this.chat_load_more_in_flight = false;
+                this.handle_load_more_messages(cx);
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn handle_load_more_messages(&mut self, cx: &mut Context<Self>) {
+        self.chat_load_more_in_flight = false;
+        self.chat_load_more_gen = self.chat_load_more_gen.saturating_add(1);
         let old_rows = std::mem::take(&mut self.chat_rows);
         let old_len = old_rows.len();
         self.state.load_more_messages();
         let next_rows = self.state.build_chat_rows();
         let new_len = next_rows.len();
-        let tail_aligned = old_len > 1
-            && new_len > old_len
-            && old_rows.get(1) == next_rows.get(new_len.saturating_sub(old_len.saturating_sub(1)));
+        let anchor_ix = new_len.saturating_sub(old_len.saturating_sub(1));
+        let tail_aligned =
+            old_len > 1 && new_len > old_len && old_rows.get(1) == next_rows.get(anchor_ix);
+        let prev_scroll_top = self.chat_list.logical_scroll_top();
         self.chat_rows = next_rows;
         if tail_aligned && let Some((range, count)) = chat_load_more_splice(old_len, new_len) {
             self.chat_list.splice(range, count);
+            if prev_scroll_top.item_ix == 0 {
+                self.chat_list.scroll_to(gpui::ListOffset {
+                    item_ix: anchor_ix,
+                    offset_in_item: prev_scroll_top.offset_in_item,
+                });
+            }
         } else {
             self.chat_list.reset(new_len);
         }
@@ -10868,6 +11192,17 @@ impl AgentDeskView {
                         })
                         .is_some_and(|root| !root.workspace_path.trim().is_empty()));
 
+                let hdr_hi = self.menu_nav_index;
+                let mut hdr_idx = 0usize;
+                let mut next_hdr_hi = || {
+                    let ix = hdr_idx;
+                    hdr_idx = hdr_idx.saturating_add(1);
+                    hdr_hi == Some(ix)
+                };
+                let pin_hi = next_hdr_hi();
+                let auto_approve_hi = next_hdr_hi() && !self.auto_approve_pending;
+                let thinking_hi = next_hdr_hi();
+
                 let mut menu = div()
                     .w(px(236.0))
                     .p(px(5.0))
@@ -10879,21 +11214,26 @@ impl AgentDeskView {
                     .flex_col()
                     .gap(px(2.0))
                     .child(
-                        menu_item_row(
-                            "hdr-menu-pin",
-                            Some(IconName::Pin),
-                            if is_pinned {
-                                "Unpin session"
-                            } else {
-                                "Pin session"
-                            },
-                            false,
-                            is_pinned,
-                            false,
+                        crate::ui_kit::with_menu_focus_highlight(
+                            menu_item_row(
+                                "hdr-menu-pin",
+                                Some(IconName::Pin),
+                                if is_pinned {
+                                    "Unpin session"
+                                } else {
+                                    "Pin session"
+                                },
+                                false,
+                                is_pinned,
+                                false,
+                                p,
+                            ),
+                            pin_hi,
                             p,
                         )
                         .on_click(cx.listener(
                             move |this, _event, window, cx| {
+                                this.menu_nav_index = None;
                                 this.state.close_header_popover();
                                 this.mutate_session_pin(
                                     pin_sid.clone(),
@@ -10907,17 +11247,22 @@ impl AgentDeskView {
                         )),
                     )
                     .child(
-                        menu_item_row(
-                            "hdr-menu-auto-approve",
-                            Some(IconName::ShieldCheck),
-                            aa_label,
-                            false,
-                            session_direct,
-                            false,
+                        crate::ui_kit::with_menu_focus_highlight(
+                            menu_item_row(
+                                "hdr-menu-auto-approve",
+                                Some(IconName::ShieldCheck),
+                                aa_label,
+                                false,
+                                session_direct,
+                                false,
+                                p,
+                            ),
+                            auto_approve_hi,
                             p,
                         )
                         .when(!self.auto_approve_pending, |row| {
                             row.on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.menu_nav_index = None;
                                 this.state.close_header_popover();
                                 this.toggle_auto_approve(
                                     AutoApproveScope::Session,
@@ -10929,21 +11274,26 @@ impl AgentDeskView {
                         }),
                     )
                     .child(
-                        menu_item_row(
-                            "hdr-menu-thinking",
-                            Some(IconName::Eye),
-                            if self.state.show_all_thinking {
-                                "Collapse thinking blocks"
-                            } else {
-                                "Expand thinking blocks"
-                            },
-                            false,
-                            self.state.show_all_thinking,
-                            false,
+                        crate::ui_kit::with_menu_focus_highlight(
+                            menu_item_row(
+                                "hdr-menu-thinking",
+                                Some(IconName::Eye),
+                                if self.state.show_all_thinking {
+                                    "Collapse thinking blocks"
+                                } else {
+                                    "Expand thinking blocks"
+                                },
+                                false,
+                                self.state.show_all_thinking,
+                                false,
+                                p,
+                            ),
+                            thinking_hi,
                             p,
                         )
                         .on_click(cx.listener(
                             |this, _event, _window, cx| {
+                                this.menu_nav_index = None;
                                 this.state.close_header_popover();
                                 this.handle_toggle_all_thinking(cx);
                             },
@@ -10958,17 +11308,22 @@ impl AgentDeskView {
                         .map(|grp| format!("Group: {}", truncate_chars(&grp.name, 16)))
                         .unwrap_or_else(|| "Group...".to_string());
                     menu = menu.child(
-                        menu_item_row(
-                            "hdr-menu-group",
-                            Some(IconName::Layers),
-                            group_label,
-                            false,
-                            false,
-                            false,
+                        crate::ui_kit::with_menu_focus_highlight(
+                            menu_item_row(
+                                "hdr-menu-group",
+                                Some(IconName::Layers),
+                                group_label,
+                                false,
+                                false,
+                                false,
+                                p,
+                            ),
+                            next_hdr_hi(),
                             p,
                         )
                         .on_click(cx.listener(
                             |this, _event, _window, cx| {
+                                this.menu_nav_index = None;
                                 this.state.active_header_popover = ActiveHeaderPopover::Group;
                                 cx.notify();
                             },
@@ -10979,17 +11334,22 @@ impl AgentDeskView {
                 if can_create_sub {
                     let sub_sid = sess.id.clone();
                     menu = menu.child(
-                        menu_item_row(
-                            "hdr-menu-sub-session",
-                            Some(IconName::GitBranchPlus),
-                            "New sub-session",
-                            false,
-                            false,
-                            false,
+                        crate::ui_kit::with_menu_focus_highlight(
+                            menu_item_row(
+                                "hdr-menu-sub-session",
+                                Some(IconName::GitBranchPlus),
+                                "New sub-session",
+                                false,
+                                false,
+                                false,
+                                p,
+                            ),
+                            next_hdr_hi(),
                             p,
                         )
                         .on_click(cx.listener(
                             move |this, _event, window, cx| {
+                                this.menu_nav_index = None;
                                 this.state.close_header_popover();
                                 this.handle_begin_sub_session_draft(sub_sid.clone(), window, cx);
                             },
@@ -11002,18 +11362,23 @@ impl AgentDeskView {
                     let detach_cid = sess.id.clone();
                     menu = menu
                         .child(
-                            menu_item_row(
-                                "hdr-menu-open-parent",
-                                Some(IconName::ArrowLeft),
-                                "Open parent session",
-                                false,
-                                false,
-                                false,
+                            crate::ui_kit::with_menu_focus_highlight(
+                                menu_item_row(
+                                    "hdr-menu-open-parent",
+                                    Some(IconName::ArrowLeft),
+                                    "Open parent session",
+                                    false,
+                                    false,
+                                    false,
+                                    p,
+                                ),
+                                next_hdr_hi(),
                                 p,
                             )
                             .on_click(cx.listener(
                                 move |this, _event, _window, cx| {
                                     let target_pid = jump_pid.clone();
+                                    this.menu_nav_index = None;
                                     this.state.close_header_popover();
                                     this.update_selection_and_notify(cx, move |state| {
                                         state.select_session_from_spotlight(&target_pid);
@@ -11022,17 +11387,22 @@ impl AgentDeskView {
                             )),
                         )
                         .child(
-                            menu_item_row(
-                                "hdr-menu-detach-parent",
-                                Some(IconName::Link),
-                                "Detach from parent",
-                                false,
-                                false,
-                                false,
+                            crate::ui_kit::with_menu_focus_highlight(
+                                menu_item_row(
+                                    "hdr-menu-detach-parent",
+                                    Some(IconName::Link),
+                                    "Detach from parent",
+                                    false,
+                                    false,
+                                    false,
+                                    p,
+                                ),
+                                next_hdr_hi(),
                                 p,
                             )
                             .on_click(cx.listener(
                                 move |this, _event, window, cx| {
+                                    this.menu_nav_index = None;
                                     this.state.close_header_popover();
                                     this.mutate_session_parent(
                                         detach_cid.clone(),
@@ -11047,17 +11417,22 @@ impl AgentDeskView {
                 } else if self.state.can_attach_parent(&sess.id) {
                     let attach_sid = sess.id.clone();
                     menu = menu.child(
-                        menu_item_row(
-                            "hdr-menu-attach-parent",
-                            Some(IconName::Link),
-                            "Attach parent...",
-                            false,
-                            false,
-                            false,
+                        crate::ui_kit::with_menu_focus_highlight(
+                            menu_item_row(
+                                "hdr-menu-attach-parent",
+                                Some(IconName::Link),
+                                "Attach parent...",
+                                false,
+                                false,
+                                false,
+                                p,
+                            ),
+                            next_hdr_hi(),
                             p,
                         )
                         .on_click(cx.listener(
                             move |this, _event, window, cx| {
+                                this.menu_nav_index = None;
                                 this.state.close_header_popover();
                                 this.open_attach_parent_modal(attach_sid.clone(), window, cx);
                             },
@@ -11069,38 +11444,48 @@ impl AgentDeskView {
                 menu = menu
                     .child(menu_divider(p))
                     .child(
-                        menu_item_row(
-                            "hdr-menu-voice-toggle",
-                            Some(IconName::Bell),
-                            if voice_on {
-                                "Voice announcements (on)"
-                            } else {
-                                "Voice announcements"
-                            },
-                            false,
-                            voice_on,
-                            false,
+                        crate::ui_kit::with_menu_focus_highlight(
+                            menu_item_row(
+                                "hdr-menu-voice-toggle",
+                                Some(IconName::Bell),
+                                if voice_on {
+                                    "Voice announcements (on)"
+                                } else {
+                                    "Voice announcements"
+                                },
+                                false,
+                                voice_on,
+                                false,
+                                p,
+                            ),
+                            next_hdr_hi(),
                             p,
                         )
                         .on_click(cx.listener(
                             |this, _event, _window, cx| {
+                                this.menu_nav_index = None;
                                 this.state.close_header_popover();
                                 this.handle_toggle_voice_enabled(cx);
                             },
                         )),
                     )
                     .child(
-                        menu_item_row(
-                            "hdr-menu-voice-settings",
-                            Some(IconName::Settings),
-                            "Voice settings...",
-                            false,
-                            false,
-                            false,
+                        crate::ui_kit::with_menu_focus_highlight(
+                            menu_item_row(
+                                "hdr-menu-voice-settings",
+                                Some(IconName::Settings),
+                                "Voice settings...",
+                                false,
+                                false,
+                                false,
+                                p,
+                            ),
+                            next_hdr_hi(),
                             p,
                         )
                         .on_click(cx.listener(
                             |this, _event, window, cx| {
+                                this.menu_nav_index = None;
                                 this.state.close_header_popover();
                                 this.open_voice_settings_modal(window, cx);
                             },
@@ -11119,17 +11504,22 @@ impl AgentDeskView {
                                 .map(|e| e.name.as_str())
                                 .unwrap_or("Editor");
                         menu = menu.child(
-                            menu_item_row(
-                                "hdr-menu-open-editor",
-                                Some(IconName::ExternalLink),
-                                format!("Open in {default_ed_name}"),
-                                false,
-                                false,
-                                false,
+                            crate::ui_kit::with_menu_focus_highlight(
+                                menu_item_row(
+                                    "hdr-menu-open-editor",
+                                    Some(IconName::ExternalLink),
+                                    format!("Open in {default_ed_name}"),
+                                    false,
+                                    false,
+                                    false,
+                                    p,
+                                ),
+                                next_hdr_hi(),
                                 p,
                             )
                             .on_click(cx.listener(
                                 move |this, _event, _window, cx| {
+                                    this.menu_nav_index = None;
                                     this.state.close_header_popover();
                                     this.handle_open_project_in_editor(ws_for_ed.clone(), None, cx);
                                 },
@@ -11137,17 +11527,22 @@ impl AgentDeskView {
                         );
                         if self.state.editors.editors.len() > 1 {
                             menu = menu.child(
-                                menu_item_row(
-                                    "hdr-menu-choose-editor",
-                                    Some(IconName::Code),
-                                    "Open with editor...",
-                                    false,
-                                    false,
-                                    false,
+                                crate::ui_kit::with_menu_focus_highlight(
+                                    menu_item_row(
+                                        "hdr-menu-choose-editor",
+                                        Some(IconName::Code),
+                                        "Open with editor...",
+                                        false,
+                                        false,
+                                        false,
+                                        p,
+                                    ),
+                                    next_hdr_hi(),
                                     p,
                                 )
                                 .on_click(cx.listener(
                                     |this, _event, _window, cx| {
+                                        this.menu_nav_index = None;
                                         this.state.active_header_popover =
                                             ActiveHeaderPopover::EditorPicker;
                                         cx.notify();
@@ -11157,17 +11552,22 @@ impl AgentDeskView {
                         }
                     }
                     menu = menu.child(
-                        menu_item_row(
-                            "hdr-menu-open-finder",
-                            Some(IconName::FolderOpen),
-                            "Open in Finder",
-                            false,
-                            false,
-                            false,
+                        crate::ui_kit::with_menu_focus_highlight(
+                            menu_item_row(
+                                "hdr-menu-open-finder",
+                                Some(IconName::FolderOpen),
+                                "Open in Finder",
+                                false,
+                                false,
+                                false,
+                                p,
+                            ),
+                            next_hdr_hi(),
                             p,
                         )
                         .on_click(cx.listener(
                             move |this, _event, _window, cx| {
+                                this.menu_nav_index = None;
                                 this.state.close_header_popover();
                                 this.handle_open_folder(ws_for_fd.clone(), cx);
                             },
@@ -11179,34 +11579,44 @@ impl AgentDeskView {
                 let delete_sid = sess.id.clone();
                 menu.child(menu_divider(p))
                     .child(
-                        menu_item_row(
-                            "hdr-menu-move-project",
-                            Some(IconName::Folder),
-                            "Move to project...",
-                            false,
-                            false,
-                            false,
+                        crate::ui_kit::with_menu_focus_highlight(
+                            menu_item_row(
+                                "hdr-menu-move-project",
+                                Some(IconName::Folder),
+                                "Move to project...",
+                                false,
+                                false,
+                                false,
+                                p,
+                            ),
+                            next_hdr_hi(),
                             p,
                         )
                         .on_click(cx.listener(
                             move |this, _event, window, cx| {
+                                this.menu_nav_index = None;
                                 this.state.close_header_popover();
                                 this.open_move_project_modal(move_sid.clone(), window, cx);
                             },
                         )),
                     )
                     .child(
-                        menu_item_row(
-                            "hdr-menu-delete-session",
-                            Some(IconName::Trash),
-                            "Delete session...",
-                            true,
-                            false,
-                            false,
+                        crate::ui_kit::with_menu_focus_highlight(
+                            menu_item_row(
+                                "hdr-menu-delete-session",
+                                Some(IconName::Trash),
+                                "Delete session...",
+                                true,
+                                false,
+                                false,
+                                p,
+                            ),
+                            next_hdr_hi(),
                             p,
                         )
                         .on_click(cx.listener(
                             move |this, _event, window, cx| {
+                                this.menu_nav_index = None;
                                 this.state.close_header_popover();
                                 this.open_delete_session_modal(delete_sid.clone(), window, cx);
                             },
@@ -11217,27 +11627,33 @@ impl AgentDeskView {
                 use crate::ui_kit::menu_item_row;
 
                 let ws_path = sess.workspace_path.clone();
+                let ed_hi = self.menu_nav_index;
                 let mut col = div().flex().flex_col().gap(px(2.0));
-                for ed in &self.state.editors.editors {
+                for (ed_idx, ed) in self.state.editors.editors.iter().enumerate() {
                     let ed_id = ed.id.clone();
                     let ws_open = ws_path.clone();
                     let is_def = self.state.editors.default_editor == ed.id;
                     col = col.child(
-                        menu_item_row(
-                            SharedString::from(format!("hdr-ed-opt-{}", ed.id)),
-                            Some(crate::icons::IconName::ExternalLink),
-                            if is_def {
-                                format!("{} (default)", ed.name)
-                            } else {
-                                ed.name.clone()
-                            },
-                            false,
-                            is_def,
-                            is_def,
+                        crate::ui_kit::with_menu_focus_highlight(
+                            menu_item_row(
+                                SharedString::from(format!("hdr-ed-opt-{}", ed.id)),
+                                Some(crate::icons::IconName::ExternalLink),
+                                if is_def {
+                                    format!("{} (default)", ed.name)
+                                } else {
+                                    ed.name.clone()
+                                },
+                                false,
+                                is_def,
+                                is_def,
+                                p,
+                            ),
+                            ed_hi == Some(ed_idx),
                             p,
                         )
                         .on_click(cx.listener(
                             move |this, _event, _window, cx| {
+                                this.menu_nav_index = None;
                                 this.state.close_header_popover();
                                 this.handle_open_project_in_editor(
                                     ws_open.clone(),
@@ -11277,9 +11693,11 @@ impl AgentDeskView {
                     .flex_col()
                     .gap(px(4.0));
 
+                let grp_hi = self.menu_nav_index;
+                let group_count = project_groups.len();
                 let none_selected = current_gid.is_empty();
                 let clear_sid = sess.id.clone();
-                list_box = list_box.child(
+                list_box = list_box.child(crate::ui_kit::with_menu_focus_highlight(
                     div()
                         .id("header-group-none-opt")
                         .w_full()
@@ -11316,6 +11734,7 @@ impl AgentDeskView {
                             p.text_secondary
                         })
                         .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.menu_nav_index = None;
                             if none_selected {
                                 this.state.close_header_popover();
                                 cx.notify();
@@ -11331,7 +11750,9 @@ impl AgentDeskView {
                                     .child("✓"),
                             )
                         }),
-                );
+                    grp_hi == Some(0),
+                    p,
+                ));
 
                 if project_groups.is_empty() {
                     list_box = list_box.child(
@@ -11348,7 +11769,7 @@ impl AgentDeskView {
                         let sid = sess.id.clone();
                         let gid = grp.id.clone();
 
-                        list_box = list_box.child(
+                        list_box = list_box.child(crate::ui_kit::with_menu_focus_highlight(
                             div()
                                 .id(("header-group-opt", idx))
                                 .w_full()
@@ -11379,6 +11800,7 @@ impl AgentDeskView {
                                 .justify_between()
                                 .gap(px(8.0))
                                 .on_click(cx.listener(move |this, _event, window, cx| {
+                                    this.menu_nav_index = None;
                                     if is_assigned {
                                         this.state.close_header_popover();
                                         cx.notify();
@@ -11426,7 +11848,9 @@ impl AgentDeskView {
                                         })
                                         .child(if is_assigned { "✓" } else { " " }),
                                 ),
-                        );
+                            grp_hi == Some(idx + 1),
+                            p,
+                        ));
                     }
                 }
 
@@ -11477,7 +11901,7 @@ impl AgentDeskView {
 
                 card = card.child(list_box);
                 if let Some(pid) = resolved_project_id {
-                    card = card.child(
+                    card = card.child(crate::ui_kit::with_menu_focus_highlight(
                         div()
                             .id("header-group-manage-btn")
                             .pt(px(6.0))
@@ -11493,16 +11917,20 @@ impl AgentDeskView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(crate::theme::status_ink_for_hex(0x67e8f9, p))
                             .on_click(cx.listener(move |this, _event, window, cx| {
+                                this.menu_nav_index = None;
                                 this.open_group_manager_modal(pid.clone(), window, cx);
                             }))
                             .child("Manage groups..."),
-                    );
+                        grp_hi == Some(group_count + 1),
+                        p,
+                    ));
                 }
                 card
             }
             ActiveHeaderPopover::Lifecycle => {
                 use crate::ui_kit::{menu_divider, menu_item_row};
 
+                let lc_hi = self.menu_nav_index;
                 let options = [
                     SessionLifecycleState::Active,
                     SessionLifecycleState::OnHold,
@@ -11516,17 +11944,22 @@ impl AgentDeskView {
                     let is_current = sess.lifecycle_state == lc;
                     let sid = sess.id.clone();
                     list_col = list_col.child(
-                        menu_item_row(
-                            ("header-lifecycle-opt", idx),
-                            None,
-                            title,
-                            false,
-                            is_current,
-                            is_current,
+                        crate::ui_kit::with_menu_focus_highlight(
+                            menu_item_row(
+                                ("header-lifecycle-opt", idx),
+                                None,
+                                title,
+                                false,
+                                is_current,
+                                is_current,
+                                p,
+                            ),
+                            lc_hi == Some(idx),
                             p,
                         )
                         .on_click(cx.listener(
                             move |this, _event, window, cx| {
+                                this.menu_nav_index = None;
                                 this.mutate_session_lifecycle(sid.clone(), raw_val, window, cx);
                             },
                         )),
@@ -11535,16 +11968,21 @@ impl AgentDeskView {
 
                 let reset_sid = sess.id.clone();
                 list_col = list_col.child(menu_divider(p)).child(
-                    menu_item_row(
-                        "header-lifecycle-reset-btn",
-                        None,
-                        "Reset to Active",
-                        false,
-                        false,
-                        false,
+                    crate::ui_kit::with_menu_focus_highlight(
+                        menu_item_row(
+                            "header-lifecycle-reset-btn",
+                            None,
+                            "Reset to Active",
+                            false,
+                            false,
+                            false,
+                            p,
+                        ),
+                        lc_hi == Some(4),
                         p,
                     )
                     .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.menu_nav_index = None;
                         this.mutate_session_lifecycle(reset_sid.clone(), "", window, cx);
                     })),
                 );
@@ -11574,6 +12012,8 @@ impl AgentDeskView {
                     .flex_col()
                     .gap(px(4.0));
 
+                let lbl_hi = self.menu_nav_index;
+                let label_count = self.state.snapshot.labels.len();
                 if self.state.snapshot.labels.is_empty() {
                     list_box = list_box.child(
                         div()
@@ -11590,7 +12030,7 @@ impl AgentDeskView {
                         let sid = sess.id.clone();
                         let lid = label.id.clone();
 
-                        list_box = list_box.child(
+                        list_box = list_box.child(crate::ui_kit::with_menu_focus_highlight(
                             div()
                                 .id(("header-label-opt", idx))
                                 .w_full()
@@ -11658,7 +12098,9 @@ impl AgentDeskView {
                                         })
                                         .child(if is_assigned { "✓" } else { " " }),
                                 ),
-                        );
+                            lbl_hi == Some(idx),
+                            p,
+                        ));
                     }
                 }
 
@@ -11711,26 +12153,30 @@ impl AgentDeskView {
                     card = card.child(metadata_error_banner(err, p));
                 }
 
-                card.child(list_box).child(
-                    div()
-                        .id("header-labels-manage-btn")
-                        .pt(px(6.0))
-                        .border_t_1()
-                        .border_color(p.border_hairline)
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .bg(p.bg_raised)
-                        .hover(|style| style.bg(p.bg_hover))
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
-                        .on_click(cx.listener(|this, _event, window, cx| {
-                            this.open_label_manager_modal(window, cx);
-                        }))
-                        .child("Manage labels..."),
-                )
+                card.child(list_box)
+                    .child(crate::ui_kit::with_menu_focus_highlight(
+                        div()
+                            .id("header-labels-manage-btn")
+                            .pt(px(6.0))
+                            .border_t_1()
+                            .border_color(p.border_hairline)
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(p.bg_raised)
+                            .hover(|style| style.bg(p.bg_hover))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.menu_nav_index = None;
+                                this.open_label_manager_modal(window, cx);
+                            }))
+                            .child("Manage labels..."),
+                        lbl_hi == Some(label_count),
+                        p,
+                    ))
             }
         };
 
@@ -11767,6 +12213,7 @@ impl AgentDeskView {
                     this.state.close_header_popover();
                     this.header_popover_anchor = None;
                     this.state.metadata_error = None;
+                    this.menu_nav_index = None;
                     cx.notify();
                 }))
                 .child(crate::motion::with_overlay_enter(
@@ -13047,8 +13494,11 @@ impl AgentDeskView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                        .on_click(cx.listener(move |this, _event, window, cx| {
                             this.handle_set_session_target_agent(chosen.clone(), cx);
+                            if this.state.agent_picker_open || this.state.model_picker_open {
+                                this.focus_model_picker_target(window, cx);
+                            }
                         }))
                         .child(agent_logo(
                             &agent,
@@ -13197,10 +13647,12 @@ impl AgentDeskView {
             .max_h(px(240.0))
             .overflow_y_scroll()
             .overflow_x_hidden()
+            .track_scroll(&self.model_picker_scroll)
             .p(px(5.0))
             .flex()
             .flex_col()
             .gap(px(2.0));
+        let highlighted_opt = self.model_picker_nav_index;
 
         if let Some(err) = self.state.models_refresh_error.as_deref() {
             list_box = list_box.child(
@@ -13237,13 +13689,19 @@ impl AgentDeskView {
                             .model_display_label_for_agent(&active_agent, Some(id))
                     })
                     .unwrap_or_else(|| "Default".to_string());
-                list_box = list_box.child(
+                let default_highlighted = highlighted_opt == Some(0);
+                list_box = list_box.child(crate::ui_kit::with_menu_focus_highlight(
                     div()
                         .id("model-option-default")
                         .w_full()
                         .px(px(8.0))
                         .py(px(6.0))
                         .rounded(px(6.0))
+                        .border_1()
+                        .border_color(Rgba {
+                            a: 0.0,
+                            ..p.menu_bg
+                        })
                         .bg(if default_selected {
                             p.menu_active_bg
                         } else {
@@ -13271,7 +13729,7 @@ impl AgentDeskView {
                                     div()
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if default_selected {
+                                        .text_color(if default_selected || default_highlighted {
                                             p.text_primary
                                         } else {
                                             p.text_secondary
@@ -13282,7 +13740,9 @@ impl AgentDeskView {
                         .when(default_selected, |el| {
                             el.child(icon(IconName::Check, p.accent_primary, px(13.0)))
                         }),
-                );
+                    default_highlighted,
+                    p,
+                ));
             }
 
             if agent_models.is_empty() {
@@ -13315,13 +13775,20 @@ impl AgentDeskView {
                         model.name.clone()
                     };
                     let model_id = model.id.clone();
-                    list_box = list_box.child(
+                    let opt_idx = if has_search_query { idx } else { idx + 1 };
+                    let is_highlighted = highlighted_opt == Some(opt_idx);
+                    list_box = list_box.child(crate::ui_kit::with_menu_focus_highlight(
                         div()
                             .id(("model-option", idx))
                             .w_full()
                             .px(px(8.0))
                             .py(px(6.0))
                             .rounded(px(6.0))
+                            .border_1()
+                            .border_color(Rgba {
+                                a: 0.0,
+                                ..p.menu_bg
+                            })
                             .bg(if is_selected {
                                 p.menu_active_bg
                             } else {
@@ -13355,7 +13822,7 @@ impl AgentDeskView {
                                             } else {
                                                 FontWeight::NORMAL
                                             })
-                                            .text_color(if is_selected {
+                                            .text_color(if is_selected || is_highlighted {
                                                 p.text_primary
                                             } else {
                                                 p.text_secondary
@@ -13379,7 +13846,9 @@ impl AgentDeskView {
                             .when(is_selected, |el| {
                                 el.child(icon(IconName::Check, p.accent_primary, px(13.0)))
                             }),
-                    );
+                        is_highlighted,
+                        p,
+                    ));
                 }
             }
         }
@@ -13461,6 +13930,8 @@ impl AgentDeskView {
                     .child("✕"),
             );
 
+        let highlighted_idx = self.menu_nav_index;
+        let has_handoff = handoff_opt.is_some();
         let mut quick_actions = div()
             .p(px(6.0))
             .border_b_1()
@@ -13468,13 +13939,18 @@ impl AgentDeskView {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .child(
+            .child(crate::ui_kit::with_menu_focus_highlight(
                 div()
                     .id("wf-attach-custom")
                     .w_full()
                     .px(px(8.0))
                     .py(px(6.0))
                     .rounded(px(6.0))
+                    .border_1()
+                    .border_color(Rgba {
+                        a: 0.0,
+                        ..p.bg_raised
+                    })
                     .bg(p.bg_raised)
                     .hover(|style| style.bg(p.bg_hover))
                     .cursor_pointer()
@@ -13483,6 +13959,7 @@ impl AgentDeskView {
                     .justify_between()
                     .gap(px(8.0))
                     .on_click(cx.listener(|this, _event, window, cx| {
+                        this.menu_nav_index = None;
                         this.open_workflow_attach_modal_with_draft(
                             Some(WorkflowAttachDraft::from_custom()),
                             window,
@@ -13515,7 +13992,9 @@ impl AgentDeskView {
                             .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
                             .child("Open editor →"),
                     ),
-            );
+                highlighted_idx == Some(0),
+                p,
+            ));
 
         if let Some(target_opt) = handoff_opt {
             let target_id = target_opt.id.clone();
@@ -13524,13 +14003,18 @@ impl AgentDeskView {
                 truncate_chars(&target_opt.title, 28),
                 target_opt.status_hint
             );
-            quick_actions = quick_actions.child(
+            quick_actions = quick_actions.child(crate::ui_kit::with_menu_focus_highlight(
                 div()
                     .id("wf-attach-handoff")
                     .w_full()
                     .px(px(8.0))
                     .py(px(6.0))
                     .rounded(px(6.0))
+                    .border_1()
+                    .border_color(Rgba {
+                        a: 0.0,
+                        ..p.bg_raised
+                    })
                     .bg(p.bg_raised)
                     .hover(|style| style.bg(p.bg_hover))
                     .cursor_pointer()
@@ -13539,6 +14023,7 @@ impl AgentDeskView {
                     .justify_between()
                     .gap(px(8.0))
                     .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.menu_nav_index = None;
                         let found = this
                             .state
                             .snapshot
@@ -13584,7 +14069,9 @@ impl AgentDeskView {
                             .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
                             .child("Open editor →"),
                     ),
-            );
+                highlighted_idx == Some(1),
+                p,
+            ));
         } else {
             quick_actions = quick_actions.child(
                 div()
@@ -13641,6 +14128,7 @@ impl AgentDeskView {
             .flex_col()
             .gap(px(3.0));
 
+        let list_base_idx = 1usize + usize::from(has_handoff);
         if templates.is_empty() {
             list_box = list_box.child(
                 div()
@@ -13654,15 +14142,27 @@ impl AgentDeskView {
                     ))
                     .child(
                         div().flex().child(
-                            header_button("wf-attach-open-workflows", "Open Workflows", false, p)
-                                .on_click(cx.listener(|this, _event, window, cx| {
+                            crate::ui_kit::with_menu_focus_highlight(
+                                header_button(
+                                    "wf-attach-open-workflows",
+                                    "Open Workflows",
+                                    false,
+                                    p,
+                                ),
+                                highlighted_idx == Some(list_base_idx),
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                |this, _event, window, cx| {
+                                    this.menu_nav_index = None;
                                     this.handle_open_workflows(
                                         WorkflowTab::Templates,
                                         None,
                                         window,
                                         cx,
                                     );
-                                })),
+                                },
+                            )),
                         ),
                     ),
             );
@@ -13676,7 +14176,8 @@ impl AgentDeskView {
                     .text_color(p.text_muted)
                     .child(format!("Saved templates ({})", templates.len())),
             );
-            for tpl in templates {
+            for (tpl_idx, tpl) in templates.iter().enumerate() {
+                let tpl_highlighted = highlighted_idx == Some(list_base_idx + tpl_idx);
                 let tpl_clone = tpl.clone();
                 let is_selected = active_template_id == Some(tpl.id.as_str());
                 let step_label = if tpl.steps.len() == 1 {
@@ -13725,43 +14226,48 @@ impl AgentDeskView {
                     );
                 }
 
-                let mut row = div()
-                    .id(SharedString::from(format!("wf-attach-template-{}", tpl.id)))
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(if is_selected {
-                        crate::theme::status_tint_for_hex(0x3b82f6, 0.502, p)
-                    } else {
-                        p.border_hairline
-                    })
-                    .bg(if is_selected {
-                        crate::theme::status_tint_for_hex(0x2563eb, 0.200, p)
-                    } else {
-                        p.bg_raised
-                    })
-                    .hover(move |style| {
-                        style.bg(if is_selected {
-                            crate::theme::status_tint_for_hex(0x2563eb, 0.267, p)
+                let mut row = crate::ui_kit::with_menu_focus_highlight(
+                    div()
+                        .id(SharedString::from(format!("wf-attach-template-{}", tpl.id)))
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(if is_selected {
+                            crate::theme::status_tint_for_hex(0x3b82f6, 0.502, p)
                         } else {
-                            p.bg_hover
+                            p.border_hairline
                         })
-                    })
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.state
-                            .workflows
-                            .set_attach(Some(WorkflowAttachDraft::from_template(&tpl_clone)));
-                        this.sync_composer_state(cx);
-                        cx.notify();
-                    }))
-                    .child(left);
+                        .bg(if is_selected {
+                            crate::theme::status_tint_for_hex(0x2563eb, 0.200, p)
+                        } else {
+                            p.bg_raised
+                        })
+                        .hover(move |style| {
+                            style.bg(if is_selected {
+                                crate::theme::status_tint_for_hex(0x2563eb, 0.267, p)
+                            } else {
+                                p.bg_hover
+                            })
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.menu_nav_index = None;
+                            this.state
+                                .workflows
+                                .set_attach(Some(WorkflowAttachDraft::from_template(&tpl_clone)));
+                            this.sync_composer_state(cx);
+                            cx.notify();
+                        }))
+                        .child(left),
+                    tpl_highlighted,
+                    p,
+                );
 
                 if is_selected {
                     row = row.child(
@@ -14022,6 +14528,7 @@ impl AgentDeskView {
             .max_h(px(220.0))
             .overflow_y_scroll()
             .overflow_x_hidden()
+            .track_scroll(&self.skill_picker_scroll)
             .p(px(6.0))
             .flex()
             .flex_col()
@@ -14037,7 +14544,9 @@ impl AgentDeskView {
                     .child("Chưa tìm thấy kỹ năng nào."),
             );
         } else {
+            let highlighted_idx = self.menu_nav_index;
             for (idx, skill) in skills.into_iter().enumerate() {
+                let skill_highlighted = highlighted_idx == Some(idx);
                 let skill_name = skill.name.clone();
                 let mut top_row = div()
                     .w_full()
@@ -14088,23 +14597,32 @@ impl AgentDeskView {
                     );
                 }
 
-                let mut row = div()
-                    .id(("skill-option", idx))
-                    .w_full()
-                    .min_w(px(0.0))
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(p.bg_raised)
-                    .hover(|style| style.bg(p.bg_hover))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.handle_select_skill(skill_name.clone(), window, cx);
-                    }))
-                    .child(top_row);
+                let mut row = crate::ui_kit::with_menu_focus_highlight(
+                    div()
+                        .id(("skill-option", idx))
+                        .w_full()
+                        .min_w(px(0.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(Rgba {
+                            a: 0.0,
+                            ..p.bg_raised
+                        })
+                        .bg(p.bg_raised)
+                        .hover(|style| style.bg(p.bg_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.handle_select_skill(skill_name.clone(), window, cx);
+                        }))
+                        .child(top_row),
+                    skill_highlighted,
+                    p,
+                );
 
                 let desc = skill.description.trim();
                 if !desc.is_empty() {
@@ -14961,13 +15479,17 @@ impl AgentDeskView {
                     .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
                         cx.stop_propagation();
                     })
-                    .on_click(cx.listener(|this, _event, _window, cx| {
+                    .on_click(cx.listener(|this, _event, window, cx| {
                         let next = !this.composer_plus_menu_open;
                         this.state.close_composer_pickers();
                         this.clear_model_search_input(cx);
                         this.composer_thread_menu_open = false;
                         this.composer_draft_project_menu_open = false;
+                        this.menu_nav_index = None;
                         this.composer_plus_menu_open = next;
+                        if next {
+                            window.focus(&this.focus_handle);
+                        }
                         cx.notify();
                     }))
             })
@@ -14997,6 +15519,7 @@ impl AgentDeskView {
 
                 let file_disabled = false;
                 let mention_disabled = false;
+                let plus_hi = self.menu_nav_index;
                 let menu = div()
                     .id("composer-plus-menu-popover")
                     .occlude()
@@ -15019,85 +15542,105 @@ impl AgentDeskView {
                         cx.stop_propagation();
                     })
                     .child(
-                        menu_item_row(
-                            "composer-menu-attach-file",
-                            Some(IconName::Paperclip),
-                            if file_disabled {
-                                "Attach file (unavailable)"
-                            } else {
-                                "Attach file or image"
-                            },
-                            false,
-                            false,
-                            false,
+                        crate::ui_kit::with_menu_focus_highlight(
+                            menu_item_row(
+                                "composer-menu-attach-file",
+                                Some(IconName::Paperclip),
+                                if file_disabled {
+                                    "Attach file (unavailable)"
+                                } else {
+                                    "Attach file or image"
+                                },
+                                false,
+                                false,
+                                false,
+                                p,
+                            ),
+                            plus_hi == Some(0),
                             p,
                         )
                         .when(!file_disabled, |row| {
                             row.on_click(cx.listener(|this, _event, window, cx| {
                                 this.composer_plus_menu_open = false;
+                                this.menu_nav_index = None;
                                 this.handle_pick_attachment_files(window, cx);
                             }))
                         })
                         .when(file_disabled, |row| row.opacity(0.45)),
                     )
                     .child(
-                        menu_item_row(
-                            "composer-menu-reference-file",
-                            Some(IconName::Search),
-                            if mention_disabled {
-                                "Reference file (@ unavailable)"
-                            } else {
-                                "Reference project file (@)"
-                            },
-                            false,
-                            false,
-                            false,
+                        crate::ui_kit::with_menu_focus_highlight(
+                            menu_item_row(
+                                "composer-menu-reference-file",
+                                Some(IconName::Search),
+                                if mention_disabled {
+                                    "Reference file (@ unavailable)"
+                                } else {
+                                    "Reference project file (@)"
+                                },
+                                false,
+                                false,
+                                false,
+                                p,
+                            ),
+                            plus_hi == Some(1),
                             p,
                         )
                         .when(!mention_disabled, |row| {
                             row.on_click(cx.listener(|this, _event, window, cx| {
                                 this.composer_plus_menu_open = false;
+                                this.menu_nav_index = None;
                                 this.handle_insert_at_mention_trigger(window, cx);
                             }))
                         })
                         .when(mention_disabled, |row| row.opacity(0.45)),
                     )
                     .child(
-                        menu_item_row(
-                            "composer-menu-skill",
-                            Some(IconName::Command),
-                            "Insert Skill (/)",
-                            false,
-                            skill_open,
-                            false,
+                        crate::ui_kit::with_menu_focus_highlight(
+                            menu_item_row(
+                                "composer-menu-skill",
+                                Some(IconName::Command),
+                                "Insert Skill (/)",
+                                false,
+                                skill_open,
+                                false,
+                                p,
+                            ),
+                            plus_hi == Some(2),
                             p,
                         )
                         .on_click(cx.listener(
-                            |this, _event, _window, cx| {
+                            |this, _event, window, cx| {
                                 this.composer_plus_menu_open = false;
-                                this.handle_toggle_skill_picker(cx);
+                                this.menu_nav_index = None;
+                                this.handle_toggle_skill_picker(window, cx);
                             },
                         )),
                     )
                     .child(menu_divider(p))
                     .child(
-                        menu_item_row(
-                            "composer-menu-workflow",
-                            Some(IconName::Layers),
-                            if has_attach {
-                                "Chain steps (attached)"
-                            } else {
-                                "Chain steps / Workflow"
-                            },
-                            false,
-                            has_attach,
-                            false,
+                        crate::ui_kit::with_menu_focus_highlight(
+                            menu_item_row(
+                                "composer-menu-workflow",
+                                Some(IconName::Layers),
+                                if has_attach {
+                                    "Chain steps (attached)"
+                                } else {
+                                    "Chain steps / Workflow"
+                                },
+                                false,
+                                has_attach,
+                                false,
+                                p,
+                            ),
+                            !attach_disabled && plus_hi == Some(3),
                             p,
                         )
                         .when(!attach_disabled, |row| {
-                            row.on_click(cx.listener(|this, _event, _window, cx| {
+                            row.on_click(cx.listener(|this, _event, window, cx| {
                                 this.composer_plus_menu_open = false;
-                                this.handle_toggle_workflow_attach_popover(cx);
+                                this.menu_nav_index = None;
+                                this.handle_toggle_workflow_attach_popover(window, cx);
                             }))
                         })
                         .when(attach_disabled, |row| row.opacity(0.45)),
@@ -15664,13 +16207,17 @@ impl AgentDeskView {
                         .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
                             cx.stop_propagation();
                         })
-                        .on_click(cx.listener(|this, _event, _window, cx| {
+                        .on_click(cx.listener(|this, _event, window, cx| {
                             this.composer_plus_menu_open = false;
                             this.composer_thread_menu_open = false;
                             this.state.close_composer_pickers();
                             this.clear_model_search_input(cx);
+                            this.menu_nav_index = None;
                             this.composer_draft_project_menu_open =
                                 !this.composer_draft_project_menu_open;
+                            if this.composer_draft_project_menu_open {
+                                window.focus(&this.focus_handle);
+                            }
                             cx.notify();
                         }))
                 })
@@ -15706,26 +16253,33 @@ impl AgentDeskView {
                         .max_h(px(220.0))
                         .overflow_y_scroll()
                         .overflow_x_hidden()
+                        .track_scroll(&self.draft_project_scroll)
                         .flex()
                         .flex_col()
                         .gap(px(2.0));
+                    let draft_proj_hi = self.menu_nav_index;
                     for (idx, (name, ws_path)) in selectable_projects.into_iter().enumerate() {
                         let is_current = ws_path.trim() == current_ws;
                         let pick_name = name.clone();
                         let pick_ws = ws_path.clone();
                         list = list.child(
-                            menu_item_row(
-                                ("composer-draft-project-opt", idx),
-                                Some(crate::icons::IconName::Folder),
-                                name,
-                                false,
-                                is_current,
-                                is_current,
+                            crate::ui_kit::with_menu_focus_highlight(
+                                menu_item_row(
+                                    ("composer-draft-project-opt", idx),
+                                    Some(crate::icons::IconName::Folder),
+                                    name,
+                                    false,
+                                    is_current,
+                                    is_current,
+                                    p,
+                                ),
+                                draft_proj_hi == Some(idx),
                                 p,
                             )
                             .on_click(cx.listener(
-                                move |this, _event, _window, cx| {
+                                move |this, _event, window, cx| {
                                     this.composer_draft_project_menu_open = false;
+                                    this.menu_nav_index = None;
                                     if this
                                         .state
                                         .set_draft_project(pick_name.clone(), pick_ws.clone())
@@ -15733,6 +16287,8 @@ impl AgentDeskView {
                                         this.sync_composer_state(cx);
                                         this.request_skills_discovery(cx);
                                     }
+                                    let handle = this.composer.read(cx).focus_handle().clone();
+                                    window.focus(&handle);
                                     cx.notify();
                                 },
                             )),
@@ -15978,12 +16534,16 @@ impl AgentDeskView {
                     .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
                         cx.stop_propagation();
                     })
-                    .on_click(cx.listener(|this, _event, _window, cx| {
+                    .on_click(cx.listener(|this, _event, window, cx| {
                         this.composer_plus_menu_open = false;
                         this.composer_draft_project_menu_open = false;
                         this.state.close_composer_pickers();
                         this.clear_model_search_input(cx);
+                        this.menu_nav_index = None;
                         this.composer_thread_menu_open = !this.composer_thread_menu_open;
+                        if this.composer_thread_menu_open {
+                            window.focus(&this.focus_handle);
+                        }
                         cx.notify();
                     }))
                     .child(crate::icons::icon(
@@ -16038,7 +16598,12 @@ impl AgentDeskView {
                             cx.stop_propagation();
                         });
 
+                    let thread_hi = self.menu_nav_index;
+                    let mut thread_row_idx = 0usize;
+
                     if is_child {
+                        let row_ix = thread_row_idx;
+                        thread_row_idx = thread_row_idx.saturating_add(1);
                         let parent_title = self
                             .state
                             .snapshot
@@ -16056,19 +16621,24 @@ impl AgentDeskView {
                         let open_pid = parent_id.clone();
                         menu = menu
                             .child(
-                                menu_item_row(
-                                    "composer-thread-open-parent",
-                                    Some(IconName::ArrowLeft),
-                                    format!("Parent: {}", truncate_chars(&parent_title, 22)),
-                                    false,
-                                    false,
-                                    false,
+                                crate::ui_kit::with_menu_focus_highlight(
+                                    menu_item_row(
+                                        "composer-thread-open-parent",
+                                        Some(IconName::ArrowLeft),
+                                        format!("Parent: {}", truncate_chars(&parent_title, 22)),
+                                        false,
+                                        false,
+                                        false,
+                                        p,
+                                    ),
+                                    thread_hi == Some(row_ix),
                                     p,
                                 )
                                 .on_click(cx.listener(
                                     move |this, _event, _window, cx| {
                                         let pid = open_pid.clone();
                                         this.composer_thread_menu_open = false;
+                                        this.menu_nav_index = None;
                                         this.update_selection_and_notify(cx, move |state| {
                                             state.select_session_from_spotlight(&pid);
                                         });
@@ -16080,6 +16650,8 @@ impl AgentDeskView {
 
                     if !thread_sessions.is_empty() {
                         for (idx, sub) in thread_sessions.iter().enumerate() {
+                            let row_ix = thread_row_idx;
+                            thread_row_idx = thread_row_idx.saturating_add(1);
                             let is_current = sub.id == sess.id;
                             let target_sid = sub.id.clone();
                             let sub_title = if sub.title.trim().is_empty() {
@@ -16088,19 +16660,24 @@ impl AgentDeskView {
                                 sub.title.clone()
                             };
                             menu = menu.child(
-                                menu_item_row(
-                                    SharedString::from(format!("composer-thread-item-{idx}")),
-                                    Some(IconName::GitBranch),
-                                    truncate_chars(&sub_title, 26),
-                                    false,
-                                    is_current,
-                                    is_current,
+                                crate::ui_kit::with_menu_focus_highlight(
+                                    menu_item_row(
+                                        SharedString::from(format!("composer-thread-item-{idx}")),
+                                        Some(IconName::GitBranch),
+                                        truncate_chars(&sub_title, 26),
+                                        false,
+                                        is_current,
+                                        is_current,
+                                        p,
+                                    ),
+                                    thread_hi == Some(row_ix),
                                     p,
                                 )
                                 .on_click(cx.listener(
                                     move |this, _event, _window, cx| {
                                         let sid = target_sid.clone();
                                         this.composer_thread_menu_open = false;
+                                        this.menu_nav_index = None;
                                         this.update_selection_and_notify(cx, move |state| {
                                             state.select_session_from_spotlight(&sid);
                                         });
@@ -16112,19 +16689,26 @@ impl AgentDeskView {
                     }
 
                     if can_create_sub {
+                        let row_ix = thread_row_idx;
+                        thread_row_idx = thread_row_idx.saturating_add(1);
                         menu = menu.child(
-                            menu_item_row(
-                                "composer-thread-new-sub",
-                                Some(IconName::GitBranchPlus),
-                                "Create new sub-session",
-                                false,
-                                false,
-                                false,
+                            crate::ui_kit::with_menu_focus_highlight(
+                                menu_item_row(
+                                    "composer-thread-new-sub",
+                                    Some(IconName::GitBranchPlus),
+                                    "Create new sub-session",
+                                    false,
+                                    false,
+                                    false,
+                                    p,
+                                ),
+                                thread_hi == Some(row_ix),
                                 p,
                             )
                             .on_click(cx.listener(
                                 move |this, _event, window, cx| {
                                     this.composer_thread_menu_open = false;
+                                    this.menu_nav_index = None;
                                     this.handle_begin_sub_session_draft(
                                         sub_target_sid.clone(),
                                         window,
@@ -16136,19 +16720,25 @@ impl AgentDeskView {
                     }
 
                     if is_child {
+                        let row_ix = thread_row_idx;
                         menu = menu.child(
-                            menu_item_row(
-                                "composer-thread-detach",
-                                Some(IconName::Link),
-                                "Detach from parent",
-                                false,
-                                false,
-                                false,
+                            crate::ui_kit::with_menu_focus_highlight(
+                                menu_item_row(
+                                    "composer-thread-detach",
+                                    Some(IconName::Link),
+                                    "Detach from parent",
+                                    false,
+                                    false,
+                                    false,
+                                    p,
+                                ),
+                                thread_hi == Some(row_ix),
                                 p,
                             )
                             .on_click(cx.listener(
                                 move |this, _event, window, cx| {
                                     this.composer_thread_menu_open = false;
+                                    this.menu_nav_index = None;
                                     this.mutate_session_parent(
                                         detach_sid.clone(),
                                         None,
@@ -16160,19 +16750,25 @@ impl AgentDeskView {
                             )),
                         );
                     } else if can_attach {
+                        let row_ix = thread_row_idx;
                         menu = menu.child(
-                            menu_item_row(
-                                "composer-thread-attach",
-                                Some(IconName::Link),
-                                "Attach parent...",
-                                false,
-                                false,
-                                false,
+                            crate::ui_kit::with_menu_focus_highlight(
+                                menu_item_row(
+                                    "composer-thread-attach",
+                                    Some(IconName::Link),
+                                    "Attach parent...",
+                                    false,
+                                    false,
+                                    false,
+                                    p,
+                                ),
+                                thread_hi == Some(row_ix),
                                 p,
                             )
                             .on_click(cx.listener(
                                 move |this, _event, window, cx| {
                                     this.composer_thread_menu_open = false;
+                                    this.menu_nav_index = None;
                                     this.open_attach_parent_modal(attach_sid.clone(), window, cx);
                                 },
                             )),
@@ -18489,18 +19085,23 @@ impl AgentDeskView {
                 if !disabled {
                     let target_cid = session_id.to_string();
                     let target_pid = candidate.id.clone();
-                    row = row
-                        .cursor_pointer()
-                        .hover(|style| style.bg(p.bg_hover))
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.mutate_session_parent(
-                                target_cid.clone(),
-                                Some(target_pid.clone()),
-                                true,
-                                window,
-                                cx,
-                            );
-                        }));
+                    row = crate::ui_kit::with_menu_focus_highlight(
+                        row,
+                        self.modal_nav_index == Some(idx),
+                        p,
+                    )
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.bg_hover))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.modal_nav_index = None;
+                        this.mutate_session_parent(
+                            target_cid.clone(),
+                            Some(target_pid.clone()),
+                            true,
+                            window,
+                            cx,
+                        );
+                    }));
                 }
 
                 list_box = list_box.child(row);
@@ -18737,18 +19338,23 @@ impl AgentDeskView {
                     let target_sid = session_id.to_string();
                     let target_pid = proj.id.clone();
                     let target_ws = proj.path.clone();
-                    row = row
-                        .cursor_pointer()
-                        .hover(|style| style.bg(p.bg_hover))
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.confirm_move_project(
-                                target_sid.clone(),
-                                target_pid.clone(),
-                                target_ws.clone(),
-                                window,
-                                cx,
-                            );
-                        }));
+                    row = crate::ui_kit::with_menu_focus_highlight(
+                        row,
+                        self.modal_nav_index == Some(idx),
+                        p,
+                    )
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.bg_hover))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.modal_nav_index = None;
+                        this.confirm_move_project(
+                            target_sid.clone(),
+                            target_pid.clone(),
+                            target_ws.clone(),
+                            window,
+                            cx,
+                        );
+                    }));
                 }
 
                 list_box = list_box.child(row);
@@ -19070,6 +19676,7 @@ impl Render for AgentDeskView {
                         || this.state.workflows.attach_popover_open;
                     if this.state.tools_dropdown_open || any_composer_popover {
                         this.state.tools_dropdown_open = false;
+                        this.menu_nav_index = None;
                         if any_composer_popover {
                             this.handle_close_composer_pickers(cx);
                         } else {

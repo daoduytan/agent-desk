@@ -2322,7 +2322,7 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) {
         // Escape priority: independent image lightbox -> step `@` mention
-        // popup -> run editor / active modal.
+        // popup -> Extensions delete/modal -> active modal -> run editor -> blur input.
         if self.state.image_lightbox.is_some() {
             self.close_image_lightbox(window, cx);
             return;
@@ -2337,10 +2337,29 @@ impl AgentDeskView {
             self.dismiss_wf_step_mention_popup(cx);
             return;
         }
+        if self.state.chat_view_mode == ChatViewMode::Extensions {
+            if self.state.extensions.pending_delete.is_some() {
+                self.state.extensions.pending_delete = None;
+                window.focus(&self.focus_handle);
+                cx.notify();
+                return;
+            }
+            if self.state.extensions.active_modal
+                != crate::extensions_state::ExtensionsModalKind::None
+            {
+                self.state.extensions.close_modal();
+                window.focus(&self.focus_handle);
+                cx.notify();
+                return;
+            }
+        }
         if self.state.active_modal != ActiveModal::None {
             self.close_active_modal(window, cx);
         } else if self.active_step_editor_target() == Some(WorkflowStepEditorTarget::RunEditor) {
             self.handle_wf_run_editor_cancel(window, cx);
+        } else {
+            window.focus(&self.focus_handle);
+            cx.notify();
         }
     }
 

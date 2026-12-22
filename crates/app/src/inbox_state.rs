@@ -363,6 +363,51 @@ pub fn build_inbox_view_switcher_model(
     }
 }
 
+/// Selectable target inside the Inbox view switcher dropdown, in visual order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboxSwitcherTarget {
+    All,
+    Running,
+    RecentlyFinished,
+    Project(String),
+    Group {
+        project_name: String,
+        group_id: String,
+    },
+}
+
+/// Flattens [`InboxViewSwitcherModel`] into keyboard-navigable rows matching
+/// the exact render order (`All`, `Running`, `RecentlyFinished`, then each
+/// project followed by its nested groups).
+pub fn flatten_inbox_switcher_targets(model: &InboxViewSwitcherModel) -> Vec<InboxSwitcherTarget> {
+    let mut out = vec![
+        InboxSwitcherTarget::All,
+        InboxSwitcherTarget::Running,
+        InboxSwitcherTarget::RecentlyFinished,
+    ];
+    for proj in &model.projects {
+        out.push(InboxSwitcherTarget::Project(proj.name.clone()));
+        for grp in &proj.groups {
+            out.push(InboxSwitcherTarget::Group {
+                project_name: proj.name.clone(),
+                group_id: grp.id.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// Maps a target index in [`flatten_inbox_switcher_targets`] to its child index
+/// inside `inbox-view-switcher-card` (skipping the divider and "Projects" header
+/// placed after the 3 quick views).
+pub fn inbox_switcher_scroll_child_index(target_idx: usize) -> usize {
+    if target_idx < 3 {
+        target_idx
+    } else {
+        target_idx.saturating_add(2)
+    }
+}
+
 /// Estimates the height of the Inbox view switcher popover for viewport clamping.
 pub fn switcher_popover_estimate_height(model: &InboxViewSwitcherModel) -> f32 {
     let fixed_views = 3.0 * 30.0;
@@ -1209,5 +1254,29 @@ mod tests {
 
         let h = switcher_popover_estimate_height(&m_grp);
         assert!(h > 120.0 && h <= 420.0);
+
+        let targets = flatten_inbox_switcher_targets(&m_grp);
+        assert_eq!(
+            targets,
+            vec![
+                InboxSwitcherTarget::All,
+                InboxSwitcherTarget::Running,
+                InboxSwitcherTarget::RecentlyFinished,
+                InboxSwitcherTarget::Project("Alpha".to_string()),
+                InboxSwitcherTarget::Group {
+                    project_name: "Alpha".to_string(),
+                    group_id: "g1".to_string(),
+                },
+                InboxSwitcherTarget::Group {
+                    project_name: "Alpha".to_string(),
+                    group_id: "g2".to_string(),
+                },
+                InboxSwitcherTarget::Project("Beta".to_string()),
+            ]
+        );
+        assert_eq!(inbox_switcher_scroll_child_index(0), 0);
+        assert_eq!(inbox_switcher_scroll_child_index(2), 2);
+        assert_eq!(inbox_switcher_scroll_child_index(3), 5);
+        assert_eq!(inbox_switcher_scroll_child_index(4), 6);
     }
 }

@@ -586,7 +586,11 @@ impl AgentDeskView {
     }
 
     /// Confirms and executes `delete_job` on the background executor.
-    fn handle_automation_confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn handle_automation_confirm_delete(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((job_id, _)) = self.state.automations.confirm_delete_job.clone() else {
             return;
         };

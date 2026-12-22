@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
   decidePermission,
@@ -6,6 +6,7 @@ import {
   getSubagentMessages,
   stopSubagent,
 } from "../api";
+import { shouldAutoLoadOlder } from "../lib/chatStream";
 import {
   formatJsonPretty,
   formatTime,
@@ -91,6 +92,15 @@ export function SubagentDetail({
 
   const loadGenRef = useRef(0);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const loadOlderSentinelRef = useRef<HTMLDivElement | null>(null);
+  const prependScrollAnchorRef = useRef<{
+    scrollHeight: number;
+    scrollTop: number;
+  } | null>(null);
+  const loadingOlderRef = useRef(false);
+  const loadOlderCooldownRef = useRef(0);
+  const loadOlderBlockedByErrorRef = useRef(false);
   const prevRefreshSignalRef = useRef(refreshSignal);
   const prevScrollSnapshotRef = useRef<SubagentScrollSnapshot>({
     sig: "empty",
@@ -240,9 +250,13 @@ export function SubagentDetail({
     }
   }, [lastMessageSignature, subagentPermissions.length]);
 
-  const handleLoadOlder = async () => {
-    if (!hasMore || nextBeforeStep === null || loadingOlder) return;
+  const handleLoadOlder = useCallback(async () => {
+    if (!hasMore || nextBeforeStep === null || loadingOlderRef.current) return;
+    const now = Date.now();
+    if (now < loadOlderCooldownRef.current) return;
     const gen = loadGenRef.current;
+    loadingOlderRef.current = true;
+    loadOlderBlockedByErrorRef.current = false;
     setLoadingOlder(true);
     setError(null);
     try {
@@ -260,18 +274,91 @@ export function SubagentDetail({
           sig: computeLastMessageSignature(res.messages),
         };
       }
+      const el = chatScrollRef.current;
+      if (el && messagesStateRef.current.messages.length > 0 && el.scrollHeight > el.clientHeight) {
+        prependScrollAnchorRef.current = {
+          scrollHeight: el.scrollHeight,
+          scrollTop: el.scrollTop,
+        };
+      }
       setMessages((prev) => mergeMessages(res.messages, prev));
       setHasMore(res.hasMore);
       setNextBeforeStep(res.nextBeforeStep);
+      loadOlderCooldownRef.current = Date.now() + 180;
     } catch (err) {
       if (gen !== loadGenRef.current) return;
+      loadOlderBlockedByErrorRef.current = true;
       setError(formatApiError(err, "Không thể tải thêm tin nhắn cũ."));
     } finally {
+      loadingOlderRef.current = false;
       if (gen === loadGenRef.current) {
         setLoadingOlder(false);
       }
     }
-  };
+  }, [hasMore, nextBeforeStep, parentSession.id, subagentId]);
+
+  useLayoutEffect(() => {
+    const anchor = prependScrollAnchorRef.current;
+    const el = chatScrollRef.current;
+    if (!anchor || !el) return;
+    const delta = el.scrollHeight - anchor.scrollHeight;
+    if (delta > 0) {
+      el.scrollTop = anchor.scrollTop + delta;
+    }
+    prependScrollAnchorRef.current = null;
+  }, [messages]);
+
+  useEffect(() => {
+    loadOlderBlockedByErrorRef.current = false;
+    loadOlderCooldownRef.current = 0;
+    prependScrollAnchorRef.current = null;
+    loadingOlderRef.current = false;
+  }, [parentSession.id, subagentId]);
+
+  useEffect(() => {
+    if (!hasMore || nextBeforeStep === null || loading) return;
+    const scroller = chatScrollRef.current;
+    if (!scroller) return;
+
+    const triggerIfNeeded = () => {
+      if (loadingOlderRef.current || loadOlderBlockedByErrorRef.current) return;
+      if (
+        shouldAutoLoadOlder(
+          scroller.scrollTop,
+          scroller.scrollHeight,
+          scroller.clientHeight,
+          220
+        )
+      ) {
+        void handleLoadOlder();
+      }
+    };
+
+    scroller.addEventListener("scroll", triggerIfNeeded, { passive: true });
+
+    let observer: IntersectionObserver | null = null;
+    const sentinel = loadOlderSentinelRef.current;
+    if (sentinel && typeof IntersectionObserver !== "undefined") {
+      observer = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) {
+            triggerIfNeeded();
+          }
+        },
+        {
+          root: scroller,
+          rootMargin: "220px 0px 0px 0px",
+          threshold: 0,
+        }
+      );
+      observer.observe(sentinel);
+    }
+
+    return () => {
+      scroller.removeEventListener("scroll", triggerIfNeeded);
+      observer?.disconnect();
+    };
+  }, [hasMore, nextBeforeStep, loading, handleLoadOlder]);
 
   const handleStopSubagent = async () => {
     if (stopping || notFound) return;
@@ -556,17 +643,23 @@ export function SubagentDetail({
         </div>
       )}
 
-      <div className="chat-scroll">
+      <div className="chat-scroll" ref={chatScrollRef}>
         {hasMore && nextBeforeStep !== null && (
-          <div className="load-more-wrap">
-            <button
-              type="button"
-              className="btn btn--sm subagent-load-more-btn"
-              disabled={loadingOlder}
-              onClick={() => void handleLoadOlder()}
-            >
-              {loadingOlder ? "Đang tải..." : "Tải thêm tin nhắn cũ"}
-            </button>
+          <div className="load-more-wrap" ref={loadOlderSentinelRef}>
+            {loadingOlder ? (
+              <div className="load-more-indicator" role="status" aria-live="polite">
+                <span className="status-spinner status-spinner-run status-spinner--sm" />
+                <span>Đang tải tin nhắn cũ…</span>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="btn btn--sm subagent-load-more-btn load-more-btn"
+                onClick={() => void handleLoadOlder()}
+              >
+                Tải thêm tin nhắn cũ
+              </button>
+            )}
           </div>
         )}
 

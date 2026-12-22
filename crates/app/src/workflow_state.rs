@@ -3985,6 +3985,7 @@ mod tests {
             project_name: "  proj-new  ".into(),
             workspace_path: "  /tmp/proj-new  ".into(),
             submitting: false,
+            pending_submission: None,
             parent_session_id: Some("  root-parent  ".into()),
             parent_session_title: Some("Parent Title".into()),
             group_id: Some("  grp-1  ".into()),

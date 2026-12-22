@@ -44,6 +44,8 @@ const TOOL_LABEL_MAX_CHARS: usize = 104;
 const CHAT_COLUMN_MAX_WIDTH: f32 = 860.0;
 /// Distance in pixels from the bottom of the stream before showing the ScrollToBottom FAB.
 pub const SCROLL_TO_BOTTOM_THRESHOLD_PX: f32 = 120.0;
+/// Distance in pixels from the top of the stream that triggers smooth auto-loading of older messages.
+pub const LOAD_MORE_SCROLL_THRESHOLD_PX: f32 = 180.0;
 
 /// Wraps a chat stream row in a block container with an `mx_auto` centered
 /// `860px` column.
@@ -150,6 +152,27 @@ pub fn should_show_scroll_to_bottom(max_scroll_y: f32, scroll_y: f32, threshold_
     }
     let dist = (max_scroll_y - scroll_y.max(0.0)).max(0.0);
     dist >= threshold_px
+}
+
+/// Returns `true` when the chat stream should automatically load older messages
+/// because the user scrolled within `threshold_px` of the top.
+pub fn should_auto_load_older_messages(
+    has_more: bool,
+    in_flight: bool,
+    max_scroll_y: f32,
+    scroll_y: f32,
+    threshold_px: f32,
+) -> bool {
+    if !has_more || in_flight {
+        return false;
+    }
+    if !max_scroll_y.is_finite() || !scroll_y.is_finite() || !threshold_px.is_finite() {
+        return false;
+    }
+    if max_scroll_y <= 0.0 {
+        return false;
+    }
+    scroll_y.max(0.0) <= threshold_px
 }
 
 /// Returns `true` when the chat header should render the session status indicator.
@@ -621,11 +644,35 @@ impl AgentDeskView {
         let is_chat_visible = self.state.chat_view_mode == ChatViewMode::Chat || is_diff_split;
 
         let body: AnyElement = if let Some(draft) = draft {
-            self.render_draft_empty_state(draft)
-                .flex_1()
-                .min_h(px(0.0))
-                .bg(p.bg_session_detail)
-                .into_any_element()
+            if let Some(optimistic_turn) = draft.optimistic_streaming_turn() {
+                let view_entity = cx.entity().clone();
+                div()
+                    .id("draft-optimistic-turn-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .size_full()
+                    .overflow_y_scroll()
+                    .bg(p.bg_session_detail)
+                    .py(px(16.0))
+                    .child(centered_chat_row(
+                        18.0,
+                        self.render_streaming_turn(
+                            &optimistic_turn,
+                            &[],
+                            Some(draft.workspace_path.as_str()),
+                            now_ms,
+                            p,
+                            &view_entity,
+                        ),
+                    ))
+                    .into_any_element()
+            } else {
+                self.render_draft_empty_state(draft)
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .bg(p.bg_session_detail)
+                    .into_any_element()
+            }
         } else if active_session.is_none() {
             let empty_text = if self.state.snapshot.sessions.is_empty() {
                 "No sessions available in this workspace yet."
@@ -686,33 +733,59 @@ impl AgentDeskView {
                     ChatRow::LoadMore { hidden_older } => {
                         let entity = view_entity.clone();
                         let hover_bg = p.bg_hover;
+                        let is_loading = view.chat_load_more_in_flight;
+                        let pill = if is_loading {
+                            div()
+                                .id("load-more-messages-loading")
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(p.border_hairline)
+                                .bg(p.bg_card)
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_secondary)
+                                .child(crate::ui_kit::status_spinner(
+                                    "chat-load-more-spinner",
+                                    crate::ui_kit::StatusSpinnerTone::Subagent,
+                                    px(13.0),
+                                    p,
+                                ))
+                                .child("Loading older messages…")
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id("load-more-messages-btn")
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(p.border_hairline)
+                                .bg(p.bg_card)
+                                .hover(move |style| style.bg(hover_bg))
+                                .cursor_pointer()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_secondary)
+                                .on_click(move |_event, _window, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.handle_load_more_messages(cx);
+                                    });
+                                })
+                                .child(format!("Load older messages ({hidden_older})"))
+                                .into_any_element()
+                        };
                         div()
                             .w_full()
                             .px(px(20.0))
                             .pb(px(12.0))
                             .flex()
                             .justify_center()
-                            .child(
-                                div()
-                                    .id("load-more-messages-btn")
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(8.0))
-                                    .border_1()
-                                    .border_color(p.border_hairline)
-                                    .bg(p.bg_card)
-                                    .hover(move |style| style.bg(hover_bg))
-                                    .cursor_pointer()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_secondary)
-                                    .on_click(move |_event, _window, cx| {
-                                        entity.update(cx, |this, cx| {
-                                            this.handle_load_more_messages(cx);
-                                        });
-                                    })
-                                    .child(format!("Load older messages ({hidden_older})")),
-                            )
+                            .child(pill)
                             .into_any_element()
                     }
                     ChatRow::BranchDivider => centered_chat_row(
@@ -852,9 +925,23 @@ impl AgentDeskView {
                         let Some(turn) = view.state.active_streaming_turn() else {
                             return div().into_any_element();
                         };
+                        let persisted_msgs: &[ChatMessage] = view
+                            .state
+                            .selected_session_id
+                            .as_deref()
+                            .and_then(|sid| view.state.messages_by_session.get(sid))
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
                         centered_chat_row(
                             18.0,
-                            view.render_streaming_turn(turn, now_ms, p, &view_entity),
+                            view.render_streaming_turn(
+                                turn,
+                                persisted_msgs,
+                                None,
+                                now_ms,
+                                p,
+                                &view_entity,
+                            ),
                         )
                         .into_any_element()
                     }
@@ -973,11 +1060,20 @@ impl AgentDeskView {
             .min_h(px(0.0))
             .flex()
             .flex_col()
-            .on_scroll_wheel(cx.listener(|this, _event, _window, cx| {
-                if this.chat_selection.is_some() {
-                    this.clear_chat_text_selection(cx);
-                }
-            }))
+            .on_scroll_wheel(
+                cx.listener(|this, event: &gpui::ScrollWheelEvent, _window, cx| {
+                    if this.chat_selection.is_some() {
+                        this.clear_chat_text_selection(cx);
+                    }
+                    let scrolling_up = match event.delta {
+                        gpui::ScrollDelta::Pixels(p) => f32::from(p.y) > 0.0,
+                        gpui::ScrollDelta::Lines(l) => l.y > 0.0,
+                    };
+                    if scrolling_up {
+                        this.maybe_auto_load_more_messages(cx);
+                    }
+                }),
+            )
             .child(body);
 
         let show_stream_overlays =
@@ -3241,10 +3337,14 @@ impl AgentDeskView {
                 p,
             )
             .child(icon(IconName::ChevronDown, p.text_muted, px(11.0)))
-            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _window, cx| {
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
                 this.header_popover_anchor = Some(event.position());
+                this.menu_nav_index = None;
                 this.state
                     .toggle_header_popover(ActiveHeaderPopover::Lifecycle);
+                if this.state.active_header_popover != ActiveHeaderPopover::None {
+                    window.focus(&this.focus_handle);
+                }
                 cx.notify();
             }));
 
@@ -3279,10 +3379,14 @@ impl AgentDeskView {
                         .text_size(px(10.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tok.ink)
-                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, _window, cx| {
+                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
                             this.header_popover_anchor = Some(event.position());
+                            this.menu_nav_index = None;
                             this.state
                                 .toggle_header_popover(ActiveHeaderPopover::Labels);
+                            if this.state.active_header_popover != ActiveHeaderPopover::None {
+                                window.focus(&this.focus_handle);
+                            }
                             cx.notify();
                         }))
                         .child(crate::ui_kit::status_dot(tok.dot, px(5.0)))
@@ -3319,10 +3423,14 @@ impl AgentDeskView {
             .when(assigned_label_count == 0, |el| {
                 el.child(icon(IconName::ChevronDown, p.text_muted, px(11.0)))
             })
-            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _window, cx| {
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
                 this.header_popover_anchor = Some(event.position());
+                this.menu_nav_index = None;
                 this.state
                     .toggle_header_popover(ActiveHeaderPopover::Labels);
+                if this.state.active_header_popover != ActiveHeaderPopover::None {
+                    window.focus(&this.focus_handle);
+                }
                 cx.notify();
             }));
             if assigned_label_count > 0 {
@@ -3338,10 +3446,14 @@ impl AgentDeskView {
                 menu_open,
                 p,
             )
-            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _window, cx| {
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
                 this.header_popover_anchor = Some(event.position());
+                this.menu_nav_index = None;
                 this.state
                     .toggle_header_popover(ActiveHeaderPopover::SessionMenu);
+                if this.state.active_header_popover != ActiveHeaderPopover::None {
+                    window.focus(&this.focus_handle);
+                }
                 cx.notify();
             }));
 
@@ -4016,17 +4128,12 @@ impl AgentDeskView {
     fn render_streaming_turn(
         &self,
         turn: &StreamingTurn,
+        persisted_msgs: &[ChatMessage],
+        workspace_path_override: Option<&str>,
         now_ms: i64,
         p: &'static ThemeTokens,
         view_entity: &Entity<Self>,
     ) -> Div {
-        let persisted_msgs: &[ChatMessage] = self
-            .state
-            .selected_session_id
-            .as_deref()
-            .and_then(|sid| self.state.messages_by_session.get(sid))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
         let show_user_bubble =
             crate::state::should_render_streaming_user_bubble(persisted_msgs, turn);
 
@@ -4034,11 +4141,16 @@ impl AgentDeskView {
             let rel_time = format_relative_time(turn.started_at_ms, now_ms);
             let mut user_prompt_area = div().w_full().min_w(px(0.0)).flex().flex_col().gap(px(6.0));
             if !turn.attachments.is_empty() {
-                let ws_path = self
-                    .state
-                    .selected_session_id
-                    .as_deref()
-                    .and_then(|sid| find_session_workspace_path(&self.state, sid));
+                let ws_path = workspace_path_override
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        self.state
+                            .selected_session_id
+                            .as_deref()
+                            .and_then(|sid| find_session_workspace_path(&self.state, sid))
+                    });
                 user_prompt_area = user_prompt_area.child(self.render_message_attachments_themed(
                     &turn.attachments,
                     ws_path.as_deref(),
@@ -4841,6 +4953,28 @@ mod tests {
         assert!(entries[0].preview.contains("[code]"));
         assert_eq!(entries[1].row_ix, 3);
         assert_eq!(entries[1].preview, "Follow up inline question");
+    }
+
+    #[test]
+    fn should_auto_load_older_messages_respects_bounds_and_guard() {
+        assert!(!should_auto_load_older_messages(
+            false, false, 500.0, 0.0, 180.0
+        ));
+        assert!(!should_auto_load_older_messages(
+            true, true, 500.0, 0.0, 180.0
+        ));
+        assert!(!should_auto_load_older_messages(
+            true, false, 0.0, 0.0, 180.0
+        ));
+        assert!(!should_auto_load_older_messages(
+            true, false, 500.0, 220.0, 180.0
+        ));
+        assert!(should_auto_load_older_messages(
+            true, false, 500.0, 180.0, 180.0
+        ));
+        assert!(should_auto_load_older_messages(
+            true, false, 500.0, 0.0, 180.0
+        ));
     }
 
     #[test]

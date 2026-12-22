@@ -415,12 +415,23 @@ pub struct BranchDraftSource {
     pub snapshot_count: usize,
 }
 
+/// Optimistic first-turn payload captured when the user submits a
+/// [`NewSessionDraft`], rendered immediately while ACP starts the process
+/// and creates the session.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PendingDraftSubmission {
+    pub prompt: String,
+    pub attachments: Vec<PromptAttachment>,
+    pub started_at_ms: i64,
+}
+
 /// Draft state for starting a brand-new Antigravity session in Column 3.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NewSessionDraft {
     pub project_name: String,
     pub workspace_path: String,
     pub submitting: bool,
+    pub pending_submission: Option<PendingDraftSubmission>,
     pub parent_session_id: Option<String>,
     pub parent_session_title: Option<String>,
     pub group_id: Option<String>,
@@ -428,6 +439,29 @@ pub struct NewSessionDraft {
     pub branch_source: Option<BranchDraftSource>,
     /// Coding agent used when creating this new session (Antigravity or Cline).
     pub agent_type: AgentType,
+}
+
+impl NewSessionDraft {
+    /// Builds an optimistic [`StreamingTurn`] while this draft is submitting so
+    /// Column 3 displays the user's first prompt and running indicator
+    /// immediately before `AcpEvent::SessionCreated` arrives.
+    pub fn optimistic_streaming_turn(&self) -> Option<StreamingTurn> {
+        if !self.submitting {
+            return None;
+        }
+        let pending = self.pending_submission.as_ref()?;
+        if pending.prompt.trim().is_empty() && pending.attachments.is_empty() {
+            return None;
+        }
+        Some(StreamingTurn {
+            user_prompt: pending.prompt.clone(),
+            activity: "Starting session...".to_string(),
+            started_at_ms: pending.started_at_ms,
+            attachments: pending.attachments.clone(),
+            baseline_user_count: Some(0),
+            ..StreamingTurn::default()
+        })
+    }
 }
 
 /// Queued follow-up prompt waiting for the active local ACP turn to finish cleanly.
@@ -3104,6 +3138,7 @@ impl WorkspaceState {
             project_name,
             workspace_path,
             submitting: false,
+            pending_submission: None,
             parent_session_id: None,
             parent_session_title: None,
             group_id,
@@ -3156,6 +3191,7 @@ impl WorkspaceState {
             project_name: resolved_project,
             workspace_path,
             submitting: false,
+            pending_submission: None,
             parent_session_id: None,
             parent_session_title: None,
             group_id: Some(group.id.clone()),
@@ -3228,6 +3264,7 @@ impl WorkspaceState {
             project_name,
             workspace_path,
             submitting: false,
+            pending_submission: None,
             parent_session_id: Some(root_id),
             parent_session_title: Some(session_display_title(root_sess)),
             group_id: None,
@@ -3296,6 +3333,7 @@ impl WorkspaceState {
             project_name,
             workspace_path,
             submitting: false,
+            pending_submission: None,
             parent_session_id: Some(root_id),
             parent_session_title,
             group_id: None,
@@ -3448,11 +3486,48 @@ impl WorkspaceState {
     }
 
     /// Marks the active new-session draft as currently submitting to `AcpManager` and clears any prior error.
+    #[cfg(test)]
     pub fn mark_draft_submitting(&mut self) {
         if let Some(draft) = &mut self.new_session_draft {
             draft.submitting = true;
             self.load_error = None;
             self.metadata_error = None;
+        }
+    }
+
+    /// Marks the active new-session draft as submitting and stores the optimistic
+    /// first-turn payload so the chat pane renders the user's message immediately.
+    /// If a submission is already in flight (for example after async attachment
+    /// resolution), the original `started_at_ms` timestamp is preserved.
+    pub fn begin_draft_submission(
+        &mut self,
+        prompt: String,
+        attachments: Vec<PromptAttachment>,
+        started_at_ms: i64,
+    ) {
+        if let Some(draft) = &mut self.new_session_draft {
+            let preserved_started_at = draft
+                .pending_submission
+                .as_ref()
+                .map(|p| p.started_at_ms)
+                .unwrap_or(started_at_ms);
+            draft.submitting = true;
+            draft.pending_submission = Some(PendingDraftSubmission {
+                prompt,
+                attachments,
+                started_at_ms: preserved_started_at,
+            });
+            self.load_error = None;
+            self.metadata_error = None;
+        }
+    }
+
+    /// Unlocks the active new-session draft after a failed submission and clears
+    /// any optimistic pending bubble.
+    pub fn clear_draft_submitting(&mut self) {
+        if let Some(draft) = &mut self.new_session_draft {
+            draft.submitting = false;
+            draft.pending_submission = None;
         }
     }
 
@@ -3774,6 +3849,10 @@ impl WorkspaceState {
                         trimmed.to_string()
                     }
                 };
+                let draft_started_at_ms = active_draft
+                    .as_ref()
+                    .and_then(|draft| draft.pending_submission.as_ref())
+                    .map(|pending| pending.started_at_ms);
                 let (draft_parent_id, draft_group_id, draft_branch_origin) = if let Some(draft) =
                     active_draft
                 {
@@ -3862,7 +3941,7 @@ impl WorkspaceState {
                     session_id.clone(),
                     StreamingTurn {
                         user_prompt: prompt,
-                        started_at_ms: now_ms,
+                        started_at_ms: draft_started_at_ms.unwrap_or(now_ms),
                         attachments,
                         baseline_user_count: Some(0),
                         ..StreamingTurn::default()
@@ -3887,9 +3966,7 @@ impl WorkspaceState {
                 prompt,
                 error,
             } => {
-                if let Some(draft) = &mut self.new_session_draft {
-                    draft.submitting = false;
-                }
+                self.clear_draft_submitting();
                 self.load_error = Some(error);
                 effect.restore_prompt = Some(prompt);
             }
@@ -18208,5 +18285,148 @@ mod tests {
         assert!(state.is_streaming_tool_group_expanded("s-stream", &group_id));
         assert!(!state.is_streaming_tool_step_expanded("s-stream", "t1"));
         assert!(state.is_streaming_tool_step_expanded("s-other", "keep-step"));
+    }
+
+    #[test]
+    fn optimistic_draft_submission_renders_immediately_and_hands_off_on_session_created() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![Project {
+                id: "p-alpha".into(),
+                name: "Alpha".into(),
+                path: "/tmp/alpha".into(),
+                ..Project::default()
+            }],
+            ..WorkspaceSnapshot::default()
+        });
+        state.begin_new_session_draft().expect("draft should start");
+        assert!(
+            state
+                .new_session_draft
+                .as_ref()
+                .expect("draft")
+                .optimistic_streaming_turn()
+                .is_none()
+        );
+
+        state.load_error = Some("stale error".into());
+        state.metadata_error = Some("stale meta error".into());
+        let att = PromptAttachment {
+            kind: ATTACHMENT_KIND_WORKSPACE.to_string(),
+            rel_path: "README.md".to_string(),
+            name: "README.md".to_string(),
+            ..PromptAttachment::default()
+        };
+        state.begin_draft_submission("Hello first message".to_string(), vec![att.clone()], 1_000);
+
+        assert!(state.load_error.is_none());
+        assert!(state.metadata_error.is_none());
+        let draft = state.new_session_draft.as_ref().expect("draft active");
+        assert!(draft.submitting);
+        let turn = draft
+            .optimistic_streaming_turn()
+            .expect("optimistic turn should be present immediately");
+        assert_eq!(turn.user_prompt, "Hello first message");
+        assert_eq!(turn.attachments, vec![att.clone()]);
+        assert_eq!(turn.started_at_ms, 1_000);
+        assert_eq!(turn.baseline_user_count, Some(0));
+        assert!(!turn.activity.trim().is_empty());
+
+        // Second begin_draft_submission (after async attachment resolution) preserves original started_at_ms.
+        let resolved_att = PromptAttachment {
+            size_bytes: 512,
+            ..att.clone()
+        };
+        state.begin_draft_submission(
+            "Hello first message".to_string(),
+            vec![resolved_att.clone()],
+            1_400,
+        );
+        let updated_turn = state
+            .new_session_draft
+            .as_ref()
+            .expect("draft active")
+            .optimistic_streaming_turn()
+            .expect("optimistic turn still present");
+        assert_eq!(updated_turn.started_at_ms, 1_000);
+        assert_eq!(updated_turn.attachments, vec![resolved_att.clone()]);
+
+        // SessionCreated takes over into real StreamingTurn preserving started_at_ms.
+        let effect = state.apply_acp_event(
+            AcpEvent::SessionCreated {
+                session_id: "s-new-1".into(),
+                workspace_path: "/tmp/alpha".into(),
+                project_name: "Alpha".into(),
+                prompt: "Hello first message".into(),
+                attachments: vec![resolved_att.clone()],
+            },
+            3_500,
+        );
+        assert!(effect.chat_reset);
+        assert!(state.new_session_draft.is_none());
+        let real_turn = state
+            .streaming_turns
+            .get("s-new-1")
+            .expect("real streaming turn registered");
+        assert_eq!(real_turn.user_prompt, "Hello first message");
+        assert_eq!(real_turn.started_at_ms, 1_000);
+        assert_eq!(real_turn.attachments, vec![resolved_att]);
+    }
+
+    #[test]
+    fn optimistic_draft_submission_clears_on_failure_and_manual_reset() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![Project {
+                id: "p-alpha".into(),
+                name: "Alpha".into(),
+                path: "/tmp/alpha".into(),
+                ..Project::default()
+            }],
+            ..WorkspaceSnapshot::default()
+        });
+        state.begin_new_session_draft().expect("draft should start");
+        state.begin_draft_submission("First prompt".into(), Vec::new(), 2_000);
+        assert!(
+            state
+                .new_session_draft
+                .as_ref()
+                .expect("draft")
+                .optimistic_streaming_turn()
+                .is_some()
+        );
+
+        let _ = state.apply_acp_event(
+            AcpEvent::SessionCreateFailed {
+                workspace_path: "/tmp/alpha".into(),
+                prompt: "First prompt".into(),
+                error: "spawn failed".into(),
+            },
+            2_500,
+        );
+        let draft = state
+            .new_session_draft
+            .as_ref()
+            .expect("draft remains open");
+        assert!(!draft.submitting);
+        assert!(draft.pending_submission.is_none());
+        assert!(draft.optimistic_streaming_turn().is_none());
+
+        // Retry and clear_draft_submitting manually (e.g. sync error before ACP start).
+        state.begin_draft_submission("Retry prompt".into(), Vec::new(), 3_000);
+        assert!(
+            state
+                .new_session_draft
+                .as_ref()
+                .expect("draft")
+                .optimistic_streaming_turn()
+                .is_some()
+        );
+        state.clear_draft_submitting();
+        let draft = state
+            .new_session_draft
+            .as_ref()
+            .expect("draft remains open");
+        assert!(!draft.submitting);
+        assert!(draft.pending_submission.is_none());
+        assert!(draft.optimistic_streaming_turn().is_none());
     }
 }

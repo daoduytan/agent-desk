@@ -356,6 +356,8 @@ impl AgentDeskView {
             input.restore_text(String::new(), cx);
         });
         self.state.open_modal(ActiveModal::GitForgeMergeConfirm);
+        let focus_handle = self.gf_merge_message_input.read(cx).focus_handle().clone();
+        window.focus(&focus_handle);
         cx.notify();
     }
 
@@ -439,6 +441,8 @@ impl AgentDeskView {
             input.restore_text(String::new(), cx);
         });
         self.state.open_modal(ActiveModal::GitForgeCherryPick);
+        let focus_handle = self.gf_branch_search_input.read(cx).focus_handle().clone();
+        window.focus(&focus_handle);
         cx.notify();
 
         let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
@@ -3098,6 +3102,7 @@ impl AgentDeskView {
                     .max_h(px(200.0))
                     .overflow_y_scroll()
                     .overflow_x_hidden()
+                    .track_scroll(&self.gf_cherry_pick_scroll)
                     .child(list),
             )
             .child(

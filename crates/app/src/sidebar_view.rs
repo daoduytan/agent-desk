@@ -934,13 +934,19 @@ impl AgentDeskView {
         &mut self,
         project_name: String,
         position: Point<Pixels>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.close_inbox_overlays(cx);
+        self.state.tools_dropdown_open = false;
+        self.state.close_header_popover();
+        self.handle_close_composer_pickers(cx);
+        self.menu_nav_index = None;
         self.sidebar_popover = Some(SidebarPopoverState {
             target: SidebarPopoverTarget::Project { project_name },
             position,
         });
+        window.focus(&self.focus_handle);
         cx.notify();
     }
 
@@ -950,9 +956,14 @@ impl AgentDeskView {
         project_id: String,
         group_id: String,
         position: Point<Pixels>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.close_inbox_overlays(cx);
+        self.state.tools_dropdown_open = false;
+        self.state.close_header_popover();
+        self.handle_close_composer_pickers(cx);
+        self.menu_nav_index = None;
         self.sidebar_popover = Some(SidebarPopoverState {
             target: SidebarPopoverTarget::Group {
                 project_name,
@@ -961,11 +972,13 @@ impl AgentDeskView {
             },
             position,
         });
+        window.focus(&self.focus_handle);
         cx.notify();
     }
 
     pub(crate) fn close_sidebar_popover(&mut self, cx: &mut Context<Self>) {
         if self.sidebar_popover.take().is_some() {
+            self.menu_nav_index = None;
             cx.notify();
         }
     }
@@ -1573,9 +1586,9 @@ impl AgentDeskView {
             .right(px(5.0))
             .top(px(5.0))
             .on_click(cx.listener(
-                move |this, event: &gpui::ClickEvent, _window, cx| {
+                move |this, event: &gpui::ClickEvent, window, cx| {
                     cx.stop_propagation();
-                    this.open_sidebar_project_menu(menu_name.clone(), event.position(), cx);
+                    this.open_sidebar_project_menu(menu_name.clone(), event.position(), window, cx);
                 },
             ));
 
@@ -1629,10 +1642,23 @@ impl AgentDeskView {
                     sidebar_select_project(state, project);
                 });
             }));
+            let ctx_name = entry.name.clone();
             let row = div()
                 .group(hover_group)
                 .relative()
                 .w_full()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_sidebar_project_menu(
+                            ctx_name.clone(),
+                            event.position,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
                 .child(row)
                 .child(more_button);
 
@@ -1711,13 +1737,14 @@ impl AgentDeskView {
             .right(px(5.0))
             .top(px(5.0))
             .on_click(cx.listener(
-                move |this, event: &gpui::ClickEvent, _window, cx| {
+                move |this, event: &gpui::ClickEvent, window, cx| {
                     cx.stop_propagation();
                     this.open_sidebar_group_menu(
                         menu_project_name.clone(),
                         menu_project_id.clone(),
                         menu_group_id.clone(),
                         event.position(),
+                        window,
                         cx,
                     );
                 },
@@ -1758,11 +1785,32 @@ impl AgentDeskView {
                     sidebar_select_group(state, target_project, target_gid);
                 });
             }));
+            let ctx_project_name = project_name.to_string();
+            let ctx_project_id = if !grp.project_id.trim().is_empty() {
+                grp.project_id.clone()
+            } else {
+                fallback_project_id.clone()
+            };
+            let ctx_group_id = grp.id.clone();
             tree = tree.child(
                 div()
                     .group(hover_group)
                     .relative()
                     .w_full()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_sidebar_group_menu(
+                                ctx_project_name.clone(),
+                                ctx_project_id.clone(),
+                                ctx_group_id.clone(),
+                                event.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .child(group_row)
                     .child(more_button),
             );
@@ -2065,7 +2113,7 @@ impl AgentDeskView {
     }
 
     /// Inputs for [`project_menu_model`] resolved from live state.
-    fn sidebar_project_menu_items(&self, project_name: &str) -> Vec<ProjectMenuItem> {
+    pub(crate) fn sidebar_project_menu_items(&self, project_name: &str) -> Vec<ProjectMenuItem> {
         let has_workspace = self.sidebar_project_workspace_path(project_name).is_some();
         let has_editor = !self.state.editors.editors.is_empty();
         let has_project_id = self
@@ -2213,6 +2261,9 @@ impl AgentDeskView {
                     .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
                         cx.stop_propagation();
                     })
+                    .on_mouse_down(MouseButton::Right, |_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
                     .on_click(|_event, _window, cx| {
                         cx.stop_propagation();
                     });
@@ -2257,6 +2308,9 @@ impl AgentDeskView {
                     .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
                         cx.stop_propagation();
                     })
+                    .on_mouse_down(MouseButton::Right, |_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
                     .on_click(|_event, _window, cx| {
                         cx.stop_propagation();
                     });
@@ -2273,13 +2327,18 @@ impl AgentDeskView {
                             let p_name = project_name.clone();
                             let p_id = project_id.clone();
                             let g_id = group_id.clone();
-                            ui_kit::menu_item_row(
-                                ElementId::named_usize("group-menu-action", idx),
-                                Some(*icon_name),
-                                *label,
-                                *danger,
-                                false,
-                                false,
+                            let highlighted = self.menu_nav_index == Some(idx);
+                            ui_kit::with_menu_focus_highlight(
+                                ui_kit::menu_item_row(
+                                    ElementId::named_usize("group-menu-action", idx),
+                                    Some(*icon_name),
+                                    *label,
+                                    *danger,
+                                    false,
+                                    false,
+                                    p,
+                                ),
+                                highlighted,
                                 p,
                             )
                             .on_click(cx.listener(move |this, _event, window, cx| {
@@ -2306,6 +2365,12 @@ impl AgentDeskView {
             .id("sidebar-popover-overlay")
             .absolute()
             .inset_0()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _event, _window, cx| {
+                    this.close_sidebar_popover(cx);
+                }),
+            )
             .on_click(cx.listener(|this, _event, _window, cx| {
                 this.close_sidebar_popover(cx);
             }))
@@ -2334,13 +2399,18 @@ impl AgentDeskView {
             } => {
                 let action = *action;
                 let name = project_name.to_string();
-                ui_kit::menu_item_row(
-                    ElementId::named_usize("project-menu-action", idx),
-                    Some(*icon_name),
-                    *label,
-                    *danger,
-                    *checked,
-                    false,
+                let highlighted = self.menu_nav_index == Some(idx);
+                ui_kit::with_menu_focus_highlight(
+                    ui_kit::menu_item_row(
+                        ElementId::named_usize("project-menu-action", idx),
+                        Some(*icon_name),
+                        *label,
+                        *danger,
+                        *checked,
+                        false,
+                        p,
+                    ),
+                    highlighted,
                     p,
                 )
                 .on_click(cx.listener(move |this, _event, window, cx| {

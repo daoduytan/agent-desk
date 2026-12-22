@@ -180,16 +180,22 @@ impl AgentDeskView {
     pub(crate) fn toggle_inbox_view_switcher(
         &mut self,
         anchor: Point<Pixels>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.menu_nav_index = None;
         if self.inbox_view_switcher_open {
             self.inbox_view_switcher_open = false;
         } else {
             self.close_sidebar_popover(cx);
             self.inbox_filter_open = false;
             self.session_context_menu = None;
+            self.state.tools_dropdown_open = false;
+            self.state.close_header_popover();
+            self.handle_close_composer_pickers(cx);
             self.inbox_view_switcher_anchor = anchor;
             self.inbox_view_switcher_open = true;
+            window.focus(&self.focus_handle);
         }
         cx.notify();
     }
@@ -197,7 +203,49 @@ impl AgentDeskView {
     pub(crate) fn close_inbox_view_switcher(&mut self, cx: &mut Context<Self>) {
         if self.inbox_view_switcher_open {
             self.inbox_view_switcher_open = false;
+            self.menu_nav_index = None;
             cx.notify();
+        }
+    }
+
+    pub(crate) fn activate_inbox_switcher_target(
+        &mut self,
+        target: crate::inbox_state::InboxSwitcherTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.inbox_view_switcher_open = false;
+        self.menu_nav_index = None;
+        match target {
+            crate::inbox_state::InboxSwitcherTarget::All => {
+                self.update_selection_and_notify(cx, |state| {
+                    state.clear_filters();
+                });
+            }
+            crate::inbox_state::InboxSwitcherTarget::Running => {
+                self.update_selection_and_notify(cx, |state| {
+                    state.clear_filters();
+                    state.set_status_filter(SessionStatusFilter::Running);
+                });
+            }
+            crate::inbox_state::InboxSwitcherTarget::RecentlyFinished => {
+                self.update_selection_and_notify(cx, |state| {
+                    state.clear_filters();
+                    state.set_status_filter(SessionStatusFilter::RecentlyFinished);
+                });
+            }
+            crate::inbox_state::InboxSwitcherTarget::Project(name) => {
+                self.update_selection_and_notify(cx, move |state| {
+                    state.select_project_from_spotlight(&name);
+                });
+            }
+            crate::inbox_state::InboxSwitcherTarget::Group {
+                project_name,
+                group_id,
+            } => {
+                self.update_selection_and_notify(cx, move |state| {
+                    state.select_group_from_spotlight(&group_id, &project_name);
+                });
+            }
         }
     }
 
@@ -581,13 +629,13 @@ impl AgentDeskView {
             .cursor_pointer()
             .flex()
             .items_center()
-            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _window, cx| {
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
                 let pos = event.position();
                 let anchor = Point::new(
                     px((f32::from(pos.x) - 24.0).max(8.0)),
                     px(f32::from(pos.y) + 18.0),
                 );
-                this.toggle_inbox_view_switcher(anchor, cx);
+                this.toggle_inbox_view_switcher(anchor, window, cx);
             }))
             .child(title_btn_inner);
 
@@ -1425,10 +1473,12 @@ impl AgentDeskView {
             size(px(VIEW_SWITCHER_WIDTH_PX), px(est_h)),
         );
 
+        let highlighted_idx = self.menu_nav_index;
         let quick_row = |id: &'static str,
                          leading_icon: IconName,
                          label: &'static str,
                          selected: bool,
+                         highlighted: bool,
                          dot: Option<Rgba>,
                          count: usize| {
             let mut trailing = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
@@ -1444,58 +1494,64 @@ impl AgentDeskView {
             if selected {
                 trailing = trailing.child(icon(IconName::Check, p.accent_primary, px(13.0)));
             }
-            div()
-                .id(id)
-                .w_full()
-                .h(px(30.0))
-                .px(px(8.0))
-                .rounded(px(6.0))
-                .bg(if selected {
-                    p.menu_active_bg
-                } else {
-                    tinted(p.menu_hover_bg, 0.0)
-                })
-                .hover(|s| s.bg(p.menu_hover_bg))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            icon(
-                                leading_icon,
-                                if selected {
-                                    p.text_primary
-                                } else {
-                                    p.text_muted
-                                },
-                                px(14.0),
+            ui_kit::with_menu_focus_highlight(
+                div()
+                    .id(id)
+                    .w_full()
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(tinted(p.menu_hover_bg, 0.0))
+                    .bg(if selected {
+                        p.menu_active_bg
+                    } else {
+                        tinted(p.menu_hover_bg, 0.0)
+                    })
+                    .hover(|s| s.bg(p.menu_hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                icon(
+                                    leading_icon,
+                                    if selected {
+                                        p.text_primary
+                                    } else {
+                                        p.text_muted
+                                    },
+                                    px(14.0),
+                                )
+                                .flex_shrink_0(),
                             )
-                            .flex_shrink_0(),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_size(px(12.5))
-                                .font_weight(if selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(p.text_primary)
-                                .child(label),
-                        ),
-                )
-                .child(trailing)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(if selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(p.text_primary)
+                                    .child(label),
+                            ),
+                    )
+                    .child(trailing),
+                highlighted,
+                p,
+            )
         };
 
         let mut card = div()
@@ -1528,14 +1584,15 @@ impl AgentDeskView {
                     IconName::MessageSquare,
                     "All sessions",
                     model.is_all_selected,
+                    highlighted_idx == Some(0),
                     None,
                     model.all_count,
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.inbox_view_switcher_open = false;
-                    this.update_selection_and_notify(cx, |state| {
-                        state.clear_filters();
-                    });
+                    this.activate_inbox_switcher_target(
+                        crate::inbox_state::InboxSwitcherTarget::All,
+                        cx,
+                    );
                 })),
             )
             .child(
@@ -1544,15 +1601,15 @@ impl AgentDeskView {
                     IconName::Activity,
                     "Running sessions",
                     model.is_running_selected,
+                    highlighted_idx == Some(1),
                     (model.active_count > 0).then_some(p.status_positive),
                     model.active_count,
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.inbox_view_switcher_open = false;
-                    this.update_selection_and_notify(cx, |state| {
-                        state.clear_filters();
-                        state.set_status_filter(SessionStatusFilter::Running);
-                    });
+                    this.activate_inbox_switcher_target(
+                        crate::inbox_state::InboxSwitcherTarget::Running,
+                        cx,
+                    );
                 })),
             )
             .child(
@@ -1561,15 +1618,15 @@ impl AgentDeskView {
                     IconName::Clock,
                     "Recently finished",
                     model.is_finished_selected,
+                    highlighted_idx == Some(2),
                     model.has_unread_finished.then_some(p.accent_primary),
                     model.finished_count,
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.inbox_view_switcher_open = false;
-                    this.update_selection_and_notify(cx, |state| {
-                        state.clear_filters();
-                        state.set_status_filter(SessionStatusFilter::RecentlyFinished);
-                    });
+                    this.activate_inbox_switcher_target(
+                        crate::inbox_state::InboxSwitcherTarget::RecentlyFinished,
+                        cx,
+                    );
                 })),
             )
             .child(ui_kit::menu_divider(p))
@@ -1594,7 +1651,11 @@ impl AgentDeskView {
                     .child("No projects yet"),
             );
         } else {
+            let mut flat_target_idx = 3usize;
             for (p_idx, proj) in model.projects.into_iter().enumerate() {
+                let proj_target_idx = flat_target_idx;
+                flat_target_idx = flat_target_idx.saturating_add(1);
+                let proj_highlighted = highlighted_idx == Some(proj_target_idx);
                 let icon_tint = proj
                     .color
                     .as_deref()
@@ -1622,13 +1683,15 @@ impl AgentDeskView {
                 }
 
                 let target_proj_name = proj.name.clone();
-                card = card.child(
+                card = card.child(ui_kit::with_menu_focus_highlight(
                     div()
                         .id(ElementId::named_usize("switcher-project", p_idx))
                         .w_full()
                         .h(px(30.0))
                         .px(px(8.0))
                         .rounded(px(6.0))
+                        .border_1()
+                        .border_color(tinted(p.menu_hover_bg, 0.0))
                         .bg(if proj.is_selected {
                             p.menu_active_bg
                         } else {
@@ -1641,11 +1704,12 @@ impl AgentDeskView {
                         .justify_between()
                         .gap(px(8.0))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
-                            let name = target_proj_name.clone();
-                            this.inbox_view_switcher_open = false;
-                            this.update_selection_and_notify(cx, move |state| {
-                                state.select_project_from_spotlight(&name);
-                            });
+                            this.activate_inbox_switcher_target(
+                                crate::inbox_state::InboxSwitcherTarget::Project(
+                                    target_proj_name.clone(),
+                                ),
+                                cx,
+                            );
                         }))
                         .child(
                             div()
@@ -1671,9 +1735,14 @@ impl AgentDeskView {
                                 ),
                         )
                         .child(trailing),
-                );
+                    proj_highlighted,
+                    p,
+                ));
 
                 for (g_idx, grp) in proj.groups.into_iter().enumerate() {
+                    let grp_target_idx = flat_target_idx;
+                    flat_target_idx = flat_target_idx.saturating_add(1);
+                    let grp_highlighted = highlighted_idx == Some(grp_target_idx);
                     let g_proj_name = proj.name.clone();
                     let g_id = grp.id.clone();
                     let mut g_trailing = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
@@ -1688,7 +1757,7 @@ impl AgentDeskView {
                             g_trailing.child(icon(IconName::Check, p.accent_primary, px(12.5)));
                     }
 
-                    card = card.child(
+                    card = card.child(ui_kit::with_menu_focus_highlight(
                         div()
                             .id(SharedString::from(format!(
                                 "switcher-proj-{p_idx}-grp-{g_idx}"
@@ -1698,6 +1767,8 @@ impl AgentDeskView {
                             .pl(px(22.0))
                             .pr(px(8.0))
                             .rounded(px(6.0))
+                            .border_1()
+                            .border_color(tinted(p.menu_hover_bg, 0.0))
                             .bg(if grp.is_selected {
                                 p.menu_active_bg
                             } else {
@@ -1710,12 +1781,13 @@ impl AgentDeskView {
                             .justify_between()
                             .gap(px(8.0))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
-                                let name = g_proj_name.clone();
-                                let gid = g_id.clone();
-                                this.inbox_view_switcher_open = false;
-                                this.update_selection_and_notify(cx, move |state| {
-                                    state.select_group_from_spotlight(&gid, &name);
-                                });
+                                this.activate_inbox_switcher_target(
+                                    crate::inbox_state::InboxSwitcherTarget::Group {
+                                        project_name: g_proj_name.clone(),
+                                        group_id: g_id.clone(),
+                                    },
+                                    cx,
+                                );
                             }))
                             .child(
                                 div()
@@ -1750,7 +1822,7 @@ impl AgentDeskView {
                                             } else {
                                                 FontWeight::NORMAL
                                             })
-                                            .text_color(if grp.is_selected {
+                                            .text_color(if grp.is_selected || grp_highlighted {
                                                 p.text_primary
                                             } else {
                                                 p.text_secondary
@@ -1759,7 +1831,9 @@ impl AgentDeskView {
                                     ),
                             )
                             .child(g_trailing),
-                    );
+                        grp_highlighted,
+                        p,
+                    ));
                 }
             }
         }
@@ -1782,21 +1856,28 @@ impl AgentDeskView {
         session_id: String,
         position: Point<Pixels>,
         source: SessionMenuSource,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.close_sidebar_popover(cx);
         self.inbox_view_switcher_open = false;
         self.inbox_filter_open = false;
+        self.state.tools_dropdown_open = false;
+        self.state.close_header_popover();
+        self.handle_close_composer_pickers(cx);
+        self.menu_nav_index = None;
         self.session_context_menu = Some(SessionContextMenuState {
             session_id,
             position,
             source,
         });
+        window.focus(&self.focus_handle);
         cx.notify();
     }
 
     pub(crate) fn close_session_context_menu(&mut self, cx: &mut Context<Self>) {
         if self.session_context_menu.take().is_some() {
+            self.menu_nav_index = None;
             cx.notify();
         }
     }
@@ -1808,6 +1889,7 @@ impl AgentDeskView {
         self.inbox_filter_open = false;
         let had_menu = self.session_context_menu.take().is_some();
         if had_switcher || had_filter || had_menu {
+            self.menu_nav_index = None;
             cx.notify();
         }
     }
@@ -1956,14 +2038,19 @@ impl AgentDeskView {
                     } else {
                         let action = *action;
                         let target_sid = sid.clone();
+                        let highlighted = self.menu_nav_index == Some(idx);
                         card = card.child(
-                            ui_kit::menu_item_row(
-                                ElementId::named_usize("session-menu-item", idx),
-                                Some(*icon_name),
-                                *label,
-                                *danger,
-                                false,
-                                false,
+                            ui_kit::with_menu_focus_highlight(
+                                ui_kit::menu_item_row(
+                                    ElementId::named_usize("session-menu-item", idx),
+                                    Some(*icon_name),
+                                    *label,
+                                    *danger,
+                                    false,
+                                    false,
+                                    p,
+                                ),
+                                highlighted,
                                 p,
                             )
                             .on_click(cx.listener(
@@ -2156,12 +2243,12 @@ impl AgentDeskView {
             .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
                 cx.stop_propagation();
             })
-            .on_click(move |event: &gpui::ClickEvent, _window, cx| {
+            .on_click(move |event: &gpui::ClickEvent, window, cx| {
                 cx.stop_propagation();
                 let sid = menu_btn_sid.clone();
                 let pos = event.position();
                 menu_btn_entity.update(cx, |this, cx| {
-                    this.open_session_context_menu(sid, pos, SessionMenuSource::Button, cx);
+                    this.open_session_context_menu(sid, pos, SessionMenuSource::Button, window, cx);
                 });
             })
             .child(icon(IconName::MoreHorizontal, p.text_muted, px(14.0)));
@@ -2486,12 +2573,18 @@ impl AgentDeskView {
             .gap(px(4.0))
             .on_mouse_down(
                 MouseButton::Right,
-                move |event: &MouseDownEvent, _window, cx| {
+                move |event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     let sid = ctx_sid.clone();
                     let pos = event.position;
                     ctx_entity.update(cx, |this, cx| {
-                        this.open_session_context_menu(sid, pos, SessionMenuSource::Context, cx);
+                        this.open_session_context_menu(
+                            sid,
+                            pos,
+                            SessionMenuSource::Context,
+                            window,
+                            cx,
+                        );
                     });
                 },
             )
@@ -2742,12 +2835,12 @@ impl AgentDeskView {
             .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
                 cx.stop_propagation();
             })
-            .on_click(move |event: &gpui::ClickEvent, _window, cx| {
+            .on_click(move |event: &gpui::ClickEvent, window, cx| {
                 cx.stop_propagation();
                 let sid = menu_btn_sid.clone();
                 let pos = event.position();
                 menu_btn_entity.update(cx, |this, cx| {
-                    this.open_session_context_menu(sid, pos, SessionMenuSource::Button, cx);
+                    this.open_session_context_menu(sid, pos, SessionMenuSource::Button, window, cx);
                 });
             })
             .child(icon(IconName::MoreHorizontal, p.text_muted, px(13.0)));
@@ -2922,12 +3015,18 @@ impl AgentDeskView {
             .gap(px(4.0))
             .on_mouse_down(
                 MouseButton::Right,
-                move |event: &MouseDownEvent, _window, cx| {
+                move |event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     let sid = ctx_sid.clone();
                     let pos = event.position;
                     ctx_entity.update(cx, |this, cx| {
-                        this.open_session_context_menu(sid, pos, SessionMenuSource::Context, cx);
+                        this.open_session_context_menu(
+                            sid,
+                            pos,
+                            SessionMenuSource::Context,
+                            window,
+                            cx,
+                        );
                     });
                 },
             )

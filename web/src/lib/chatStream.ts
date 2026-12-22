@@ -448,3 +448,13 @@ export function shouldShowScrollToBottom(
   if (scrollHeight <= clientHeight + 24) return false;
   return Math.max(0, scrollHeight - scrollTop - clientHeight) >= threshold;
 }
+
+export function shouldAutoLoadOlder(
+  scrollTop: number,
+  scrollHeight: number,
+  clientHeight: number,
+  threshold = 220
+): boolean {
+  if (scrollHeight <= clientHeight + 24) return false;
+  return Math.max(0, scrollTop) <= threshold;
+}

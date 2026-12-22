@@ -16,6 +16,8 @@ mod inbox_view;
 mod markdown;
 mod markdown_panel_state;
 mod markdown_panel_view;
+mod menu_nav;
+mod menu_nav_view;
 mod motion;
 mod project_manager_state;
 mod project_manager_view;

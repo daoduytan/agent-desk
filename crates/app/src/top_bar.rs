@@ -180,7 +180,7 @@ fn tool_dot_color(dot: ToolDotKind, p: &ThemeTokens) -> Option<Rgba> {
 }
 
 impl AgentDeskView {
-    fn top_bar_tools_model(&self) -> TopBarToolsModel {
+    pub(crate) fn top_bar_tools_model(&self) -> TopBarToolsModel {
         let has_waiting_checkpoint = self
             .state
             .workflows
@@ -194,6 +194,33 @@ impl AgentDeskView {
             has_waiting_checkpoint,
             open_pr_count: self.state.gitforge.open_pr_count,
         })
+    }
+
+    pub(crate) fn activate_top_bar_tool(
+        &mut self,
+        tool_id: ToolMenuId,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.tools_dropdown_open = false;
+        self.menu_nav_index = None;
+        let dest = resolve_tool_click(self.state.chat_view_mode.clone(), tool_id);
+        if dest == ChatViewMode::Chat {
+            self.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
+        } else {
+            match tool_id {
+                ToolMenuId::Workflows => {
+                    self.handle_open_workflows(WorkflowTab::Runs, None, window, cx);
+                }
+                ToolMenuId::PullRequests => {
+                    self.open_pull_requests_view(true, cx);
+                }
+                ToolMenuId::Extensions => {
+                    self.open_extensions_view(self.state.extensions.active_tab, false, cx);
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Full-width 38px top bar hosting the always-visible macOS traffic-light
@@ -232,11 +259,15 @@ impl AgentDeskView {
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
-        .on_click(cx.listener(|this, _event, _window, cx| {
+        .on_click(cx.listener(|this, _event, window, cx| {
             this.state.tools_dropdown_open = !this.state.tools_dropdown_open;
+            this.menu_nav_index = None;
             if this.state.tools_dropdown_open {
                 this.close_sidebar_popover(cx);
                 this.close_inbox_overlays(cx);
+                this.state.close_header_popover();
+                this.handle_close_composer_pickers(cx);
+                window.focus(&this.focus_handle);
             }
             cx.notify();
         }));
@@ -382,26 +413,12 @@ impl AgentDeskView {
                 row = row.child(trailing);
             }
             let tool_id = item.id;
-            row = row.on_click(cx.listener(move |this, _event, window, cx| {
-                this.state.tools_dropdown_open = false;
-                let dest = resolve_tool_click(this.state.chat_view_mode.clone(), tool_id);
-                if dest == ChatViewMode::Chat {
-                    this.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
-                } else {
-                    match tool_id {
-                        ToolMenuId::Workflows => {
-                            this.handle_open_workflows(WorkflowTab::Runs, None, window, cx);
-                        }
-                        ToolMenuId::PullRequests => {
-                            this.open_pull_requests_view(true, cx);
-                        }
-                        ToolMenuId::Extensions => {
-                            this.open_extensions_view(this.state.extensions.active_tab, false, cx);
-                        }
-                    }
-                }
-                cx.notify();
-            }));
+            let highlighted = self.menu_nav_index == Some(idx);
+            row = ui_kit::with_menu_focus_highlight(row, highlighted, p).on_click(cx.listener(
+                move |this, _event, window, cx| {
+                    this.activate_top_bar_tool(tool_id, window, cx);
+                },
+            ));
             menu = menu.child(row);
         }
 
@@ -414,6 +431,7 @@ impl AgentDeskView {
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
                     this.state.tools_dropdown_open = false;
+                    this.menu_nav_index = None;
                     cx.stop_propagation();
                     cx.notify();
                 }),

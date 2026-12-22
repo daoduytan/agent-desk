@@ -597,6 +597,8 @@ pub fn menu_item_row(
         .items_center()
         .gap(px(8.0))
         .rounded(px(6.0))
+        .border_1()
+        .border_color(transparent())
         .bg(idle_bg)
         .hover(move |style| style.bg(hover_bg))
         .cursor_pointer();
@@ -621,6 +623,19 @@ pub fn menu_item_row(
     }
 
     row
+}
+
+/// Applies a keyboard-focus highlight (hover wash + subtle accent border) to
+/// a menu row without causing layout shift.
+pub fn with_menu_focus_highlight<E: Styled>(el: E, highlighted: bool, p: &ThemeTokens) -> E {
+    if highlighted {
+        el.bg(p.menu_hover_bg).border_1().border_color(Rgba {
+            a: 0.65,
+            ..p.accent_primary
+        })
+    } else {
+        el
+    }
 }
 
 /// 1px divider inside a popover menu (`menu_divider` token), with a small
