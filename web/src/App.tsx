@@ -99,6 +99,7 @@ import {
   type WsConnectionStatus,
   type WsServerMessage,
 } from "./types";
+import { applyStreamingUpdateToTurn } from "./lib/streamingTurn";
 
 interface NewSessionPreset {
   parentSession?: Session | null;
@@ -652,26 +653,31 @@ export function App() {
         }
 
         case "update": {
-          const { sessionId, kind, text } = event.data;
-          if (kind === "agentMessageChunk" || kind === "agentThoughtChunk") {
+          const { sessionId, kind, text, tool } = event.data;
+          if (
+            kind === "agentMessageChunk" ||
+            kind === "agentThoughtChunk" ||
+            kind === "toolActivity" ||
+            kind === "otherSummary"
+          ) {
             setStreamingTurns((prev) => {
-              const existing = prev[sessionId] ?? {
+              const existing = prev[sessionId];
+              if (!existing && kind === "otherSummary") {
+                return prev;
+              }
+              const base: ServerStreamingTurn = existing ?? {
                 sessionId,
                 userPrompt: "",
                 assistantText: "",
                 thoughtText: "",
+                blocks: [],
                 startedAt: now,
               };
-              const updated: ServerStreamingTurn =
-                kind === "agentMessageChunk"
-                  ? {
-                      ...existing,
-                      assistantText: existing.assistantText + text,
-                    }
-                  : {
-                      ...existing,
-                      thoughtText: existing.thoughtText + text,
-                    };
+              const updated = applyStreamingUpdateToTurn(base, {
+                kind,
+                text,
+                tool,
+              });
               const next = { ...prev, [sessionId]: updated };
               streamingTurnsRef.current = next;
               return next;

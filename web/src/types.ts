@@ -565,12 +565,54 @@ export interface RefreshModelsResponse extends AgentModelCatalog {
   statuses?: AgentDiscoveryStatus[];
 }
 
+export type AcpToolStatus = "running" | "completed" | "failed";
+
+export interface AcpToolUpdate {
+  toolCallId?: string;
+  toolName?: string;
+  title?: string;
+  status?: AcpToolStatus;
+  args?: string;
+  output?: string;
+  outputAppend?: boolean;
+}
+
+export interface StreamingToolCall {
+  id: string;
+  hasUpstreamId?: boolean;
+  toolName?: string;
+  title: string;
+  status: AcpToolStatus;
+  args?: string;
+  output?: string;
+  outputTruncated?: boolean;
+}
+
+export type StreamingBlock =
+  | {
+      kind: "thinking";
+      id: string;
+      text: string;
+    }
+  | {
+      kind: "assistantText";
+      id: string;
+      text: string;
+    }
+  | {
+      kind: "toolGroup";
+      id: string;
+      calls: StreamingToolCall[];
+    };
+
 export interface ServerStreamingTurn {
   sessionId: string;
   userPrompt: string;
   attachments?: PromptAttachment[];
   assistantText: string;
   thoughtText: string;
+  activity?: string;
+  blocks?: StreamingBlock[];
   startedAt: number;
 }
 
@@ -695,6 +737,7 @@ export type AcpEvent =
         sessionId: string;
         kind: AcpUpdateKind;
         text: string;
+        tool?: AcpToolUpdate;
       };
     }
   | {
