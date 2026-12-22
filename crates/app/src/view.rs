@@ -78,10 +78,9 @@ use gpui::{
 };
 
 use crate::attachment_state::{
-    AttachmentUiState, ComposerAttachmentItem, ComposerAttachmentStatus, ComposerDraftContext,
-    apply_at_mention_selection, extract_active_at_mention_query, format_attachment_size,
-    has_workspace_attachment_for, is_base_query_char, is_valid_preceding_boundary,
-    merge_queued_attachments,
+    ActiveAtMentionQuery, AttachmentUiState, ComposerAttachmentItem, ComposerAttachmentStatus,
+    ComposerDraftContext, format_attachment_size, has_workspace_attachment_for, is_base_query_char,
+    is_valid_preceding_boundary, merge_queued_attachments,
 };
 
 use crate::automation_state::{
@@ -2208,20 +2207,16 @@ impl AgentDeskView {
             let confirm_weak = view_weak.clone();
             input.set_on_popup_confirm(move |window, cx| {
                 let _ = confirm_weak.update(cx, |this, cx| {
-                    if this.state.attachments.at_mention.should_capture_keys() {
-                        this.handle_at_mention_confirm(window, cx);
-                    } else if this.state.slash_skill_popup.is_open() {
-                        this.handle_slash_skill_confirm(window, cx);
+                    if this.state.prompt_mention_popup.is_open() {
+                        this.handle_prompt_mention_confirm(window, cx);
                     }
                 });
             });
             let navigate_weak = view_weak.clone();
             input.set_on_navigate(move |delta, _window, cx| {
                 let _ = navigate_weak.update(cx, |this, cx| {
-                    if this.state.attachments.at_mention.should_capture_keys() {
-                        this.handle_at_mention_navigate(delta, cx);
-                    } else if this.state.slash_skill_popup.is_open() {
-                        this.handle_slash_skill_navigate(delta, cx);
+                    if this.state.prompt_mention_popup.is_open() {
+                        this.handle_prompt_mention_navigate(delta, cx);
                     }
                 });
             });
@@ -2232,6 +2227,7 @@ impl AgentDeskView {
                 });
             });
             input.set_markdown_editing(true);
+            input.set_highlight_mentions(true);
             input
         });
 
@@ -5734,7 +5730,7 @@ impl AgentDeskView {
                     || self.state.agent_picker_open
                     || self.state.model_picker_open
                     || self.state.skill_picker_open
-                    || self.state.slash_skill_popup.is_open()
+                    || self.state.prompt_mention_popup.is_open()
                     || self.state.workflows.attach_popover_open
                 {
                     self.handle_close_composer_pickers(cx);
@@ -9114,7 +9110,8 @@ impl AgentDeskView {
         .detach();
     }
 
-    /// Composer content/cursor observer: drives the `@` mention popup.
+    /// Composer content/cursor observer: drives the unified `/`, `@`, `#`, `$`
+    /// prompt mention popup and triggers background workspace-file lookup for `@`.
     fn handle_composer_content_changed(
         &mut self,
         composer: &Entity<ComposerView>,
@@ -9124,43 +9121,63 @@ impl AgentDeskView {
             let view = composer.read(cx);
             (view.content().to_string(), view.cursor_offset())
         };
+        self.state
+            .prompt_mention_popup
+            .sync_from_composer(&content, cursor);
+
         let mut fetch_seq: Option<u64> = None;
-        let mut capture = false;
+        if let Some(q) = self.state.prompt_mention_popup.query.clone()
+            && q.trigger == crate::prompt_mention_picker::PromptMentionTrigger::At
+            && composer_workspace_path(&self.state).is_some()
         {
             let popup = &mut self.state.attachments.at_mention;
-            match extract_active_at_mention_query(&content, cursor) {
-                Some(query) => {
-                    let query_text = query.query.clone();
-                    let same_query = popup.query.as_ref().map(|prev| prev.query.as_str())
-                        == Some(query_text.as_str());
-                    popup.query = Some(query);
-                    capture = true;
-                    if !(same_query
-                        && (popup.loading || !popup.items.is_empty() || popup.error.is_some()))
-                    {
-                        popup.loading = true;
-                        popup.error = None;
-                        popup.request_seq = popup.request_seq.saturating_add(1);
-                        fetch_seq = Some(popup.request_seq);
-                    }
-                }
-                None => {
-                    if popup.query.is_some() {
-                        popup.dismiss();
-                    }
-                }
+            let same_query =
+                popup.query.as_ref().map(|prev| prev.query.as_str()) == Some(q.query.as_str());
+            popup.query = Some(ActiveAtMentionQuery {
+                start_byte: q.start_byte,
+                end_byte: q.end_byte,
+                query: q.query,
+            });
+            if !(same_query && (popup.loading || !popup.items.is_empty() || popup.error.is_some()))
+            {
+                popup.loading = true;
+                popup.error = None;
+                popup.request_seq = popup.request_seq.saturating_add(1);
+                fetch_seq = Some(popup.request_seq);
             }
+        } else if self.state.attachments.at_mention.query.is_some() {
+            self.state.attachments.at_mention.dismiss();
         }
-        if capture {
-            self.state.slash_skill_popup.reset();
-        } else {
+
+        let sections_res = if self.state.prompt_mention_popup.is_open() {
             self.state
-                .slash_skill_popup
-                .sync_from_composer(&content, cursor);
-            if self.state.slash_skill_popup.is_open() {
-                capture = true;
-            }
-        }
+                .build_prompt_mention_sections_for_composer(&content)
+        } else {
+            crate::prompt_mention_picker::PromptMentionSectionsResult::default()
+        };
+        let has_explicit_tab = self
+            .state
+            .prompt_mention_popup
+            .query
+            .as_ref()
+            .is_some_and(|q| {
+                q.trigger == crate::prompt_mention_picker::PromptMentionTrigger::Slash
+                    && sections_res.available_categories.len() >= 2
+                    && self.state.prompt_mention_popup.filter_tab
+                        != crate::prompt_mention_picker::PromptMentionFilterTab::All
+            });
+        let loading_files = self
+            .state
+            .prompt_mention_popup
+            .query
+            .as_ref()
+            .is_some_and(|q| {
+                q.trigger == crate::prompt_mention_picker::PromptMentionTrigger::At
+                    && self.state.attachments.at_mention.loading
+            });
+        let capture = self.state.prompt_mention_popup.is_open()
+            && (!sections_res.flat_items.is_empty() || has_explicit_tab || loading_files);
+
         self.composer.update(cx, |composer, _cx| {
             composer.set_popup_capture(capture);
         });
@@ -9230,19 +9247,37 @@ impl AgentDeskView {
         .detach();
     }
 
-    /// Up/Down inside the `@` popup (routed via composer popup capture).
-    fn handle_at_mention_navigate(&mut self, delta: i32, cx: &mut Context<Self>) {
-        self.state.attachments.at_mention.move_selection(delta);
+    /// Up/Down inside the unified prompt mention popup (routed via composer popup capture).
+    fn handle_prompt_mention_navigate(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let content = self.composer.read(cx).content().to_string();
+        let count = self
+            .state
+            .build_prompt_mention_sections_for_composer(&content)
+            .flat_items
+            .len();
+        self.state.prompt_mention_popup.move_selection(delta, count);
         cx.notify();
     }
 
-    /// Enter/Tab/click inside the `@` popup: replaces `@query` with `@relPath `
-    /// and attaches the workspace file as a composer chip.
-    fn handle_at_mention_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let _ = window;
-        let active = self.state.attachments.at_mention.query.clone();
-        let entry = self.state.attachments.at_mention.selected_entry().cloned();
-        let (Some(query), Some(entry)) = (active, entry) else {
+    /// Enter/Tab/click inside the unified prompt mention popup (`/`, `@`, `#`, `$`).
+    fn handle_prompt_mention_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let content = self.composer.read(cx).content().to_string();
+        let query = self.state.prompt_mention_popup.query.clone();
+        let sections = self
+            .state
+            .build_prompt_mention_sections_for_composer(&content);
+        let selected_item = if sections.flat_items.is_empty() {
+            None
+        } else {
+            let idx = self
+                .state
+                .prompt_mention_popup
+                .selected_index
+                .min(sections.flat_items.len().saturating_sub(1));
+            Some(sections.flat_items[idx].clone())
+        };
+        let (Some(query), Some(item)) = (query, selected_item) else {
+            self.state.prompt_mention_popup.dismiss();
             self.state.attachments.at_mention.dismiss();
             self.composer.update(cx, |composer, _cx| {
                 composer.set_popup_capture(false);
@@ -9251,30 +9286,65 @@ impl AgentDeskView {
             return;
         };
 
-        let content = self.composer.read(cx).content().to_string();
-        let (new_text, new_cursor) = apply_at_mention_selection(&content, &query, &entry.rel_path);
+        let applied =
+            crate::prompt_mention_picker::apply_prompt_mention_selection(&content, &query, &item);
         let old_len = content.len();
         self.composer.update(cx, |composer, cx| {
-            composer.replace_byte_range(0..old_len, &new_text, Some(new_cursor), cx);
+            composer.replace_byte_range(
+                0..old_len,
+                &applied.new_text,
+                Some(applied.new_cursor_byte),
+                cx,
+            );
         });
 
-        if let Some(key) = current_attachment_draft_key(&self.state) {
-            let existing = self.state.attachments.items_for_key(&key).to_vec();
-            if !has_workspace_attachment_for(&existing, &entry.rel_path) {
-                let item = ComposerAttachmentItem::ready_workspace(0, &entry);
-                if self.state.attachments.add_ready_item(&key, item).is_err() {
-                    self.report_attachment_error(format!(
-                        "Tối đa {} tệp đính kèm mỗi tin nhắn",
-                        agent_desk_core::attachments::MAX_PROMPT_ATTACHMENTS
+        match applied.effect {
+            crate::prompt_mention_picker::PromptMentionSelectionEffect::None => {}
+            crate::prompt_mention_picker::PromptMentionSelectionEffect::ApplySkillBinding(
+                skill_name,
+            ) => {
+                self.apply_skill_model_binding_on_select(&skill_name, cx);
+            }
+            crate::prompt_mention_picker::PromptMentionSelectionEffect::AttachWorkflowTemplate(
+                template_id,
+            ) => {
+                if let Some(tpl) = self
+                    .state
+                    .workflows
+                    .templates
+                    .iter()
+                    .find(|t| t.id == template_id)
+                    .cloned()
+                {
+                    self.state.workflows.set_attach(Some(
+                        crate::workflow_state::WorkflowAttachDraft::from_template(&tpl),
                     ));
+                }
+            }
+            crate::prompt_mention_picker::PromptMentionSelectionEffect::AttachWorkspaceFile(
+                entry,
+            ) => {
+                if let Some(key) = current_attachment_draft_key(&self.state) {
+                    let existing = self.state.attachments.items_for_key(&key).to_vec();
+                    if !has_workspace_attachment_for(&existing, &entry.rel_path) {
+                        let att = ComposerAttachmentItem::ready_workspace(0, &entry);
+                        if self.state.attachments.add_ready_item(&key, att).is_err() {
+                            self.report_attachment_error(format!(
+                                "Tối đa {} tệp đính kèm mỗi tin nhắn",
+                                agent_desk_core::attachments::MAX_PROMPT_ATTACHMENTS
+                            ));
+                        }
+                    }
                 }
             }
         }
 
+        self.state.prompt_mention_popup.reset();
         self.state.attachments.at_mention.dismiss();
         self.composer.update(cx, |composer, _cx| {
             composer.set_popup_capture(false);
         });
+        window.focus(self.composer.read(cx).focus_handle());
         self.sync_composer_state(cx);
         cx.notify();
     }
@@ -14192,296 +14262,554 @@ impl AgentDeskView {
             .into_any_element()
     }
 
-    /// Up/Down inside the inline `/` skill popup (routed via composer popup capture).
-    fn handle_slash_skill_navigate(&mut self, delta: i32, cx: &mut Context<Self>) {
-        let count = self.state.active_slash_skills().len();
-        self.state.slash_skill_popup.move_selection(delta, count);
-        cx.notify();
-    }
-
-    /// Enter/Tab/click inside the inline `/` skill popup: replaces `/query` with
-    /// `/skill-name ` and applies any bound model hint.
-    fn handle_slash_skill_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.state.slash_skill_popup.query.clone();
-        let selected_name = {
-            let items = self.state.active_slash_skills();
-            if items.is_empty() {
-                None
-            } else {
-                let idx = self
-                    .state
-                    .slash_skill_popup
-                    .selected_index
-                    .min(items.len().saturating_sub(1));
-                Some(items[idx].name.clone())
-            }
-        };
-        let (Some(query), Some(skill_name)) = (query, selected_name) else {
-            self.state.slash_skill_popup.dismiss();
-            self.composer.update(cx, |composer, _cx| {
-                composer.set_popup_capture(false);
-            });
-            cx.notify();
-            return;
+    /// Unified autocomplete popover above the composer for `/`, `@`, `#`, and `$`
+    /// (mirrors Go's `PromptMentionPicker.tsx`).
+    pub(crate) fn render_prompt_mention_popup(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        use crate::prompt_mention_picker::{
+            PromptMentionCategory, PromptMentionFilterTab, PromptMentionItem, PromptMentionTrigger,
         };
 
-        let content = self.composer.read(cx).content().to_string();
-        let (new_text, new_cursor) =
-            crate::state::apply_slash_skill_selection(&content, &query, &skill_name);
-        let old_len = content.len();
-        self.composer.update(cx, |composer, cx| {
-            composer.replace_byte_range(0..old_len, &new_text, Some(new_cursor), cx);
-        });
-        self.state.slash_skill_popup.reset();
-        self.composer.update(cx, |composer, _cx| {
-            composer.set_popup_capture(false);
-        });
-        self.apply_skill_model_binding_on_select(&skill_name, cx);
-        window.focus(self.composer.read(cx).focus_handle());
-        self.sync_composer_state(cx);
-        cx.notify();
-    }
-
-    /// Inline `/` skill autocomplete popup rendered above the composer.
-    pub(crate) fn render_slash_skill_popup(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
-        if !self.state.slash_skill_popup.is_open() {
+        let query = self.state.prompt_mention_popup.query.as_ref()?;
+        let content = self.composer.read(cx).content().to_string();
+        let result = self
+            .state
+            .build_prompt_mention_sections_for_composer(&content);
+
+        let show_filter_tabs =
+            query.trigger == PromptMentionTrigger::Slash && result.available_categories.len() >= 2;
+        let filter_tab = self.state.prompt_mention_popup.filter_tab;
+        let keep_open_for_tab = show_filter_tabs && filter_tab != PromptMentionFilterTab::All;
+        let show_files_loading =
+            query.trigger == PromptMentionTrigger::At && self.state.attachments.at_mention.loading;
+
+        if result.flat_items.is_empty() && !keep_open_for_tab && !show_files_loading {
             return None;
         }
-        let query = self.state.slash_skill_popup.query.as_ref()?;
-        let items = self.state.active_slash_skills();
-        let selected_idx = if items.is_empty() {
+
+        let active_agent = self.state.active_composer_agent_type();
+        let has_query = !query.query.trim().is_empty();
+        let selected_idx = if result.flat_items.is_empty() {
             0
         } else {
             self.state
-                .slash_skill_popup
+                .prompt_mention_popup
                 .selected_index
-                .min(items.len().saturating_sub(1))
+                .min(result.flat_items.len().saturating_sub(1))
         };
 
         let mut box_el = div()
-            .id("slash-skill-popup")
+            .id("prompt-mention-popup")
             .mx(px(16.0))
             .mb(px(4.0))
-            .max_h(px(240.0))
+            .max_h(px(280.0))
             .overflow_y_scroll()
-            .rounded(px(8.0))
+            .rounded(px(10.0))
             .border_1()
             .border_color(p.border_strong)
             .bg(p.bg_raised)
             .flex()
             .flex_col();
 
-        if items.is_empty() {
-            box_el = box_el.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child(format!("Không có skill phù hợp với \"/{}\"", query.query)),
-            );
-        } else {
-            for (ix, skill) in items.into_iter().enumerate() {
-                let selected = ix == selected_idx;
-                let skill_name = skill.name.clone();
-                let desc = skill.description.trim().to_string();
-                let source = skill.source.trim().to_string();
-                let binding_label = skill
-                    .model_binding
-                    .as_ref()
-                    .filter(|b| b.mode != agent_desk_core::extensions::ExtensionModelMode::Inherit)
-                    .map(crate::extensions_state::format_model_binding_label);
+        // Filter tabs (`All | Agents | Workflows | Skills`) when triggered via `/`.
+        if show_filter_tabs {
+            let mut tab_bar = div()
+                .w_full()
+                .px(px(8.0))
+                .py(px(6.0))
+                .border_b_1()
+                .border_color(p.border_hairline)
+                .flex()
+                .items_center()
+                .gap(px(4.0));
 
-                let mut top_row = div()
-                    .w_full()
-                    .min_w(px(0.0))
+            let mut tabs = vec![PromptMentionFilterTab::All];
+            for &cat in &result.available_categories {
+                tabs.push(PromptMentionFilterTab::Category(cat));
+            }
+            for (tab_ix, tab) in tabs.into_iter().enumerate() {
+                let is_active = filter_tab == tab;
+                let count = match tab {
+                    PromptMentionFilterTab::All => result.counts.total(),
+                    PromptMentionFilterTab::Category(c) => result.counts.for_category(c),
+                };
+                let mut tab_btn = div()
+                    .id(SharedString::from(format!("prompt-mention-tab-{tab_ix}")))
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if is_active {
+                        p.accent_primary
+                    } else {
+                        p.border_hairline
+                    })
+                    .bg(if is_active {
+                        Rgba {
+                            a: 0.16,
+                            ..p.accent_primary
+                        }
+                    } else {
+                        p.bg_card
+                    })
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .font_family("Menlo")
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if selected {
-                                crate::theme::status_ink_for_hex(0xbfdbfe, p)
-                            } else {
-                                crate::theme::status_ink_for_hex(0x93c5fd, p)
-                            })
-                            .child(format!("/{skill_name}")),
-                    );
-                if let Some(label) = binding_label {
-                    top_row = top_row.child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(crate::theme::status_tint_for_hex(0x3b82f6, 0.149, p))
-                            .text_xs()
-                            .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
-                            .child(label),
-                    );
-                }
-                if !source.is_empty() {
-                    top_row = top_row.child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(p.bg_hover)
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child(source),
-                    );
-                }
-
-                let mut row = div()
-                    .id(SharedString::from(format!("slash-skill-item-{ix}")))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .bg(if selected {
-                        crate::theme::status_tint_for_hex(0x2563eb, 0.200, p)
+                    .gap(px(4.0))
+                    .text_size(px(11.0))
+                    .font_weight(if is_active {
+                        FontWeight::SEMIBOLD
                     } else {
-                        p.bg_raised
+                        FontWeight::MEDIUM
                     })
-                    .hover(|s| s.bg(p.bg_hover))
+                    .text_color(if is_active {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    })
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.state.slash_skill_popup.selected_index = ix;
-                        this.handle_slash_skill_confirm(window, cx);
+                    .hover(|s| s.bg(p.bg_hover))
+                    .on_mouse_down(MouseButton::Left, |_e, _w, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.state.prompt_mention_popup.set_filter_tab(tab);
+                        cx.notify();
                     }))
-                    .child(top_row);
-                if !desc.is_empty() {
-                    row = row.child(
+                    .child(tab.label());
+                if has_query {
+                    tab_btn = tab_btn.child(
                         div()
-                            .w_full()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_xs()
+                            .text_size(px(10.0))
                             .text_color(p.text_muted)
-                            .child(desc),
+                            .child(count.to_string()),
                     );
                 }
-                box_el = box_el.child(row);
+                tab_bar = tab_bar.child(tab_btn);
             }
+            box_el = box_el.child(tab_bar);
         }
-        Some(box_el)
-    }
 
-    /// `@` mention popup listing workspace files for the active query.
-    pub(crate) fn render_at_mention_popup(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
-        let popup = &self.state.attachments.at_mention;
-        if !popup.should_capture_keys() {
-            return None;
-        }
-        let query = popup.query.as_ref()?;
-        let mut box_el = div()
-            .id("at-mention-popup")
-            .mx(px(16.0))
-            .mb(px(4.0))
-            .max_h(px(220.0))
-            .overflow_y_scroll()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(p.border_strong)
-            .bg(p.bg_raised)
-            .flex()
-            .flex_col();
-        if popup.loading {
-            box_el = box_el.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child("Đang tải tệp…"),
-            );
-        } else if let Some(err) = &popup.error {
-            box_el = box_el.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .text_xs()
-                    .text_color(crate::theme::status_ink_for_hex(0xf87171, p))
-                    .child(err.clone()),
-            );
-        } else if popup.items.is_empty() {
-            box_el = box_el.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child(format!("Không có tệp phù hợp với \"@{}\"", query.query)),
-            );
-        } else {
-            for (ix, entry) in popup.items.iter().enumerate() {
-                let selected = ix == popup.selected_index;
-                let name = entry.name.clone();
-                let rel_path = entry.rel_path.clone();
+        let has_file_section = result
+            .sections
+            .iter()
+            .any(|s| s.category == PromptMentionCategory::File);
+        let show_section_headers = !result.sections.is_empty()
+            && ((query.trigger == PromptMentionTrigger::Slash
+                && filter_tab == PromptMentionFilterTab::All)
+                || (query.trigger == PromptMentionTrigger::At
+                    && (result.sections.len() > 1 || has_file_section || show_files_loading)));
+
+        if result.flat_items.is_empty() {
+            if let PromptMentionFilterTab::Category(cat) = filter_tab {
+                let msg = if has_query {
+                    format!(
+                        "No {} matching \"{}\"",
+                        cat.empty_noun(),
+                        query.query.trim()
+                    )
+                } else {
+                    format!("No {} available", cat.empty_noun())
+                };
                 box_el = box_el.child(
                     div()
-                        .id(SharedString::from(format!("at-mention-item-{ix}")))
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .bg(if selected {
-                            crate::theme::status_tint_for_hex(0x2563eb, 0.200, p)
-                        } else {
-                            p.bg_raised
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.state.attachments.at_mention.selected_index = ix;
-                            this.handle_at_mention_confirm(window, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_xs()
-                                .text_color(if selected {
-                                    crate::theme::status_ink_for_hex(0xbfdbfe, p)
-                                } else {
-                                    p.text_secondary
-                                })
-                                .child(name),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .max_w(px(260.0))
-                                .truncate()
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .child(rel_path),
-                        ),
-                );
-            }
-            if popup.truncated {
-                box_el = box_el.child(
-                    div()
-                        .px(px(10.0))
-                        .py(px(4.0))
+                        .px(px(12.0))
+                        .py(px(10.0))
                         .text_xs()
                         .text_color(p.text_muted)
-                        .child("Kết quả bị cắt bớt — gõ thêm để lọc."),
+                        .child(msg),
                 );
             }
+        } else {
+            let mut flat_idx = 0usize;
+            for section in result.sections {
+                if show_section_headers {
+                    box_el = box_el.child(
+                        div()
+                            .px(px(10.0))
+                            .pt(px(6.0))
+                            .pb(px(2.0))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_muted)
+                            .child(section.label),
+                    );
+                }
+
+                for item in section.items {
+                    let ix = flat_idx;
+                    flat_idx = flat_idx.saturating_add(1);
+                    let selected = ix == selected_idx;
+
+                    let row_bg = if selected {
+                        crate::theme::status_tint_for_hex(0x2563eb, 0.20, p)
+                    } else {
+                        p.bg_raised
+                    };
+
+                    let mut row = div()
+                        .id(SharedString::from(format!("prompt-mention-item-{ix}")))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .bg(row_bg)
+                        .hover(|s| s.bg(p.bg_hover))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_e, _w, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _e, window, cx| {
+                            this.state.prompt_mention_popup.selected_index = ix;
+                            this.handle_prompt_mention_confirm(window, cx);
+                        }));
+
+                    match item {
+                        PromptMentionItem::Agent(agent) => {
+                            let mut top = div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0));
+                            let mut main = div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0));
+                            if agent.is_subagent {
+                                main = main.child(crate::icons::icon(
+                                    crate::icons::IconName::Bot,
+                                    crate::theme::status_ink_for_hex(0xd8b4fe, p),
+                                    px(14.0),
+                                ));
+                            } else {
+                                main = main.child(crate::icons::agent_logo(
+                                    &agent.agent_type,
+                                    p.text_primary,
+                                    px(14.0),
+                                ));
+                            }
+                            main = main
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(agent.display_name),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(crate::theme::status_tint_for_hex(
+                                            if agent.is_subagent {
+                                                0xa855f7
+                                            } else {
+                                                0x3b82f6
+                                            },
+                                            0.16,
+                                            p,
+                                        ))
+                                        .font_family("Menlo")
+                                        .text_size(px(11.0))
+                                        .text_color(crate::theme::status_ink_for_hex(
+                                            if agent.is_subagent {
+                                                0xd8b4fe
+                                            } else {
+                                                0x93c5fd
+                                            },
+                                            p,
+                                        ))
+                                        .child(agent.handle),
+                                );
+
+                            let mut meta = div().flex_shrink_0().flex().items_center().gap(px(4.0));
+                            if agent.is_subagent {
+                                meta = meta.child(
+                                    div()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(crate::theme::status_tint_for_hex(0xa855f7, 0.16, p))
+                                        .text_size(px(10.5))
+                                        .text_color(crate::theme::status_ink_for_hex(0xd8b4fe, p))
+                                        .child("Subagent"),
+                                );
+                                if agent.read_only {
+                                    meta = meta.child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(crate::theme::status_tint_for_hex(
+                                                0x3b82f6, 0.14, p,
+                                            ))
+                                            .text_size(px(10.5))
+                                            .text_color(crate::theme::status_ink_for_hex(
+                                                0x93c5fd, p,
+                                            ))
+                                            .child("Read-only"),
+                                    );
+                                }
+                                if let Some(badge) = agent.model_badge {
+                                    meta = meta.child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(p.bg_hover)
+                                            .text_size(px(10.5))
+                                            .text_color(p.text_secondary)
+                                            .child(badge),
+                                    );
+                                }
+                            } else if agent.agent_type == active_agent {
+                                meta = meta.child(
+                                    div()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(crate::theme::status_tint_for_hex(0x10b981, 0.16, p))
+                                        .text_size(px(10.5))
+                                        .text_color(crate::theme::status_ink_for_hex(0x6ee7b7, p))
+                                        .child("Active"),
+                                );
+                            }
+                            top = top.child(main).child(meta);
+                            row = row.child(top);
+                            if let Some(desc) = agent.subagent_description {
+                                row = row.child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child(desc),
+                                );
+                            }
+                        }
+                        PromptMentionItem::Workflow(wf) => {
+                            let step_label = if wf.step_count == 1 {
+                                "1 step".to_string()
+                            } else {
+                                format!("{} steps", wf.step_count)
+                            };
+                            let top = div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(crate::icons::icon(
+                                            crate::icons::IconName::Workflow,
+                                            p.accent_primary,
+                                            px(13.0),
+                                        ))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.text_primary)
+                                                .child(wf.name),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.5))
+                                        .text_color(p.text_muted)
+                                        .child(step_label),
+                                );
+                            row = row.child(top);
+                            if !wf.step_summary.is_empty() {
+                                row = row.child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child(wf.step_summary),
+                                );
+                            }
+                        }
+                        PromptMentionItem::Skill(skill) => {
+                            let amber_ink = crate::theme::status_ink_for_hex(0xfcd34d, p);
+                            let mut top = div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(crate::icons::icon(
+                                            crate::icons::IconName::Command,
+                                            amber_ink,
+                                            px(13.0),
+                                        ))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_family("Menlo")
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(amber_ink)
+                                                .child(skill.formatted_token),
+                                        ),
+                                );
+                            let mut meta = div().flex_shrink_0().flex().items_center().gap(px(4.0));
+                            if let Some(label) = skill.binding_label {
+                                meta = meta.child(
+                                    div()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(crate::theme::status_tint_for_hex(0x3b82f6, 0.16, p))
+                                        .text_size(px(10.5))
+                                        .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
+                                        .child(label),
+                                );
+                            }
+                            if !skill.source.is_empty() {
+                                meta = meta.child(
+                                    div()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(p.bg_hover)
+                                        .text_size(px(10.5))
+                                        .text_color(p.text_muted)
+                                        .child(skill.source),
+                                );
+                            }
+                            top = top.child(meta);
+                            row = row.child(top);
+                            if !skill.description.is_empty() {
+                                row = row.child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child(skill.description),
+                                );
+                            }
+                        }
+                        PromptMentionItem::File(entry) => {
+                            let icon_name = if entry.is_image {
+                                crate::icons::IconName::Image
+                            } else {
+                                crate::icons::IconName::Code
+                            };
+                            let top = div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(crate::icons::icon(
+                                            icon_name,
+                                            p.text_muted,
+                                            px(13.0),
+                                        ))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(if selected {
+                                                    crate::theme::status_ink_for_hex(0xbfdbfe, p)
+                                                } else {
+                                                    p.text_primary
+                                                })
+                                                .child(entry.name),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .max_w(px(260.0))
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child(entry.rel_path),
+                                );
+                            row = row.child(top);
+                        }
+                    }
+
+                    box_el = box_el.child(row);
+                }
+
+                if section.category == PromptMentionCategory::File && show_files_loading {
+                    box_el = box_el.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child("Searching project files…"),
+                    );
+                }
+            }
         }
+
+        if show_files_loading && !has_file_section {
+            box_el = box_el
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .pt(px(6.0))
+                        .pb(px(2.0))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_muted)
+                        .child("Files"),
+                )
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child("Searching project files…"),
+                );
+        }
+
         Some(box_el)
     }
 
@@ -15197,6 +15525,22 @@ impl AgentDeskView {
             .bg(p.bg_card)
             .flex()
             .flex_col();
+
+        let mut has_top_mention_bar = false;
+        if let Some(skill_bar) = self.render_composer_skill_chip_bar(&active_agent, editable, p, cx)
+        {
+            composer_card = composer_card.child(skill_bar);
+            has_top_mention_bar = true;
+        }
+        if let Some(mention_bar) = self.render_composer_agent_mention_preview_bar(
+            &active_agent,
+            editable,
+            !has_top_mention_bar,
+            p,
+            cx,
+        ) {
+            composer_card = composer_card.child(mention_bar);
+        }
 
         if let Some(strip) = self.render_composer_attachment_strip(cx) {
             composer_card = composer_card.child(
