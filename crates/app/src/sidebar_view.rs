@@ -2050,6 +2050,32 @@ impl AgentDeskView {
                     .child(node_label),
             );
 
+        let update_button = self.update_state.should_show_sidebar_badge().then(|| {
+            div()
+                .relative()
+                .flex_shrink_0()
+                .child(
+                    ui_kit::icon_button(
+                        "sidebar-footer-update",
+                        IconName::Download,
+                        px(28.0),
+                        px(15.0),
+                        false,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.open_settings_modal(SettingsTab::General, window, cx);
+                    })),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(4.0))
+                        .right(px(4.0))
+                        .child(ui_kit::status_dot(p.accent_primary, px(6.0))),
+                )
+        });
+
         let shortcuts_button = ui_kit::icon_button(
             "sidebar-footer-shortcuts",
             IconName::Command,
@@ -2078,7 +2104,7 @@ impl AgentDeskView {
             this.toggle_theme_mode(cx);
         }));
 
-        div()
+        let mut footer = div()
             .min_h(px(46.0))
             .w_full()
             .border_t_1()
@@ -2089,9 +2115,11 @@ impl AgentDeskView {
             .items_center()
             .gap(px(4.0))
             .flex_shrink_0()
-            .child(node_button)
-            .child(shortcuts_button)
-            .child(theme_button)
+            .child(node_button);
+        if let Some(btn) = update_button {
+            footer = footer.child(btn);
+        }
+        footer.child(shortcuts_button).child(theme_button)
     }
 
     // ----- Project `…` menu (popover) -----

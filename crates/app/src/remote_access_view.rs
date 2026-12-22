@@ -189,6 +189,12 @@ impl AgentDeskView {
             self.handle_refresh_voice_list(cx);
         }
         self.sync_remote_access_inputs(cx);
+        self.update_repo_error = None;
+        let configured_update_repo = self.update_state.settings.repo.clone();
+        self.update_repo_draft = configured_update_repo.clone();
+        self.update_repo_input.update(cx, |input, cx| {
+            input.restore_text(configured_update_repo, cx);
+        });
         self.state.open_modal(ActiveModal::Settings);
         self.refresh_hooks_status(cx);
         window.focus(&self.focus_handle);
@@ -1002,7 +1008,7 @@ impl AgentDeskView {
     }
 
     /// Reusable section container matching Go `.settings-section`.
-    fn settings_section(
+    pub(crate) fn settings_section(
         &self,
         title: impl Into<SharedString>,
         meta: Option<SharedString>,
@@ -1043,7 +1049,7 @@ impl AgentDeskView {
     }
 
     /// Reusable card container matching Go `.settings-card`.
-    fn settings_card(&self, p: &ThemeTokens) -> Div {
+    pub(crate) fn settings_card(&self, p: &ThemeTokens) -> Div {
         div()
             .w_full()
             .min_w_0()
@@ -1057,7 +1063,7 @@ impl AgentDeskView {
     }
 
     /// Reusable row inside a `settings_card` with optional top divider.
-    fn settings_row(
+    pub(crate) fn settings_row(
         &self,
         title: impl Into<SharedString>,
         desc: impl Into<SharedString>,
@@ -1115,7 +1121,7 @@ impl AgentDeskView {
     }
 
     /// Switch matching Go's `Switch` (green default or amber for auto-approve).
-    fn settings_switch(
+    pub(crate) fn settings_switch(
         &self,
         id: impl Into<ElementId>,
         checked: bool,
@@ -1154,7 +1160,7 @@ impl AgentDeskView {
     }
 
     /// Compact secondary/primary action button matching Go `.btn-secondary` / `.btn-primary`.
-    fn settings_button(
+    pub(crate) fn settings_button(
         &self,
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
@@ -1900,6 +1906,9 @@ impl AgentDeskView {
             system_card.into_any_element(),
             p,
         ));
+
+        // 5. App Updates section
+        body = body.child(self.render_app_updates_section(p, cx));
 
         body
     }

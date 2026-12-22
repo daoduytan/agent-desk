@@ -35,6 +35,8 @@ mod text_select;
 mod theme;
 mod top_bar;
 mod ui_kit;
+mod update_state;
+mod update_view;
 mod view;
 mod voice_dispatch;
 mod voice_state;
@@ -42,7 +44,7 @@ mod voice_view;
 mod workflow_state;
 mod workflow_view;
 
-use std::io::Read as _;
+use std::io::{IsTerminal as _, Read as _};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -352,6 +354,25 @@ fn main() {
 }
 
 fn run_gui_app(overrides: GuiLaunchOverrides) {
+    let home_dir = resolve_home_dir();
+    let stdin_is_terminal = std::io::stdin().is_terminal();
+    let skip_env = std::env::var(agent_desk_core::shell_env::SKIP_SHELL_ENV_VAR).ok();
+    let shell_path = std::env::var("SHELL").ok();
+    let current_path = std::env::var("PATH").ok();
+    if let Some(merged_path) = agent_desk_core::shell_env::resolve_gui_shell_path(
+        &home_dir,
+        stdin_is_terminal,
+        skip_env.as_deref(),
+        shell_path.as_deref(),
+        current_path.as_deref(),
+    ) {
+        // SAFETY: run_gui_app executes on the main thread before Application::new()
+        // or any worker thread is spawned.
+        unsafe {
+            std::env::set_var("PATH", merged_path);
+        }
+    }
+
     Application::new()
         .with_assets(crate::icons::AgentDeskAssets)
         .run(move |cx: &mut App| {

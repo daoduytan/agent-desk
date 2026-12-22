@@ -12,6 +12,7 @@ pub mod push;
 pub mod routes;
 pub mod runtime;
 pub mod static_ui;
+pub mod update_bridge;
 mod workflow_bridge;
 
 use std::path::{Path, PathBuf};
@@ -41,6 +42,7 @@ pub use runtime::{
     start_embedded_server_on_ephemeral_port_for_stage5_test,
     start_embedded_server_on_ephemeral_port_with_tunnel,
 };
+pub use update_bridge::ReqwestUpdateTransport;
 
 pub const DEFAULT_HOST: &str = "0.0.0.0";
 pub const DEFAULT_PORT: u16 = 7420;
