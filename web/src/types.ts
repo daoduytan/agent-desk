@@ -1677,3 +1677,59 @@ export interface MCPServerInput {
   forceAdopt?: boolean;
   forceAdoptCli?: AgentType;
 }
+
+export type SessionFileScope = "workspace" | "artifact";
+export type SessionFileKind = "markdown" | "code";
+
+export interface SessionMarkdownFile {
+  path: string;
+  displayPath: string;
+  agentPath: string;
+  name: string;
+  scope: SessionFileScope;
+  kind: SessionFileKind;
+  language: string;
+  readOnly: boolean;
+  exists: boolean;
+  sizeBytes: number;
+  updatedAt?: string;
+  touchedByTool: boolean;
+  mentionedInChat: boolean;
+}
+
+export interface SessionMarkdownListResponse {
+  sessionId: string;
+  files: SessionMarkdownFile[];
+}
+
+export interface SessionMarkdownContentResponse {
+  sessionId: string;
+  path: string;
+  displayPath: string;
+  agentPath: string;
+  name: string;
+  scope: SessionFileScope;
+  kind: SessionFileKind;
+  language: string;
+  readOnly: boolean;
+  content: string;
+  hash: string;
+  sizeBytes: number;
+  updatedAt?: string;
+  exists: boolean;
+}
+
+export interface SaveSessionMarkdownRequest {
+  path: string;
+  content: string;
+  expectedHash: string;
+  force?: boolean;
+}
+
+export interface SaveSessionMarkdownResponse {
+  ok: boolean;
+  path: string;
+  hash: string;
+  sizeBytes: number;
+  updatedAt?: string;
+}

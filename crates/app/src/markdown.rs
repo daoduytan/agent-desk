@@ -23,6 +23,16 @@ use crate::text_select::{
 };
 use crate::theme::ThemeTokens;
 use crate::view::AgentDeskView;
+use agent_desk_core::session_files::{
+    ParsedSessionFileHref, SessionFileKind, parse_session_file_href,
+};
+
+/// Context enabling clickable local/artifact file links inside rendered Markdown.
+#[derive(Clone, Copy)]
+pub struct MarkdownFileLinkCtx<'a> {
+    pub view_entity: &'a Entity<AgentDeskView>,
+    pub session_id: &'a str,
+}
 
 /// Selection context passed to [`render_markdown_selectable`] so every paragraph,
 /// heading, list item, blockquote, table cell, and code block supports native
@@ -1044,14 +1054,116 @@ pub fn extract_safe_http_links(nodes: &[InlineNode]) -> Vec<(String, String)> {
     out
 }
 
-fn render_link_chips(nodes: &[InlineNode], id: &str, p: &ThemeTokens) -> Option<Div> {
-    let links = extract_safe_http_links(nodes);
-    if links.is_empty() {
+/// Extracts unique local/artifact session file links (`#L10`, `#L10-L20`, `file://`,
+/// `@artifact/...`, workspace-relative code & markdown paths) from parsed inline nodes.
+pub fn extract_session_file_links(nodes: &[InlineNode]) -> Vec<(String, ParsedSessionFileHref)> {
+    let mut seen: HashSet<(String, Option<usize>, Option<usize>)> = HashSet::new();
+    let mut out = Vec::new();
+    fn visit(
+        nodes: &[InlineNode],
+        seen: &mut HashSet<(String, Option<usize>, Option<usize>)>,
+        out: &mut Vec<(String, ParsedSessionFileHref)>,
+    ) {
+        for node in nodes {
+            match node {
+                InlineNode::Link { label, url } => {
+                    if let Some(parsed) = parse_session_file_href(url)
+                        && seen.insert((parsed.path.clone(), parsed.line, parsed.end_line))
+                    {
+                        let mut label_text = String::new();
+                        plain_inline_text(label, &mut label_text);
+                        let base_label = if label_text.trim().is_empty() {
+                            parsed.path.clone()
+                        } else {
+                            label_text.trim().to_string()
+                        };
+                        let display = match (parsed.line, parsed.end_line) {
+                            (Some(s), Some(e)) if !base_label.contains(&format!(":{s}")) => {
+                                format!("{base_label}:{s}-{e}")
+                            }
+                            (Some(s), None) if !base_label.contains(&format!(":{s}")) => {
+                                format!("{base_label}:{s}")
+                            }
+                            _ => base_label,
+                        };
+                        out.push((display, parsed));
+                    }
+                    visit(label, seen, out);
+                }
+                InlineNode::Bold(c) | InlineNode::Italic(c) | InlineNode::Strike(c) => {
+                    visit(c, seen, out);
+                }
+                InlineNode::Text(_) | InlineNode::Code(_) => {}
+            }
+        }
+    }
+    visit(nodes, &mut seen, &mut out);
+    out
+}
+
+fn render_link_chips(
+    nodes: &[InlineNode],
+    id: &str,
+    p: &ThemeTokens,
+    file_link_ctx: Option<MarkdownFileLinkCtx<'_>>,
+) -> Option<Div> {
+    let http_links = extract_safe_http_links(nodes);
+    let file_links = if file_link_ctx.is_some() {
+        extract_session_file_links(nodes)
+    } else {
+        Vec::new()
+    };
+    if http_links.is_empty() && file_links.is_empty() {
         return None;
     }
     let hover_bg = p.bg_hover;
     let mut row = div().flex().flex_wrap().items_center().gap(px(5.0));
-    for (idx, (label, url)) in links.into_iter().enumerate() {
+    if let Some(ctx) = file_link_ctx {
+        for (idx, (label, target)) in file_links.into_iter().enumerate() {
+            let entity = ctx.view_entity.clone();
+            let sid = ctx.session_id.to_string();
+            let target_path = target.path.clone();
+            let target_line = target.line;
+            let target_end = target.end_line;
+            let chip_icon = if target.kind == SessionFileKind::Markdown {
+                IconName::Book
+            } else {
+                IconName::Code
+            };
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("{id}-file-link-{idx}")))
+                    .max_w(px(300.0))
+                    .px(px(6.5))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(p.link_ink)
+                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        let s = sid.clone();
+                        let path = target_path.clone();
+                        entity.update(cx, |this, cx| {
+                            this.handle_open_session_file(s, path, target_line, target_end, cx);
+                        });
+                    })
+                    .child(icon(chip_icon, p.accent_primary, px(11.0)).flex_shrink_0())
+                    .child(div().min_w(px(0.0)).truncate().child(label)),
+            );
+        }
+    }
+    for (idx, (label, url)) in http_links.into_iter().enumerate() {
         let open_url = url.clone();
         row = row.child(
             div()
@@ -1097,16 +1209,43 @@ fn styled_inlines(
 
 /// Renders Markdown content into a vertical themed GPUI column without text selection.
 pub fn render_markdown(content: &str, id_prefix: &str, p: &ThemeTokens, text_color: Rgba) -> Div {
-    render_markdown_selectable(content, id_prefix, p, text_color, None)
+    render_markdown_full(content, id_prefix, p, text_color, None, None)
 }
 
-/// Renders Markdown content with optional native drag-to-select support.
+/// Renders Markdown content with clickable local/artifact file links (no drag selection).
+pub fn render_markdown_with_file_links(
+    content: &str,
+    id_prefix: &str,
+    p: &ThemeTokens,
+    text_color: Rgba,
+    file_link_ctx: Option<MarkdownFileLinkCtx<'_>>,
+) -> Div {
+    render_markdown_full(content, id_prefix, p, text_color, None, file_link_ctx)
+}
+
+/// Renders Markdown content with optional native drag-to-select support and automatic
+/// clickable local/artifact file links when selection context is provided.
 pub fn render_markdown_selectable(
     content: &str,
     id_prefix: &str,
     p: &ThemeTokens,
     text_color: Rgba,
     sel_ctx: Option<&MarkdownSelectionCtx<'_>>,
+) -> Div {
+    let file_link_ctx = sel_ctx.map(|s| MarkdownFileLinkCtx {
+        view_entity: s.view_entity,
+        session_id: s.session_id,
+    });
+    render_markdown_full(content, id_prefix, p, text_color, sel_ctx, file_link_ctx)
+}
+
+fn render_markdown_full(
+    content: &str,
+    id_prefix: &str,
+    p: &ThemeTokens,
+    text_color: Rgba,
+    sel_ctx: Option<&MarkdownSelectionCtx<'_>>,
+    file_link_ctx: Option<MarkdownFileLinkCtx<'_>>,
 ) -> Div {
     let blocks = parse_markdown(content);
     let mut col = div()
@@ -1121,7 +1260,14 @@ pub fn render_markdown_selectable(
 
     for (idx, block) in blocks.iter().enumerate() {
         let block_id = format!("{id_prefix}-b{idx}");
-        col = col.child(render_block(block, &block_id, p, text_color, sel_ctx));
+        col = col.child(render_block(
+            block,
+            &block_id,
+            p,
+            text_color,
+            sel_ctx,
+            file_link_ctx,
+        ));
     }
     col
 }
@@ -1132,6 +1278,7 @@ fn render_block(
     p: &ThemeTokens,
     text_color: Rgba,
     sel_ctx: Option<&MarkdownSelectionCtx<'_>>,
+    file_link_ctx: Option<MarkdownFileLinkCtx<'_>>,
 ) -> AnyElement {
     match block {
         MarkdownBlock::Heading { level, inlines } => {
@@ -1150,7 +1297,7 @@ fn render_block(
                 .font_weight(weight)
                 .text_color(text_color)
                 .child(styled_inlines(inlines, id, p, text_color, sel_ctx));
-            if let Some(chips) = render_link_chips(inlines, id, p) {
+            if let Some(chips) = render_link_chips(inlines, id, p, file_link_ctx) {
                 div()
                     .w_full()
                     .min_w(px(0.0))
@@ -1166,7 +1313,7 @@ fn render_block(
         }
         MarkdownBlock::Paragraph(inlines) => {
             let body = styled_inlines(inlines, id, p, text_color, sel_ctx);
-            if let Some(chips) = render_link_chips(inlines, id, p) {
+            if let Some(chips) = render_link_chips(inlines, id, p, file_link_ctx) {
                 div()
                     .w_full()
                     .min_w(px(0.0))
@@ -1205,6 +1352,7 @@ fn render_block(
                     p,
                     p.text_secondary,
                     sel_ctx,
+                    file_link_ctx,
                 ));
             }
             inner.into_any_element()
@@ -1273,7 +1421,7 @@ fn render_block(
                                     sel_ctx,
                                 ))
                                 .when_some(
-                                    render_link_chips(&item.inlines, &item_id, p),
+                                    render_link_chips(&item.inlines, &item_id, p, file_link_ctx),
                                     |el, c| el.child(c),
                                 ),
                         ),
@@ -1318,7 +1466,7 @@ fn render_block(
                                     sel_ctx,
                                 ))
                                 .when_some(
-                                    render_link_chips(&item.inlines, &item_id, p),
+                                    render_link_chips(&item.inlines, &item_id, p, file_link_ctx),
                                     |el, c| el.child(c),
                                 ),
                         ),
@@ -1707,5 +1855,22 @@ mod tests {
                 ("http".to_string(), "http://localhost:7420".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn extract_session_file_links_parses_code_markdown_lines_and_filters_secrets() {
+        let nodes = parse_inline(
+            "Open [main.rs](src/main.rs#L12-L20), [plan](docs/plan.md#L5), \
+             [art](@artifact/notes.md), [secret](.env), and [web](https://example.com/a.md).",
+        );
+        let links = extract_session_file_links(&nodes);
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0].0, "main.rs:12-20");
+        assert_eq!(links[0].1.path, "src/main.rs");
+        assert_eq!(links[0].1.line, Some(12));
+        assert_eq!(links[0].1.end_line, Some(20));
+        assert_eq!(links[1].0, "plan:5");
+        assert_eq!(links[1].1.path, "docs/plan.md");
+        assert_eq!(links[2].1.path, "@artifact/notes.md");
     }
 }

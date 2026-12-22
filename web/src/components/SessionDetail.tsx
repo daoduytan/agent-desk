@@ -139,6 +139,9 @@ import { FileMentionPicker } from "./FileMentionPicker";
 import { ImageLightboxModal } from "./ImageLightboxModal";
 import { LabelColorPicker } from "./LabelColorPicker";
 import { MarkdownContent } from "./MarkdownContent";
+import { MarkdownFileChips } from "./MarkdownFileChips";
+import { MarkdownPanel } from "./MarkdownPanel";
+import { extractMarkdownToolFiles } from "../lib/markdownFiles";
 import { PermissionCard } from "./PermissionCard";
 import { QuestionWizardCard } from "./QuestionWizardCard";
 import { ScrollToBottomButton } from "./ScrollToBottomButton";
@@ -168,7 +171,7 @@ import { buildQuestionAnswers, formatAnswerSummary } from "../lib/questions";
 
 export { PermissionCard } from "./PermissionCard";
 
-type DetailTab = "chat" | "diff";
+type DetailTab = "chat" | "diff" | "files";
 type SheetFocusSection =
   | "overview"
   | "lifecycle"
@@ -273,11 +276,13 @@ function MessageAttachments({
   sessionId,
   workspacePath,
   onPreview,
+  onOpenFile,
 }: {
   attachments: PromptAttachment[];
   sessionId: string;
   workspacePath: string;
   onPreview: (image: { src: string; name: string }) => void;
+  onOpenFile?: (path: string) => void;
 }) {
   if (!attachments || attachments.length === 0) return null;
   return (
@@ -294,6 +299,19 @@ function MessageAttachments({
               name={name}
               onPreview={onPreview}
             />
+          );
+        }
+        if (!att.isImage && att.kind === "workspace" && att.relPath && onOpenFile) {
+          return (
+            <button
+              key={key}
+              type="button"
+              className="msg-attachment-chip msg-attachment-chip--clickable"
+              title={`Open ${att.relPath}`}
+              onClick={() => onOpenFile(att.relPath!)}
+            >
+              📄 {name}
+            </button>
           );
         }
         return (
@@ -621,6 +639,43 @@ export function SessionDetail({
   onClearSessionError,
 }: SessionDetailProps) {
   const [tab, setTab] = useState<DetailTab>("chat");
+  const [fileOpenTarget, setFileOpenTarget] = useState<{
+    path: string | null;
+    line?: number | null;
+    endLine?: number | null;
+    seq: number;
+  }>({ path: null, seq: 0 });
+  const [filesBadge, setFilesBadge] = useState<{
+    fileCount: number;
+    hasDirtyOrComments: boolean;
+  }>({ fileCount: 0, hasDirtyOrComments: false });
+
+  const openFileInSplit = useCallback(
+    (path: string, line?: number, endLine?: number) => {
+      setFileOpenTarget((prev) => ({
+        path,
+        line: line ?? null,
+        endLine: endLine ?? null,
+        seq: prev.seq + 1,
+      }));
+      setTab("files");
+    },
+    []
+  );
+
+  const handleSendFilePanelPrompt = useCallback(
+    async (reviewPrompt: string) => {
+      const trimmed = reviewPrompt.trim();
+      if (!trimmed) return;
+      try {
+        await sendSessionPrompt(session.id, { prompt: trimmed });
+        setTab("chat");
+      } catch (err) {
+        setLocalError(formatApiError(err, "Không thể gửi review prompt."));
+      }
+    },
+    [session.id]
+  );
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [nextBeforeStep, setNextBeforeStep] = useState<number | null>(null);
@@ -811,6 +866,8 @@ export function SessionDetail({
     setIdleSubagentsExpanded(false);
     setFinishedSubagentsExpanded(false);
     setTab("chat");
+    setFileOpenTarget({ path: null, seq: 0 });
+    setFilesBadge({ fileCount: 0, hasDirtyOrComments: false });
     setSelectedAgent(session.agentType);
     setSelectedModel(session.model || "");
     setAgentSheetOpen(false);
@@ -2261,6 +2318,24 @@ export function SessionDetail({
             >
               Diff
             </button>
+            <button
+              type="button"
+              className={`segmented-btn ${
+                tab === "files" ? "segmented-btn--active" : ""
+              }`}
+              onClick={() => {
+                if (tab === "files") {
+                  setTab("chat");
+                } else {
+                  setFileOpenTarget((prev) => ({ ...prev, seq: prev.seq + 1 }));
+                  setTab("files");
+                }
+              }}
+            >
+              Files
+              {filesBadge.fileCount > 0 ? ` (${filesBadge.fileCount})` : ""}
+              {filesBadge.hasDirtyOrComments ? " •" : ""}
+            </button>
           </div>
 
           <button
@@ -2461,14 +2536,8 @@ export function SessionDetail({
         </div>
       )}
 
-      {tab === "diff" ? (
-        <DiffPanel
-          sessionId={session.id}
-          refreshSignal={refreshSignal}
-          editors={editors}
-        />
-      ) : (
-        <>
+      <div className={`session-split-body${tab !== "chat" ? " has-right-split" : ""}`}>
+        <div className={`session-chat-pane${tab !== "chat" ? " is-hidden-narrow" : ""}`}>
           {activeWorkflow && (
             <div
               className={`chat-workflow-bar chat-workflow-bar--${activeWorkflow.status}`}
@@ -2605,7 +2674,18 @@ export function SessionDetail({
                   );
                 }
                 if (streamItem.type === "tool_group") {
-                  return <ToolGroup key={streamItem.key} steps={streamItem.steps} />;
+                  const mdToolFiles = extractMarkdownToolFiles(streamItem.steps);
+                  return (
+                    <div key={streamItem.key} className="tool-group-with-chips">
+                      <ToolGroup steps={streamItem.steps} />
+                      {mdToolFiles.length > 0 && (
+                        <MarkdownFileChips
+                          files={mdToolFiles}
+                          onOpenFile={(p) => openFileInSplit(p)}
+                        />
+                      )}
+                    </div>
+                  );
                 }
                 if (streamItem.type === "subagent_group") {
                   return (
@@ -2676,7 +2756,10 @@ export function SessionDetail({
                         (isUser ? (
                           <div>{msg.content}</div>
                         ) : (
-                          <MarkdownContent content={msg.content} />
+                          <MarkdownContent
+                            content={msg.content}
+                            onOpenFileLink={openFileInSplit}
+                          />
                         ))}
 
                       <MessageAttachments
@@ -2684,6 +2767,7 @@ export function SessionDetail({
                         sessionId={session.id}
                         workspacePath={session.workspacePath}
                         onPreview={openPreviewForAttachment}
+                        onOpenFile={(p) => openFileInSplit(p)}
                       />
                     </div>
 
@@ -2754,12 +2838,16 @@ export function SessionDetail({
                         sessionId={session.id}
                         workspacePath={session.workspacePath}
                         onPreview={openPreviewForAttachment}
+                        onOpenFile={(p) => openFileInSplit(p)}
                       />
                     </div>
                   </div>
                 )}
 
-                <StreamingTurnView turn={streamingTurn} />
+                <StreamingTurnView
+                  turn={streamingTurn}
+                  onOpenFileLink={openFileInSplit}
+                />
               </>
             )}
 
@@ -3154,8 +3242,34 @@ export function SessionDetail({
               </>
             )}
           </div>
-        </>
-      )}
+        </div>
+        {tab === "diff" && (
+          <div className="session-right-split-pane">
+            <DiffPanel
+              sessionId={session.id}
+              refreshSignal={refreshSignal}
+              editors={editors}
+              onOpenFile={(p) => openFileInSplit(p)}
+            />
+          </div>
+        )}
+        {tab === "files" && (
+          <div className="session-right-split-pane">
+            <MarkdownPanel
+              sessionId={session.id}
+              initialPath={fileOpenTarget.path}
+              initialLine={fileOpenTarget.line}
+              initialEndLine={fileOpenTarget.endLine}
+              openSeq={fileOpenTarget.seq}
+              refreshSignal={refreshSignal}
+              editors={editors}
+              onSendPrompt={handleSendFilePanelPrompt}
+              onClose={() => setTab("chat")}
+              onStatusChange={setFilesBadge}
+            />
+          </div>
+        )}
+      </div>
 
       {agentSheetOpen && (
         <div

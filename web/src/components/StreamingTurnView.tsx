@@ -54,7 +54,13 @@ function hasAnyRunningTool(blocks: readonly StreamingBlock[]): boolean {
   );
 }
 
-export function StreamingTurnView({ turn }: { turn: ServerStreamingTurn }) {
+export function StreamingTurnView({
+  turn,
+  onOpenFileLink,
+}: {
+  turn: ServerStreamingTurn;
+  onOpenFileLink?: (path: string) => void;
+}) {
   const turnKey = `${turn.sessionId}:${turn.startedAt}`;
   const [thinkingOverrides, setThinkingOverrides] = useState<
     Record<string, boolean>
@@ -316,7 +322,13 @@ export function StreamingTurnView({ turn }: { turn: ServerStreamingTurn }) {
                 );
               }
 
-              return <MarkdownContent key={block.id} content={block.text} />;
+              return (
+                <MarkdownContent
+                  key={block.id}
+                  content={block.text}
+                  onOpenFileLink={onOpenFileLink}
+                />
+              );
             })}
           </div>
         )}

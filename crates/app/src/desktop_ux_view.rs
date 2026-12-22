@@ -175,10 +175,12 @@ fn collect_visible_subagents(node: &SplitLayoutNode, out: &mut Vec<(String, Stri
 }
 
 impl AgentDeskView {
-    pub(crate) fn all_text_inputs(&self) -> [&Entity<ComposerView>; 55] {
+    pub(crate) fn all_text_inputs(&self) -> [&Entity<ComposerView>; 57] {
         [
             &self.composer,
             &self.markdown_panel_editor,
+            &self.markdown_comment_input,
+            &self.markdown_review_note_input,
             &self.wizard_input,
             &self.spotlight_input,
             &self.rename_input,
@@ -2232,6 +2234,11 @@ impl AgentDeskView {
             }
         }
         if let Some(turn) = self.state.streaming_turns.get(session_id) {
+            let view_ent = cx.entity();
+            let link_ctx = Some(crate::markdown::MarkdownFileLinkCtx {
+                view_entity: &view_ent,
+                session_id,
+            });
             let mut stream_card = div()
                 .w_full()
                 .min_w(px(0.0))
@@ -2351,12 +2358,15 @@ impl AgentDeskView {
                             stream_card = stream_card.child(tools_col);
                         }
                         agent_desk_core::streaming::StreamingBlock::AssistantText { id, text } => {
-                            stream_card = stream_card.child(crate::markdown::render_markdown(
-                                text,
-                                &format!("sec-stream-{pane_id}-{id}"),
-                                p,
-                                p.text_primary,
-                            ));
+                            stream_card = stream_card.child(
+                                crate::markdown::render_markdown_with_file_links(
+                                    text,
+                                    &format!("sec-stream-{pane_id}-{id}"),
+                                    p,
+                                    p.text_primary,
+                                    link_ctx,
+                                ),
+                            );
                         }
                     }
                 }
@@ -2368,11 +2378,12 @@ impl AgentDeskView {
                         .child("Thinking..."),
                 );
             } else {
-                stream_card = stream_card.child(crate::markdown::render_markdown(
+                stream_card = stream_card.child(crate::markdown::render_markdown_with_file_links(
                     &turn.assistant_text,
                     &format!("sec-stream-{pane_id}"),
                     p,
                     p.text_primary,
+                    link_ctx,
                 ));
             }
 
@@ -2824,7 +2835,8 @@ impl AgentDeskView {
                     .child(meta_right),
             )
             .when(!body_text.is_empty(), |el| {
-                el.child(crate::markdown::render_markdown(
+                let view_ent = cx.entity();
+                el.child(crate::markdown::render_markdown_with_file_links(
                     &body_text,
                     &format!("pane-{pane_id}-m{ix}"),
                     p,
@@ -2833,6 +2845,10 @@ impl AgentDeskView {
                     } else {
                         p.text_primary
                     },
+                    Some(crate::markdown::MarkdownFileLinkCtx {
+                        view_entity: &view_ent,
+                        session_id: source_session_id,
+                    }),
                 ))
             })
     }
