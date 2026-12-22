@@ -104,8 +104,7 @@ pub(crate) fn primary_update_action_label(
 /// Extracts a short `YYYY-MM-DD` date prefix from an ISO-8601 `published_at` string.
 pub(crate) fn release_published_date(published_at: Option<&str>) -> Option<&str> {
     let trimmed = published_at?.trim();
-    if trimmed.len() >= 10 {
-        let prefix = &trimmed[..10];
+    if let Some(prefix) = trimmed.get(..10) {
         let bytes = prefix.as_bytes();
         if bytes[4] == b'-'
             && bytes[7] == b'-'
@@ -118,6 +117,27 @@ pub(crate) fn release_published_date(published_at: Option<&str>) -> Option<&str>
         }
     }
     (!trimmed.is_empty()).then_some(trimmed)
+}
+
+const INDETERMINATE_DOWNLOAD_PROGRESS_FRACTION: f32 = 0.35;
+
+/// Computes the visual fill fraction `[0.0, 1.0]` for the update progress bar.
+/// Keeps `Verifying` and `Applying` at `1.0` so the bar never drops backward after download.
+pub(crate) fn update_progress_bar_fraction(
+    status: &UpdateUiStatus,
+    download_fraction: Option<f32>,
+) -> f32 {
+    match status {
+        UpdateUiStatus::Verifying { .. } | UpdateUiStatus::Applying { .. } => 1.0,
+        UpdateUiStatus::Downloading { .. } => {
+            download_fraction.unwrap_or(INDETERMINATE_DOWNLOAD_PROGRESS_FRACTION)
+        }
+        UpdateUiStatus::Idle
+        | UpdateUiStatus::Checking { .. }
+        | UpdateUiStatus::UpToDate { .. }
+        | UpdateUiStatus::Available(_)
+        | UpdateUiStatus::Failed { .. } => 0.0,
+    }
 }
 
 /// Formats an English relative timestamp for the last completed update check.
@@ -668,10 +688,10 @@ impl AgentDeskView {
                     .update_state
                     .format_progress_label()
                     .unwrap_or_else(|| "Preparing update...".to_string());
-                let fraction = self
-                    .update_state
-                    .download_progress_fraction()
-                    .unwrap_or(0.35);
+                let fraction = update_progress_bar_fraction(
+                    &self.update_state.status,
+                    self.update_state.download_progress_fraction(),
+                );
                 let fill_color =
                     if matches!(self.update_state.status, UpdateUiStatus::Verifying { .. }) {
                         p.status_positive
@@ -1127,5 +1147,60 @@ mod tests {
         assert_eq!(format_checked_time_ago(100_000, 400_000), "5m ago");
         assert_eq!(format_checked_time_ago(100_000, 7_300_000), "2h ago");
         assert_eq!(format_checked_time_ago(100_000, 172_900_000), "2d ago");
+    }
+
+    #[test]
+    fn release_published_date_handles_non_ascii_without_panicking() {
+        // 11 bytes total; byte index 10 splits the final multi-byte 'é' code point.
+        assert_eq!(release_published_date(Some("aééééé")), Some("aééééé"));
+        assert_eq!(release_published_date(Some("🎉🎉🎉")), Some("🎉🎉🎉"));
+        assert_eq!(
+            release_published_date(Some("2026-12-2é")),
+            Some("2026-12-2é")
+        );
+        assert_eq!(
+            release_published_date(Some("2026-12-22")),
+            Some("2026-12-22")
+        );
+        assert_eq!(
+            release_published_date(Some("  2026-12-22T10:15:00Z  ")),
+            Some("2026-12-22")
+        );
+        assert_eq!(release_published_date(Some("   ")), None);
+        assert_eq!(release_published_date(None), None);
+    }
+
+    #[test]
+    fn update_progress_bar_fraction_keeps_verifying_at_full_width() {
+        let release = sample_release(None);
+
+        let downloading_known = UpdateUiStatus::Downloading {
+            release: release.clone(),
+            downloaded_bytes: 50,
+            total_bytes: Some(100),
+        };
+        assert!((update_progress_bar_fraction(&downloading_known, Some(0.5)) - 0.5).abs() < 0.001);
+
+        let downloading_indeterminate = UpdateUiStatus::Downloading {
+            release: release.clone(),
+            downloaded_bytes: 50,
+            total_bytes: None,
+        };
+        assert!(
+            (update_progress_bar_fraction(&downloading_indeterminate, None)
+                - INDETERMINATE_DOWNLOAD_PROGRESS_FRACTION)
+                .abs()
+                < 0.001
+        );
+
+        let verifying = UpdateUiStatus::Verifying { release };
+        assert!((update_progress_bar_fraction(&verifying, None) - 1.0).abs() < f32::EPSILON);
+
+        let applying = UpdateUiStatus::Applying {
+            version: "0.2.0".to_string(),
+        };
+        assert!((update_progress_bar_fraction(&applying, None) - 1.0).abs() < f32::EPSILON);
+
+        assert!(update_progress_bar_fraction(&UpdateUiStatus::Idle, None).abs() < f32::EPSILON);
     }
 }
