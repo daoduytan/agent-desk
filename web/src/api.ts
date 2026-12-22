@@ -296,6 +296,19 @@ export function updateCodingAgentSettings(patch: {
   );
 }
 
+export function refreshCodingAgentQuotas(
+  agentType?: string
+): Promise<import("./types").RefreshCodingAgentQuotasResponse> {
+  const clean = agentType?.trim();
+  return requestJson<import("./types").RefreshCodingAgentQuotasResponse>(
+    "/api/settings/coding-agents/quota/refresh",
+    {
+      method: "POST",
+      body: clean ? JSON.stringify({ agentType: clean }) : undefined,
+    }
+  );
+}
+
 export function createSession(params: {
   workspacePath?: string;
   prompt: string;

@@ -30,6 +30,9 @@ use agent_desk_core::automation::{
     AutomationRun, MAX_AUTOMATION_RUNS_IN_STATE,
 };
 use agent_desk_core::branch::{build_branch_handoff_prompt, filter_messages_up_to_step};
+use agent_desk_core::coding_agent_quota::{
+    CodingAgentQuota, current_time_ms, probe_coding_agent_quotas,
+};
 use agent_desk_core::coding_agents::{
     AgentDiscoveryStatus, CodingAgentSettings, INTEGRATED_CODING_AGENTS,
 };
@@ -128,7 +131,7 @@ const MAX_ATTACHMENT_UPLOAD_BODY_BYTES: usize = MAX_IMAGE_ATTACHMENT_BYTES + 256
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Out-of-band server events delivered to the desktop GPUI shell over `std::sync::mpsc`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ServerUiEvent {
     KeepAwakeChanged(bool),
     AccessUrlsUpdated(Vec<AccessEndpoint>),
@@ -145,6 +148,7 @@ pub enum ServerUiEvent {
         statuses: Vec<AgentDiscoveryStatus>,
     },
     CodingAgentSettingsUpdated(CodingAgentSettings),
+    CodingAgentQuotasUpdated(std::collections::BTreeMap<String, CodingAgentQuota>),
     ProjectCloneJobsUpdated(Vec<ProjectCloneJob>),
     EditorsUpdated(EditorsSnapshot),
     GitForgeUpdated,
@@ -313,6 +317,10 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
         .route(
             "/api/settings/coding-agents",
             get(get_coding_agent_settings_handler).post(update_coding_agent_settings_handler),
+        )
+        .route(
+            "/api/settings/coding-agents/quota/refresh",
+            post(refresh_coding_agent_quotas_handler),
         )
         .route("/api/settings/keep-awake", post(set_keep_awake))
         .route("/api/settings/remote-intercept", post(set_remote_intercept))
@@ -983,6 +991,7 @@ struct StateResponse {
     models_catalog: AgentModelCatalog,
     coding_agent_settings: CodingAgentSettings,
     agent_discovery_statuses: Vec<AgentDiscoveryStatus>,
+    coding_agent_quotas: std::collections::BTreeMap<String, CodingAgentQuota>,
     session_errors: HashMap<String, String>,
     warnings: Vec<String>,
     keep_awake: bool,
@@ -1053,6 +1062,7 @@ async fn get_state(
         models_catalog,
         coding_agent_settings,
         agent_discovery_statuses,
+        coding_agent_quotas,
         session_errors,
     ) = {
         let mut live = write_unpoisoned(&state.live);
@@ -1077,6 +1087,7 @@ async fn get_state(
         let models_catalog = live.models_catalog.clone();
         let coding_agent_settings = live.coding_agent_settings.clone();
         let agent_discovery_statuses = live.agent_discovery_statuses.clone();
+        let coding_agent_quotas = live.coding_agent_quotas.clone();
         let session_errors = live.session_errors.clone();
         (
             sessions,
@@ -1087,6 +1098,7 @@ async fn get_state(
             models_catalog,
             coding_agent_settings,
             agent_discovery_statuses,
+            coding_agent_quotas,
             session_errors,
         )
     };
@@ -1196,6 +1208,7 @@ async fn get_state(
         models_catalog,
         coding_agent_settings,
         agent_discovery_statuses,
+        coding_agent_quotas,
         session_errors,
         warnings: snapshot.warnings,
         keep_awake,
@@ -1354,6 +1367,20 @@ struct CodingAgentsSettingsResponse {
     settings: CodingAgentSettings,
     statuses: Vec<AgentDiscoveryStatus>,
     active_session_counts: HashMap<String, usize>,
+    quotas: std::collections::BTreeMap<String, CodingAgentQuota>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RefreshCodingAgentQuotasRequest {
+    #[serde(default)]
+    agent_type: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RefreshCodingAgentQuotasResponse {
+    quotas: std::collections::BTreeMap<String, CodingAgentQuota>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1459,17 +1486,68 @@ async fn get_coding_agent_settings_handler(
     State(state): State<Arc<AppServerState>>,
 ) -> Result<Json<CodingAgentsSettingsResponse>, ApiError> {
     let active_session_counts = compute_active_session_counts_by_agent(&state).await;
-    let (settings, statuses) = {
+    let (settings, statuses, quotas) = {
         let live = read_unpoisoned(&state.live);
         (
             live.coding_agent_settings.clone(),
             live.agent_discovery_statuses.clone(),
+            live.coding_agent_quotas.clone(),
         )
     };
     Ok(Json(CodingAgentsSettingsResponse {
         settings,
         statuses,
         active_session_counts,
+        quotas,
+    }))
+}
+
+async fn refresh_coding_agent_quotas_handler(
+    State(state): State<Arc<AppServerState>>,
+    payload: Option<Json<RefreshCodingAgentQuotasRequest>>,
+) -> Result<Json<RefreshCodingAgentQuotasResponse>, ApiError> {
+    let only_agent = match payload.and_then(|Json(body)| body.agent_type) {
+        Some(raw) if !raw.trim().is_empty() => {
+            let parsed = AgentType::from_non_empty_str(raw.trim()).ok_or_else(|| {
+                ApiError::with_code(
+                    StatusCode::BAD_REQUEST,
+                    "unsupported_agent",
+                    format!("Agent '{}' is not supported", raw.trim()),
+                )
+            })?;
+            Some(parsed)
+        }
+        _ => None,
+    };
+
+    let home_dir = state.config.home_dir.clone();
+    let probed = tokio::task::spawn_blocking(move || {
+        let path_env = std::env::var_os("PATH");
+        probe_coding_agent_quotas(
+            home_dir.as_deref(),
+            path_env.as_deref(),
+            only_agent.as_ref(),
+            current_time_ms(),
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("refresh coding agent quotas failed: {err}")))?;
+
+    let all_quotas = {
+        let mut live = write_unpoisoned(&state.live);
+        for (key, quota) in probed {
+            live.coding_agent_quotas.insert(key, quota);
+        }
+        live.coding_agent_quotas.clone()
+    };
+
+    let _ = state.ws_tx.send(WsServerMessage::CodingAgentQuotasUpdated {
+        coding_agent_quotas: all_quotas.clone(),
+    });
+    state.emit_ui_event(ServerUiEvent::CodingAgentQuotasUpdated(all_quotas.clone()));
+
+    Ok(Json(RefreshCodingAgentQuotasResponse {
+        quotas: all_quotas,
     }))
 }
 
@@ -1548,12 +1626,13 @@ async fn update_coding_agent_settings_handler(
             .map_err(|err| ApiError::internal(err.to_string()))?;
     }
 
-    let (statuses, default_model_id) = {
+    let (statuses, default_model_id, quotas) = {
         let mut live = write_unpoisoned(&state.live);
         live.apply_coding_agent_settings(next.clone());
         (
             live.agent_discovery_statuses.clone(),
             live.default_model_id.clone(),
+            live.coding_agent_quotas.clone(),
         )
     };
     let _ = state
@@ -1568,6 +1647,7 @@ async fn update_coding_agent_settings_handler(
         settings: next,
         statuses,
         active_session_counts,
+        quotas,
     }))
 }
 

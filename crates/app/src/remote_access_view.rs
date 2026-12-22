@@ -1965,20 +1965,48 @@ impl AgentDeskView {
                     ),
             )
             .child(
-                self.settings_button(
-                    "settings-refresh-models-btn",
-                    if refreshing {
-                        "Scanning..."
-                    } else {
-                        "Refresh All"
-                    },
-                    Some(IconName::RefreshCw),
-                    false,
-                    p,
-                )
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.handle_refresh_models(cx);
-                })),
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        self.settings_button(
+                            "settings-refresh-quotas-btn",
+                            if self.state.quotas_refreshing {
+                                "Refreshing quotas..."
+                            } else {
+                                "Refresh Quotas"
+                            },
+                            Some(IconName::RefreshCw),
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.handle_refresh_coding_agent_quotas(None, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        self.settings_button(
+                            "settings-refresh-models-btn",
+                            if refreshing {
+                                "Scanning..."
+                            } else {
+                                "Refresh All"
+                            },
+                            Some(IconName::RefreshCw),
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.handle_refresh_models(cx);
+                            },
+                        )),
+                    ),
             );
         body = body.child(topbar);
 
@@ -2420,6 +2448,284 @@ impl AgentDeskView {
                 block = block.child(options);
             }
 
+            if agent_desk_core::coding_agent_quota::agent_supports_quota(agent) {
+                use agent_desk_core::coding_agent_quota::{
+                    QuotaKind, QuotaSeverity, clamp_fraction, current_time_ms, format_bucket_label,
+                    format_compact_tokens, format_quota_percent, format_reset_time_relative,
+                    quota_severity,
+                };
+                let quota = self.state.quota_for(agent);
+                let is_quota_busy = self.state.quotas_refreshing
+                    || self.state.refreshing_quota_agent.as_ref() == Some(agent);
+                let quota_refresh_agent = agent.clone();
+                let now_ms = current_time_ms();
+
+                let mut quota_box = div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0));
+
+                let quota_header_btn = div()
+                    .id(SharedString::from(format!(
+                        "settings-agent-quota-refresh-{}",
+                        agent.as_str()
+                    )))
+                    .px(px(7.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_card)
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .when(installed && !is_quota_busy, |el| {
+                        el.cursor_pointer().hover(|s| s.bg(p.menu_hover_bg))
+                    })
+                    .when(!installed || is_quota_busy, |el| el.opacity(0.55))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        if !installed || is_quota_busy {
+                            return;
+                        }
+                        this.handle_refresh_coding_agent_quotas(
+                            Some(quota_refresh_agent.clone()),
+                            cx,
+                        );
+                    }))
+                    .child(if is_quota_busy { "..." } else { "Refresh" });
+
+                match quota {
+                    Some(q) if q.kind == QuotaKind::Quota && !q.groups.is_empty() => {
+                        let mut quota_btn = Some(quota_header_btn);
+                        for (g_idx, group) in q.groups.iter().enumerate() {
+                            let mut group_el = div().w_full().flex().flex_col().gap(px(6.0));
+                            let mut group_head = div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(group.name.clone()),
+                                );
+                            if g_idx == 0
+                                && let Some(btn) = quota_btn.take()
+                            {
+                                group_head = group_head.child(btn);
+                            }
+                            group_el = group_el.child(group_head);
+
+                            for bucket in &group.buckets {
+                                let frac = clamp_fraction(bucket.remaining_fraction) as f32;
+                                let pct_text = format_quota_percent(bucket.remaining_fraction);
+                                let bar_color = match quota_severity(bucket.remaining_fraction) {
+                                    QuotaSeverity::Good => p.status_positive,
+                                    QuotaSeverity::Warning => p.accent_primary,
+                                    QuotaSeverity::Critical => p.status_negative,
+                                };
+                                let reset_label = bucket
+                                    .reset_time
+                                    .as_deref()
+                                    .and_then(|ts| format_reset_time_relative(ts, now_ms))
+                                    .map(|rel| {
+                                        if rel == "refreshed" {
+                                            "Refreshed".to_string()
+                                        } else {
+                                            format!("Resets in {rel}")
+                                        }
+                                    })
+                                    .or_else(|| bucket.description.clone())
+                                    .unwrap_or_default();
+
+                                let bucket_el = div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.text_muted)
+                                                    .child(format_bucket_label(bucket)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(bar_color)
+                                                            .child(pct_text),
+                                                    )
+                                                    .when(!reset_label.is_empty(), |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .text_color(p.text_muted)
+                                                                .child(reset_label),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(6.0))
+                                            .rounded(px(999.0))
+                                            .bg(p.bg_card)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(frac))
+                                                    .rounded(px(999.0))
+                                                    .bg(bar_color),
+                                            ),
+                                    );
+                                group_el = group_el.child(bucket_el);
+                            }
+
+                            quota_box = quota_box.child(group_el);
+                        }
+                    }
+                    Some(q) if q.kind == QuotaKind::UsageStats => {
+                        let summary = if let Some(stats) = q.usage_stats.as_ref() {
+                            let total_tokens = stats
+                                .input_tokens
+                                .saturating_add(stats.output_tokens)
+                                .saturating_add(stats.reasoning_tokens);
+                            let mut parts = vec![format!(
+                                "{} {}",
+                                stats.sessions,
+                                if stats.sessions == 1 {
+                                    "session"
+                                } else {
+                                    "sessions"
+                                }
+                            )];
+                            if *agent != agent_desk_core::models::AgentType::Cline {
+                                parts.push(format!(
+                                    "{} {}",
+                                    stats.prompts,
+                                    if stats.prompts == 1 {
+                                        "prompt"
+                                    } else {
+                                        "prompts"
+                                    }
+                                ));
+                            }
+                            parts.push(format!("{} tokens", format_compact_tokens(total_tokens)));
+                            if stats.cost_usd > 0.0 {
+                                parts.push(format!("${:.2}", stats.cost_usd));
+                            }
+                            let days = if stats.period_days == 0 {
+                                30
+                            } else {
+                                stats.period_days
+                            };
+                            format!("{days} days: {}", parts.join(" · "))
+                        } else {
+                            "No usage data yet".to_string()
+                        };
+                        quota_box = quota_box.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_primary)
+                                        .child(summary),
+                                )
+                                .child(quota_header_btn),
+                        );
+                    }
+                    Some(q) => {
+                        let msg = q
+                            .summary
+                            .as_deref()
+                            .or(q.error.as_deref())
+                            .unwrap_or("No quota data yet")
+                            .to_string();
+                        quota_box = quota_box.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_muted)
+                                        .child(msg),
+                                )
+                                .child(quota_header_btn),
+                        );
+                    }
+                    None => {
+                        let msg = if installed {
+                            "No quota data yet"
+                        } else {
+                            "CLI not installed locally"
+                        };
+                        quota_box = quota_box.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_muted)
+                                        .child(msg),
+                                )
+                                .child(quota_header_btn),
+                        );
+                    }
+                }
+
+                block = block.child(quota_box);
+            }
+
             list_card = list_card.child(block);
         }
 
@@ -2452,7 +2758,7 @@ impl AgentDeskView {
                         .min_w_0()
                         .text_xs()
                         .text_color(p.text_muted)
-                        .child("Local CLI auto-installation and quota polling from the Go server are not yet ported to Agent Desk. Use Refresh above to re-scan installed agent models."),
+                        .child("Local CLI auto-installation from the Go server is not yet ported to Agent Desk. Use Refresh All to re-scan installed agent models and Refresh Quotas to update quota statistics."),
                 ),
         );
 

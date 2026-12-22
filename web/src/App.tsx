@@ -6,6 +6,7 @@ import {
   getState,
   getVapidPublicKey,
   logoutAuth,
+  refreshCodingAgentQuotas,
   refreshModels,
   reportPushPresence,
   sendTestPush,
@@ -80,6 +81,7 @@ import {
   type AutoApproveConfig,
   type AutomationJob,
   type AutomationRun,
+  type CodingAgentQuota,
   type CodingAgentSettings,
   type EditorsSnapshot,
   type ExtensionsSummary,
@@ -217,6 +219,10 @@ export function App() {
   const [agentDiscoveryStatuses, setAgentDiscoveryStatuses] = useState<
     AgentDiscoveryStatus[]
   >([]);
+  const [codingAgentQuotas, setCodingAgentQuotas] = useState<
+    Record<string, CodingAgentQuota>
+  >({});
+  const [refreshingQuotas, setRefreshingQuotas] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [sessionErrors, setSessionErrors] = useState<Record<string, string>>(
     {}
@@ -355,6 +361,9 @@ export function App() {
       }
       if (state.agentDiscoveryStatuses) {
         setAgentDiscoveryStatuses(state.agentDiscoveryStatuses);
+      }
+      if (state.codingAgentQuotas) {
+        setCodingAgentQuotas(state.codingAgentQuotas);
       }
       setSessionErrors(state.sessionErrors);
       sessionErrorsRef.current = state.sessionErrors;
@@ -905,6 +914,9 @@ export function App() {
             if (msg.agentDiscoveryStatuses) {
               setAgentDiscoveryStatuses(msg.agentDiscoveryStatuses);
             }
+            if (msg.codingAgentQuotas) {
+              setCodingAgentQuotas(msg.codingAgentQuotas);
+            }
             setSessionErrors(msg.sessionErrors);
             if (typeof msg.keepAwake === "boolean") {
               setKeepAwake(msg.keepAwake);
@@ -928,6 +940,9 @@ export function App() {
           case "codingAgentSettingsUpdated":
             setCodingAgentSettings(msg.codingAgentSettings);
             setDefaultModelId(msg.defaultModelId);
+            break;
+          case "codingAgentQuotasUpdated":
+            setCodingAgentQuotas(msg.codingAgentQuotas);
             break;
           case "acpEvent":
             applyAcpEvent(msg.event);
@@ -969,6 +984,24 @@ export function App() {
       conn.close();
     };
   }, [authenticated, applyAcpEvent, loadState]);
+
+  const handleRefreshQuotas = useCallback(
+    async (agentType?: string) => {
+      if (refreshingQuotas) return;
+      setRefreshingQuotas(true);
+      try {
+        const res = await refreshCodingAgentQuotas(agentType);
+        if (res?.quotas) {
+          setCodingAgentQuotas(res.quotas);
+        }
+      } catch (err) {
+        console.warn("refresh coding agent quotas failed:", err);
+      } finally {
+        setRefreshingQuotas(false);
+      }
+    },
+    [refreshingQuotas]
+  );
 
   const handleRefreshModels = useCallback(
     async (agentType?: string) => {
@@ -1750,8 +1783,11 @@ export function App() {
         modelsCatalog={modelsCatalog}
         codingAgentSettings={codingAgentSettings}
         agentDiscoveryStatuses={agentDiscoveryStatuses}
+        codingAgentQuotas={codingAgentQuotas}
         refreshingModels={refreshingModels}
+        refreshingQuotas={refreshingQuotas}
         onRefreshModels={handleRefreshModels}
+        onRefreshQuotas={handleRefreshQuotas}
         onCodingAgentSettingsUpdated={(next, statuses) => {
           setCodingAgentSettings(next);
           if (statuses) setAgentDiscoveryStatuses(statuses);

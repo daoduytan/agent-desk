@@ -1,10 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
 use agent_desk_core::agent_store::agent_type_from_session_id;
 use agent_desk_core::auto_approve::AutoApproveConfig;
+use agent_desk_core::coding_agent_quota::CodingAgentQuota;
 use agent_desk_core::coding_agents::{AgentDiscoveryStatus, CodingAgentSettings};
 use agent_desk_core::model_catalog::AgentModelCatalog;
 use agent_desk_core::models::{
@@ -32,7 +33,7 @@ pub struct ServerStreamingTurn {
 }
 
 /// Outbound JSON message sent from the embedded server over `/ws`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(
     tag = "type",
     rename_all = "camelCase",
@@ -48,6 +49,8 @@ pub enum WsServerMessage {
         models_catalog: Box<AgentModelCatalog>,
         coding_agent_settings: CodingAgentSettings,
         agent_discovery_statuses: Vec<AgentDiscoveryStatus>,
+        #[serde(default)]
+        coding_agent_quotas: BTreeMap<String, CodingAgentQuota>,
         session_errors: HashMap<String, String>,
         keep_awake: bool,
         remote_intercept: bool,
@@ -63,6 +66,9 @@ pub enum WsServerMessage {
     CodingAgentSettingsUpdated {
         coding_agent_settings: CodingAgentSettings,
         default_model_id: Option<String>,
+    },
+    CodingAgentQuotasUpdated {
+        coding_agent_quotas: BTreeMap<String, CodingAgentQuota>,
     },
     AcpEvent {
         event: AcpEvent,
@@ -100,6 +106,7 @@ pub struct ServerLiveState {
     pub models_catalog: AgentModelCatalog,
     pub coding_agent_settings: CodingAgentSettings,
     pub agent_discovery_statuses: Vec<AgentDiscoveryStatus>,
+    pub coding_agent_quotas: BTreeMap<String, CodingAgentQuota>,
     pub session_errors: HashMap<String, String>,
     pub stopped_subagents: HashMap<String, i64>,
     pub last_completed_outputs: HashMap<String, String>,
@@ -458,6 +465,7 @@ impl ServerLiveState {
             models_catalog: Box::new(self.models_catalog.clone()),
             coding_agent_settings: self.coding_agent_settings.clone(),
             agent_discovery_statuses: self.agent_discovery_statuses.clone(),
+            coding_agent_quotas: self.coding_agent_quotas.clone(),
             session_errors: self.session_errors.clone(),
             keep_awake,
             remote_intercept,

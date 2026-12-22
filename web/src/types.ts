@@ -505,6 +505,45 @@ export interface AgentDiscoveryStatus {
   updatedAtMs?: number | null;
 }
 
+export type QuotaKind = "quota" | "usage_stats" | "unavailable";
+
+export interface CodingAgentQuotaBucket {
+  id: string;
+  name: string;
+  window?: string | null;
+  remainingFraction: number;
+  resetTime?: string | null;
+  description?: string | null;
+}
+
+export interface CodingAgentQuotaGroup {
+  name: string;
+  description?: string | null;
+  buckets: CodingAgentQuotaBucket[];
+}
+
+export interface CodingAgentUsageStats {
+  periodDays: number;
+  sessions: number;
+  prompts: number;
+  steps: number;
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cacheReadTokens: number;
+  costUsd: number;
+}
+
+export interface CodingAgentQuota {
+  kind: QuotaKind;
+  summary?: string | null;
+  description?: string | null;
+  groups?: CodingAgentQuotaGroup[];
+  usageStats?: CodingAgentUsageStats | null;
+  updatedAtMs?: number | null;
+  error?: string | null;
+}
+
 export interface CodingAgentSettings {
   defaultAgent: AgentType;
   disabledAgents?: AgentType[];
@@ -515,6 +554,11 @@ export interface CodingAgentsSettingsResponse {
   settings: CodingAgentSettings;
   statuses: AgentDiscoveryStatus[];
   activeSessionCounts: Record<string, number>;
+  quotas?: Record<string, CodingAgentQuota>;
+}
+
+export interface RefreshCodingAgentQuotasResponse {
+  quotas: Record<string, CodingAgentQuota>;
 }
 
 export interface RefreshModelsResponse extends AgentModelCatalog {
@@ -699,6 +743,7 @@ export type WsServerMessage =
       modelsCatalog?: AgentModelCatalog;
       codingAgentSettings?: CodingAgentSettings;
       agentDiscoveryStatuses?: AgentDiscoveryStatus[];
+      codingAgentQuotas?: Record<string, CodingAgentQuota>;
       sessionErrors: Record<string, string>;
       keepAwake?: boolean;
       remoteIntercept: boolean;
@@ -715,6 +760,10 @@ export type WsServerMessage =
       type: "codingAgentSettingsUpdated";
       codingAgentSettings: CodingAgentSettings;
       defaultModelId: string | null;
+    }
+  | {
+      type: "codingAgentQuotasUpdated";
+      codingAgentQuotas: Record<string, CodingAgentQuota>;
     }
   | {
       type: "acpEvent";
@@ -772,6 +821,7 @@ export interface StateResponse {
   modelsCatalog?: AgentModelCatalog;
   codingAgentSettings?: CodingAgentSettings;
   agentDiscoveryStatuses?: AgentDiscoveryStatus[];
+  codingAgentQuotas?: Record<string, CodingAgentQuota>;
   sessionErrors: Record<string, string>;
   warnings: string[];
   keepAwake: boolean;

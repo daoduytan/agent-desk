@@ -11,6 +11,9 @@ use agent_desk_core::attachments::{
 };
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveManager};
 use agent_desk_core::automation::{AutomationEngine, AutomationEngineConfig};
+use agent_desk_core::coding_agent_quota::{
+    CodingAgentQuota, current_time_ms, probe_coding_agent_quotas,
+};
 use agent_desk_core::coding_agents::{
     AgentDiscoveryStatus, CodingAgentSettings, INTEGRATED_CODING_AGENTS,
 };
@@ -579,6 +582,24 @@ impl EmbeddedServerHandle {
                 coding_agent_settings: normalized,
                 default_model_id,
             });
+    }
+
+    /// Merges updated coding agent quota snapshots into live state and
+    /// broadcasts `CodingAgentQuotasUpdated` to connected WebSocket clients.
+    pub fn update_coding_agent_quotas(
+        &self,
+        quotas: std::collections::BTreeMap<String, CodingAgentQuota>,
+    ) {
+        let all_quotas = {
+            let mut live = write_unpoisoned(&self.live);
+            for (key, quota) in quotas {
+                live.coding_agent_quotas.insert(key, quota);
+            }
+            live.coding_agent_quotas.clone()
+        };
+        let _ = self.ws_tx.send(WsServerMessage::CodingAgentQuotasUpdated {
+            coding_agent_quotas: all_quotas,
+        });
     }
 
     /// Removes a deleted session from the live in-memory overlay (`synthetic_sessions` and `session_errors`).
@@ -1465,6 +1486,39 @@ fn start_inner(
                     catalog: result.catalog,
                     statuses: result.statuses,
                 });
+            });
+
+        let startup_quota_state = Arc::clone(&state);
+        let _ = thread::Builder::new()
+            .name("agent-desk-startup-quota-refresh".to_string())
+            .spawn(move || {
+                if *startup_quota_state.shutdown_rx.borrow() {
+                    return;
+                }
+                let path_env = std::env::var_os("PATH");
+                let probed = probe_coding_agent_quotas(
+                    startup_quota_state.config.home_dir.as_deref(),
+                    path_env.as_deref(),
+                    None,
+                    current_time_ms(),
+                );
+                if *startup_quota_state.shutdown_rx.borrow() || probed.is_empty() {
+                    return;
+                }
+                let all_quotas = {
+                    let mut live = write_unpoisoned(&startup_quota_state.live);
+                    for (key, quota) in probed {
+                        live.coding_agent_quotas.insert(key, quota);
+                    }
+                    live.coding_agent_quotas.clone()
+                };
+                let _ = startup_quota_state
+                    .ws_tx
+                    .send(WsServerMessage::CodingAgentQuotasUpdated {
+                        coding_agent_quotas: all_quotas.clone(),
+                    });
+                startup_quota_state
+                    .emit_ui_event(ServerUiEvent::CodingAgentQuotasUpdated(all_quotas));
             });
     }
 
