@@ -15,6 +15,7 @@ use agent_desk_core::models::{
     AgentType, ProjectCloneJob, PromptAttachment, Session, SessionLifecycleState, SessionStatus,
 };
 use agent_desk_core::network::AccessEndpoint;
+use agent_desk_core::streaming::{StreamingBlock, apply_streaming_update};
 use agent_desk_core::workflow::{MAX_PREV_OUTPUT_CHARS, is_tool_only_message_content, tail_chars};
 use agent_desk_core::workspace::SUBAGENT_STOP_GUARD_MS;
 use serde::Serialize;
@@ -22,7 +23,7 @@ use serde::Serialize;
 const SYNTHETIC_TITLE_MAX_CHARS: usize = 60;
 
 /// Live ACP turn currently streaming on the embedded server before disk refresh.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerStreamingTurn {
     pub session_id: String,
@@ -31,6 +32,16 @@ pub struct ServerStreamingTurn {
     pub attachments: Vec<PromptAttachment>,
     pub assistant_text: String,
     pub thought_text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub activity: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<StreamingBlock>,
+    #[serde(skip)]
+    pub next_block_seq: u64,
+    #[serde(skip)]
+    pub pending_assistant_break: bool,
+    #[serde(skip)]
+    pub pending_thought_break: bool,
     #[serde(rename = "startedAt")]
     pub started_at_ms: i64,
 }
@@ -198,9 +209,8 @@ impl ServerLiveState {
                         session_id: session_id.clone(),
                         user_prompt: prompt.clone(),
                         attachments: attachments.clone(),
-                        assistant_text: String::new(),
-                        thought_text: String::new(),
                         started_at_ms: now_ms,
+                        ..ServerStreamingTurn::default()
                     },
                 );
             }
@@ -221,9 +231,8 @@ impl ServerLiveState {
                         session_id: session_id.clone(),
                         user_prompt: prompt.clone(),
                         attachments: attachments.clone(),
-                        assistant_text: String::new(),
-                        thought_text: String::new(),
                         started_at_ms: now_ms,
+                        ..ServerStreamingTurn::default()
                     },
                 );
                 self.update_synthetic_session_status(session_id, SessionStatus::Running, now_ms);
@@ -238,7 +247,7 @@ impl ServerLiveState {
                 session_id,
                 kind,
                 text,
-                ..
+                tool,
             } => {
                 if let Some(synth) = self.synthetic_sessions.get_mut(session_id) {
                     synth.updated_at_ms = now_ms;
@@ -246,18 +255,76 @@ impl ServerLiveState {
                 match kind {
                     AcpUpdateKind::AgentMessageChunk => {
                         let turn = self.streaming_turn_or_minimal(session_id, now_ms);
+                        if turn.pending_assistant_break
+                            && !turn.assistant_text.is_empty()
+                            && !turn.assistant_text.ends_with('\n')
+                            && !text.starts_with('\n')
+                        {
+                            turn.assistant_text.push_str("\n\n");
+                        }
+                        turn.pending_assistant_break = false;
                         turn.assistant_text.push_str(text);
+                        apply_streaming_update(
+                            &mut turn.blocks,
+                            &mut turn.next_block_seq,
+                            *kind,
+                            text,
+                            tool.as_ref(),
+                        );
                     }
                     AcpUpdateKind::AgentThoughtChunk => {
                         let turn = self.streaming_turn_or_minimal(session_id, now_ms);
+                        if turn.pending_thought_break
+                            && !turn.thought_text.is_empty()
+                            && !turn.thought_text.ends_with('\n')
+                            && !text.starts_with('\n')
+                        {
+                            turn.thought_text.push_str("\n\n");
+                        }
+                        turn.pending_thought_break = false;
                         turn.thought_text.push_str(text);
+                        apply_streaming_update(
+                            &mut turn.blocks,
+                            &mut turn.next_block_seq,
+                            *kind,
+                            text,
+                            tool.as_ref(),
+                        );
                     }
-                    AcpUpdateKind::ToolActivity | AcpUpdateKind::OtherSummary => {
+                    AcpUpdateKind::ToolActivity => {
                         let cleaned = clean_session_summary(text);
                         if !cleaned.is_empty()
                             && let Some(synth) = self.synthetic_sessions.get_mut(session_id)
                         {
-                            synth.activity = cleaned;
+                            synth.activity = cleaned.clone();
+                        }
+                        let turn = self.streaming_turn_or_minimal(session_id, now_ms);
+                        if !turn.assistant_text.trim().is_empty() {
+                            turn.pending_assistant_break = true;
+                        }
+                        if !turn.thought_text.trim().is_empty() {
+                            turn.pending_thought_break = true;
+                        }
+                        if !cleaned.is_empty() {
+                            turn.activity = cleaned;
+                        }
+                        apply_streaming_update(
+                            &mut turn.blocks,
+                            &mut turn.next_block_seq,
+                            *kind,
+                            text,
+                            tool.as_ref(),
+                        );
+                    }
+                    AcpUpdateKind::OtherSummary => {
+                        let cleaned = clean_session_summary(text);
+                        if !cleaned.is_empty() {
+                            if let Some(synth) = self.synthetic_sessions.get_mut(session_id) {
+                                synth.activity = cleaned.clone();
+                            }
+                            if let Some(turn) = self.streaming_turns.get_mut(session_id) {
+                                turn.activity = cleaned;
+                            }
                         }
                     }
                 }
@@ -516,11 +583,8 @@ impl ServerLiveState {
             .entry(session_id.to_string())
             .or_insert_with(|| ServerStreamingTurn {
                 session_id: session_id.to_string(),
-                user_prompt: String::new(),
-                attachments: Vec::new(),
-                assistant_text: String::new(),
-                thought_text: String::new(),
                 started_at_ms: now_ms,
+                ..ServerStreamingTurn::default()
             })
     }
 
@@ -993,10 +1057,8 @@ mod tests {
             ServerStreamingTurn {
                 session_id: "s-wait".to_string(),
                 user_prompt: "hi".to_string(),
-                attachments: Vec::new(),
-                assistant_text: String::new(),
-                thought_text: String::new(),
                 started_at_ms: 400,
+                ..ServerStreamingTurn::default()
             },
         );
         live.pending_permissions
@@ -1012,10 +1074,8 @@ mod tests {
             ServerStreamingTurn {
                 session_id: "s-run".to_string(),
                 user_prompt: "go".to_string(),
-                attachments: Vec::new(),
-                assistant_text: String::new(),
-                thought_text: String::new(),
                 started_at_ms: 350,
+                ..ServerStreamingTurn::default()
             },
         );
 
@@ -1097,10 +1157,10 @@ mod tests {
             ServerStreamingTurn {
                 session_id: "s-1".to_string(),
                 user_prompt: "hello".to_string(),
-                attachments: Vec::new(),
                 assistant_text: "hi".to_string(),
                 thought_text: "thinking".to_string(),
                 started_at_ms: 12345,
+                ..ServerStreamingTurn::default()
             },
         );
         live.pending_permissions
@@ -1211,10 +1271,8 @@ mod tests {
             ServerStreamingTurn {
                 session_id: "parent-1".to_string(),
                 user_prompt: "run".to_string(),
-                attachments: Vec::new(),
-                assistant_text: String::new(),
-                thought_text: String::new(),
                 started_at_ms: 18_500,
+                ..ServerStreamingTurn::default()
             },
         );
 
@@ -1569,5 +1627,193 @@ mod tests {
         let sess = &live.synthetic_sessions["cline-live-1"];
         assert_eq!(sess.summary, "Đã tìm ra nguyên nhân gốc.");
         assert!(sess.activity.is_empty());
+    }
+
+    #[test]
+    fn live_state_populates_structured_streaming_blocks_and_preserves_activity_on_empty_completion()
+    {
+        use agent_desk_core::acp::{AcpToolStatus, AcpToolUpdate};
+        use agent_desk_core::streaming::StreamingBlock;
+
+        let mut live = ServerLiveState::default();
+        live.apply_acp_event(
+            &AcpEvent::TurnStarted {
+                session_id: "s-struct".to_string(),
+                prompt: "check files".to_string(),
+                attachments: Vec::new(),
+            },
+            1_000,
+        );
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "s-struct".to_string(),
+                kind: AcpUpdateKind::AgentThoughtChunk,
+                text: "plan".to_string(),
+                tool: None,
+            },
+            1_010,
+        );
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "s-struct".to_string(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "Đang chạy lệnh: ls".to_string(),
+                tool: Some(AcpToolUpdate {
+                    tool_call_id: "c1".to_string(),
+                    tool_name: "run_command".to_string(),
+                    title: "run_command: ls".to_string(),
+                    status: AcpToolStatus::Running,
+                    args: "{\"command\":\"ls\"}".to_string(),
+                    output: String::new(),
+                    output_append: false,
+                }),
+            },
+            1_020,
+        );
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "s-struct".to_string(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "file.rs".to_string(),
+                tool: Some(AcpToolUpdate {
+                    tool_call_id: "c1".to_string(),
+                    tool_name: "run_command".to_string(),
+                    title: String::new(),
+                    status: AcpToolStatus::Running,
+                    args: String::new(),
+                    output: "file.rs\n".to_string(),
+                    output_append: true,
+                }),
+            },
+            1_030,
+        );
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "s-struct".to_string(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: String::new(),
+                tool: Some(AcpToolUpdate {
+                    tool_call_id: "c1".to_string(),
+                    status: AcpToolStatus::Completed,
+                    ..AcpToolUpdate::default()
+                }),
+            },
+            1_040,
+        );
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "s-struct".to_string(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "Done".to_string(),
+                tool: None,
+            },
+            1_050,
+        );
+
+        let turn = live.streaming_turns.get("s-struct").expect("turn exists");
+        assert_eq!(turn.activity, "file.rs");
+        assert_eq!(turn.blocks.len(), 3);
+        assert!(matches!(&turn.blocks[0], StreamingBlock::Thinking { text, .. } if text == "plan"));
+        match &turn.blocks[1] {
+            StreamingBlock::ToolGroup { calls, .. } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].id, "c1");
+                assert_eq!(calls[0].status, AcpToolStatus::Completed);
+                assert_eq!(calls[0].output, "file.rs\n");
+            }
+            other => panic!("expected ToolGroup, got {other:?}"),
+        }
+        assert!(
+            matches!(&turn.blocks[2], StreamingBlock::AssistantText { text, .. } if text == "Done")
+        );
+
+        let hello = live.hello_message(
+            &AppInfo::default(),
+            false,
+            false,
+            AutoApproveConfig::default(),
+        );
+        let hello_json = serde_json::to_value(hello).expect("hello json");
+        let first_turn = &hello_json["streamingTurns"][0];
+        assert_eq!(first_turn["blocks"][1]["kind"], "toolGroup");
+        assert_eq!(first_turn["blocks"][1]["calls"][0]["status"], "completed");
+    }
+
+    #[test]
+    fn live_state_tool_activity_creates_minimal_turn_and_preserves_paragraph_breaks() {
+        use agent_desk_core::acp::{AcpToolStatus, AcpToolUpdate};
+        use agent_desk_core::streaming::StreamingBlock;
+
+        let mut live = ServerLiveState::default();
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "s-min".to_string(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "read_file: lib.rs".to_string(),
+                tool: Some(AcpToolUpdate {
+                    tool_call_id: "t1".to_string(),
+                    tool_name: "read_file".to_string(),
+                    title: "read_file: lib.rs".to_string(),
+                    status: AcpToolStatus::Running,
+                    ..AcpToolUpdate::default()
+                }),
+            },
+            2_000,
+        );
+        let min_turn = live.streaming_turns.get("s-min").expect("minimal turn");
+        assert_eq!(min_turn.blocks.len(), 1);
+        assert!(matches!(&min_turn.blocks[0], StreamingBlock::ToolGroup { .. }));
+
+        live.apply_acp_event(
+            &AcpEvent::TurnStarted {
+                session_id: "s-para".to_string(),
+                prompt: "go".to_string(),
+                attachments: Vec::new(),
+            },
+            3_000,
+        );
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "s-para".to_string(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "Part 1".to_string(),
+                tool: None,
+            },
+            3_010,
+        );
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "s-para".to_string(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "run_command: ls".to_string(),
+                tool: None,
+            },
+            3_020,
+        );
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "s-para".to_string(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "Part 2".to_string(),
+                tool: None,
+            },
+            3_030,
+        );
+        assert_eq!(
+            live.streaming_turns["s-para"].assistant_text,
+            "Part 1\n\nPart 2"
+        );
+        live.apply_acp_event(
+            &AcpEvent::TurnCompleted {
+                session_id: "s-para".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            3_040,
+        );
+        assert_eq!(
+            live.last_completed_outputs.get("s-para").map(String::as_str),
+            Some("Part 1\n\nPart 2")
+        );
     }
 }
