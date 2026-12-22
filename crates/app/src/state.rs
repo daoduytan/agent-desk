@@ -41,6 +41,7 @@ use agent_desk_core::questions::{
 };
 use agent_desk_core::skills::{SkillInfo, skills_for_workspace};
 use agent_desk_core::spotlight::{normalize_search_text, score_spotlight_match};
+use agent_desk_core::streaming::{StreamingBlock, apply_streaming_update};
 use agent_desk_core::workflow::{WorkflowRun, WorkflowRunStatus, WorkflowTemplate};
 use agent_desk_core::workspace::{
     SUBAGENT_STOP_GUARD_MS, WorkspaceSnapshotWithMeta, apply_live_subagent_overlay,
@@ -208,12 +209,14 @@ pub enum DiffRow {
 }
 
 /// Live local ACP turn being streamed before the disk transcript refreshes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamingTurn {
     pub user_prompt: String,
     pub assistant_text: String,
     pub thinking_text: String,
     pub activity: String,
+    pub blocks: Vec<StreamingBlock>,
+    pub next_block_seq: u64,
     pub started_at_ms: i64,
     /// Prompt attachments carried by this turn (empty for text-only prompts).
     pub attachments: Vec<PromptAttachment>,
@@ -307,12 +310,10 @@ fn baseline_user_count_for_turn_start(
     }
     let probe = StreamingTurn {
         user_prompt: prompt.to_string(),
-        assistant_text: String::new(),
-        thinking_text: String::new(),
-        activity: String::new(),
         started_at_ms: now_ms,
         attachments: attachments.to_vec(),
         baseline_user_count: None,
+        ..StreamingTurn::default()
     };
     if messages
         .last()
@@ -1120,6 +1121,12 @@ pub struct WorkspaceState {
     pub expanded_tool_groups: HashSet<String>,
     pub show_all_thinking: bool,
     pub streaming_turns: HashMap<String, StreamingTurn>,
+    /// Manual collapse/expand overrides for live streaming thinking blocks (`"{session_id}\0{block_id}"`).
+    streaming_thinking_overrides: HashMap<String, bool>,
+    /// Manual collapse/expand overrides for live streaming tool groups (`"{session_id}\0{block_id}"`).
+    streaming_tool_group_overrides: HashMap<String, bool>,
+    /// Expanded individual tool step drawers inside live streaming turns (`"{session_id}\0{call_id}"`).
+    streaming_tool_step_expanded: HashSet<String>,
     /// Tracks active streaming sessions that emitted a tool activity after
     /// assistant text, so the next text chunk starts a fresh paragraph.
     streaming_pending_assistant_break: HashSet<String>,
@@ -1257,6 +1264,9 @@ impl WorkspaceState {
             expanded_tool_groups: HashSet::new(),
             show_all_thinking: false,
             streaming_turns: HashMap::new(),
+            streaming_thinking_overrides: HashMap::new(),
+            streaming_tool_group_overrides: HashMap::new(),
+            streaming_tool_step_expanded: HashSet::new(),
             streaming_pending_assistant_break: HashSet::new(),
             streaming_pending_thinking_break: HashSet::new(),
             pending_permissions: HashMap::new(),
@@ -2785,6 +2795,84 @@ impl WorkspaceState {
         self.expanded_tools.contains(message_id)
     }
 
+    fn streaming_override_key(session_id: &str, item_id: &str) -> String {
+        format!("{session_id}\0{item_id}")
+    }
+
+    /// Returns whether a live streaming thinking block should currently render expanded.
+    /// Defaults to `is_last_block` (open while actively thinking, auto-collapsed once followed
+    /// by another block) unless manually overridden by the user.
+    pub fn is_streaming_thinking_expanded(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        is_last_block: bool,
+    ) -> bool {
+        let key = Self::streaming_override_key(session_id, block_id);
+        self.streaming_thinking_overrides
+            .get(&key)
+            .copied()
+            .unwrap_or(is_last_block)
+    }
+
+    /// Toggles a live streaming thinking block's expanded state and records an explicit override.
+    pub fn toggle_streaming_thinking(
+        &mut self,
+        session_id: &str,
+        block_id: &str,
+        is_last_block: bool,
+    ) {
+        let currently_expanded =
+            self.is_streaming_thinking_expanded(session_id, block_id, is_last_block);
+        let key = Self::streaming_override_key(session_id, block_id);
+        self.streaming_thinking_overrides
+            .insert(key, !currently_expanded);
+    }
+
+    /// Returns whether a live streaming tool group should currently render expanded.
+    /// Defaults to `true` while streaming unless manually collapsed by the user.
+    pub fn is_streaming_tool_group_expanded(&self, session_id: &str, block_id: &str) -> bool {
+        let key = Self::streaming_override_key(session_id, block_id);
+        self.streaming_tool_group_overrides
+            .get(&key)
+            .copied()
+            .unwrap_or(true)
+    }
+
+    /// Toggles a live streaming tool group's expanded state.
+    pub fn toggle_streaming_tool_group(&mut self, session_id: &str, block_id: &str) {
+        let currently_expanded = self.is_streaming_tool_group_expanded(session_id, block_id);
+        let key = Self::streaming_override_key(session_id, block_id);
+        self.streaming_tool_group_overrides
+            .insert(key, !currently_expanded);
+    }
+
+    /// Returns whether an individual tool call step drawer inside a live streaming turn is expanded.
+    /// Defaults to `false`.
+    pub fn is_streaming_tool_step_expanded(&self, session_id: &str, call_id: &str) -> bool {
+        let key = Self::streaming_override_key(session_id, call_id);
+        self.streaming_tool_step_expanded.contains(&key)
+    }
+
+    /// Toggles an individual tool call step drawer inside a live streaming turn.
+    pub fn toggle_streaming_tool_step(&mut self, session_id: &str, call_id: &str) {
+        let key = Self::streaming_override_key(session_id, call_id);
+        if !self.streaming_tool_step_expanded.remove(&key) {
+            self.streaming_tool_step_expanded.insert(key);
+        }
+    }
+
+    /// Clears all streaming collapse/expand overrides belonging to `session_id`.
+    pub fn clear_streaming_ui_overrides(&mut self, session_id: &str) {
+        let prefix = format!("{session_id}\0");
+        self.streaming_thinking_overrides
+            .retain(|k, _| !k.starts_with(&prefix));
+        self.streaming_tool_group_overrides
+            .retain(|k, _| !k.starts_with(&prefix));
+        self.streaming_tool_step_expanded
+            .retain(|k| !k.starts_with(&prefix));
+    }
+
     /// Flattens the filtered/partitioned 1-level inbox threads into a cached row list for virtualized `gpui::list`.
     pub fn build_inbox_rows(&self) -> Vec<InboxRow> {
         self.build_inbox_rows_at(now_epoch_ms())
@@ -3769,16 +3857,15 @@ impl WorkspaceState {
                 self.session_errors.remove(&session_id);
                 self.streaming_pending_assistant_break.remove(&session_id);
                 self.streaming_pending_thinking_break.remove(&session_id);
+                self.clear_streaming_ui_overrides(&session_id);
                 self.streaming_turns.insert(
                     session_id.clone(),
                     StreamingTurn {
                         user_prompt: prompt,
-                        assistant_text: String::new(),
-                        thinking_text: String::new(),
-                        activity: String::new(),
                         started_at_ms: now_ms,
                         attachments,
                         baseline_user_count: Some(0),
+                        ..StreamingTurn::default()
                     },
                 );
 
@@ -3815,6 +3902,7 @@ impl WorkspaceState {
                 self.session_errors.remove(&session_id);
                 self.streaming_pending_assistant_break.remove(&session_id);
                 self.streaming_pending_thinking_break.remove(&session_id);
+                self.clear_streaming_ui_overrides(&session_id);
                 self.update_synthetic_session_status(&session_id, SessionStatus::Running, now_ms);
                 let baseline_user_count = self.messages_by_session.get(&session_id).map(|msgs| {
                     baseline_user_count_for_turn_start(msgs, &prompt, &attachments, now_ms)
@@ -3823,12 +3911,10 @@ impl WorkspaceState {
                     session_id.clone(),
                     StreamingTurn {
                         user_prompt: prompt,
-                        assistant_text: String::new(),
-                        thinking_text: String::new(),
-                        activity: String::new(),
                         started_at_ms: now_ms,
                         attachments,
                         baseline_user_count,
+                        ..StreamingTurn::default()
                     },
                 );
                 self.apply_subagent_overlays_to_snapshot(now_ms);
@@ -3841,7 +3927,7 @@ impl WorkspaceState {
                 session_id,
                 kind,
                 text,
-                ..
+                tool,
             } => {
                 if let Some(turn) = self.streaming_turns.get_mut(&session_id) {
                     match kind {
@@ -3874,14 +3960,23 @@ impl WorkspaceState {
                                 self.streaming_pending_thinking_break
                                     .insert(session_id.clone());
                             }
-                            turn.activity = text;
+                            if !text.trim().is_empty() {
+                                turn.activity = text.clone();
+                            }
                         }
                         AcpUpdateKind::OtherSummary => {
-                            if !text.is_empty() {
-                                turn.activity = text;
+                            if !text.trim().is_empty() {
+                                turn.activity = text.clone();
                             }
                         }
                     }
+                    apply_streaming_update(
+                        &mut turn.blocks,
+                        &mut turn.next_block_seq,
+                        kind,
+                        &text,
+                        tool.as_ref(),
+                    );
                     if self.is_active_chat_session(&session_id) {
                         effect.chat_tail_updated = true;
                     }
@@ -3911,6 +4006,7 @@ impl WorkspaceState {
                 let finished_turn = self.streaming_turns.remove(&session_id);
                 self.streaming_pending_assistant_break.remove(&session_id);
                 self.streaming_pending_thinking_break.remove(&session_id);
+                self.clear_streaming_ui_overrides(&session_id);
                 self.pending_permissions.retain(|id, perm| {
                     is_external_permission_id(id) || !perm.belongs_to_session(&session_id)
                 });
@@ -4072,6 +4168,9 @@ impl WorkspaceState {
                     self.streaming_turns.clear();
                     self.streaming_pending_assistant_break.clear();
                     self.streaming_pending_thinking_break.clear();
+                    self.streaming_thinking_overrides.clear();
+                    self.streaming_tool_group_overrides.clear();
+                    self.streaming_tool_step_expanded.clear();
                     self.pending_permissions
                         .retain(|id, _| is_external_permission_id(id));
                     self.question_drafts
@@ -8226,6 +8325,7 @@ mod tests {
                 started_at_ms: 1000,
                 attachments: Vec::new(),
                 baseline_user_count: None,
+                ..StreamingTurn::default()
             },
         );
         assert!(state.is_local_turn_active("s-idle"));
@@ -8699,6 +8799,7 @@ mod tests {
                 started_at_ms: 3000,
                 attachments: Vec::new(),
                 baseline_user_count: Some(0),
+                ..StreamingTurn::default()
             },
         );
         let _ = disk_state.apply_acp_event(
@@ -11264,6 +11365,7 @@ mod tests {
                 started_at_ms: 1000,
                 attachments: Vec::new(),
                 baseline_user_count: None,
+                ..StreamingTurn::default()
             },
         );
         assert_eq!(
@@ -11284,6 +11386,7 @@ mod tests {
                 started_at_ms: 1000,
                 attachments: Vec::new(),
                 baseline_user_count: None,
+                ..StreamingTurn::default()
             },
         );
         assert_eq!(
@@ -11706,6 +11809,7 @@ mod tests {
                 started_at_ms: 100,
                 attachments: Vec::new(),
                 baseline_user_count: None,
+                ..StreamingTurn::default()
             },
         );
         let eff_clean = state.apply_acp_event(
@@ -12273,6 +12377,7 @@ mod tests {
                 started_at_ms: 2150,
                 attachments: Vec::new(),
                 baseline_user_count: None,
+                ..StreamingTurn::default()
             },
         );
         state
@@ -14650,6 +14755,7 @@ mod tests {
                 started_at_ms: BASE_TS + 50,
                 attachments: Vec::new(),
                 baseline_user_count: None,
+                ..StreamingTurn::default()
             },
         );
         assert!(state.is_local_turn_active("s1"));
@@ -14749,6 +14855,7 @@ mod tests {
                 started_at_ms: BASE_TS + 420,
                 attachments: Vec::new(),
                 baseline_user_count: None,
+                ..StreamingTurn::default()
             },
         );
         assert!(!state.is_session_locked_by_workflow("s1"));
@@ -15811,6 +15918,7 @@ mod tests {
             started_at_ms: 1000,
             attachments: Vec::new(),
             baseline_user_count: None,
+            ..StreamingTurn::default()
         }
     }
 
@@ -16448,6 +16556,7 @@ mod tests {
             started_at_ms: 10_000,
             attachments: vec![img.clone()],
             baseline_user_count: Some(0),
+            ..StreamingTurn::default()
         };
         assert!(should_render_streaming_user_bubble(&[], &image_only_turn));
 
@@ -16513,6 +16622,7 @@ mod tests {
             started_at_ms: 20_000,
             attachments: vec![img.clone()],
             baseline_user_count: Some(1),
+            ..StreamingTurn::default()
         };
         assert!(should_render_streaming_user_bubble(
             &[prior_user.clone(), prior_assistant.clone()],
@@ -16833,6 +16943,7 @@ mod tests {
             started_at_ms: 10_000,
             attachments: vec![ws_file],
             baseline_user_count: Some(0),
+            ..StreamingTurn::default()
         };
         let persisted_before_rehydrate = ChatMessage {
             id: "m0".into(),
@@ -17973,5 +18084,127 @@ mod tests {
             .unwrap();
         assert_eq!(done.summary, "Đã hoàn tất cập nhật live summary.");
         assert_eq!(state.effective_session_activity(done), "");
+    }
+
+    #[test]
+    fn streaming_turn_builds_chronological_blocks_and_auto_collapse_overrides() {
+        use agent_desk_core::acp::{AcpToolStatus, AcpToolUpdate};
+        use agent_desk_core::streaming::StreamingBlock;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.apply_acp_event(
+            AcpEvent::SessionCreated {
+                session_id: "s-stream".to_string(),
+                workspace_path: "/ws/app".to_string(),
+                project_name: "app".to_string(),
+                prompt: "Investigate bug".to_string(),
+                attachments: Vec::new(),
+            },
+            1_000,
+        );
+        state.selected_session_id = Some("s-stream".to_string());
+
+        // Add an override on another session to ensure clear_streaming_ui_overrides is session-scoped.
+        state.toggle_streaming_tool_step("s-other", "keep-step");
+        assert!(state.is_streaming_tool_step_expanded("s-other", "keep-step"));
+
+        state.apply_acp_event(
+            AcpEvent::Update {
+                session_id: "s-stream".to_string(),
+                kind: AcpUpdateKind::AgentThoughtChunk,
+                text: "Checking state".to_string(),
+                tool: None,
+            },
+            1_010,
+        );
+        let think_id = match &state.streaming_turns["s-stream"].blocks[0] {
+            StreamingBlock::Thinking { id, .. } => id.clone(),
+            other => panic!("expected Thinking, got {other:?}"),
+        };
+        assert!(state.is_streaming_thinking_expanded("s-stream", &think_id, true));
+
+        state.apply_acp_event(
+            AcpEvent::Update {
+                session_id: "s-stream".to_string(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "run_command: cargo test".to_string(),
+                tool: Some(AcpToolUpdate {
+                    tool_call_id: "t1".to_string(),
+                    tool_name: "run_command".to_string(),
+                    title: "run_command: cargo test".to_string(),
+                    status: AcpToolStatus::Running,
+                    args: "{\"command\":\"cargo test\"}".to_string(),
+                    output: String::new(),
+                    output_append: false,
+                }),
+            },
+            1_020,
+        );
+        // Thinking is no longer the last block, so it auto-collapses by default.
+        assert!(!state.is_streaming_thinking_expanded("s-stream", &think_id, false));
+        // User manually expands it; subsequent chunks must not clobber the override.
+        state.toggle_streaming_thinking("s-stream", &think_id, false);
+        assert!(state.is_streaming_thinking_expanded("s-stream", &think_id, false));
+
+        let group_id = match &state.streaming_turns["s-stream"].blocks[1] {
+            StreamingBlock::ToolGroup { id, .. } => id.clone(),
+            other => panic!("expected ToolGroup, got {other:?}"),
+        };
+        assert!(state.is_streaming_tool_group_expanded("s-stream", &group_id));
+        state.toggle_streaming_tool_group("s-stream", &group_id);
+        assert!(!state.is_streaming_tool_group_expanded("s-stream", &group_id));
+
+        assert!(!state.is_streaming_tool_step_expanded("s-stream", "t1"));
+        state.toggle_streaming_tool_step("s-stream", "t1");
+        assert!(state.is_streaming_tool_step_expanded("s-stream", "t1"));
+
+        state.apply_acp_event(
+            AcpEvent::Update {
+                session_id: "s-stream".to_string(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "All fixed.".to_string(),
+                tool: None,
+            },
+            1_030,
+        );
+        assert!(state.is_streaming_thinking_expanded("s-stream", &think_id, false));
+
+        let turn = &state.streaming_turns["s-stream"];
+        assert_eq!(turn.blocks.len(), 3);
+        assert_eq!(turn.assistant_text, "All fixed.");
+        assert_eq!(turn.thinking_text, "Checking state");
+
+        // Mid-turn persisted assistant message overlapping turn.assistant_text stays suppressed.
+        let persisted = vec![
+            ChatMessage {
+                id: "u1".to_string(),
+                role: "user".to_string(),
+                content: "Investigate bug".to_string(),
+                created_at_ms: 1_000,
+                ..ChatMessage::default()
+            },
+            ChatMessage {
+                id: "a1".to_string(),
+                role: "assistant".to_string(),
+                content: "All fixed.".to_string(),
+                created_at_ms: 1_035,
+                ..ChatMessage::default()
+            },
+        ];
+        assert!(is_in_progress_streaming_assistant_message(&persisted, 1, turn));
+
+        // TurnCompleted clears overrides for s-stream while keeping s-other intact.
+        state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "s-stream".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            1_040,
+        );
+        assert!(!state.is_streaming_thinking_expanded("s-stream", &think_id, false));
+        assert!(state.is_streaming_tool_group_expanded("s-stream", &group_id));
+        assert!(!state.is_streaming_tool_step_expanded("s-stream", "t1"));
+        assert!(state.is_streaming_tool_step_expanded("s-other", "keep-step"));
     }
 }

@@ -671,9 +671,30 @@ fn coalesce_acp_events(events: Vec<AcpEvent>) -> Vec<AcpEvent> {
                         prev_text.push_str(&text);
                         continue;
                     }
-                    AcpUpdateKind::ToolActivity if prev_tool.is_none() && tool.is_none() => {
-                        *prev_text = text;
-                        continue;
+                    AcpUpdateKind::ToolActivity => {
+                        let same_id_output_append = matches!(
+                            (prev_tool.as_ref(), tool.as_ref()),
+                            (Some(pt), Some(nt))
+                                if !pt.tool_call_id.trim().is_empty()
+                                    && pt.tool_call_id == nt.tool_call_id
+                                    && pt.output_append
+                                    && nt.output_append
+                                    && pt.status == nt.status
+                                    && nt.title.trim().is_empty()
+                                    && nt.args.is_empty()
+                        );
+                        if same_id_output_append
+                            && let (Some(pt), Some(nt)) = (prev_tool.as_mut(), tool.as_ref())
+                        {
+                            pt.output.push_str(&nt.output);
+                            if !text.trim().is_empty() {
+                                *prev_text = text;
+                            }
+                            continue;
+                        }
+                        if prev_tool.is_none() && tool.is_none() && *prev_text == text {
+                            continue;
+                        }
                     }
                     AcpUpdateKind::OtherSummary => {
                         if !text.is_empty() {
@@ -8257,12 +8278,9 @@ impl AgentDeskView {
                         .entry(sid_bg.clone())
                         .or_insert_with(|| StreamingTurn {
                             user_prompt: queued_on_err.prompt,
-                            assistant_text: String::new(),
-                            thinking_text: String::new(),
-                            activity: String::new(),
                             started_at_ms: now_ms,
-                            attachments: Vec::new(),
                             baseline_user_count,
+                            ..StreamingTurn::default()
                         });
                     if view.state.new_session_draft.is_none()
                         && view.state.selected_session_id.as_deref() == Some(sid_bg.as_str())
@@ -8523,15 +8541,13 @@ impl AgentDeskView {
                                 .entry(sid_done.clone())
                                 .or_insert_with(|| StreamingTurn {
                                     user_prompt: queued_prompt.clone(),
-                                    assistant_text: String::new(),
-                                    thinking_text: String::new(),
-                                    activity: String::new(),
                                     started_at_ms: now_ms,
                                     attachments: resolved
                                         .iter()
                                         .map(|item| item.attachment.clone())
                                         .collect(),
                                     baseline_user_count,
+                                    ..StreamingTurn::default()
                                 });
                             let store_for_bind = view.settings_store.clone();
                             let sid_for_bind = sid_done.clone();
@@ -10614,6 +10630,39 @@ impl AgentDeskView {
             self.chat_list.splice(row_ix..row_ix + 1, 1);
         }
         cx.notify();
+    }
+
+    pub(crate) fn handle_toggle_streaming_thinking(
+        &mut self,
+        session_id: String,
+        block_id: String,
+        is_last_block: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .toggle_streaming_thinking(&session_id, &block_id, is_last_block);
+        self.flush_streaming_tail_now(cx);
+    }
+
+    pub(crate) fn handle_toggle_streaming_tool_group(
+        &mut self,
+        session_id: String,
+        block_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .toggle_streaming_tool_group(&session_id, &block_id);
+        self.flush_streaming_tail_now(cx);
+    }
+
+    pub(crate) fn handle_toggle_streaming_tool_step(
+        &mut self,
+        session_id: String,
+        call_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.toggle_streaming_tool_step(&session_id, &call_id);
+        self.flush_streaming_tail_now(cx);
     }
 
     pub(crate) fn handle_toggle_all_thinking(&mut self, cx: &mut Context<Self>) {
@@ -19898,6 +19947,7 @@ mod tests {
                 started_at_ms: 1,
                 attachments: Vec::new(),
                 baseline_user_count: None,
+                ..StreamingTurn::default()
             },
         );
         assert_eq!(
@@ -21370,6 +21420,7 @@ mod tests {
                 started_at_ms: 1_000,
                 attachments: Vec::new(),
                 baseline_user_count: None,
+                ..StreamingTurn::default()
             },
         );
         assert_eq!(
@@ -21637,6 +21688,7 @@ mod tests {
                 started_at_ms: 1_700_000_000_000,
                 attachments: Vec::new(),
                 baseline_user_count: None,
+                ..StreamingTurn::default()
             },
         );
         state
@@ -22062,7 +22114,7 @@ mod tests {
         ];
 
         let merged = coalesce_acp_events(events);
-        assert_eq!(merged.len(), 4);
+        assert_eq!(merged.len(), 5);
         assert_eq!(
             merged[0],
             AcpEvent::Update {
@@ -22077,7 +22129,7 @@ mod tests {
             AcpEvent::Update {
                 session_id: "s1".into(),
                 kind: AcpUpdateKind::ToolActivity,
-                text: "step 2".into(),
+                text: "step 1".into(),
                 tool: None,
             }
         );
@@ -22085,12 +22137,132 @@ mod tests {
             merged[2],
             AcpEvent::Update {
                 session_id: "s1".into(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "step 2".into(),
+                tool: None,
+            }
+        );
+        assert_eq!(
+            merged[3],
+            AcpEvent::Update {
+                session_id: "s1".into(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "xong".into(),
                 tool: None,
             }
         );
-        assert!(matches!(merged[3], AcpEvent::TurnCompleted { .. }));
+        assert!(matches!(merged[4], AcpEvent::TurnCompleted { .. }));
+    }
+
+    #[test]
+    fn coalesce_acp_events_preserves_distinct_tools_and_merges_same_id_output_deltas() {
+        use agent_desk_core::acp::{AcpToolStatus, AcpToolUpdate, AcpUpdateKind};
+
+        let events = vec![
+            AcpEvent::Update {
+                session_id: "s1".into(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "cmd 1".into(),
+                tool: Some(AcpToolUpdate {
+                    tool_call_id: "t1".into(),
+                    tool_name: "run_command".into(),
+                    title: "run_command: cmd 1".into(),
+                    status: AcpToolStatus::Running,
+                    ..AcpToolUpdate::default()
+                }),
+            },
+            AcpEvent::Update {
+                session_id: "s1".into(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "a".into(),
+                tool: Some(AcpToolUpdate {
+                    tool_call_id: "t1".into(),
+                    tool_name: "run_command".into(),
+                    title: String::new(),
+                    status: AcpToolStatus::Running,
+                    output: "a\n".into(),
+                    output_append: true,
+                    ..AcpToolUpdate::default()
+                }),
+            },
+            AcpEvent::Update {
+                session_id: "s1".into(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "b".into(),
+                tool: Some(AcpToolUpdate {
+                    tool_call_id: "t1".into(),
+                    tool_name: "run_command".into(),
+                    title: String::new(),
+                    status: AcpToolStatus::Running,
+                    output: "b\n".into(),
+                    output_append: true,
+                    ..AcpToolUpdate::default()
+                }),
+            },
+            AcpEvent::Update {
+                session_id: "s1".into(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: String::new(),
+                tool: Some(AcpToolUpdate {
+                    tool_call_id: "t1".into(),
+                    status: AcpToolStatus::Completed,
+                    ..AcpToolUpdate::default()
+                }),
+            },
+            AcpEvent::Update {
+                session_id: "s1".into(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "cmd 2".into(),
+                tool: Some(AcpToolUpdate {
+                    tool_call_id: "t2".into(),
+                    tool_name: "run_command".into(),
+                    title: "run_command: cmd 2".into(),
+                    status: AcpToolStatus::Running,
+                    ..AcpToolUpdate::default()
+                }),
+            },
+        ];
+
+        let merged = coalesce_acp_events(events);
+        assert_eq!(merged.len(), 4);
+        match &merged[1] {
+            AcpEvent::Update {
+                text,
+                tool: Some(t),
+                ..
+            } => {
+                assert_eq!(text, "b");
+                assert_eq!(t.tool_call_id, "t1");
+                assert_eq!(t.output, "a\nb\n");
+                assert!(t.output_append);
+            }
+            other => panic!("expected merged output delta, got {other:?}"),
+        }
+        assert!(matches!(
+            &merged[2],
+            AcpEvent::Update { tool: Some(t), .. } if t.tool_call_id == "t1" && t.status == AcpToolStatus::Completed
+        ));
+        assert!(matches!(
+            &merged[3],
+            AcpEvent::Update { tool: Some(t), .. } if t.tool_call_id == "t2"
+        ));
+
+        // Anonymous ToolActivity updates with DIFFERENT text must not collapse into one.
+        let anon_merged = coalesce_acp_events(vec![
+            AcpEvent::Update {
+                session_id: "s1".into(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "Read a.rs".into(),
+                tool: None,
+            },
+            AcpEvent::Update {
+                session_id: "s1".into(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "Read b.rs".into(),
+                tool: None,
+            },
+        ]);
+        assert_eq!(anon_merged.len(), 2);
     }
 
     #[test]
