@@ -73,8 +73,8 @@ use gpui::{
     AnimationExt as _, AnyElement, App, BoxShadow, ClipboardItem, Context, Div, ElementId, Entity,
     FocusHandle, FontWeight, Image, ImageFormat, IntoElement, KeyDownEvent, ListAlignment,
     ListState, MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions, Pixels, Point, Render,
-    Rgba, ScrollHandle, SharedString, Stateful, Subscription, Task, Window, div, img, point,
-    prelude::*, px, rgb, rgba,
+    Rgba, ScrollHandle, SharedString, Stateful, Subscription, Task, Window, deferred, div, img,
+    point, prelude::*, px, rgb, rgba,
 };
 
 use crate::attachment_state::{
@@ -519,6 +519,24 @@ pub(crate) fn clamp_composer_popover_width(
     // Outer bar px(20)*2 + inner card px(12)*2 + right safety gutter (16px).
     let max_fit = (available_chat_width - 80.0 - anchor_left_offset.max(0.0)).max(200.0);
     desired_width.min(max_fit)
+}
+
+/// Returns `true` when deferred composer popovers may paint without covering
+/// an active modal, lightbox, or root-level floating overlay.
+pub(crate) fn should_render_composer_popovers(
+    active_modal_open: bool,
+    image_lightbox_open: bool,
+    tools_dropdown_open: bool,
+    sidebar_popover_open: bool,
+    session_context_menu_open: bool,
+    header_popover_visible: bool,
+) -> bool {
+    !(active_modal_open
+        || image_lightbox_open
+        || tools_dropdown_open
+        || sidebar_popover_open
+        || session_context_menu_open
+        || header_popover_visible)
 }
 
 /// Returns `true` when the Composer Send button can dispatch an attached workflow run.
@@ -13206,6 +13224,7 @@ impl AgentDeskView {
 
         div()
             .id("agent-model-picker-popover")
+            .occlude()
             .absolute()
             .bottom(px(36.0))
             .left(px(0.0))
@@ -13600,6 +13619,7 @@ impl AgentDeskView {
         Some(
             div()
                 .id("wf-attach-popover")
+                .occlude()
                 .absolute()
                 .bottom(px(36.0))
                 .left(px(0.0))
@@ -13943,6 +13963,7 @@ impl AgentDeskView {
 
         div()
             .id("skill-picker-popover")
+            .occlude()
             .absolute()
             .bottom(px(36.0))
             .left(px(0.0))
@@ -14281,6 +14302,22 @@ impl AgentDeskView {
                 self.state.effective_model_for_active().as_deref(),
             )
         };
+        let header_popover_visible = self.state.new_session_draft.is_none()
+            && !matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. })
+            && self.state.active_session().is_some()
+            && self.state.active_header_popover != ActiveHeaderPopover::None;
+        // Composer popovers render in GPUI's deferred pass so they paint above
+        // `composer_card`'s border (and escape split-pane borders/clipping).
+        // Suppress them whenever a modal, lightbox, or root overlay is active.
+        let allow_composer_popovers = should_render_composer_popovers(
+            self.state.active_modal != ActiveModal::None,
+            self.state.image_lightbox.is_some(),
+            self.state.tools_dropdown_open,
+            self.sidebar_popover.is_some(),
+            self.session_context_menu.is_some(),
+            header_popover_visible,
+        );
+
         let model_open = editable && !is_cline_target && self.state.model_picker_open;
         let skill_open = editable && self.state.skill_picker_open;
         let attach_disabled = is_workflow_attach_disabled(&self.state);
@@ -14349,7 +14386,7 @@ impl AgentDeskView {
             .relative()
             .flex_shrink_0()
             .child(plus_btn)
-            .when(plus_open, |el| {
+            .when(plus_open && allow_composer_popovers, |el| {
                 use crate::icons::IconName;
                 use crate::ui_kit::{menu_divider, menu_item_row};
 
@@ -14357,6 +14394,7 @@ impl AgentDeskView {
                 let mention_disabled = false;
                 let menu = div()
                     .id("composer-plus-menu-popover")
+                    .occlude()
                     .absolute()
                     .bottom(px(36.0))
                     .left(px(0.0))
@@ -14459,18 +14497,21 @@ impl AgentDeskView {
                         })
                         .when(attach_disabled, |row| row.opacity(0.45)),
                     );
-                el.child(menu)
+                el.child(deferred(menu))
             })
-            .when(skill_open && !plus_open, |el| {
+            .when(skill_open && !plus_open && allow_composer_popovers, |el| {
                 let w = clamp_composer_popover_width(360.0, 0.0, available_chat_width);
-                el.child(self.render_skill_picker_popover(w, cx))
+                el.child(deferred(self.render_skill_picker_popover(w, cx)))
             })
-            .when(attach_open && editable && !plus_open && !skill_open, |el| {
-                let w = clamp_composer_popover_width(380.0, 0.0, available_chat_width);
-                el.when_some(self.render_composer_attach_popover(w, cx), |el, popover| {
-                    el.child(popover)
-                })
-            });
+            .when(
+                attach_open && editable && !plus_open && !skill_open && allow_composer_popovers,
+                |el| {
+                    let w = clamp_composer_popover_width(380.0, 0.0, available_chat_width);
+                    el.when_some(self.render_composer_attach_popover(w, cx), |el, popover| {
+                        el.child(deferred(popover))
+                    })
+                },
+            );
 
         // Go-style single compact `Agent · Model ▾` capsule pill.
         let is_plain_draft = self.state.new_session_draft.as_ref().is_some_and(|draft| {
@@ -14565,9 +14606,13 @@ impl AgentDeskView {
             .min_w(px(0.0))
             .max_w(px(320.0))
             .child(agent_model_pill)
-            .when(model_picker_open_any, |el| {
+            .when(model_picker_open_any && allow_composer_popovers, |el| {
                 let w = clamp_composer_popover_width(320.0, 34.0, available_chat_width);
-                el.child(self.render_unified_agent_model_popover(show_agent_segment, w, cx))
+                el.child(deferred(self.render_unified_agent_model_popover(
+                    show_agent_segment,
+                    w,
+                    cx,
+                )))
             });
 
         let toolbar_row = div()
@@ -15032,70 +15077,69 @@ impl AgentDeskView {
                     ))
                 });
 
-            let pill_wrap =
-                div()
-                    .relative()
-                    .flex_shrink_0()
-                    .child(pill_btn)
-                    .when(menu_open, |el| {
-                        let mut list = div()
-                            .id("composer-draft-project-popover-scroll")
-                            .max_h(px(220.0))
-                            .overflow_y_scroll()
-                            .overflow_x_hidden()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0));
-                        for (idx, (name, ws_path)) in selectable_projects.into_iter().enumerate() {
-                            let is_current = ws_path.trim() == current_ws;
-                            let pick_name = name.clone();
-                            let pick_ws = ws_path.clone();
-                            list = list.child(
-                                menu_item_row(
-                                    ("composer-draft-project-opt", idx),
-                                    Some(crate::icons::IconName::Folder),
-                                    name,
-                                    false,
-                                    is_current,
-                                    is_current,
-                                    p,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _event, _window, cx| {
-                                        this.composer_draft_project_menu_open = false;
-                                        if this
-                                            .state
-                                            .set_draft_project(pick_name.clone(), pick_ws.clone())
-                                        {
-                                            this.sync_composer_state(cx);
-                                            this.request_skills_discovery(cx);
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                            );
-                        }
-                        el.child(
-                            div()
-                                .id("composer-draft-project-popover")
-                                .absolute()
-                                .bottom(px(30.0))
-                                .left(px(0.0))
-                                .w(px(248.0))
-                                .p(px(5.0))
-                                .rounded(px(10.0))
-                                .border_1()
-                                .border_color(p.menu_border)
-                                .bg(p.menu_bg)
-                                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(|_event, _window, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(list),
-                        )
-                    });
+            let pill_wrap = div().relative().flex_shrink_0().child(pill_btn).when(
+                menu_open && allow_composer_popovers,
+                |el| {
+                    let mut list = div()
+                        .id("composer-draft-project-popover-scroll")
+                        .max_h(px(220.0))
+                        .overflow_y_scroll()
+                        .overflow_x_hidden()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0));
+                    for (idx, (name, ws_path)) in selectable_projects.into_iter().enumerate() {
+                        let is_current = ws_path.trim() == current_ws;
+                        let pick_name = name.clone();
+                        let pick_ws = ws_path.clone();
+                        list = list.child(
+                            menu_item_row(
+                                ("composer-draft-project-opt", idx),
+                                Some(crate::icons::IconName::Folder),
+                                name,
+                                false,
+                                is_current,
+                                is_current,
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _event, _window, cx| {
+                                    this.composer_draft_project_menu_open = false;
+                                    if this
+                                        .state
+                                        .set_draft_project(pick_name.clone(), pick_ws.clone())
+                                    {
+                                        this.sync_composer_state(cx);
+                                        this.request_skills_discovery(cx);
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        );
+                    }
+                    el.child(deferred(
+                        div()
+                            .id("composer-draft-project-popover")
+                            .occlude()
+                            .absolute()
+                            .bottom(px(30.0))
+                            .left(px(0.0))
+                            .w(px(248.0))
+                            .p(px(5.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(p.menu_border)
+                            .bg(p.menu_bg)
+                            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(|_event, _window, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(list),
+                    ))
+                },
+            );
 
             let group_pill = if draft.branch_source.is_none()
                 && draft.parent_session_id.is_none()
@@ -15350,9 +15394,10 @@ impl AgentDeskView {
                 .relative()
                 .flex_shrink_0()
                 .child(thread_pill_btn)
-                .when(thread_open, |el| {
+                .when(thread_open && allow_composer_popovers, |el| {
                     let mut menu = div()
                         .id("composer-thread-popover")
+                        .occlude()
                         .absolute()
                         .bottom(px(30.0))
                         .left(px(0.0))
@@ -15513,7 +15558,7 @@ impl AgentDeskView {
                         );
                     }
 
-                    el.child(menu)
+                    el.child(deferred(menu))
                 });
 
             Some(
