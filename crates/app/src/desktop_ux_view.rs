@@ -266,6 +266,14 @@ impl AgentDeskView {
             cx.notify();
             return;
         }
+        if self.state.slash_skill_popup.is_open() {
+            self.state.slash_skill_popup.dismiss();
+            self.composer.update(cx, |composer, _cx| {
+                composer.set_popup_capture(false);
+            });
+            cx.notify();
+            return;
+        }
         if self.state.agent_picker_open
             || self.state.model_picker_open
             || self.state.skill_picker_open

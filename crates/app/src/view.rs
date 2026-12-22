@@ -2201,13 +2201,21 @@ impl AgentDeskView {
             let confirm_weak = view_weak.clone();
             input.set_on_popup_confirm(move |window, cx| {
                 let _ = confirm_weak.update(cx, |this, cx| {
-                    this.handle_at_mention_confirm(window, cx);
+                    if this.state.attachments.at_mention.should_capture_keys() {
+                        this.handle_at_mention_confirm(window, cx);
+                    } else if this.state.slash_skill_popup.is_open() {
+                        this.handle_slash_skill_confirm(window, cx);
+                    }
                 });
             });
             let navigate_weak = view_weak.clone();
             input.set_on_navigate(move |delta, _window, cx| {
                 let _ = navigate_weak.update(cx, |this, cx| {
-                    this.handle_at_mention_navigate(delta, cx);
+                    if this.state.attachments.at_mention.should_capture_keys() {
+                        this.handle_at_mention_navigate(delta, cx);
+                    } else if this.state.slash_skill_popup.is_open() {
+                        this.handle_slash_skill_navigate(delta, cx);
+                    }
                 });
             });
             let esc_weak = view_weak.clone();
@@ -5715,6 +5723,7 @@ impl AgentDeskView {
                     || self.state.agent_picker_open
                     || self.state.model_picker_open
                     || self.state.skill_picker_open
+                    || self.state.slash_skill_popup.is_open()
                     || self.state.workflows.attach_popover_open
                 {
                     self.handle_close_composer_pickers(cx);
@@ -9124,6 +9133,16 @@ impl AgentDeskView {
                         popup.dismiss();
                     }
                 }
+            }
+        }
+        if capture {
+            self.state.slash_skill_popup.reset();
+        } else {
+            self.state
+                .slash_skill_popup
+                .sync_from_composer(&content, cursor);
+            if self.state.slash_skill_popup.is_open() {
+                capture = true;
             }
         }
         self.composer.update(cx, |composer, _cx| {
@@ -14155,6 +14174,191 @@ impl AgentDeskView {
                     .child("×"),
             )
             .into_any_element()
+    }
+
+    /// Up/Down inside the inline `/` skill popup (routed via composer popup capture).
+    fn handle_slash_skill_navigate(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let count = self.state.active_slash_skills().len();
+        self.state.slash_skill_popup.move_selection(delta, count);
+        cx.notify();
+    }
+
+    /// Enter/Tab/click inside the inline `/` skill popup: replaces `/query` with
+    /// `/skill-name ` and applies any bound model hint.
+    fn handle_slash_skill_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.state.slash_skill_popup.query.clone();
+        let selected_name = {
+            let items = self.state.active_slash_skills();
+            if items.is_empty() {
+                None
+            } else {
+                let idx = self
+                    .state
+                    .slash_skill_popup
+                    .selected_index
+                    .min(items.len().saturating_sub(1));
+                Some(items[idx].name.clone())
+            }
+        };
+        let (Some(query), Some(skill_name)) = (query, selected_name) else {
+            self.state.slash_skill_popup.dismiss();
+            self.composer.update(cx, |composer, _cx| {
+                composer.set_popup_capture(false);
+            });
+            cx.notify();
+            return;
+        };
+
+        let content = self.composer.read(cx).content().to_string();
+        let (new_text, new_cursor) =
+            crate::state::apply_slash_skill_selection(&content, &query, &skill_name);
+        let old_len = content.len();
+        self.composer.update(cx, |composer, cx| {
+            composer.replace_byte_range(0..old_len, &new_text, Some(new_cursor), cx);
+        });
+        self.state.slash_skill_popup.reset();
+        self.composer.update(cx, |composer, _cx| {
+            composer.set_popup_capture(false);
+        });
+        self.apply_skill_model_binding_on_select(&skill_name, cx);
+        window.focus(self.composer.read(cx).focus_handle());
+        self.sync_composer_state(cx);
+        cx.notify();
+    }
+
+    /// Inline `/` skill autocomplete popup rendered above the composer.
+    pub(crate) fn render_slash_skill_popup(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        if !self.state.slash_skill_popup.is_open() {
+            return None;
+        }
+        let query = self.state.slash_skill_popup.query.as_ref()?;
+        let items = self.state.active_slash_skills();
+        let selected_idx = if items.is_empty() {
+            0
+        } else {
+            self.state
+                .slash_skill_popup
+                .selected_index
+                .min(items.len().saturating_sub(1))
+        };
+
+        let mut box_el = div()
+            .id("slash-skill-popup")
+            .mx(px(16.0))
+            .mb(px(4.0))
+            .max_h(px(240.0))
+            .overflow_y_scroll()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.bg_raised)
+            .flex()
+            .flex_col();
+
+        if items.is_empty() {
+            box_el = box_el.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child(format!("Không có skill phù hợp với \"/{}\"", query.query)),
+            );
+        } else {
+            for (ix, skill) in items.into_iter().enumerate() {
+                let selected = ix == selected_idx;
+                let skill_name = skill.name.clone();
+                let desc = skill.description.trim().to_string();
+                let source = skill.source.trim().to_string();
+                let binding_label = skill
+                    .model_binding
+                    .as_ref()
+                    .filter(|b| b.mode != agent_desk_core::extensions::ExtensionModelMode::Inherit)
+                    .map(crate::extensions_state::format_model_binding_label);
+
+                let mut top_row = div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .font_family("Menlo")
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if selected {
+                                crate::theme::status_ink_for_hex(0xbfdbfe, p)
+                            } else {
+                                crate::theme::status_ink_for_hex(0x93c5fd, p)
+                            })
+                            .child(format!("/{skill_name}")),
+                    );
+                if let Some(label) = binding_label {
+                    top_row = top_row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(crate::theme::status_tint_for_hex(0x3b82f6, 0.149, p))
+                            .text_xs()
+                            .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
+                            .child(label),
+                    );
+                }
+                if !source.is_empty() {
+                    top_row = top_row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(p.bg_hover)
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(source),
+                    );
+                }
+
+                let mut row = div()
+                    .id(SharedString::from(format!("slash-skill-item-{ix}")))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .bg(if selected {
+                        crate::theme::status_tint_for_hex(0x2563eb, 0.200, p)
+                    } else {
+                        p.bg_raised
+                    })
+                    .hover(|s| s.bg(p.bg_hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.state.slash_skill_popup.selected_index = ix;
+                        this.handle_slash_skill_confirm(window, cx);
+                    }))
+                    .child(top_row);
+                if !desc.is_empty() {
+                    row = row.child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(desc),
+                    );
+                }
+                box_el = box_el.child(row);
+            }
+        }
+        Some(box_el)
     }
 
     /// `@` mention popup listing workspace files for the active query.
