@@ -343,12 +343,28 @@ pub fn map_update_notification(session_id: &str, method: &str, params: &Value) -
         }
         "item/completed" => {
             let item = params.get("item")?;
+            let item_type = item.get("type").and_then(Value::as_str)?;
+            let fallback_tool_name = match item_type {
+                "commandExecution" => Some("run_command"),
+                "fileChange" => Some("file_change"),
+                "mcpToolCall" => Some(""),
+                "webSearch" => Some("web_search"),
+                "plan" => Some("plan"),
+                _ => None,
+            }?;
             let exit_code = item
                 .get("exitCode")
                 .or_else(|| item.get("exit_code"))
                 .and_then(Value::as_i64);
-            let (_, tool_name, title, args) = format_codex_tool_item(item, exit_code)?;
             let item_id = extract_codex_item_id(params, Some(item));
+            let (tool_name, title, args) =
+                if let Some((_, name, title, args)) = format_codex_tool_item(item, exit_code) {
+                    (name, title, args)
+                } else if !item_id.is_empty() {
+                    (fallback_tool_name.to_string(), String::new(), String::new())
+                } else {
+                    return None;
+                };
             let raw_status = item
                 .get("status")
                 .and_then(Value::as_str)
@@ -358,8 +374,7 @@ pub fn map_update_notification(session_id: &str, method: &str, params: &Value) -
             let is_failed = matches!(
                 raw_status.as_str(),
                 "failed" | "declined" | "error" | "cancelled" | "canceled" | "interrupted"
-            ) || (item.get("type").and_then(Value::as_str)
-                == Some("commandExecution")
+            ) || (item_type == "commandExecution"
                 && exit_code.is_some_and(|code| code != 0));
             let status = if is_failed {
                 AcpToolStatus::Failed
@@ -993,6 +1008,56 @@ mod tests {
                 )
                 .is_none()
             );
+        }
+
+        // Regression (Review Important #3): minimal item/completed omitting command/query/server
+        // must still emit completion/failure when item.id is present.
+        let minimal_cmd_fail = map_update_notification(
+            "codex-th-1",
+            "item/completed",
+            &json!({
+                "item": {
+                    "id": "cmd-min",
+                    "type": "commandExecution",
+                    "status": "failed",
+                    "exitCode": 1,
+                    "aggregatedOutput": "permission denied"
+                }
+            }),
+        )
+        .expect("minimal failed commandExecution item/completed must emit");
+        match minimal_cmd_fail {
+            AcpEvent::Update {
+                kind: AcpUpdateKind::ToolActivity,
+                text,
+                tool: Some(tool),
+                ..
+            } => {
+                assert_eq!(text, "");
+                assert_eq!(tool.tool_call_id, "cmd-min");
+                assert_eq!(tool.tool_name, "run_command");
+                assert_eq!(tool.title, "");
+                assert_eq!(tool.status, crate::acp::AcpToolStatus::Failed);
+                assert_eq!(tool.output, "permission denied");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let minimal_search_ok = map_update_notification(
+            "codex-th-1",
+            "item/completed",
+            &json!({ "item": { "id": "ws-1", "type": "webSearch", "status": "completed" } }),
+        )
+        .expect("minimal webSearch item/completed must emit");
+        match minimal_search_ok {
+            AcpEvent::Update {
+                tool: Some(tool), ..
+            } => {
+                assert_eq!(tool.tool_call_id, "ws-1");
+                assert_eq!(tool.tool_name, "web_search");
+                assert_eq!(tool.status, crate::acp::AcpToolStatus::Completed);
+            }
+            other => panic!("unexpected {other:?}"),
         }
     }
 

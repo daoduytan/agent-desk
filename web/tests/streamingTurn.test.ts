@@ -235,3 +235,58 @@ test("resolveStreamingBlocks synthesizes fallback blocks for legacy turns missin
   assert.deepEqual(blocks[0], { kind: "thinking", id: "legacy-thinking", text: "hmm" });
   assert.deepEqual(blocks[1], { kind: "assistantText", id: "legacy-text", text: "hi" });
 });
+
+test("applyStreamingUpdateToTurn ignores huge numeric upstream toolCallIds for seq and preserves rich title on bare completion", () => {
+  let turn = makeTurn({
+    blocks: [
+      {
+        kind: "toolGroup",
+        id: "tools-1",
+        calls: [
+          {
+            id: "call-1734855600123456789",
+            hasUpstreamId: true,
+            toolName: "read",
+            title: "Read Cargo.toml",
+            status: "running",
+          },
+        ],
+      },
+    ],
+  });
+
+  // Bare tool_name completion must not clobber the richer existing title.
+  turn = applyStreamingUpdateToTurn(turn, {
+    kind: "toolActivity",
+    text: "",
+    tool: {
+      toolCallId: "call-1734855600123456789",
+      toolName: "read",
+      title: "read",
+      status: "completed",
+      output: "[workspace]",
+    },
+  });
+  // Subsequent synthetic blocks must keep strictly unique safe IDs despite 19-digit upstream call ID.
+  turn = applyStreamingUpdateToTurn(turn, {
+    kind: "agentMessageChunk",
+    text: "First paragraph",
+  });
+  turn = applyStreamingUpdateToTurn(turn, {
+    kind: "agentThoughtChunk",
+    text: "Second thought",
+  });
+  turn = applyStreamingUpdateToTurn(turn, {
+    kind: "agentMessageChunk",
+    text: "Final answer",
+  });
+
+  const blocks = resolveStreamingBlocks(turn);
+  assert.equal(blocks.length, 4);
+  if (blocks[0].kind === "toolGroup") {
+    assert.equal(blocks[0].calls[0].title, "Read Cargo.toml");
+    assert.equal(blocks[0].calls[0].status, "completed");
+  }
+  const uniqueIds = new Set(blocks.map((b) => b.id));
+  assert.equal(uniqueIds.size, 4);
+});

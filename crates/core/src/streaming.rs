@@ -142,11 +142,25 @@ fn apply_args_to_call(call: &mut StreamingToolCall, args: &str) {
 }
 
 fn update_existing_call(call: &mut StreamingToolCall, tool: &AcpToolUpdate) {
-    if !tool.tool_name.trim().is_empty() {
-        call.tool_name = tool.tool_name.trim().to_string();
+    let incoming_name = tool.tool_name.trim();
+    if !incoming_name.is_empty() {
+        call.tool_name = incoming_name.to_string();
     }
     let incoming_title = tool.title.trim();
-    if !incoming_title.is_empty() && (!tool.output_append || call.title.trim().is_empty()) {
+    let existing_title = call.title.trim();
+    let effective_name = if !incoming_name.is_empty() {
+        incoming_name
+    } else {
+        call.tool_name.trim()
+    };
+    let is_bare_name_downgrade = !existing_title.is_empty()
+        && !effective_name.is_empty()
+        && incoming_title == effective_name
+        && existing_title != effective_name;
+    if !incoming_title.is_empty()
+        && (!tool.output_append || existing_title.is_empty())
+        && !is_bare_name_downgrade
+    {
         call.title = incoming_title.to_string();
     }
     match tool.status {
@@ -676,5 +690,52 @@ mod tests {
                 }]
             })
         );
+    }
+
+    #[test]
+    fn completion_update_with_bare_tool_name_does_not_clobber_rich_existing_title() {
+        let mut blocks = Vec::new();
+        let mut seq = 0u64;
+
+        let start = AcpToolUpdate {
+            tool_call_id: "tc-1".to_string(),
+            tool_name: "read".to_string(),
+            title: "Read Cargo.toml".to_string(),
+            status: AcpToolStatus::Running,
+            ..AcpToolUpdate::default()
+        };
+        apply_streaming_update(
+            &mut blocks,
+            &mut seq,
+            AcpUpdateKind::ToolActivity,
+            "Read Cargo.toml",
+            Some(&start),
+        );
+
+        let complete_bare = AcpToolUpdate {
+            tool_call_id: "tc-1".to_string(),
+            tool_name: "read".to_string(),
+            title: "read".to_string(),
+            status: AcpToolStatus::Completed,
+            output: "[workspace]".to_string(),
+            output_append: false,
+            ..AcpToolUpdate::default()
+        };
+        apply_streaming_update(
+            &mut blocks,
+            &mut seq,
+            AcpUpdateKind::ToolActivity,
+            "",
+            Some(&complete_bare),
+        );
+
+        match &blocks[0] {
+            StreamingBlock::ToolGroup { calls, .. } => {
+                assert_eq!(calls[0].title, "Read Cargo.toml");
+                assert_eq!(calls[0].status, AcpToolStatus::Completed);
+                assert_eq!(calls[0].output, "[workspace]");
+            }
+            other => panic!("expected ToolGroup, got {other:?}"),
+        }
     }
 }

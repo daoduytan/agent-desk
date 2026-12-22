@@ -1131,11 +1131,12 @@ pub fn parse_session_update(params: &Value) -> Option<ParsedSessionUpdate> {
         .or_else(|| update.get("input"));
     let args = format_tool_args_value(raw_input);
 
+    let is_tool_update = session_update == "tool_call_update";
     let derived_title = if !title.is_empty() {
         title.to_string()
     } else if let Some(from_input) = derive_tool_title_from_input(&tool_name, raw_input) {
         from_input
-    } else if !tool_name.is_empty() {
+    } else if !tool_name.is_empty() && (!is_tool_update || tool_call_id.is_empty()) {
         tool_name.clone()
     } else {
         String::new()
@@ -1164,8 +1165,8 @@ pub fn parse_session_update(params: &Value) -> Option<ParsedSessionUpdate> {
 
     let text = if !derived_title.is_empty() {
         derived_title.clone()
-    } else if let Some(ct) = content_text {
-        ct
+    } else if used_content_as_fallback_text {
+        content_text.unwrap_or_default()
     } else if !tool_call_id.is_empty() {
         String::new()
     } else {
@@ -1718,6 +1719,45 @@ mod tests {
         }))
         .expect("msg");
         assert!(msg.tool.is_none());
+
+        // Regression (Review Important #1 & #2):
+        // 1) tool_call_update with toolCallId + kind (no title) must NOT emit bare tool_name as title/text.
+        let bare_kind_update = parse_session_update(&json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-1",
+                "kind": "read",
+                "status": "completed",
+                "rawOutput": "file contents"
+            }
+        }))
+        .expect("bare-kind update should parse");
+        assert_eq!(bare_kind_update.text, "");
+        let bare_tool = bare_kind_update.tool.expect("tool metadata");
+        assert_eq!(bare_tool.title, "");
+        assert_eq!(bare_tool.tool_name, "read");
+        assert_eq!(bare_tool.status, AcpToolStatus::Completed);
+        assert_eq!(bare_tool.output, "file contents");
+
+        // 2) tool_call_update with toolCallId + flat text content (no title) must keep output
+        // strictly in tool.output and NOT leak multi-line output into text/activity.
+        let flat_content_update = parse_session_update(&json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-1",
+                "status": "completed",
+                "content": [
+                    { "type": "text", "text": "line 1\nline 2 of huge output" }
+                ]
+            }
+        }))
+        .expect("flat content update should parse");
+        assert_eq!(flat_content_update.text, "");
+        let flat_tool = flat_content_update.tool.expect("flat tool metadata");
+        assert_eq!(flat_tool.title, "");
+        assert_eq!(flat_tool.output, "line 1\nline 2 of huge output");
     }
 
     #[test]

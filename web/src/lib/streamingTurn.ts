@@ -45,7 +45,11 @@ function nextSeqFromBlocks(blocks: readonly StreamingBlock[]): number {
     const match = /-(\d+)$/.exec(id);
     if (match) {
       const parsed = Number.parseInt(match[1], 10);
-      if (Number.isFinite(parsed) && parsed > maxSeq) {
+      if (
+        Number.isSafeInteger(parsed) &&
+        parsed < Number.MAX_SAFE_INTEGER &&
+        parsed > maxSeq
+      ) {
         maxSeq = parsed;
       }
     }
@@ -54,7 +58,9 @@ function nextSeqFromBlocks(blocks: readonly StreamingBlock[]): number {
     scan(block.id);
     if (block.kind === "toolGroup") {
       for (const call of block.calls) {
-        scan(call.id);
+        if (!call.hasUpstreamId) {
+          scan(call.id);
+        }
       }
     }
   }
@@ -140,7 +146,18 @@ function updateExistingCall(call: StreamingToolCall, tool: AcpToolUpdate): void 
     call.toolName = incomingName;
   }
   const incomingTitle = (tool.title ?? "").trim();
-  if (incomingTitle && (!tool.outputAppend || !call.title.trim())) {
+  const existingTitle = call.title.trim();
+  const effectiveName = incomingName || (call.toolName ?? "").trim();
+  const isBareNameDowngrade =
+    Boolean(existingTitle) &&
+    Boolean(effectiveName) &&
+    incomingTitle === effectiveName &&
+    existingTitle !== effectiveName;
+  if (
+    incomingTitle &&
+    (!tool.outputAppend || !existingTitle) &&
+    !isBareNameDowngrade
+  ) {
     call.title = incomingTitle;
   }
   const nextStatus = normalizeStatus(tool.status);
