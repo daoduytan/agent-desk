@@ -739,6 +739,23 @@ pub fn session_menu_height_px(items: &[SessionMenuItem]) -> f32 {
     h
 }
 
+/// Collapses any whitespace/newline sequence (including Unicode line/paragraph separators)
+/// into single spaces so a streaming activity string always renders on one line while
+/// preserving code/command characters such as `*`, `_`, `` ` ``, and `#`.
+pub fn format_single_line_activity(raw: &str) -> String {
+    let mut out = String::new();
+    for part in raw.split(|c: char| c.is_whitespace() || matches!(c, '\u{2028}' | '\u{2029}')) {
+        if part.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    out
+}
+
 /// Strips light Markdown markers so a session summary reads cleanly on one line.
 pub fn strip_markdown_summary(raw: &str) -> String {
     let mut out = String::new();
@@ -1163,6 +1180,15 @@ mod tests {
             strip_markdown_summary("**Fixed** `bug` in _parser_ ## now"),
             "Fixed bug in parser now"
         );
+        assert_eq!(
+            format_single_line_activity("```rust\nfn main() {\r\n    let x = a_b;\n}\n```"),
+            "```rust fn main() { let x = a_b; } ```"
+        );
+        assert_eq!(
+            format_single_line_activity("  line 1\u{2028}line 2\u{2029}line 3\t\n  "),
+            "line 1 line 2 line 3"
+        );
+        assert_eq!(format_single_line_activity("   \n\t\r\n "), "");
     }
 
     #[test]

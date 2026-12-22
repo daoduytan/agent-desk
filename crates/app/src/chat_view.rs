@@ -125,6 +125,12 @@ pub fn should_show_streaming_header_activity(activity: &str, blocks: &[Streaming
     !has_running_tool
 }
 
+/// Formats the streaming activity chip text as a single line before truncating.
+fn streaming_activity_chip_label(activity: &str) -> String {
+    let single_line = crate::inbox_state::format_single_line_activity(activity);
+    truncate_with_ellipsis(&single_line, TOOL_LABEL_MAX_CHARS)
+}
+
 /// Renders the streaming turn's active tool/status chip with `min_w(0)` +
 /// `truncate()` so long commands never force the streaming turn wider than the
 /// chat column on window resize.
@@ -142,7 +148,7 @@ fn streaming_activity_chip(activity: &str, p: &ThemeTokens) -> Div {
         .font_family("Menlo")
         .text_size(px(11.0))
         .text_color(p.link_ink)
-        .child(truncate_with_ellipsis(activity, TOOL_LABEL_MAX_CHARS))
+        .child(streaming_activity_chip_label(activity))
 }
 
 /// Returns `true` when the chat stream is tall enough and scrolled up at least `threshold_px`.
@@ -328,6 +334,26 @@ pub fn build_chat_toc_entries(chat_rows: &[ChatRow], messages: &[ChatMessage]) -
         });
     }
     out
+}
+
+/// Returns `true` when `msg.content` should be rendered as a markdown body
+/// inside a message row. Hides synthesized tool placeholder text when the
+/// message also renders its own tool card so commands aren't duplicated.
+pub(crate) fn should_render_message_content(
+    msg: &ChatMessage,
+    is_user: bool,
+    show_tool_card: bool,
+) -> bool {
+    if msg.content.trim().is_empty() {
+        return false;
+    }
+    if !is_user
+        && show_tool_card
+        && crate::state::is_synthesized_tool_content(&msg.tool_name, &msg.content)
+    {
+        return false;
+    }
+    true
 }
 
 /// Smart one-line tool step label ported from
@@ -2969,9 +2995,8 @@ impl AgentDeskView {
                 })
                 .unwrap_or_else(|| parent_session_id.clone());
             let sub_activity = sub_info
-                .map(|s| s.activity.trim())
-                .filter(|a| !a.is_empty())
-                .map(str::to_string);
+                .map(|s| crate::inbox_state::format_single_line_activity(&s.activity))
+                .filter(|a| !a.is_empty());
             let subtitle = match sub_activity {
                 Some(act) => format!("Subagent of \"{parent_title}\" · {act}"),
                 None => format!("Subagent of \"{parent_title}\""),
@@ -3893,7 +3918,9 @@ impl AgentDeskView {
                 container.child(self.render_message_thinking(row_ix, msg, p, view_entity.clone()));
         }
 
-        if !msg.content.trim().is_empty() {
+        let show_tool_card =
+            !msg.tool_name.trim().is_empty() && !should_hide_redundant_subagent_tool_block(msg);
+        if should_render_message_content(msg, is_user, show_tool_card) {
             let body_color = if is_user {
                 p.msg_user_ink
             } else if is_system && !is_subagent_task_card {
@@ -3925,7 +3952,7 @@ impl AgentDeskView {
             ));
         }
 
-        if !msg.tool_name.trim().is_empty() && !should_hide_redundant_subagent_tool_block(msg) {
+        if show_tool_card {
             container = container.child(self.render_message_tool(row_ix, msg, p, view_entity));
         }
 
@@ -5151,6 +5178,11 @@ mod tests {
                 .is_some()
         );
         assert_eq!(chip.style().overflow.x, Some(gpui::Overflow::Hidden));
+        let single_line =
+            streaming_activity_chip_label("```rust\nfn main() {\r\n    println!(\"hi\");\n}\n```");
+        assert_eq!(single_line, "```rust fn main() { println!(\"hi\"); } ```");
+        assert!(!single_line.contains('\n'));
+        assert!(!single_line.contains('\r'));
     }
 
     #[test]
@@ -5287,5 +5319,44 @@ mod tests {
             "Summarizing",
             &done_blocks
         ));
+    }
+
+    #[test]
+    fn should_render_message_content_hides_synthesized_tool_duplicate_when_tool_card_shown() {
+        let cmd_msg = ChatMessage {
+            id: "m1".into(),
+            session_id: "s1".into(),
+            step_index: 1,
+            role: "assistant".into(),
+            content: r#"Running command: "git diff -- web/src/components/SessionDetail.tsx""#
+                .into(),
+            thinking: "Initial assumption was to begin patching".into(),
+            tool_name: "run_command".into(),
+            tool_args: r#"{"CommandLine":"git diff -- web/src/components/SessionDetail.tsx"}"#
+                .into(),
+            ..Default::default()
+        };
+        assert!(!should_render_message_content(&cmd_msg, false, true));
+        // Still render if the tool card itself is hidden (e.g. redundant subagent launch).
+        assert!(should_render_message_content(&cmd_msg, false, false));
+        // Never hide user message content.
+        assert!(should_render_message_content(&cmd_msg, true, true));
+
+        let named_prefix_msg = ChatMessage {
+            content: "read_file: SessionDetail.tsx".into(),
+            tool_name: "read_file".into(),
+            ..cmd_msg.clone()
+        };
+        assert!(!should_render_message_content(
+            &named_prefix_msg,
+            false,
+            true
+        ));
+
+        let prose_msg = ChatMessage {
+            content: "Checking git diff now:".into(),
+            ..cmd_msg.clone()
+        };
+        assert!(should_render_message_content(&prose_msg, false, true));
     }
 }

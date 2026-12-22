@@ -4103,13 +4103,17 @@ impl WorkspaceState {
                                 self.streaming_pending_thinking_break
                                     .insert(session_id.clone());
                             }
-                            if !text.trim().is_empty() {
-                                turn.activity = text.clone();
+                            let single_line =
+                                crate::inbox_state::format_single_line_activity(&text);
+                            if !single_line.is_empty() {
+                                turn.activity = single_line;
                             }
                         }
                         AcpUpdateKind::OtherSummary => {
-                            if !text.trim().is_empty() {
-                                turn.activity = text.clone();
+                            let single_line =
+                                crate::inbox_state::format_single_line_activity(&text);
+                            if !single_line.is_empty() {
+                                turn.activity = single_line;
                             }
                         }
                     }
@@ -7616,6 +7620,22 @@ pub fn build_secondary_pane_subagent_slots(
     slots
 }
 
+/// Returns `true` when `content` is synthesized tool-step placeholder text
+/// (e.g. `"Running command: ..."`, `"Tool: ..."`, `"<tool_name>: ..."`) rather
+/// than standalone assistant prose.
+pub fn is_synthesized_tool_content(tool_name: &str, content: &str) -> bool {
+    let tool = tool_name.trim();
+    let text = content.trim();
+    if tool.is_empty() || text.is_empty() {
+        return false;
+    }
+    text.starts_with("Running command:")
+        || text.starts_with("Tool:")
+        || text.starts_with("Chạy lệnh:")
+        || text.starts_with("Công cụ:")
+        || text.starts_with(&format!("{tool}:"))
+}
+
 /// Returns `true` for pure tool-step messages that collapse into `ChatRow::ToolGroup`
 /// (matching Go `isToolOnlyStep`).
 pub fn is_tool_only_message(msg: &ChatMessage) -> bool {
@@ -7633,15 +7653,7 @@ pub fn is_tool_only_message(msg: &ChatMessage) -> bool {
     if text.is_empty() {
         return true;
     }
-    let tool_name = msg.tool_name.trim();
-    if !tool_name.is_empty() {
-        return text.starts_with("Running command:")
-            || text.starts_with("Tool:")
-            || text.starts_with("Chạy lệnh:")
-            || text.starts_with("Công cụ:")
-            || text.starts_with(&format!("{tool_name}:"));
-    }
-    false
+    is_synthesized_tool_content(&msg.tool_name, text)
 }
 
 /// Aggregates up to 4 `(tool_name_or_thinking, count)` badges in first-seen order
@@ -18384,6 +18396,60 @@ mod tests {
             .unwrap();
         assert_eq!(done.summary, "Đã hoàn tất cập nhật live summary.");
         assert_eq!(state.effective_session_activity(done), "");
+    }
+
+    #[test]
+    fn live_turn_activity_collapses_multiline_code_to_single_line() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.apply_acp_event(
+            AcpEvent::SessionCreated {
+                session_id: "agy-multiline-act".to_string(),
+                workspace_path: "/ws/app".to_string(),
+                project_name: "app".to_string(),
+                prompt: "Stream code".to_string(),
+                attachments: Vec::new(),
+            },
+            1_000,
+        );
+        state.apply_acp_event(
+            AcpEvent::Update {
+                session_id: "agy-multiline-act".to_string(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "```rust\nfn main() {\r\n    println!(\"hi\");\n}\n```".to_string(),
+                tool: None,
+            },
+            1_100,
+        );
+        let running = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "agy-multiline-act")
+            .unwrap();
+        let act = state.effective_session_activity(running);
+        assert_eq!(act, "```rust fn main() { println!(\"hi\"); } ```");
+        assert!(!act.contains('\n'));
+        assert!(!act.contains('\r'));
+
+        state.apply_acp_event(
+            AcpEvent::Update {
+                session_id: "agy-multiline-act".to_string(),
+                kind: AcpUpdateKind::OtherSummary,
+                text: "  line 1\u{2028}line 2\tline 3  ".to_string(),
+                tool: None,
+            },
+            1_200,
+        );
+        let running = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "agy-multiline-act")
+            .unwrap();
+        assert_eq!(
+            state.effective_session_activity(running),
+            "line 1 line 2 line 3"
+        );
     }
 
     #[test]
