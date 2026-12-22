@@ -1,10 +1,20 @@
+import { parseSessionFileHref } from "./markdownFiles.ts";
+
 export type InlineNode =
   | { type: "text"; text: string }
   | { type: "bold"; children: InlineNode[] }
   | { type: "italic"; children: InlineNode[] }
   | { type: "strike"; children: InlineNode[] }
   | { type: "code"; text: string }
-  | { type: "link"; label: InlineNode[]; url: string };
+  | { type: "link"; label: InlineNode[]; url: string }
+  | {
+      type: "file_link";
+      label: InlineNode[];
+      path: string;
+      line?: number;
+      endLine?: number;
+      kind: "markdown" | "code";
+    };
 
 export interface MarkdownListItem {
   task: boolean | null;
@@ -120,6 +130,20 @@ export function parseInlineNodes(input: string): InlineNode[] {
           if (isSafeHttpUrl(url)) {
             flushText();
             out.push({ type: "link", label: parseInlineNodes(label), url });
+            i = end + 1;
+            continue;
+          }
+          const fileTarget = parseSessionFileHref(url);
+          if (fileTarget) {
+            flushText();
+            out.push({
+              type: "file_link",
+              label: parseInlineNodes(label),
+              path: fileTarget.path,
+              ...(fileTarget.line !== undefined ? { line: fileTarget.line } : {}),
+              ...(fileTarget.endLine !== undefined ? { endLine: fileTarget.endLine } : {}),
+              kind: fileTarget.kind,
+            });
             i = end + 1;
             continue;
           }

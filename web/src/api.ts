@@ -55,13 +55,18 @@ import {
   type RemoteRepoCandidate,
   type RepoBranch,
   type ResumeWorkflowRunInput,
+  type SaveSessionMarkdownRequest,
+  type SaveSessionMarkdownResponse,
   type SecretKVInput,
   type Session,
   type SessionDiffSummary,
   type SessionFileDiff,
+  type SessionFileKind,
   type SessionGroup,
   type SessionLabel,
   type SessionLifecycleState,
+  type SessionMarkdownContentResponse,
+  type SessionMarkdownListResponse,
   type SetGroupSessionsResponse,
   type SkillContentResult,
   type SkillsResponse,
@@ -1829,4 +1834,98 @@ export function importExternalMcp(input: {
       body: JSON.stringify(input),
     }
   );
+}
+
+export class MarkdownConflictError extends ApiError {
+  readonly current: SessionMarkdownContentResponse;
+
+  constructor(current: SessionMarkdownContentResponse, message = "File modified on disk") {
+    super(409, message, "conflict");
+    this.name = "MarkdownConflictError";
+    this.current = current;
+  }
+}
+
+export function listSessionMarkdownFiles(
+  sessionId: string,
+  kind?: "all" | SessionFileKind
+): Promise<SessionMarkdownListResponse> {
+  const qs = kind && kind !== "all" ? `?kind=${encodeURIComponent(kind)}` : "";
+  return requestJson<SessionMarkdownListResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/markdown${qs}`
+  );
+}
+
+export async function getSessionMarkdownFile(
+  sessionId: string,
+  path: string,
+  ifNoneMatch?: string
+): Promise<SessionMarkdownContentResponse | null> {
+  const params = new URLSearchParams({ path });
+  if (ifNoneMatch) params.set("ifNoneMatch", ifNoneMatch);
+  const headers = new Headers();
+  headers.set("ngrok-skip-browser-warning", "true");
+  const res = await fetch(
+    `/api/sessions/${encodeURIComponent(sessionId)}/markdown/file?${params.toString()}`,
+    { credentials: "same-origin", headers }
+  );
+  if (res.status === 304) return null;
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    let code: string | undefined;
+    try {
+      const parsed = (await res.json()) as { error?: unknown; code?: unknown };
+      if (typeof parsed.error === "string" && parsed.error.trim()) message = parsed.error.trim();
+      if (typeof parsed.code === "string" && parsed.code.trim()) code = parsed.code.trim();
+    } catch {
+      // ignore
+    }
+    throw new ApiRequestError(res.status, message, code);
+  }
+  return (await res.json()) as SessionMarkdownContentResponse;
+}
+
+export async function saveSessionMarkdownFile(
+  sessionId: string,
+  req: SaveSessionMarkdownRequest
+): Promise<SaveSessionMarkdownResponse> {
+  const headers = new Headers({
+    "Content-Type": "application/json",
+    "ngrok-skip-browser-warning": "true",
+  });
+  const res = await fetch(
+    `/api/sessions/${encodeURIComponent(sessionId)}/markdown/file`,
+    {
+      method: "PUT",
+      credentials: "same-origin",
+      headers,
+      body: JSON.stringify(req),
+    }
+  );
+  if (res.status === 409) {
+    try {
+      const parsed = (await res.json()) as {
+        error?: string;
+        current?: SessionMarkdownContentResponse;
+      };
+      if (parsed.current) {
+        throw new MarkdownConflictError(parsed.current, parsed.error || "File modified on disk");
+      }
+    } catch (err) {
+      if (err instanceof MarkdownConflictError) throw err;
+    }
+  }
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    let code: string | undefined;
+    try {
+      const parsed = (await res.json()) as { error?: unknown; code?: unknown };
+      if (typeof parsed.error === "string" && parsed.error.trim()) message = parsed.error.trim();
+      if (typeof parsed.code === "string" && parsed.code.trim()) code = parsed.code.trim();
+    } catch {
+      // ignore
+    }
+    throw new ApiRequestError(res.status, message, code);
+  }
+  return (await res.json()) as SaveSessionMarkdownResponse;
 }

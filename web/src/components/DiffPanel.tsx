@@ -16,6 +16,7 @@ interface DiffPanelProps {
   sessionId: string;
   refreshSignal: number;
   editors?: EditorsSnapshot | null;
+  onOpenFile?: (path: string) => void;
 }
 
 type ScopeMode = "task" | "all";
@@ -45,6 +46,7 @@ export function DiffPanel({
   sessionId,
   refreshSignal,
   editors,
+  onOpenFile,
 }: DiffPanelProps) {
   const [summary, setSummary] = useState<SessionDiffSummary | null>(null);
   const [loading, setLoading] = useState(true);
@@ -277,6 +279,19 @@ export function DiffPanel({
                           <span className="stat-del">-{file.deletions}</span>
                         )}
                       </>
+                    )}
+                    {onOpenFile && !file.isBinary && file.status !== "deleted" && (
+                      <button
+                        type="button"
+                        className="diff-open-btn"
+                        title={`Open & review ${file.path}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenFile(file.path);
+                        }}
+                      >
+                        Open &amp; review
+                      </button>
                     )}
                     {canOpenInEditor && file.status !== "deleted" && (
                       <button

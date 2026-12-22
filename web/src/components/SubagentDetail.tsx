@@ -4,6 +4,7 @@ import {
   decidePermission,
   formatApiError,
   getSubagentMessages,
+  sendSessionPrompt,
   stopSubagent,
 } from "../api";
 import {
@@ -34,6 +35,9 @@ import {
 } from "../types";
 import { CollapsibleBlock } from "./CollapsibleBlock";
 import { MarkdownContent } from "./MarkdownContent";
+import { MarkdownFileChips } from "./MarkdownFileChips";
+import { MarkdownPanel } from "./MarkdownPanel";
+import { extractMarkdownToolFiles } from "../lib/markdownFiles";
 import { PermissionCard } from "./PermissionCard";
 import { QuestionWizardCard } from "./QuestionWizardCard";
 import { StatusSpinner } from "./StatusSpinner";
@@ -63,6 +67,24 @@ export function SubagentDetail({
   onSubagentStateChanged,
 }: SubagentDetailProps) {
   const [fetchedParent, setFetchedParent] = useState<Session | null>(null);
+  const [openFile, setOpenFile] = useState<{
+    path: string;
+    line?: number | null;
+    endLine?: number | null;
+    seq: number;
+  } | null>(null);
+
+  const handleOpenSubagentFile = useCallback(
+    (path: string, line?: number, endLine?: number) => {
+      setOpenFile((prev) => ({
+        path,
+        line: line ?? null,
+        endLine: endLine ?? null,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+    },
+    []
+  );
   const [fetchedSubagent, setFetchedSubagent] = useState<SubagentInfo | null>(
     null
   );
@@ -598,7 +620,18 @@ export function SubagentDetail({
         ) : (
           buildChatStreamItems(messages, { isSubagentView: true }).map((streamItem) => {
             if (streamItem.type === "tool_group") {
-              return <ToolGroup key={streamItem.key} steps={streamItem.steps} />;
+              const mdFiles = extractMarkdownToolFiles(streamItem.steps);
+              return (
+                <div key={streamItem.key} className="tool-group-with-chips">
+                  <ToolGroup steps={streamItem.steps} />
+                  {mdFiles.length > 0 && (
+                    <MarkdownFileChips
+                      files={mdFiles}
+                      onOpenFile={(p) => handleOpenSubagentFile(p)}
+                    />
+                  )}
+                </div>
+              );
             }
             if (streamItem.type !== "message") {
               return null;
@@ -635,7 +668,10 @@ export function SubagentDetail({
                   </div>
                   {msg.content.trim().length > 0 && (
                     <div className="subagent-task-body">
-                      <MarkdownContent content={msg.content} />
+                      <MarkdownContent
+                        content={msg.content}
+                        onOpenFileLink={handleOpenSubagentFile}
+                      />
                     </div>
                   )}
                 </div>
@@ -676,7 +712,10 @@ export function SubagentDetail({
                     (isUser ? (
                       <div>{msg.content}</div>
                     ) : (
-                      <MarkdownContent content={msg.content} />
+                      <MarkdownContent
+                        content={msg.content}
+                        onOpenFileLink={handleOpenSubagentFile}
+                      />
                     ))}
 
                   {msg.attachments.length > 0 && (
@@ -684,11 +723,22 @@ export function SubagentDetail({
                       className="msg-meta"
                       style={{ marginTop: 6, padding: 0 }}
                     >
-                      {msg.attachments.map((att) => (
-                        <span key={att.id || att.name} className="project-tag">
-                          📎 {att.name}
-                        </span>
-                      ))}
+                      {msg.attachments.map((att) =>
+                        !att.isImage && att.kind === "workspace" && att.relPath ? (
+                          <button
+                            key={att.id || att.name}
+                            type="button"
+                            className="project-tag msg-attachment-chip--clickable"
+                            onClick={() => handleOpenSubagentFile(att.relPath!)}
+                          >
+                            📄 {att.name}
+                          </button>
+                        ) : (
+                          <span key={att.id || att.name} className="project-tag">
+                            📎 {att.name}
+                          </span>
+                        )
+                      )}
                     </div>
                   )}
                 </div>
@@ -796,6 +846,24 @@ export function SubagentDetail({
 
         <div ref={chatEndRef} />
       </div>
+
+      {openFile && (
+        <div className="session-right-split-pane">
+          <MarkdownPanel
+            sessionId={parentSession.id}
+            initialPath={openFile.path}
+            initialLine={openFile.line}
+            initialEndLine={openFile.endLine}
+            openSeq={openFile.seq}
+            refreshSignal={refreshSignal}
+            onSendPrompt={async (reviewPrompt) => {
+              await sendSessionPrompt(parentSession.id, { prompt: reviewPrompt });
+              setOpenFile(null);
+            }}
+            onClose={() => setOpenFile(null)}
+          />
+        </div>
+      )}
 
       <VoiceStatusStrip embedded />
       <footer className="subagent-footer">
