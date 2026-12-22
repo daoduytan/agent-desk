@@ -12388,6 +12388,7 @@ impl AgentDeskView {
         Some(
             div()
                 .id("header-popover-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .on_click(cx.listener(|this, _event, _window, cx| {
@@ -12400,6 +12401,7 @@ impl AgentDeskView {
                 .child(crate::motion::with_overlay_enter(
                     div()
                         .id("header-popover-card")
+                        .occlude()
                         .absolute()
                         .left(pos_left)
                         .top(pos_top)
