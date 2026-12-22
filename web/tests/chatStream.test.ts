@@ -4,7 +4,9 @@ import {
   buildChatStreamItems,
   formatToolStepLabel,
   getExpandableToolOutput,
+  isSynthesizedToolContent,
   isToolOnlyMessage,
+  shouldRenderMessageContent,
   shouldShowScrollToBottom,
   toolGroupSummaryBadges,
 } from "../src/lib/chatStream.ts";
@@ -81,6 +83,36 @@ test("buildChatStreamItems inserts BranchDivider and groups consecutive tool ste
   if (items[2]?.type === "tool_group") {
     assert.equal(items[2].steps.length, 2);
   }
+});
+
+test("shouldRenderMessageContent hides synthesized tool duplicate when tool block is shown", () => {
+  const cmdMsg = makeMsg({
+    role: "assistant",
+    thinking: "Checking git diff first",
+    toolName: "run_command",
+    toolArgs: JSON.stringify({ CommandLine: "git diff -- web/src/components/SessionDetail.tsx" }),
+    content: 'Running command: "git diff -- web/src/components/SessionDetail.tsx"',
+  });
+  assert.equal(isSynthesizedToolContent("run_command", cmdMsg.content), true);
+  assert.equal(shouldRenderMessageContent(cmdMsg, false, true), false);
+  assert.equal(shouldRenderMessageContent(cmdMsg, false, false), true);
+  assert.equal(shouldRenderMessageContent(cmdMsg, true, true), true);
+
+  const namedPrefixMsg = makeMsg({
+    role: "assistant",
+    thinking: "Reading component",
+    toolName: "read_file",
+    content: "read_file: SessionDetail.tsx",
+  });
+  assert.equal(shouldRenderMessageContent(namedPrefixMsg, false, true), false);
+
+  const proseMsg = makeMsg({
+    role: "assistant",
+    thinking: "Explaining next step",
+    toolName: "run_command",
+    content: "Checking git diff now:",
+  });
+  assert.equal(shouldRenderMessageContent(proseMsg, false, true), true);
 });
 
 test("shouldShowScrollToBottom respects short streams and threshold", () => {

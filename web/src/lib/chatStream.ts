@@ -27,6 +27,31 @@ function compareAscii(a: string, b: string): number {
   return 0;
 }
 
+export function isSynthesizedToolContent(toolName: string, content: string): boolean {
+  const tool = String(toolName || "").trim();
+  const text = String(content || "").trim();
+  if (!tool || !text) return false;
+  return (
+    text.startsWith("Running command:") ||
+    text.startsWith("Tool:") ||
+    text.startsWith("Chạy lệnh:") ||
+    text.startsWith("Công cụ:") ||
+    text.startsWith(`${tool}:`)
+  );
+}
+
+export function shouldRenderMessageContent(
+  msg: ChatMessage,
+  isUser: boolean,
+  showToolBlock: boolean
+): boolean {
+  if (!String(msg.content || "").trim()) return false;
+  if (!isUser && showToolBlock && isSynthesizedToolContent(msg.toolName, msg.content)) {
+    return false;
+  }
+  return true;
+}
+
 export function isToolOnlyMessage(msg: ChatMessage): boolean {
   const role = String(msg.role || "").trim().toLowerCase();
   if (role === "tool") return true;
@@ -36,17 +61,7 @@ export function isToolOnlyMessage(msg: ChatMessage): boolean {
   }
   const text = String(msg.content || "").trim();
   if (!text) return true;
-  const toolName = String(msg.toolName || "").trim();
-  if (toolName) {
-    return (
-      text.startsWith("Running command:") ||
-      text.startsWith("Tool:") ||
-      text.startsWith("Chạy lệnh:") ||
-      text.startsWith("Công cụ:") ||
-      text.startsWith(`${toolName}:`)
-    );
-  }
-  return false;
+  return isSynthesizedToolContent(msg.toolName, text);
 }
 
 function parseToolArgs(raw: string): Record<string, unknown> | null {

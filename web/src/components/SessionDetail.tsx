@@ -152,6 +152,7 @@ import {
   buildChatStreamItems,
   shouldAutoLoadOlder,
   shouldHideRedundantSubagentToolBlock,
+  shouldRenderMessageContent,
   type ResolvedInlineSubagent,
 } from "../lib/chatStream";
 import {
@@ -2724,6 +2725,15 @@ export function SessionDetail({
                 const msg = streamItem.message;
                 const isUser = msg.role === "user";
                 const prettyToolArgs = formatJsonPretty(msg.toolArgs);
+                const showToolBlock =
+                  !isUser &&
+                  msg.toolName.trim().length > 0 &&
+                  !shouldHideRedundantSubagentToolBlock(msg);
+                const showMessageContent = shouldRenderMessageContent(
+                  msg,
+                  isUser,
+                  showToolBlock
+                );
                 const key = streamItem.key;
 
                 return (
@@ -2745,16 +2755,19 @@ export function SessionDetail({
                         />
                       )}
 
-                      {!isUser &&
-                        msg.toolName.trim().length > 0 &&
-                        !shouldHideRedundantSubagentToolBlock(msg) && (
-                          <CollapsibleBlock
-                            label={`🛠 Tool: ${msg.toolName}`}
-                            content={prettyToolArgs || msg.toolArgs || "(không có tham số)"}
-                          />
-                        )}
+                      {showToolBlock && (
+                        <CollapsibleBlock
+                          label={`🛠 Tool: ${msg.toolName}`}
+                          content={
+                            prettyToolArgs ||
+                            msg.toolArgs ||
+                            msg.content.trim() ||
+                            "(không có tham số)"
+                          }
+                        />
+                      )}
 
-                      {msg.content.trim().length > 0 &&
+                      {showMessageContent &&
                         (isUser ? (
                           <div>{msg.content}</div>
                         ) : (

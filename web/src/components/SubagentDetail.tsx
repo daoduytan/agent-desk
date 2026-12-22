@@ -43,7 +43,7 @@ import { PermissionCard } from "./PermissionCard";
 import { QuestionWizardCard } from "./QuestionWizardCard";
 import { StatusSpinner } from "./StatusSpinner";
 import { ToolGroup } from "./ToolGroup";
-import { buildChatStreamItems } from "../lib/chatStream";
+import { buildChatStreamItems, shouldRenderMessageContent } from "../lib/chatStream";
 import { VoiceStatusStrip } from "./VoiceStatusStrip";
 import { useVoiceRuntime } from "../lib/useVoiceRuntime";
 import { dispatchVoiceTranscript } from "../lib/voiceDispatch";
@@ -771,6 +771,13 @@ export function SubagentDetail({
               );
             }
 
+            const showToolBlock = !isUser && msg.toolName.trim().length > 0;
+            const showMessageContent = shouldRenderMessageContent(
+              msg,
+              isUser,
+              showToolBlock
+            );
+
             return (
               <div
                 key={key}
@@ -790,18 +797,19 @@ export function SubagentDetail({
                     />
                   )}
 
-                  {!isUser && msg.toolName.trim().length > 0 && (
+                  {showToolBlock && (
                     <CollapsibleBlock
                       label={`🛠 Tool: ${msg.toolName}`}
                       content={
                         prettyToolArgs ||
                         msg.toolArgs ||
+                        msg.content.trim() ||
                         "(không có tham số)"
                       }
                     />
                   )}
 
-                  {msg.content.trim().length > 0 &&
+                  {showMessageContent &&
                     (isUser ? (
                       <div>{msg.content}</div>
                     ) : (
