@@ -258,16 +258,11 @@ impl AgentDeskView {
     }
 
     pub(crate) fn handle_composer_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.attachments.at_mention.query.is_some() {
+        if self.state.prompt_mention_popup.is_open()
+            || self.state.attachments.at_mention.query.is_some()
+        {
+            self.state.prompt_mention_popup.dismiss();
             self.state.attachments.at_mention.dismiss();
-            self.composer.update(cx, |composer, _cx| {
-                composer.set_popup_capture(false);
-            });
-            cx.notify();
-            return;
-        }
-        if self.state.slash_skill_popup.is_open() {
-            self.state.slash_skill_popup.dismiss();
             self.composer.update(cx, |composer, _cx| {
                 composer.set_popup_capture(false);
             });

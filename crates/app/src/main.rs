@@ -19,6 +19,8 @@ mod markdown_panel_view;
 mod motion;
 mod project_manager_state;
 mod project_manager_view;
+mod prompt_mention_bars;
+mod prompt_mention_picker;
 mod quote_reply;
 mod remote_access_state;
 mod remote_access_view;

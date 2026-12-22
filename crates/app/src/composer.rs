@@ -28,6 +28,12 @@ pub struct ComposerTheme {
     pub placeholder: Rgba,
     pub caret: Rgba,
     pub selection_bg: Rgba,
+    pub mention_skill_fg: Rgba,
+    pub mention_skill_bg: Rgba,
+    pub mention_agent_fg: Rgba,
+    pub mention_agent_bg: Rgba,
+    pub mention_file_fg: Rgba,
+    pub mention_file_bg: Rgba,
 }
 
 impl Default for ComposerTheme {
@@ -43,6 +49,12 @@ impl Default for ComposerTheme {
             placeholder: rgb(0x71717a),
             caret: rgb(0x60a5fa),
             selection_bg: rgba(0x3b82f655),
+            mention_skill_fg: rgb(0xfcd34d),
+            mention_skill_bg: rgba(0xf59e0b2b),
+            mention_agent_fg: rgb(0xc4b5fd),
+            mention_agent_bg: rgba(0x8b5cf62b),
+            mention_file_fg: rgb(0x93c5fd),
+            mention_file_bg: rgba(0x3b82f626),
         }
     }
 }
@@ -64,6 +76,12 @@ impl ComposerTheme {
                 a: 0.30,
                 ..p.focus_ring
             },
+            mention_skill_fg: crate::theme::status_ink_for_hex(0xfcd34d, p),
+            mention_skill_bg: crate::theme::status_tint_for_hex(0xf59e0b, 0.16, p),
+            mention_agent_fg: crate::theme::status_ink_for_hex(0xd8b4fe, p),
+            mention_agent_bg: crate::theme::status_tint_for_hex(0xa855f7, 0.16, p),
+            mention_file_fg: crate::theme::status_ink_for_hex(0x93c5fd, p),
+            mention_file_bg: crate::theme::status_tint_for_hex(0x3b82f6, 0.15, p),
         }
     }
 }
@@ -1431,10 +1449,163 @@ impl LineXLookup {
     }
 }
 
-fn build_marked_line_runs(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineMentionKind {
+    Skill,
+    Agent,
+    File,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineMentionSpan {
+    pub range: Range<usize>,
+    pub kind: InlineMentionKind,
+}
+
+fn is_inline_skill_name_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':' | '-')
+}
+
+fn is_inline_at_token_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | ':' | '-' | '.' | '/')
+}
+
+/// Scans `content` for inline mention tokens (`/skill` at line start, `$skill`, `@agent`,
+/// `@subagent`, `@path/file`) outside inline code spans, fenced code blocks, and emails.
+pub fn find_inline_mention_spans(content: &str) -> Vec<InlineMentionSpan> {
+    if content.is_empty()
+        || (!content.contains('@') && !content.contains('/') && !content.contains('$'))
+    {
+        return Vec::new();
+    }
+    let excluded = crate::attachment_state::find_excluded_code_ranges(content);
+    let in_excluded = |idx: usize| excluded.iter().any(|r| r.contains(&idx));
+    let mut spans: Vec<InlineMentionSpan> = Vec::new();
+
+    // 1. Line-start `/skill-name` (must be followed by whitespace or end-of-line).
+    for line_range in line_byte_ranges(content) {
+        let line = &content[line_range.start..line_range.end];
+        let ws = line
+            .char_indices()
+            .find(|(_, c)| *c != ' ' && *c != '\t')
+            .map_or(line.len(), |(i, _)| i);
+        let tok_start = line_range.start.saturating_add(ws);
+        if tok_start >= line_range.end || in_excluded(tok_start) {
+            continue;
+        }
+        let rest = &content[tok_start..line_range.end];
+        if let Some(after_slash) = rest.strip_prefix('/')
+            && after_slash
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            let name_len = after_slash
+                .char_indices()
+                .find(|(_, c)| !is_inline_skill_name_char(*c))
+                .map_or(after_slash.len(), |(i, _)| i);
+            let tok_end = tok_start.saturating_add(1).saturating_add(name_len);
+            let valid_end = tok_end == line_range.end
+                || content[tok_end..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace);
+            if valid_end {
+                spans.push(InlineMentionSpan {
+                    range: tok_start..tok_end,
+                    kind: InlineMentionKind::Skill,
+                });
+            }
+        }
+    }
+
+    // 2. Inline `$skill-name` and `@agent` / `@subagent` / `@file` tokens.
+    let mut i = 0usize;
+    while i < content.len() {
+        let Some(ch) = content[i..].chars().next() else {
+            break;
+        };
+        if (ch == '$' || ch == '@')
+            && !in_excluded(i)
+            && crate::attachment_state::is_valid_preceding_boundary(content, i)
+        {
+            let after = i.saturating_add(ch.len_utf8());
+            if ch == '$' {
+                let tail = &content[after..];
+                if tail.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+                    let len = tail
+                        .char_indices()
+                        .find(|(_, c)| !is_inline_skill_name_char(*c))
+                        .map_or(tail.len(), |(idx, _)| idx);
+                    let end = after.saturating_add(len);
+                    let valid_end = content[end..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '/');
+                    if valid_end {
+                        spans.push(InlineMentionSpan {
+                            range: i..end,
+                            kind: InlineMentionKind::Skill,
+                        });
+                        i = end;
+                        continue;
+                    }
+                }
+            } else {
+                let tail = &content[after..];
+                let mut len = tail
+                    .char_indices()
+                    .find(|(_, c)| !is_inline_at_token_char(*c))
+                    .map_or(tail.len(), |(idx, _)| idx);
+                // Strip trailing sentence punctuation (`.`) from `@token.`
+                while len > 0 && tail[..len].ends_with('.') {
+                    len = len.saturating_sub(1);
+                }
+                if len > 0 {
+                    let token_body = &tail[..len];
+                    let has_alnum = token_body.chars().any(char::is_alphanumeric);
+                    if has_alnum {
+                        let end = after.saturating_add(len);
+                        let kind = if token_body.contains('/') || token_body.contains('.') {
+                            InlineMentionKind::File
+                        } else {
+                            InlineMentionKind::Agent
+                        };
+                        spans.push(InlineMentionSpan {
+                            range: i..end,
+                            kind,
+                        });
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+        }
+        i = i.saturating_add(ch.len_utf8());
+    }
+
+    if spans.len() > 1 {
+        spans.sort_by_key(|s| (s.range.start, std::cmp::Reverse(s.range.end)));
+        let mut deduped: Vec<InlineMentionSpan> = Vec::with_capacity(spans.len());
+        for span in spans {
+            if deduped
+                .last()
+                .is_none_or(|prev| span.range.start >= prev.range.end)
+            {
+                deduped.push(span);
+            }
+        }
+        spans = deduped;
+    }
+    spans
+}
+
+fn build_styled_line_runs(
     line_range: &Range<usize>,
     line_len: usize,
     marked_range: Option<&Range<usize>>,
+    highlights: &[InlineMentionSpan],
+    theme: &ComposerTheme,
     font: &Font,
     text_color: Hsla,
 ) -> Vec<TextRun> {
@@ -1449,44 +1620,120 @@ fn build_marked_line_runs(
         underline: None,
         strikethrough: None,
     };
-    let Some(marked) = marked_range else {
-        return vec![base_run];
-    };
-    let local_start = marked
-        .start
-        .max(line_range.start)
-        .min(line_range.end)
-        .saturating_sub(line_range.start);
-    let local_end = marked
-        .end
-        .min(line_range.end)
-        .max(line_range.start)
-        .saturating_sub(line_range.start);
-    if local_start >= local_end {
+
+    let marked_local = marked_range.and_then(|m| {
+        let s = m
+            .start
+            .max(line_range.start)
+            .min(line_range.end)
+            .saturating_sub(line_range.start);
+        let e = m
+            .end
+            .min(line_range.end)
+            .max(line_range.start)
+            .saturating_sub(line_range.start);
+        (s < e).then_some(s..e)
+    });
+
+    let mut local_highlights: Vec<(Range<usize>, InlineMentionKind)> = Vec::new();
+    for h in highlights {
+        if h.range.end <= line_range.start || h.range.start >= line_range.end {
+            continue;
+        }
+        let s = h
+            .range
+            .start
+            .max(line_range.start)
+            .saturating_sub(line_range.start);
+        let e = h
+            .range
+            .end
+            .min(line_range.end)
+            .saturating_sub(line_range.start);
+        if s < e {
+            local_highlights.push((s..e, h.kind));
+        }
+    }
+
+    if marked_local.is_none() && local_highlights.is_empty() {
         return vec![base_run];
     }
-    vec![
-        TextRun {
-            len: local_start,
-            ..base_run.clone()
-        },
-        TextRun {
-            len: local_end.saturating_sub(local_start),
-            underline: Some(UnderlineStyle {
-                color: Some(text_color),
-                thickness: px(1.0),
-                wavy: false,
-            }),
-            ..base_run.clone()
-        },
-        TextRun {
-            len: line_len.saturating_sub(local_end),
-            ..base_run
-        },
-    ]
-    .into_iter()
-    .filter(|run| run.len > 0)
-    .collect()
+
+    let mut cuts = vec![0usize, line_len];
+    if let Some(ref m) = marked_local {
+        cuts.push(m.start);
+        cuts.push(m.end);
+    }
+    for (r, _) in &local_highlights {
+        cuts.push(r.start);
+        cuts.push(r.end);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut runs = Vec::with_capacity(cuts.len());
+    for pair in cuts.windows(2) {
+        let seg_start = pair[0];
+        let seg_end = pair[1];
+        if seg_start >= seg_end {
+            continue;
+        }
+        let hl_kind = local_highlights
+            .iter()
+            .find(|(r, _)| seg_start >= r.start && seg_end <= r.end)
+            .map(|(_, k)| *k);
+        let is_marked = marked_local
+            .as_ref()
+            .is_some_and(|m| seg_start >= m.start && seg_end <= m.end);
+
+        let (color, background_color) = match hl_kind {
+            Some(InlineMentionKind::Skill) => (
+                Hsla::from(theme.mention_skill_fg),
+                Some(Hsla::from(theme.mention_skill_bg)),
+            ),
+            Some(InlineMentionKind::Agent) => (
+                Hsla::from(theme.mention_agent_fg),
+                Some(Hsla::from(theme.mention_agent_bg)),
+            ),
+            Some(InlineMentionKind::File) => (
+                Hsla::from(theme.mention_file_fg),
+                Some(Hsla::from(theme.mention_file_bg)),
+            ),
+            None => (text_color, None),
+        };
+        let underline = is_marked.then(|| UnderlineStyle {
+            color: Some(color),
+            thickness: px(1.0),
+            wavy: false,
+        });
+        runs.push(TextRun {
+            len: seg_end.saturating_sub(seg_start),
+            font: font.clone(),
+            color,
+            background_color,
+            underline,
+            strikethrough: None,
+        });
+    }
+    runs
+}
+
+fn build_marked_line_runs(
+    line_range: &Range<usize>,
+    line_len: usize,
+    marked_range: Option<&Range<usize>>,
+    font: &Font,
+    text_color: Hsla,
+) -> Vec<TextRun> {
+    build_styled_line_runs(
+        line_range,
+        line_len,
+        marked_range,
+        &[],
+        &ComposerTheme::default(),
+        font,
+        text_color,
+    )
 }
 
 fn effective_wrap_max_width(wrap_width: Option<Pixels>) -> Option<f32> {
@@ -1631,6 +1878,7 @@ pub struct ComposerView {
     on_paste_image: Option<PasteImageCallback>,
     popup_capture: bool,
     markdown_editing: bool,
+    highlight_mentions: bool,
     last_lines: Vec<LayoutLine>,
     last_bounds: Option<Bounds<Pixels>>,
     last_line_height: Option<Pixels>,
@@ -1669,6 +1917,7 @@ impl ComposerView {
             on_paste_image: None,
             popup_capture: false,
             markdown_editing: false,
+            highlight_mentions: false,
             last_lines: Vec::new(),
             last_bounds: None,
             last_line_height: None,
@@ -1810,6 +2059,11 @@ impl ComposerView {
     /// Enables or disables smart Markdown editing shortcuts and URL link pasting.
     pub fn set_markdown_editing(&mut self, enabled: bool) {
         self.markdown_editing = enabled;
+    }
+
+    /// Enables or disables inline color highlighting for `/skill`, `$skill`, `@agent`, and `@file`.
+    pub fn set_highlight_mentions(&mut self, enabled: bool) {
+        self.highlight_mentions = enabled;
     }
 
     /// Registers the `@` mention popup confirm callback (Enter/Tab while captured).
@@ -2822,6 +3076,7 @@ impl Element for ComposerInputElement {
             placeholder,
             disabled,
             single_line,
+            highlight_mentions,
             input_theme,
             content_revision,
         ) = {
@@ -2833,6 +3088,7 @@ impl Element for ComposerInputElement {
                 view.placeholder.clone(),
                 view.disabled,
                 view.single_line,
+                view.highlight_mentions,
                 view.theme,
                 view.content_revision,
             )
@@ -2937,15 +3193,23 @@ impl Element for ComposerInputElement {
         let cursor_offset = selected_range.end;
         let cursor_line_idx = visual_line_index_for_offset(&spans, cursor_offset);
 
+        let inline_highlights = if highlight_mentions && !disabled {
+            find_inline_mention_spans(&content)
+        } else {
+            Vec::new()
+        };
+
         for (idx, span) in spans.iter().enumerate() {
             let line_top = bounds.top() + line_height * (idx as f32);
             let line_bottom = line_top + line_height;
             let line_slice = &content[span.range.start..span.range.end];
             let line_shared: SharedString = line_slice.to_owned().into();
-            let runs = build_marked_line_runs(
+            let runs = build_styled_line_runs(
                 &span.range,
                 line_shared.len(),
                 marked_range.as_ref(),
+                &inline_highlights,
+                &input_theme,
                 &font,
                 text_color,
             );
@@ -4105,5 +4369,54 @@ mod tests {
         assert_eq!(state.selected_range(), 0..0);
         state.select_line_at(0);
         assert_eq!(state.selected_range(), 0..0);
+    }
+
+    #[test]
+    fn inline_mention_spans_highlight_skills_agents_and_files_safely() {
+        let prompt = "/brainstorming nhờ @codex và @reviewer xem @src/main.rs cùng $tdd.";
+        let spans = find_inline_mention_spans(prompt);
+        let pairs: Vec<(&str, InlineMentionKind)> = spans
+            .iter()
+            .map(|s| (&prompt[s.range.start..s.range.end], s.kind))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("/brainstorming", InlineMentionKind::Skill),
+                ("@codex", InlineMentionKind::Agent),
+                ("@reviewer", InlineMentionKind::Agent),
+                ("@src/main.rs", InlineMentionKind::File),
+                ("$tdd", InlineMentionKind::Skill),
+            ]
+        );
+
+        // Emails, file paths with leading `/`, `$100`, and code spans must NOT highlight.
+        let safe = "gửi dev@opencode.ai, mở /Users/dev/a.rs, giá $100, `@codex` và ```\n@agy\n```";
+        assert!(find_inline_mention_spans(safe).is_empty());
+
+        // `build_styled_line_runs` preserves total byte length across overlapping IME + highlights.
+        let theme = ComposerTheme::default();
+        let font = Font {
+            family: "Menlo".into(),
+            features: Default::default(),
+            fallbacks: None,
+            weight: Default::default(),
+            style: Default::default(),
+        };
+        let line_range = 0..prompt.len();
+        let marked = 0..6;
+        let runs = build_styled_line_runs(
+            &line_range,
+            prompt.len(),
+            Some(&marked),
+            &spans,
+            &theme,
+            &font,
+            Hsla::from(theme.text),
+        );
+        let total_len: usize = runs.iter().map(|r| r.len).sum();
+        assert_eq!(total_len, prompt.len());
+        assert!(runs[0].underline.is_some());
+        assert_eq!(runs[0].color, Hsla::from(theme.mention_skill_fg));
     }
 }

@@ -2763,69 +2763,468 @@ impl AgentDeskView {
             );
         }
 
+        has_any.then_some(col)
+    }
+
+    /// Amber `SkillChipBar` rendered at the top of `composer_card` when the draft
+    /// starts with `/skill` or `$skill` (mirrors Go's `SkillChipBar.tsx`).
+    pub(crate) fn render_composer_skill_chip_bar(
+        &self,
+        active_agent: &AgentType,
+        editable: bool,
+        p: &'static ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         let prompt_text = self.composer.read(cx).content().to_string();
-        if self.state.dismissed_subagent_mention_prompt.as_deref() != Some(prompt_text.as_str()) {
-            let ws = self
-                .state
-                .new_session_draft
-                .as_ref()
-                .map(|d| d.workspace_path.as_str())
-                .or_else(|| {
-                    self.state
-                        .active_session()
-                        .map(|s| s.workspace_path.as_str())
-                })
-                .unwrap_or("");
-            let agent = self
-                .state
-                .new_session_draft
-                .as_ref()
-                .map(|d| d.agent_type.clone())
-                .or_else(|| self.state.active_session().map(|s| s.agent_type.clone()))
-                .unwrap_or(AgentType::Antigravity);
-            if let Some(m) =
-                self.state
-                    .extensions
-                    .resolve_composer_subagent_mention(&prompt_text, ws, &agent)
-            {
-                has_any = true;
-                let ro_tag = if m.read_only { " · Read-only" } else { "" };
-                let dismiss_text = prompt_text.clone();
-                col = col.child(
-                    div()
-                        .w_full()
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(crate::theme::status_tint_for_hex(0xa855f7, 0.333, p))
-                        .bg(crate::theme::status_tint_for_hex(0xa855f7, 0.086, p))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .text_color(crate::theme::status_ink_for_hex(0xe9d5ff, p))
-                        .child(format!("Routing to @{} · {}{}", m.handle, m.name, ro_tag))
-                        .child(
-                            div()
-                                .id("ext-subagent-mention-dismiss")
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(crate::theme::status_tint_for_hex(0xa855f7, 0.200, p))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _e, _w, cx| {
-                                    this.state.dismissed_subagent_mention_prompt =
-                                        Some(dismiss_text.clone());
-                                    cx.notify();
-                                }))
-                                .child("Send as plain text"),
-                        ),
-                );
-            }
+        let active_skills = self.state.active_skills();
+        let active_skill =
+            crate::prompt_mention_bars::extract_leading_skill(&prompt_text, &active_skills)?;
+        let expected_prefix = crate::prompt_mention_bars::skill_prefix_for_agent(active_agent);
+        let has_prefix_mismatch = active_skill.prefix != expected_prefix;
+        let expected_token =
+            crate::prompt_mention_bars::format_skill_token(&active_skill.name, active_agent);
+
+        let amber = 0xf59e0bu32;
+        let amber_border = crate::theme::status_tint_for_hex(amber, 0.36, p);
+        let amber_bg = crate::theme::status_tint_for_hex(amber, 0.09, p);
+        let pill_bg = crate::theme::status_tint_for_hex(amber, 0.16, p);
+        let pill_ink = crate::theme::status_ink_for_hex(0xfcd34d, p);
+
+        let mut main_row = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .items_center()
+            .gap(px(7.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(amber_border)
+                    .bg(pill_bg)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(crate::icons::icon(
+                        crate::icons::IconName::Command,
+                        pill_ink,
+                        px(11.5),
+                    ))
+                    .child(
+                        div()
+                            .font_family("Menlo")
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pill_ink)
+                            .child(active_skill.raw_token.clone()),
+                    ),
+            );
+
+        if let Some(source) = active_skill.source {
+            main_row = main_row.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .font_family("Menlo")
+                    .text_size(px(10.5))
+                    .text_color(p.text_muted)
+                    .child(source),
+            );
         }
 
-        has_any.then_some(col)
+        if has_prefix_mismatch {
+            let convert_agent = active_agent.clone();
+            let convert_label = format!("Use {expected_token} for {}", active_agent.display_name());
+            main_row = main_row.child(
+                div()
+                    .id("composer-skill-convert-btn")
+                    .flex_shrink_0()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(amber_border)
+                    .bg(pill_bg)
+                    .text_size(px(11.0))
+                    .text_color(pill_ink)
+                    .when(editable, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.opacity(0.88))
+                            .on_click(cx.listener(move |this, _e, _w, cx| {
+                                let cur = this.composer.read(cx).content().to_string();
+                                let next =
+                                    crate::prompt_mention_bars::convert_leading_skill_for_agent(
+                                        &cur,
+                                        &convert_agent,
+                                    );
+                                let old_len = cur.len();
+                                let new_len = next.len();
+                                this.composer.update(cx, |composer, cx| {
+                                    composer.replace_byte_range(
+                                        0..old_len,
+                                        &next,
+                                        Some(new_len),
+                                        cx,
+                                    );
+                                });
+                                this.sync_composer_state(cx);
+                                cx.notify();
+                            }))
+                    })
+                    .child(convert_label),
+            );
+        } else if let Some(desc) = active_skill.description {
+            main_row = main_row.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(p.text_secondary)
+                    .child(desc),
+            );
+        }
+
+        let remove_skill_name = active_skill.name.clone();
+        let remove_btn =
+            div()
+                .id("composer-skill-remove-btn")
+                .flex_shrink_0()
+                .w(px(20.0))
+                .h(px(20.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(editable, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(pill_bg))
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            let cur = this.composer.read(cx).content().to_string();
+                            let next = crate::prompt_mention_bars::strip_leading_skill(&cur);
+                            let old_len = cur.len();
+                            this.composer.update(cx, |composer, cx| {
+                                composer.replace_byte_range(0..old_len, &next, Some(0), cx);
+                            });
+                            if this.state.skill_model_hint.as_ref().is_some_and(|h| {
+                                h.skill_name.eq_ignore_ascii_case(&remove_skill_name)
+                            }) {
+                                this.state.skill_model_hint = None;
+                            }
+                            this.sync_composer_state(cx);
+                            cx.notify();
+                        }))
+                })
+                .child(crate::icons::icon(
+                    crate::icons::IconName::X,
+                    p.text_muted,
+                    px(12.0),
+                ));
+
+        Some(
+            div()
+                .w_full()
+                .rounded_t(px(13.0))
+                .px(px(12.0))
+                .py(px(7.0))
+                .bg(amber_bg)
+                .border_b_1()
+                .border_color(amber_border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(main_row)
+                .child(remove_btn),
+        )
+    }
+
+    /// `AgentMentionPreviewBar` rendered inside `composer_card` when the draft
+    /// mentions built-in coding agents (`@agy`, `@codex`, `@opencode`, `@cline`, `@grok`, `@devin`)
+    /// or custom subagents (single routing or multi-agent chain).
+    pub(crate) fn render_composer_agent_mention_preview_bar(
+        &self,
+        active_agent: &AgentType,
+        editable: bool,
+        is_first_child: bool,
+        p: &'static ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let prompt_text = self.composer.read(cx).content().to_string();
+        if self.state.dismissed_subagent_mention_prompt.as_deref() == Some(prompt_text.as_str()) {
+            return None;
+        }
+        let ws = self
+            .state
+            .new_session_draft
+            .as_ref()
+            .map(|d| d.workspace_path.as_str())
+            .or_else(|| {
+                self.state
+                    .active_session()
+                    .map(|s| s.workspace_path.as_str())
+            })
+            .unwrap_or("");
+        let scoped = agent_desk_core::extensions::get_scoped_subagents(
+            &self.state.extensions.summary.subagents,
+            ws,
+            "",
+        );
+        let parsed = crate::prompt_mention_bars::parse_agent_mention_prompt(
+            &prompt_text,
+            &scoped,
+            active_agent,
+        );
+
+        let (main_content, error_msg) = match parsed {
+            crate::prompt_mention_bars::ParsedAgentMentionPrompt::None => return None,
+            crate::prompt_mention_bars::ParsedAgentMentionPrompt::Single {
+                agent_type,
+                display_name,
+                subagent_handle,
+                read_only,
+                resolved_model,
+                error,
+                ..
+            } => {
+                let mut row = div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(crate::icons::agent_logo(
+                        &agent_type,
+                        p.text_primary,
+                        px(14.0),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(p.text_secondary)
+                            .child("Routing to"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(display_name),
+                    );
+                if let Some(sub_h) = subagent_handle {
+                    row = row
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(crate::theme::status_tint_for_hex(0xa855f7, 0.16, p))
+                                .font_family("Menlo")
+                                .text_size(px(11.0))
+                                .text_color(crate::theme::status_ink_for_hex(0xd8b4fe, p))
+                                .child(format!("@{sub_h}")),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(p.border_hairline)
+                                .bg(p.bg_card)
+                                .text_size(px(10.5))
+                                .text_color(p.text_muted)
+                                .child(agent_type.display_name().to_string()),
+                        );
+                }
+                if read_only {
+                    row = row.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(crate::theme::status_tint_for_hex(0x3b82f6, 0.35, p))
+                            .bg(crate::theme::status_tint_for_hex(0x3b82f6, 0.12, p))
+                            .text_size(px(10.5))
+                            .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
+                            .child("Read-only"),
+                    );
+                }
+                if let Some(model) = resolved_model {
+                    row = row.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(p.bg_hover)
+                            .text_size(px(10.5))
+                            .text_color(p.text_secondary)
+                            .child(model),
+                    );
+                }
+                (row, error)
+            }
+            crate::prompt_mention_bars::ParsedAgentMentionPrompt::Multi {
+                segments, error, ..
+            } => {
+                let mut chain = div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.0));
+                for (idx, seg) in segments.into_iter().enumerate() {
+                    if idx > 0 {
+                        chain = chain.child(crate::icons::icon(
+                            crate::icons::IconName::ArrowRight,
+                            p.text_muted,
+                            px(12.0),
+                        ));
+                    }
+                    let mut chip = div()
+                        .flex_shrink_0()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if seg.is_empty {
+                            crate::theme::status_tint_for_hex(0xf59e0b, 0.40, p)
+                        } else {
+                            p.border_hairline
+                        })
+                        .bg(p.bg_card)
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(crate::icons::agent_logo(
+                            &seg.agent_type,
+                            p.text_primary,
+                            px(12.0),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child(format!("{}. {}", idx.saturating_add(1), seg.display_name)),
+                        );
+                    if let Some(sub_h) = seg.subagent_handle {
+                        chip = chip.child(
+                            div()
+                                .font_family("Menlo")
+                                .text_size(px(10.5))
+                                .text_color(p.text_muted)
+                                .child(format!("@{sub_h}")),
+                        );
+                    }
+                    if seg.read_only {
+                        chip = chip.child(
+                            div()
+                                .px(px(4.0))
+                                .rounded(px(3.0))
+                                .bg(crate::theme::status_tint_for_hex(0x3b82f6, 0.14, p))
+                                .text_size(px(10.0))
+                                .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
+                                .child("Read-only"),
+                        );
+                    }
+                    chain = chain.child(chip);
+                }
+                (chain, error)
+            }
+        };
+
+        let has_error = error_msg.is_some();
+        let dismiss_text = prompt_text;
+        let dismiss_btn = div()
+            .id("ext-subagent-mention-dismiss")
+            .flex_shrink_0()
+            .px(px(7.0))
+            .py(px(2.0))
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(px(11.0))
+            .text_color(p.text_secondary)
+            .when(editable, |el| {
+                el.cursor_pointer()
+                    .hover(|s| s.bg(p.bg_hover))
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.state.dismissed_subagent_mention_prompt = Some(dismiss_text.clone());
+                        cx.notify();
+                    }))
+            })
+            .child(crate::icons::icon(
+                crate::icons::IconName::X,
+                p.text_muted,
+                px(11.0),
+            ))
+            .child("Send as plain text");
+
+        let mut bar = div()
+            .w_full()
+            .when(is_first_child, |el| el.rounded_t(px(13.0)))
+            .px(px(12.0))
+            .py(px(7.0))
+            .bg(if has_error {
+                crate::theme::status_tint_for_hex(0xef4444, 0.08, p)
+            } else {
+                p.bg_raised
+            })
+            .border_b_1()
+            .border_color(if has_error {
+                crate::theme::status_tint_for_hex(0xef4444, 0.35, p)
+            } else {
+                p.border_hairline
+            })
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(main_content)
+                    .child(dismiss_btn),
+            );
+
+        if let Some(err) = error_msg {
+            let err_ink = crate::theme::status_ink_for_hex(0xf87171, p);
+            bar = bar.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.5))
+                    .text_color(err_ink)
+                    .child(crate::icons::icon(
+                        crate::icons::IconName::AlertTriangle,
+                        err_ink,
+                        px(12.0),
+                    ))
+                    .child(err),
+            );
+        }
+
+        Some(bar)
     }
 
     pub(crate) fn apply_skill_model_binding_on_select(

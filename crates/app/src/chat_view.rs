@@ -1007,9 +1007,7 @@ impl AgentDeskView {
             if let Some(queue_strip) = self.render_composer_queue_strip(cx) {
                 col = col.child(queue_strip);
             }
-            if let Some(popup) = self.render_at_mention_popup(cx) {
-                col = col.child(popup);
-            } else if let Some(popup) = self.render_slash_skill_popup(cx) {
+            if let Some(popup) = self.render_prompt_mention_popup(cx) {
                 col = col.child(popup);
             }
             if draft.is_none()

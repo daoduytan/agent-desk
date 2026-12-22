@@ -1170,7 +1170,7 @@ pub struct WorkspaceState {
     pub selected_agent_by_session: HashMap<String, AgentType>,
     pub draft_selected_model: Option<String>,
     pub installed_skills: Vec<SkillInfo>,
-    pub slash_skill_popup: SlashSkillPopupState,
+    pub prompt_mention_popup: crate::prompt_mention_picker::PromptMentionPopupState,
     pub agent_picker_open: bool,
     pub model_picker_open: bool,
     pub model_picker_search: String,
@@ -1296,7 +1296,7 @@ impl WorkspaceState {
             selected_agent_by_session: HashMap::new(),
             draft_selected_model: None,
             installed_skills: Vec::new(),
-            slash_skill_popup: SlashSkillPopupState::default(),
+            prompt_mention_popup: crate::prompt_mention_picker::PromptMentionPopupState::default(),
             agent_picker_open: false,
             model_picker_open: false,
             model_picker_search: String::new(),
@@ -5110,13 +5110,66 @@ impl WorkspaceState {
         skills_for_workspace(&self.installed_skills, workspace_path)
     }
 
-    /// Returns skills filtered and ranked for the active inline `/` slash popup query.
-    pub fn active_slash_skills(&self) -> Vec<&SkillInfo> {
-        let Some(query) = self.slash_skill_popup.query.as_ref() else {
-            return Vec::new();
+    /// Builds the grouped sections for the active unified prompt mention popup (`/`, `@`, `#`, `$`).
+    pub fn build_prompt_mention_sections_for_composer(
+        &self,
+        prompt_text: &str,
+    ) -> crate::prompt_mention_picker::PromptMentionSectionsResult {
+        let Some(query) = self.prompt_mention_popup.query.as_ref() else {
+            return crate::prompt_mention_picker::PromptMentionSectionsResult::default();
         };
-        let skills = self.active_skills();
-        filter_skills_by_query(&skills, &query.query)
+        let ws_path = self
+            .new_session_draft
+            .as_ref()
+            .map(|d| d.workspace_path.as_str())
+            .or_else(|| self.active_session().map(|s| s.workspace_path.as_str()))
+            .unwrap_or("");
+        let proj_name = self
+            .new_session_draft
+            .as_ref()
+            .map(|d| d.project_name.as_str())
+            .or_else(|| self.active_session().map(|s| s.project_name.as_str()))
+            .unwrap_or("");
+        let active_agent = self.active_composer_agent_type();
+        let enabled_agents = self.enabled_agents();
+        let scoped_subagents = agent_desk_core::extensions::get_scoped_subagents(
+            &self.extensions.summary.subagents,
+            ws_path,
+            "",
+        );
+        let skill_target_agent = crate::prompt_mention_picker::resolve_mention_skill_target_agent(
+            prompt_text,
+            query.start_byte,
+            &active_agent,
+            &scoped_subagents,
+        );
+        let available_skills = self.active_skills();
+        let workspace_files =
+            if query.trigger == crate::prompt_mention_picker::PromptMentionTrigger::At {
+                self.attachments.at_mention.items.as_slice()
+            } else {
+                &[]
+            };
+        let allow_workflows = self.composer_eligibility().is_editable();
+        let allow_files = !ws_path.trim().is_empty();
+
+        crate::prompt_mention_picker::build_prompt_mention_sections(
+            &crate::prompt_mention_picker::BuildPromptMentionSectionsParams {
+                trigger: query.trigger,
+                query: &query.query,
+                filter_tab: self.prompt_mention_popup.filter_tab,
+                enabled_agents: &enabled_agents,
+                active_agent: &active_agent,
+                skill_target_agent: &skill_target_agent,
+                custom_subagents: &scoped_subagents,
+                workflow_templates: &self.workflows.templates,
+                project_name: proj_name,
+                available_skills: &available_skills,
+                workspace_files,
+                allow_workflows,
+                allow_files,
+            },
+        )
     }
 
     /// Toggles the agent picker popover, closing overlapping composer and header popovers when opening.
@@ -5171,7 +5224,7 @@ impl WorkspaceState {
         self.model_picker_open = false;
         self.model_picker_search.clear();
         self.skill_picker_open = false;
-        self.slash_skill_popup.reset();
+        self.prompt_mention_popup.reset();
         self.workflows.attach_popover_open = false;
     }
 
@@ -7556,174 +7609,6 @@ fn sort_session_groups(groups: &mut [&SessionGroup]) {
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.id.cmp(&b.id))
     });
-}
-
-/// Active `/query` slash-skill token being typed in the prompt composer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SlashSkillQuery {
-    pub start_byte: usize,
-    pub end_byte: usize,
-    pub query: String,
-}
-
-/// UI state for the inline `/` skill autocomplete popup above the composer.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SlashSkillPopupState {
-    pub query: Option<SlashSkillQuery>,
-    pub selected_index: usize,
-    pub dismissed_token: Option<(usize, String)>,
-}
-
-impl SlashSkillPopupState {
-    /// Returns `true` when the popup is open and should capture arrow/Enter/Tab keys.
-    pub fn is_open(&self) -> bool {
-        self.query.is_some()
-    }
-
-    /// Updates popup state from the latest composer text and cursor byte offset.
-    pub fn sync_from_composer(&mut self, text: &str, cursor_byte: usize) {
-        let Some(next) = extract_active_slash_skill_query(text, cursor_byte) else {
-            self.query = None;
-            self.selected_index = 0;
-            self.dismissed_token = None;
-            return;
-        };
-
-        if let Some((d_start, ref d_query)) = self.dismissed_token {
-            if d_start == next.start_byte && d_query == &next.query {
-                self.query = None;
-                self.selected_index = 0;
-                return;
-            }
-            self.dismissed_token = None;
-        }
-
-        let same_token = self
-            .query
-            .as_ref()
-            .is_some_and(|prev| prev.start_byte == next.start_byte && prev.query == next.query);
-        if !same_token {
-            self.selected_index = 0;
-        }
-        self.query = Some(next);
-    }
-
-    /// Moves the highlighted row by `delta` within `item_count` items, wrapping cleanly.
-    pub fn move_selection(&mut self, delta: i32, item_count: usize) {
-        if item_count == 0 {
-            self.selected_index = 0;
-            return;
-        }
-        let len = item_count as i32;
-        let cur = (self.selected_index.min(item_count.saturating_sub(1))) as i32;
-        let next = (cur + delta).rem_euclid(len);
-        self.selected_index = next as usize;
-    }
-
-    /// Dismisses the popup for the current `/query` token until the user edits it.
-    pub fn dismiss(&mut self) {
-        if let Some(q) = self.query.take() {
-            self.dismissed_token = Some((q.start_byte, q.query));
-        }
-        self.selected_index = 0;
-    }
-
-    /// Clears popup state completely (e.g. after inserting a skill or switching sessions).
-    pub fn reset(&mut self) {
-        self.query = None;
-        self.selected_index = 0;
-        self.dismissed_token = None;
-    }
-}
-
-/// Extracts an active `/skill-query` token ending at `cursor_byte`.
-///
-/// Only triggers when `/` is at byte 0 or immediately preceded by whitespace,
-/// and rejects file paths containing another `/` or tokens containing whitespace.
-pub fn extract_active_slash_skill_query(text: &str, cursor_byte: usize) -> Option<SlashSkillQuery> {
-    let mut cursor = cursor_byte.min(text.len());
-    while cursor > 0 && !text.is_char_boundary(cursor) {
-        cursor = cursor.saturating_sub(1);
-    }
-    let before = &text[..cursor];
-    let slash_idx = before.rfind('/')?;
-    if slash_idx > 0 {
-        let prev_ch = before[..slash_idx].chars().next_back()?;
-        if !prev_ch.is_whitespace() {
-            return None;
-        }
-    }
-    let query = &before[slash_idx.saturating_add(1)..];
-    if query.chars().any(|ch| ch.is_whitespace() || ch == '/') {
-        return None;
-    }
-    Some(SlashSkillQuery {
-        start_byte: slash_idx,
-        end_byte: cursor,
-        query: query.to_string(),
-    })
-}
-
-/// Filters and ranks skills for an inline `/` autocomplete query.
-pub fn filter_skills_by_query<'a>(skills: &[&'a SkillInfo], query: &str) -> Vec<&'a SkillInfo> {
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() {
-        return skills.to_vec();
-    }
-    let mut ranked: Vec<(u8, usize, &'a SkillInfo)> = skills
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, skill)| {
-            let name = skill.name.to_ascii_lowercase();
-            let desc = skill.description.to_ascii_lowercase();
-            let source = skill.source.to_ascii_lowercase();
-            let rank = if name == q {
-                0
-            } else if name.starts_with(&q) {
-                1
-            } else if name.contains(&q) {
-                2
-            } else if desc.contains(&q) || source.contains(&q) {
-                3
-            } else {
-                return None;
-            };
-            Some((rank, idx, *skill))
-        })
-        .collect();
-    ranked.sort_by_key(|(rank, idx, _)| (*rank, *idx));
-    ranked.into_iter().map(|(_, _, skill)| skill).collect()
-}
-
-/// Replaces `query.start_byte..query.end_byte` with `/{skill_name} ` and returns
-/// the updated buffer and cursor byte offset.
-pub fn apply_slash_skill_selection(
-    text: &str,
-    query: &SlashSkillQuery,
-    skill_name: &str,
-) -> (String, usize) {
-    let clean = skill_name.trim().trim_start_matches('/').trim();
-    let mut start = query.start_byte.min(text.len());
-    while start > 0 && !text.is_char_boundary(start) {
-        start = start.saturating_sub(1);
-    }
-    let mut end = query.end_byte.max(start).min(text.len());
-    while end > start && !text.is_char_boundary(end) {
-        end = end.saturating_sub(1);
-    }
-    let after = &text[end..];
-    let needs_space = !after.chars().next().is_some_and(char::is_whitespace);
-    let replacement = if needs_space {
-        format!("/{clean} ")
-    } else {
-        format!("/{clean}")
-    };
-    let mut next = String::with_capacity(text.len() + replacement.len());
-    next.push_str(&text[..start]);
-    next.push_str(&replacement);
-    next.push_str(after);
-    let cursor = start.saturating_add(replacement.len());
-    (next, cursor)
 }
 
 #[cfg(test)]
@@ -17973,76 +17858,40 @@ mod tests {
     }
 
     #[test]
-    fn slash_skill_query_extracts_filters_and_applies_safely() {
+    fn prompt_mention_popup_state_sync_dismiss_and_wrap() {
+        use crate::prompt_mention_picker::{
+            ActivePromptMentionQuery, PromptMentionPopupState, PromptMentionTrigger,
+            extract_active_prompt_mention_query,
+        };
+
         assert_eq!(
-            extract_active_slash_skill_query("/", 1),
-            Some(SlashSkillQuery {
+            extract_active_prompt_mention_query("/", 1),
+            Some(ActivePromptMentionQuery {
+                trigger: PromptMentionTrigger::Slash,
                 start_byte: 0,
                 end_byte: 1,
                 query: String::new(),
             })
         );
         assert_eq!(
-            extract_active_slash_skill_query("hãy chạy /rev", "hãy chạy /rev".len()),
-            Some(SlashSkillQuery {
+            extract_active_prompt_mention_query("hãy chạy /rev", "hãy chạy /rev".len()),
+            Some(ActivePromptMentionQuery {
+                trigger: PromptMentionTrigger::Slash,
                 start_byte: "hãy chạy ".len(),
                 end_byte: "hãy chạy /rev".len(),
                 query: "rev".to_string(),
             })
         );
         assert_eq!(
-            extract_active_slash_skill_query("/Users/dev/a.rs", 15),
+            extract_active_prompt_mention_query("/Users/dev/a.rs", 15),
             None
         );
-        assert_eq!(extract_active_slash_skill_query("https://x.com", 13), None);
-        assert_eq!(extract_active_slash_skill_query("/brain storm", 12), None);
-
-        let skills = [
-            SkillInfo {
-                name: "systematic-debugging".into(),
-                description: "Find root causes".into(),
-                source: "superpowers".into(),
-                path: String::new(),
-                workspace_path: String::new(),
-                model_binding: None,
-            },
-            SkillInfo {
-                name: "debug".into(),
-                description: "Quick debug".into(),
-                source: "global".into(),
-                path: String::new(),
-                workspace_path: String::new(),
-                model_binding: None,
-            },
-            SkillInfo {
-                name: "brainstorming".into(),
-                description: "Design before coding".into(),
-                source: "superpowers".into(),
-                path: String::new(),
-                workspace_path: String::new(),
-                model_binding: None,
-            },
-        ];
-        let refs: Vec<&SkillInfo> = skills.iter().collect();
-        let filtered = filter_skills_by_query(&refs, "debug");
         assert_eq!(
-            filtered.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            vec!["debug", "systematic-debugging"]
+            extract_active_prompt_mention_query("https://x.com", 13),
+            None
         );
 
-        let q = extract_active_slash_skill_query("kiểm tra /deb ngay", "kiểm tra /deb".len())
-            .expect("query");
-        let (applied, cursor) = apply_slash_skill_selection("kiểm tra /deb ngay", &q, "debug");
-        assert_eq!(applied, "kiểm tra /debug ngay");
-        assert_eq!(cursor, "kiểm tra /debug".len());
-
-        let q_end = extract_active_slash_skill_query("/deb", 4).expect("query");
-        let (applied_end, cursor_end) = apply_slash_skill_selection("/deb", &q_end, "debug");
-        assert_eq!(applied_end, "/debug ");
-        assert_eq!(cursor_end, "/debug ".len());
-
-        // Dismiss suppresses the exact same token until edited.
-        let mut popup = SlashSkillPopupState::default();
+        let mut popup = PromptMentionPopupState::default();
         popup.sync_from_composer("/deb", 4);
         assert!(popup.is_open());
         popup.dismiss();

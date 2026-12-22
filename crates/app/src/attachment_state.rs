@@ -702,7 +702,7 @@ fn find_inline_code_span_end(text: &str, open_index: usize) -> (Option<usize>, u
 
 /// Byte ranges covered by fenced code blocks and inline backtick spans.
 /// Unclosed fences extend to end of text (mirrors `findExcludedCodeRanges`).
-fn find_excluded_code_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+pub(crate) fn find_excluded_code_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut ranges = Vec::new();
     let n = text.len();
     let mut i = 0usize;
