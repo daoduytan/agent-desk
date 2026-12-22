@@ -4,9 +4,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+DEFAULT_UPDATE_REPO="daoduytan/agent-desk"
 DO_INSTALL=0
 SKIP_WEB=0
-REPO="${AGENT_DESK_UPDATE_REPO:-}"
+REPO="${AGENT_DESK_UPDATE_REPO-$DEFAULT_UPDATE_REPO}"
 NOTES=""
 NOTES_FILE=""
 OUT_DIR="$REPO_ROOT/dist"
@@ -24,7 +25,7 @@ Build and package Agent Desk for macOS Apple Silicon (arm64):
 Options:
   --install            Atomically install built Agent Desk.app into /Applications
   --skip-web           Skip npm build in web/ (requires existing web/dist/index.html)
-  --repo <owner/repo>  GitHub Releases repository slug (or set AGENT_DESK_UPDATE_REPO)
+  --repo <owner/repo>  GitHub Releases repository slug (default: daoduytan/agent-desk, or set AGENT_DESK_UPDATE_REPO)
   --notes <text>       Release notes text for latest.json
   --notes-file <path>  Read release notes for latest.json from a file
   --out-dir <path>     Output directory (default: <repo>/dist)
