@@ -6,9 +6,9 @@ use gpui::{
     App, AvailableSpace, Bounds, ClipboardEntry, ClipboardItem, Context, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Font, GlobalElementId, Hsla,
     Image, InspectorElementId, IntoElement, KeyDownEvent, LayoutId, LineLayout, MouseButton,
-    MouseDownEvent, PaintQuad, Pixels, Point, Render, Rgba, ScrollHandle, ShapedLine, SharedString,
-    Size, Style, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, point, prelude::*, px,
-    relative, rgb, rgba, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, Rgba,
+    ScrollHandle, ShapedLine, SharedString, Size, Style, TextRun, UTF16Selection, UnderlineStyle,
+    Window, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 
 use crate::theme::ThemeTokens;
@@ -827,7 +827,91 @@ impl ComposerState {
     fn set_cursor_offset(&mut self, offset: usize) {
         let clamped = clamp_char_boundary(&self.content, offset);
         self.selected_range = clamped..clamped;
+        self.selection_anchor = None;
         self.marked_range = None;
+    }
+
+    /// Extends or collapses the active selection from its anchor to `offset`.
+    pub fn set_cursor_offset_extending(&mut self, offset: usize) {
+        let (anchor, _focus) = self.current_selection_anchor_and_focus();
+        self.marked_range = None;
+        self.set_selection_from_anchor_focus(anchor, offset);
+    }
+
+    /// Computes the UTF-8 byte range of the word/whitespace/punctuation token around `offset`.
+    pub fn word_range_at(&self, offset: usize) -> Range<usize> {
+        let text = &self.content;
+        if text.is_empty() {
+            return 0..0;
+        }
+        let clamped = clamp_char_boundary(text, offset);
+        let pivot_idx = if clamped < text.len() {
+            clamped
+        } else {
+            self.previous_char_boundary(clamped)
+        };
+        let Some(pivot_ch) = text[pivot_idx..].chars().next() else {
+            return clamped..clamped;
+        };
+        let kind = |ch: char| -> u8 {
+            if ch.is_alphanumeric() || ch == '_' {
+                0
+            } else if ch.is_whitespace() {
+                1
+            } else {
+                2
+            }
+        };
+        let target_kind = kind(pivot_ch);
+        let mut start = pivot_idx;
+        while start > 0 {
+            let prev = self.previous_char_boundary(start);
+            let Some(ch) = text[prev..start].chars().next() else {
+                break;
+            };
+            if kind(ch) != target_kind {
+                break;
+            }
+            start = prev;
+        }
+        let mut end = pivot_idx.saturating_add(pivot_ch.len_utf8());
+        while end < text.len() {
+            let Some(ch) = text[end..].chars().next() else {
+                break;
+            };
+            if kind(ch) != target_kind {
+                break;
+            }
+            end = end.saturating_add(ch.len_utf8());
+        }
+        start..end
+    }
+
+    /// Computes the UTF-8 byte range of the logical (`\n`-delimited) line containing `offset`.
+    pub fn line_range_at(&self, offset: usize) -> Range<usize> {
+        let text = &self.content;
+        let clamped = clamp_char_boundary(text, offset);
+        let start = text[..clamped]
+            .rfind('\n')
+            .map_or(0, |idx| idx.saturating_add(1));
+        let end = text[clamped..]
+            .find('\n')
+            .map_or(text.len(), |rel| clamped.saturating_add(rel));
+        start..end
+    }
+
+    /// Selects the word/token around `offset` (for double-click selection).
+    pub fn select_word_at(&mut self, offset: usize) {
+        let range = self.word_range_at(offset);
+        self.marked_range = None;
+        self.set_selection_from_anchor_focus(range.start, range.end);
+    }
+
+    /// Selects the logical line containing `offset` (for triple-click selection).
+    pub fn select_line_at(&mut self, offset: usize) {
+        let range = self.line_range_at(offset);
+        self.marked_range = None;
+        self.set_selection_from_anchor_focus(range.start, range.end);
     }
 
     fn previous_char_boundary(&self, offset: usize) -> usize {
@@ -1550,6 +1634,7 @@ pub struct ComposerView {
     last_lines: Vec<LayoutLine>,
     last_bounds: Option<Bounds<Pixels>>,
     last_line_height: Option<Pixels>,
+    is_selecting: bool,
 }
 
 impl ComposerView {
@@ -1587,6 +1672,7 @@ impl ComposerView {
             last_lines: Vec::new(),
             last_bounds: None,
             last_line_height: None,
+            is_selecting: false,
         }
     }
 
@@ -1877,6 +1963,40 @@ impl ComposerView {
         ))
     }
 
+    fn byte_index_for_drag_point(&self, target: Point<Pixels>) -> Option<usize> {
+        let bounds = self.last_bounds?;
+        if self.state.is_empty() || self.last_lines.is_empty() {
+            return Some(0);
+        }
+
+        let line = if target.y < bounds.top() {
+            self.last_lines.first()?
+        } else if target.y >= bounds.bottom() {
+            self.last_lines.last()?
+        } else {
+            self.last_lines
+                .iter()
+                .find(|line| target.y >= line.top && target.y < line.top + line.height)
+                .or_else(|| {
+                    if target.y < self.last_lines[0].top {
+                        self.last_lines.first()
+                    } else {
+                        self.last_lines.last()
+                    }
+                })?
+        };
+
+        let local_x = (target.x - bounds.left()).max(px(0.0));
+        let line_len = line.range.end.saturating_sub(line.range.start);
+        let local_utf8 = line.shaped.closest_index_for_x(local_x).min(line_len);
+        let candidate = line.range.start.saturating_add(local_utf8);
+        Some(clamp_offset_for_visual_line(
+            self.state.content(),
+            &line.span(),
+            candidate,
+        ))
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -1884,13 +2004,69 @@ impl ComposerView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle);
-        if !self.disabled
-            && let Some(idx) = self.byte_index_for_point(event.position)
-        {
-            self.state.set_cursor_offset(idx);
+        if self.disabled {
+            return;
+        }
+        let Some(idx) = self
+            .byte_index_for_point(event.position)
+            .or_else(|| self.byte_index_for_drag_point(event.position))
+        else {
+            return;
+        };
+
+        match event.click_count {
+            2 => {
+                self.state.select_word_at(idx);
+                self.is_selecting = false;
+            }
+            c if c >= 3 => {
+                self.state.select_line_at(idx);
+                self.is_selecting = false;
+            }
+            _ if event.modifiers.shift => {
+                self.state.set_cursor_offset_extending(idx);
+                self.is_selecting = true;
+            }
+            _ => {
+                self.state.set_cursor_offset(idx);
+                self.is_selecting = true;
+            }
+        }
+        self.mark_cursor_moved(false);
+        cx.notify();
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_selecting || self.disabled {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.is_selecting = false;
+            return;
+        }
+        let Some(idx) = self.byte_index_for_drag_point(event.position) else {
+            return;
+        };
+        let prev = self.state.selected_range();
+        self.state.set_cursor_offset_extending(idx);
+        if self.state.selected_range() != prev {
             self.mark_cursor_moved(false);
             cx.notify();
         }
+    }
+
+    fn on_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.is_selecting = false;
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -2472,9 +2648,13 @@ impl Render for ComposerView {
             .when(!self.single_line, |el| {
                 el.overflow_y_scroll().track_scroll(&self.scroll_handle)
             })
+            .when(!self.disabled, |el| el.cursor_text())
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(ComposerInputElement {
                 input: cx.entity().clone(),
             });
@@ -3883,5 +4063,47 @@ mod tests {
             compute_cursor_reveal_scroll_y(-20.0, 200.0, 200.0, 200.0, 210.0, 230.0),
             0.0
         );
+    }
+
+    #[test]
+    fn mouse_selection_helpers_handle_drag_word_line_and_utf8() {
+        let mut state = ComposerState::new();
+        state.set_text("Xin chào rust_gpui!\nDòng thứ hai");
+
+        // Drag right-to-left then back left-to-right around anchor.
+        let anchor = "Xin chào ".len();
+        state.set_cursor_offset(anchor);
+        state.set_cursor_offset_extending("Xin ".len());
+        assert_eq!(state.selected_text(), "chào ");
+        state.set_cursor_offset_extending("Xin chào rust".len());
+        assert_eq!(state.selected_text(), "rust");
+
+        // Clicking again without shift clears selection anchor.
+        state.set_cursor_offset(0);
+        assert_eq!(state.selected_text(), "");
+
+        // Double-click word selection respects underscores and Vietnamese UTF-8 chars.
+        let rust_offset = state.content().find("gpui").unwrap();
+        state.select_word_at(rust_offset);
+        assert_eq!(state.selected_text(), "rust_gpui");
+
+        let chao_offset = state.content().find("chào").unwrap() + 1; // mid-char byte
+        state.select_word_at(chao_offset);
+        assert_eq!(state.selected_text(), "chào");
+
+        // Triple-click line selection stops at newline boundaries.
+        state.select_line_at(0);
+        assert_eq!(state.selected_text(), "Xin chào rust_gpui!");
+
+        let line2_offset = state.content().find("thứ").unwrap();
+        state.select_line_at(line2_offset);
+        assert_eq!(state.selected_text(), "Dòng thứ hai");
+
+        // Empty buffer word/line selection stays empty and safe.
+        state.set_text("");
+        state.select_word_at(0);
+        assert_eq!(state.selected_range(), 0..0);
+        state.select_line_at(0);
+        assert_eq!(state.selected_range(), 0..0);
     }
 }

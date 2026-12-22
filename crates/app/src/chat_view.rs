@@ -1009,6 +1009,8 @@ impl AgentDeskView {
             }
             if let Some(popup) = self.render_at_mention_popup(cx) {
                 col = col.child(popup);
+            } else if let Some(popup) = self.render_slash_skill_popup(cx) {
+                col = col.child(popup);
             }
             if draft.is_none()
                 && self.state.composer_eligibility() == ComposerEligibility::DisabledWorkflowLocked
