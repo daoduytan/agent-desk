@@ -2065,6 +2065,12 @@ pub struct AgentDeskView {
     pub(crate) markdown_panel_scroll: ScrollHandle,
     /// Open project `…` context menu popover (spec §4.6), rendered at root.
     pub(crate) sidebar_popover: Option<SidebarPopoverState>,
+    /// Whether the Inbox header view/project/group switcher popover is open.
+    pub(crate) inbox_view_switcher_open: bool,
+    /// Anchor position for the Inbox header switcher popover.
+    pub(crate) inbox_view_switcher_anchor: Point<Pixels>,
+    /// Scroll handle for the Inbox header switcher popover body.
+    pub(crate) inbox_view_switcher_scroll: ScrollHandle,
     /// Whether the Inbox filter popover is currently open (rendered at root).
     pub(crate) inbox_filter_open: bool,
     /// Anchor position for the Inbox filter popover.
@@ -3220,6 +3226,9 @@ impl AgentDeskView {
             markdown_panel_editor,
             markdown_panel_scroll: ScrollHandle::new(),
             sidebar_popover: None,
+            inbox_view_switcher_open: false,
+            inbox_view_switcher_anchor: Point::default(),
+            inbox_view_switcher_scroll: ScrollHandle::new(),
             inbox_filter_open: false,
             inbox_filter_anchor: Point::default(),
             inbox_filter_scroll: ScrollHandle::new(),
@@ -5747,6 +5756,11 @@ impl AgentDeskView {
                         cx.stop_propagation();
                         return;
                     }
+                }
+                if self.inbox_view_switcher_open {
+                    self.close_inbox_view_switcher(cx);
+                    cx.stop_propagation();
+                    return;
                 }
                 match resolve_overlay_escape(
                     self.session_context_menu.is_some(),
@@ -14519,7 +14533,7 @@ impl AgentDeskView {
             self.state.active_modal != ActiveModal::None,
             self.state.image_lightbox.is_some(),
             self.state.tools_dropdown_open,
-            self.sidebar_popover.is_some(),
+            self.sidebar_popover.is_some() || self.inbox_view_switcher_open,
             self.session_context_menu.is_some(),
             header_popover_visible,
         );
@@ -18821,6 +18835,9 @@ impl Render for AgentDeskView {
             }
             if let Some(popover) = self.sidebar_popover.clone() {
                 root = root.child(self.render_sidebar_popover(&popover, window, cx));
+            }
+            if self.inbox_view_switcher_open {
+                root = root.child(self.render_inbox_view_switcher_popover(now_ms, window, cx));
             }
             if let Some(menu) = self.session_context_menu.clone() {
                 root = root.child(self.render_session_context_menu(&menu, window, cx));

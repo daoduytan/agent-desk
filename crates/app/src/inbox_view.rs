@@ -17,8 +17,9 @@ use crate::inbox_state::{
     ActiveFilterPill, INTEGRATED_AGENT_FILTER_ORDER, InboxApprovalItem, InboxHeaderLeading,
     SessionContextMenuState, SessionMenuAction, SessionMenuItem, SessionMenuSource,
     active_filter_count, active_filter_pills, build_inbox_header_model,
-    build_session_context_menu_items, collect_needs_approval_items, session_menu_height_px,
-    strip_markdown_summary,
+    build_inbox_view_switcher_model, build_session_context_menu_items,
+    collect_needs_approval_items, session_menu_height_px, strip_markdown_summary,
+    switcher_popover_estimate_height,
 };
 use crate::sidebar_view::{
     LifecycleColor, lifecycle_meta_en, project_color_name, project_icon_name,
@@ -34,6 +35,8 @@ use crate::workflow_state::WorkflowTab;
 const FILTER_POPOVER_WIDTH_PX: f32 = 304.0;
 const FILTER_POPOVER_MAX_HEIGHT_PX: f32 = 460.0;
 const SESSION_MENU_WIDTH_PX: f32 = 228.0;
+const VIEW_SWITCHER_WIDTH_PX: f32 = 264.0;
+const VIEW_SWITCHER_MAX_HEIGHT_PX: f32 = 420.0;
 
 const INBOX_HEADER_TITLE_SIZE_PX: f32 = 13.5;
 const SESSION_CARD_TITLE_SIZE_PX: f32 = 13.0;
@@ -174,6 +177,30 @@ fn filter_popover_estimate_height(project_count: usize, label_count: usize) -> f
 }
 
 impl AgentDeskView {
+    pub(crate) fn toggle_inbox_view_switcher(
+        &mut self,
+        anchor: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inbox_view_switcher_open {
+            self.inbox_view_switcher_open = false;
+        } else {
+            self.close_sidebar_popover(cx);
+            self.inbox_filter_open = false;
+            self.session_context_menu = None;
+            self.inbox_view_switcher_anchor = anchor;
+            self.inbox_view_switcher_open = true;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_inbox_view_switcher(&mut self, cx: &mut Context<Self>) {
+        if self.inbox_view_switcher_open {
+            self.inbox_view_switcher_open = false;
+            cx.notify();
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) fn toggle_inbox_filter_popover(
         &mut self,
@@ -184,6 +211,7 @@ impl AgentDeskView {
             self.inbox_filter_open = false;
         } else {
             self.close_sidebar_popover(cx);
+            self.inbox_view_switcher_open = false;
             self.session_context_menu = None;
             self.inbox_filter_anchor = anchor;
             self.inbox_filter_open = true;
@@ -338,33 +366,77 @@ impl AgentDeskView {
                         count,
                         is_first,
                     } => {
+                        let (hdr_bg, label_color, pill_bg, pill_border, pill_ink) = match *title {
+                            "Pinned" => (
+                                tinted(palette.accent_amber_surface, 0.55),
+                                palette.accent_amber_ink,
+                                palette.accent_amber_surface,
+                                palette.accent_amber_border,
+                                palette.accent_amber_ink,
+                            ),
+                            "Active" => (
+                                tinted(palette.status_positive_surface, 0.55),
+                                palette.status_positive_ink,
+                                palette.status_positive_surface,
+                                palette.status_positive_border,
+                                palette.status_positive_ink,
+                            ),
+                            _ => (
+                                palette.bg_raised,
+                                palette.text_muted,
+                                palette.bg_card,
+                                palette.border_hairline,
+                                palette.text_muted,
+                            ),
+                        };
                         let mut hdr = div()
                             .w_full()
-                            .pt(px(if *is_first { 6.0 } else { 14.0 }))
-                            .pb(px(6.0))
+                            .mt(px(if *is_first { 0.0 } else { 8.0 }))
+                            .py(px(6.0))
                             .px(px(14.0))
+                            .bg(hdr_bg)
+                            .when(!*is_first, |el| {
+                                el.border_t_1().border_color(palette.border_hairline)
+                            })
                             .border_b_1()
                             .border_color(palette.border_hairline)
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap(px(6.0));
-                        let mut title_row = div().flex().items_center().gap(px(5.0));
-                        if *title == "Pinned" {
-                            title_row =
-                                title_row.child(icon(IconName::Pin, palette.text_muted, px(12.0)));
+                        let mut title_row = div().flex().items_center().gap(px(6.0));
+                        match *title {
+                            "Pinned" => {
+                                title_row =
+                                    title_row.child(icon(IconName::Pin, label_color, px(12.0)));
+                            }
+                            "Active" => {
+                                title_row = title_row
+                                    .child(ui_kit::status_dot(palette.status_positive, px(6.5)));
+                            }
+                            _ => {
+                                title_row =
+                                    title_row.child(icon(IconName::Clock, label_color, px(12.0)));
+                            }
                         }
                         title_row = title_row.child(
                             div()
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette.text_muted)
+                                .text_color(label_color)
                                 .child(*title),
                         );
                         hdr = hdr.child(title_row).child(
                             div()
-                                .text_size(px(11.0))
-                                .text_color(palette.text_muted)
+                                .px(px(6.5))
+                                .py(px(1.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(pill_border)
+                                .bg(pill_bg)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pill_ink)
                                 .child(count.to_string()),
                         );
                         hdr.into_any_element()
@@ -445,7 +517,7 @@ impl AgentDeskView {
     ) -> Div {
         let header_model = build_inbox_header_model(&self.state, now_ms);
 
-        let mut title_wrap = div()
+        let mut title_btn_inner = div()
             .flex_1()
             .min_w(px(0.0))
             .flex()
@@ -462,7 +534,8 @@ impl AgentDeskView {
                     .as_deref()
                     .map(|c| label_color_tokens(c, self.state.theme.mode).dot)
                     .unwrap_or(p.text_muted);
-                title_wrap = title_wrap.child(icon(icon_name, tint, px(15.0)).flex_shrink_0());
+                title_btn_inner =
+                    title_btn_inner.child(icon(icon_name, tint, px(15.0)).flex_shrink_0());
             }
             InboxHeaderLeading::StatusDot {
                 active,
@@ -475,20 +548,48 @@ impl AgentDeskView {
                 } else {
                     p.status_positive
                 };
-                title_wrap = title_wrap.child(ui_kit::status_dot(dot_color, px(7.0)));
+                title_btn_inner = title_btn_inner.child(ui_kit::status_dot(dot_color, px(7.0)));
             }
         }
 
-        title_wrap = title_wrap.child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .truncate()
-                .text_size(px(INBOX_HEADER_TITLE_SIZE_PX))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text_primary)
-                .child(header_model.title),
-        );
+        title_btn_inner = title_btn_inner
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(INBOX_HEADER_TITLE_SIZE_PX))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child(header_model.title),
+            )
+            .child(icon(IconName::ChevronDown, p.text_muted, px(13.0)).flex_shrink_0());
+
+        let switcher_open = self.inbox_view_switcher_open;
+        let title_wrap = div()
+            .id("inbox-view-switcher-btn")
+            .flex_1()
+            .min_w(px(0.0))
+            .h(px(30.0))
+            .px(px(7.0))
+            .rounded(px(7.0))
+            .bg(if switcher_open {
+                p.bg_hover
+            } else {
+                tinted(p.bg_hover, 0.0)
+            })
+            .hover(|s| s.bg(p.bg_hover))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _window, cx| {
+                let pos = event.position();
+                let anchor = Point::new(
+                    px((f32::from(pos.x) - 24.0).max(8.0)),
+                    px(f32::from(pos.y) + 18.0),
+                );
+                this.toggle_inbox_view_switcher(anchor, cx);
+            }))
+            .child(title_btn_inner);
 
         let new_btn = ui_kit::icon_button(
             "inbox-new-session-btn",
@@ -1306,6 +1407,376 @@ impl AgentDeskView {
 
     // ---- Task 6: Session cards, sub-sessions, ShowMore & context menu ----
 
+    /// Renders the root-overlay Inbox View Switcher dropdown (`All`, `Running`,
+    /// `Recently finished`, and Projects with nested Groups).
+    pub(crate) fn render_inbox_view_switcher_popover(
+        &self,
+        now_ms: i64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let mode = self.state.theme.mode;
+        let model = build_inbox_view_switcher_model(&self.state, now_ms);
+        let est_h = switcher_popover_estimate_height(&model);
+        let (x, y) = ui_kit::clamp_menu_position(
+            self.inbox_view_switcher_anchor,
+            window.viewport_size(),
+            size(px(VIEW_SWITCHER_WIDTH_PX), px(est_h)),
+        );
+
+        let quick_row = |id: &'static str,
+                         leading_icon: IconName,
+                         label: &'static str,
+                         selected: bool,
+                         dot: Option<Rgba>,
+                         count: usize| {
+            let mut trailing = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+            if let Some(dot_color) = dot {
+                trailing = trailing.child(ui_kit::status_dot(dot_color, px(6.0)));
+            }
+            trailing = trailing.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .child(count.to_string()),
+            );
+            if selected {
+                trailing = trailing.child(icon(IconName::Check, p.accent_primary, px(13.0)));
+            }
+            div()
+                .id(id)
+                .w_full()
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .bg(if selected {
+                    p.menu_active_bg
+                } else {
+                    tinted(p.menu_hover_bg, 0.0)
+                })
+                .hover(|s| s.bg(p.menu_hover_bg))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            icon(
+                                leading_icon,
+                                if selected {
+                                    p.text_primary
+                                } else {
+                                    p.text_muted
+                                },
+                                px(14.0),
+                            )
+                            .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_weight(if selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(p.text_primary)
+                                .child(label),
+                        ),
+                )
+                .child(trailing)
+        };
+
+        let mut card = div()
+            .id("inbox-view-switcher-card")
+            .absolute()
+            .left(x)
+            .top(y)
+            .w(px(VIEW_SWITCHER_WIDTH_PX))
+            .max_h(px(VIEW_SWITCHER_MAX_HEIGHT_PX))
+            .overflow_y_scroll()
+            .track_scroll(&self.inbox_view_switcher_scroll)
+            .p(px(5.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(p.menu_border)
+            .bg(ui_kit::popover_menu_bg(p))
+            .text_color(p.text_primary)
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(|_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                quick_row(
+                    "switcher-all-sessions",
+                    IconName::MessageSquare,
+                    "All sessions",
+                    model.is_all_selected,
+                    None,
+                    model.all_count,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.inbox_view_switcher_open = false;
+                    this.update_selection_and_notify(cx, |state| {
+                        state.clear_filters();
+                    });
+                })),
+            )
+            .child(
+                quick_row(
+                    "switcher-running-sessions",
+                    IconName::Activity,
+                    "Running sessions",
+                    model.is_running_selected,
+                    (model.active_count > 0).then_some(p.status_positive),
+                    model.active_count,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.inbox_view_switcher_open = false;
+                    this.update_selection_and_notify(cx, |state| {
+                        state.clear_filters();
+                        state.set_status_filter(SessionStatusFilter::Running);
+                    });
+                })),
+            )
+            .child(
+                quick_row(
+                    "switcher-finished-sessions",
+                    IconName::Clock,
+                    "Recently finished",
+                    model.is_finished_selected,
+                    model.has_unread_finished.then_some(p.accent_primary),
+                    model.finished_count,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.inbox_view_switcher_open = false;
+                    this.update_selection_and_notify(cx, |state| {
+                        state.clear_filters();
+                        state.set_status_filter(SessionStatusFilter::RecentlyFinished);
+                    });
+                })),
+            )
+            .child(ui_kit::menu_divider(p))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pt(px(4.0))
+                    .pb(px(3.0))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_muted)
+                    .child("Projects"),
+            );
+
+        if model.projects.is_empty() {
+            card = card.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(p.text_muted)
+                    .child("No projects yet"),
+            );
+        } else {
+            for (p_idx, proj) in model.projects.into_iter().enumerate() {
+                let icon_tint = proj
+                    .color
+                    .as_deref()
+                    .map(|c| label_color_tokens(c, mode).dot)
+                    .unwrap_or(p.text_muted);
+                let status_dot = if proj.has_waiting {
+                    Some(p.accent_amber)
+                } else if proj.has_running {
+                    Some(p.status_positive)
+                } else {
+                    None
+                };
+                let mut trailing = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+                if let Some(dot_color) = status_dot {
+                    trailing = trailing.child(ui_kit::status_dot(dot_color, px(6.0)));
+                }
+                trailing = trailing.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(p.text_muted)
+                        .child(proj.session_count.to_string()),
+                );
+                if proj.is_selected {
+                    trailing = trailing.child(icon(IconName::Check, p.accent_primary, px(13.0)));
+                }
+
+                let target_proj_name = proj.name.clone();
+                card = card.child(
+                    div()
+                        .id(ElementId::named_usize("switcher-project", p_idx))
+                        .w_full()
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(if proj.is_selected {
+                            p.menu_active_bg
+                        } else {
+                            tinted(p.menu_hover_bg, 0.0)
+                        })
+                        .hover(|s| s.bg(p.menu_hover_bg))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            let name = target_proj_name.clone();
+                            this.inbox_view_switcher_open = false;
+                            this.update_selection_and_notify(cx, move |state| {
+                                state.select_project_from_spotlight(&name);
+                            });
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(icon(proj.icon, icon_tint, px(14.0)).flex_shrink_0())
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(if proj.is_selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(p.text_primary)
+                                        .child(proj.name.clone()),
+                                ),
+                        )
+                        .child(trailing),
+                );
+
+                for (g_idx, grp) in proj.groups.into_iter().enumerate() {
+                    let g_proj_name = proj.name.clone();
+                    let g_id = grp.id.clone();
+                    let mut g_trailing = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+                    g_trailing = g_trailing.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(p.text_muted)
+                            .child(grp.session_count.to_string()),
+                    );
+                    if grp.is_selected {
+                        g_trailing =
+                            g_trailing.child(icon(IconName::Check, p.accent_primary, px(12.5)));
+                    }
+
+                    card = card.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "switcher-proj-{p_idx}-grp-{g_idx}"
+                            )))
+                            .w_full()
+                            .h(px(26.0))
+                            .pl(px(22.0))
+                            .pr(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(if grp.is_selected {
+                                p.menu_active_bg
+                            } else {
+                                tinted(p.menu_hover_bg, 0.0)
+                            })
+                            .hover(|s| s.bg(p.menu_hover_bg))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                let name = g_proj_name.clone();
+                                let gid = g_id.clone();
+                                this.inbox_view_switcher_open = false;
+                                this.update_selection_and_notify(cx, move |state| {
+                                    state.select_group_from_spotlight(&gid, &name);
+                                });
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .border_l_1()
+                                    .border_color(p.border_hairline)
+                                    .pl(px(8.0))
+                                    .child(
+                                        icon(
+                                            IconName::Layers,
+                                            if grp.is_selected {
+                                                p.accent_primary
+                                            } else {
+                                                p.text_muted
+                                            },
+                                            px(12.5),
+                                        )
+                                        .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_size(px(12.0))
+                                            .font_weight(if grp.is_selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if grp.is_selected {
+                                                p.text_primary
+                                            } else {
+                                                p.text_secondary
+                                            })
+                                            .child(grp.name),
+                                    ),
+                            )
+                            .child(g_trailing),
+                    );
+                }
+            }
+        }
+
+        div()
+            .id("inbox-view-switcher-overlay")
+            .absolute()
+            .inset_0()
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.close_inbox_view_switcher(cx);
+            }))
+            .child(crate::motion::with_overlay_enter(
+                card,
+                "anim-inbox-view-switcher",
+            ))
+    }
+
     pub(crate) fn open_session_context_menu(
         &mut self,
         session_id: String,
@@ -1314,6 +1785,7 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) {
         self.close_sidebar_popover(cx);
+        self.inbox_view_switcher_open = false;
         self.inbox_filter_open = false;
         self.session_context_menu = Some(SessionContextMenuState {
             session_id,
@@ -1330,10 +1802,12 @@ impl AgentDeskView {
     }
 
     pub(crate) fn close_inbox_overlays(&mut self, cx: &mut Context<Self>) {
+        let had_switcher = self.inbox_view_switcher_open;
+        self.inbox_view_switcher_open = false;
         let had_filter = self.inbox_filter_open;
         self.inbox_filter_open = false;
         let had_menu = self.session_context_menu.take().is_some();
-        if had_filter || had_menu {
+        if had_switcher || had_filter || had_menu {
             cx.notify();
         }
     }
@@ -1575,17 +2049,14 @@ impl AgentDeskView {
             } else {
                 let (bg, border, hover) =
                     session_card_palette(effective_status, is_selected, self.state.theme.mode, p);
-                // Full-width editorial list items sit flush on the inbox surface at rest.
+                // Active/running cards get a soft surface wash; idle Recent items sit flush.
                 let flat_bg = if is_split_open {
                     tinted(p.accent_primary, 0.08)
                 } else if is_menu_open && !is_selected {
                     p.bg_session_hover
-                } else if !is_selected
-                    && matches!(
-                        effective_status,
-                        SessionStatus::Idle | SessionStatus::Running
-                    )
-                {
+                } else if !is_selected && effective_status == SessionStatus::Running {
+                    tinted(p.status_positive_surface, 0.42)
+                } else if !is_selected && effective_status == SessionStatus::Idle {
                     gpui::Rgba { a: 0.0, ..bg }
                 } else {
                     bg
@@ -1601,6 +2072,14 @@ impl AgentDeskView {
             })
         } else if is_split_open {
             Some(tinted(p.accent_primary, 0.55))
+        } else if effective_status == SessionStatus::WaitingPermission {
+            Some(p.accent_amber_ink)
+        } else if effective_status == SessionStatus::Running {
+            Some(p.status_positive)
+        } else if effective_status == SessionStatus::Error {
+            Some(p.status_negative)
+        } else if section_prefix == "pin" {
+            Some(tinted(p.accent_amber, 0.45))
         } else {
             None
         };
@@ -2149,17 +2628,14 @@ impl AgentDeskView {
             } else {
                 let (bg, border, hover) =
                     session_card_palette(effective_status, is_selected, self.state.theme.mode, p);
-                // Full-width editorial list items sit flush on the inbox surface at rest.
+                // Active/running cards get a soft surface wash; idle Recent items sit flush.
                 let flat_bg = if is_split_open {
                     tinted(p.accent_primary, 0.08)
                 } else if is_menu_open && !is_selected {
                     p.bg_session_hover
-                } else if !is_selected
-                    && matches!(
-                        effective_status,
-                        SessionStatus::Idle | SessionStatus::Running
-                    )
-                {
+                } else if !is_selected && effective_status == SessionStatus::Running {
+                    tinted(p.status_positive_surface, 0.42)
+                } else if !is_selected && effective_status == SessionStatus::Idle {
                     gpui::Rgba { a: 0.0, ..bg }
                 } else {
                     bg
@@ -2175,6 +2651,14 @@ impl AgentDeskView {
             })
         } else if is_split_open {
             Some(tinted(p.accent_primary, 0.55))
+        } else if effective_status == SessionStatus::WaitingPermission {
+            Some(p.accent_amber_ink)
+        } else if effective_status == SessionStatus::Running {
+            Some(p.status_positive)
+        } else if effective_status == SessionStatus::Error {
+            Some(p.status_negative)
+        } else if section_prefix == "pin" {
+            Some(tinted(p.accent_amber, 0.45))
         } else {
             None
         };
