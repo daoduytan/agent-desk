@@ -1987,6 +1987,7 @@ pub struct AgentDeskView {
     pub(crate) ra_port_input: Entity<ComposerView>,
     pub(crate) ra_roots_input: Entity<ComposerView>,
     pub(crate) update_repo_input: Entity<ComposerView>,
+    pub(crate) update_repo_draft: String,
     pub(crate) update_repo_error: Option<String>,
     pub(crate) update_state: crate::update_state::AppUpdateState,
     pub(crate) update_transport: Arc<dyn agent_desk_core::updater::UpdateHttpTransport>,
@@ -2573,6 +2574,7 @@ impl AgentDeskView {
             };
         let (update_event_tx, mut update_event_rx) =
             mpsc::channel::<crate::update_state::UpdateBackgroundEvent>();
+        let initial_update_repo_draft = initial_update_settings.repo.clone();
         let update_repo_input = {
             let save_weak = cx.entity().downgrade();
             let initial_repo = initial_update_settings.repo;
@@ -2926,11 +2928,16 @@ impl AgentDeskView {
                     cx.notify();
                 }
             }),
-            cx.observe(&update_repo_input, |this, _input, cx| {
+            cx.observe(&update_repo_input, |this, input, cx| {
                 if this.state.active_modal != ActiveModal::Settings {
                     return;
                 }
-                if this.update_repo_error.take().is_some() {
+                let text = input.read(cx).content().to_string();
+                if crate::update_view::sync_update_repo_draft_on_edit(
+                    &mut this.update_repo_draft,
+                    &mut this.update_repo_error,
+                    &text,
+                ) {
                     cx.notify();
                 }
             }),
@@ -3247,6 +3254,7 @@ impl AgentDeskView {
             ra_port_input,
             ra_roots_input,
             update_repo_input,
+            update_repo_draft: initial_update_repo_draft,
             update_repo_error: None,
             update_state,
             update_transport,

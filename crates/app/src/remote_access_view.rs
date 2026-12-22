@@ -189,6 +189,12 @@ impl AgentDeskView {
             self.handle_refresh_voice_list(cx);
         }
         self.sync_remote_access_inputs(cx);
+        self.update_repo_error = None;
+        let configured_update_repo = self.update_state.settings.repo.clone();
+        self.update_repo_draft = configured_update_repo.clone();
+        self.update_repo_input.update(cx, |input, cx| {
+            input.restore_text(configured_update_repo, cx);
+        });
         self.state.open_modal(ActiveModal::Settings);
         self.refresh_hooks_status(cx);
         window.focus(&self.focus_handle);

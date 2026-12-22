@@ -33,6 +33,9 @@ const REQUIRED_ARCH: &str = "arm64";
 const REQUIRED_SCHEMA: u32 = 1;
 const DITTO_PATH: &str = "/usr/bin/ditto";
 const OPEN_PATH: &str = "/usr/bin/open";
+const PLIST_BUDDY_PATH: &str = "/usr/libexec/PlistBuddy";
+const CODESIGN_PATH: &str = "/usr/bin/codesign";
+const EXPECTED_BUNDLE_ID: &str = "com.agentdesk.desktop";
 
 static PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -929,8 +932,56 @@ fn validate_extracted_bundle(extracted_dir: &Path) -> Result<PathBuf, UpdateErro
     }
 
     ensure_no_escaping_symlinks(&staged_app, &canonical_app)?;
+    verify_bundle_identifier(&plist_path)?;
+    verify_bundle_codesign(&staged_app)?;
 
     Ok(staged_app)
+}
+
+fn verify_bundle_identifier(plist_path: &Path) -> Result<(), UpdateError> {
+    let output = Command::new(PLIST_BUDDY_PATH)
+        .args(["-c", "Print :CFBundleIdentifier"])
+        .arg(plist_path)
+        .output()
+        .map_err(|err| UpdateError::InvalidBundle(format!("failed to invoke PlistBuddy: {err}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exit status {}", output.status)
+        } else {
+            stderr
+        };
+        return Err(UpdateError::InvalidBundle(format!(
+            "invalid Contents/Info.plist or missing CFBundleIdentifier: {detail}"
+        )));
+    }
+    let bundle_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if bundle_id != EXPECTED_BUNDLE_ID {
+        return Err(UpdateError::InvalidBundle(format!(
+            "unexpected CFBundleIdentifier '{bundle_id}'; expected '{EXPECTED_BUNDLE_ID}'"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_bundle_codesign(staged_app: &Path) -> Result<(), UpdateError> {
+    let output = Command::new(CODESIGN_PATH)
+        .args(["--verify", "--deep", "--strict"])
+        .arg(staged_app)
+        .output()
+        .map_err(|err| UpdateError::InvalidBundle(format!("failed to invoke codesign: {err}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exit status {}", output.status)
+        } else {
+            stderr
+        };
+        return Err(UpdateError::InvalidBundle(format!(
+            "app bundle code signature verification failed: {detail}"
+        )));
+    }
+    Ok(())
 }
 
 fn ensure_no_escaping_symlinks(dir: &Path, canonical_root: &Path) -> Result<(), UpdateError> {
@@ -1056,10 +1107,10 @@ if ! mv "$STAGED" "$TARGET" 2>/dev/null; then
     fi
 fi
 
-rm -rf "$BACKUP"
-rm -rf "$STAGING_ROOT"
+rm -rf "$BACKUP" || log "WARNING: failed to remove backup $BACKUP"
+rm -rf "$STAGING_ROOT" || log "WARNING: failed to remove staging root $STAGING_ROOT"
 log "Update swap complete: $TARGET"
-{relaunch_block}rm -f "$SCRIPT_PATH"
+{relaunch_block}rm -f "$SCRIPT_PATH" || log "WARNING: failed to remove update script $SCRIPT_PATH"
 "#,
         version = single_quote_sh(&staged.version),
         target = single_quote_sh(&target_str),
@@ -1090,13 +1141,8 @@ pub fn spawn_apply_and_relaunch_helper(
             staged.staged_app_path.display()
         )));
     }
-    if staged.staging_root.as_os_str().is_empty() || staged.staging_root == staged.target_app_path {
-        return Err(UpdateError::InvalidBundle(
-            "invalid staging root path".to_string(),
-        ));
-    }
-
     fs::create_dir_all(updates_root)?;
+    validate_staging_root_bounds(&staged.staging_root, updates_root, &staged.target_app_path)?;
     let script_path = updates_root.join(format!("apply-{old_pid}.sh"));
     let log_path = updates_root.join("last-update.log");
     let script = generate_apply_script(old_pid, staged, &log_path, true);
@@ -1120,6 +1166,88 @@ pub fn spawn_apply_and_relaunch_helper(
         .map_err(|err| UpdateError::Io(format!("failed to spawn update helper: {err}")))?;
 
     Ok(script_path)
+}
+
+fn canonicalize_existing_prefix(path: &Path) -> Result<PathBuf, UpdateError> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Ok(canon);
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(UpdateError::InvalidBundle(format!(
+            "target path '{}' contains unresolved '..'",
+            path.display()
+        )));
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name);
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+        if let Ok(mut canon) = fs::canonicalize(cur) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return Ok(canon);
+        }
+    }
+    Err(UpdateError::InvalidBundle(format!(
+        "cannot resolve path '{}'",
+        path.display()
+    )))
+}
+
+fn validate_staging_root_bounds(
+    staging_root: &Path,
+    updates_root: &Path,
+    target_app_path: &Path,
+) -> Result<(), UpdateError> {
+    if staging_root.as_os_str().is_empty() || staging_root == target_app_path {
+        return Err(UpdateError::InvalidBundle(
+            "invalid staging root path".to_string(),
+        ));
+    }
+    let staging_meta = fs::symlink_metadata(staging_root).map_err(|_| {
+        UpdateError::InvalidBundle(format!(
+            "staging root '{}' does not exist",
+            staging_root.display()
+        ))
+    })?;
+    if staging_meta.file_type().is_symlink() || !staging_meta.is_dir() {
+        return Err(UpdateError::InvalidBundle(format!(
+            "staging root '{}' must be a regular directory",
+            staging_root.display()
+        )));
+    }
+    let canonical_updates = fs::canonicalize(updates_root).map_err(|err| {
+        UpdateError::InvalidBundle(format!(
+            "updates root '{}' is invalid: {err}",
+            updates_root.display()
+        ))
+    })?;
+    let canonical_staging = fs::canonicalize(staging_root)?;
+    if !canonical_staging.starts_with(&canonical_updates) || canonical_staging == canonical_updates
+    {
+        return Err(UpdateError::InvalidBundle(format!(
+            "staging root '{}' must be strictly nested inside updates root '{}'",
+            staging_root.display(),
+            updates_root.display()
+        )));
+    }
+    let canonical_target = canonicalize_existing_prefix(target_app_path)?;
+    if canonical_target.starts_with(&canonical_staging) {
+        return Err(UpdateError::InvalidBundle(format!(
+            "staging root '{}' must not be equal to or an ancestor of target '{}'",
+            staging_root.display(),
+            target_app_path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn single_quote_sh(value: &str) -> String {
@@ -1293,19 +1421,56 @@ mod tests {
         out
     }
 
-    fn create_app_bundle(parent: &Path, name: &str, marker: &str) -> PathBuf {
+    fn create_app_bundle_with_options(
+        parent: &Path,
+        name: &str,
+        marker: &str,
+        bundle_id: &str,
+        sign: bool,
+    ) -> PathBuf {
         let app = parent.join(name);
         let macos = app.join("Contents/MacOS");
         fs::create_dir_all(&macos).unwrap();
-        fs::write(
-            app.join("Contents/Info.plist"),
-            format!("<plist>{marker}</plist>"),
-        )
-        .unwrap();
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleIdentifier</key>
+	<string>{bundle_id}</string>
+	<key>CFBundleName</key>
+	<string>Agent Desk {marker}</string>
+	<key>CFBundleExecutable</key>
+	<string>agent-desk</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.2.0</string>
+	<key>CFBundleVersion</key>
+	<string>0.2.0</string>
+</dict>
+</plist>
+"#
+        );
+        fs::write(app.join("Contents/Info.plist"), plist).unwrap();
         let bin = macos.join("agent-desk");
         fs::write(&bin, format!("#!/bin/sh\necho {marker}\n")).unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        if sign {
+            let status = Command::new(CODESIGN_PATH)
+                .args(["--force", "--deep", "--sign", "-"])
+                .arg(&app)
+                .status()
+                .unwrap();
+            assert!(status.success(), "codesign failed to sign fixture bundle");
+        }
         app
+    }
+
+    fn create_app_bundle(parent: &Path, name: &str, marker: &str) -> PathBuf {
+        create_app_bundle_with_options(parent, name, marker, EXPECTED_BUNDLE_ID, true)
     }
 
     fn zip_app_bundle(app_dir: &Path, zip_path: &Path) {
@@ -1765,6 +1930,21 @@ mod tests {
         assert!(preview.contains("sleep 0.2"));
         assert!(preview.contains("mv \"$BACKUP\" \"$TARGET\""));
         assert!(preview.contains("/usr/bin/open \"$TARGET\""));
+        let rm_backup_pos = preview
+            .find("rm -rf \"$BACKUP\" || log \"WARNING:")
+            .expect("backup rm should be warning-guarded");
+        let rm_staging_pos = preview
+            .find("rm -rf \"$STAGING_ROOT\" || log \"WARNING:")
+            .expect("staging rm should be warning-guarded");
+        let open_pos = preview
+            .find("/usr/bin/open \"$TARGET\"")
+            .expect("relaunch open should be present");
+        let rm_script_pos = preview
+            .find("rm -f \"$SCRIPT_PATH\" || log \"WARNING:")
+            .expect("self-delete rm should be warning-guarded");
+        assert!(rm_backup_pos < open_pos);
+        assert!(rm_staging_pos < open_pos);
+        assert!(open_pos < rm_script_pos);
 
         // Execute against a real temp directory containing spaces and an apostrophe in paths.
         let tmp = TempDir::new("apply-swap");
@@ -1830,5 +2010,228 @@ mod tests {
         assert!(!abort_status.success());
         let plist_after_abort = fs::read_to_string(target_app.join("Contents/Info.plist")).unwrap();
         assert!(plist_after_abort.contains("v2"));
+    }
+
+    #[test]
+    fn prepare_staged_update_rejects_bad_bundle_id_corrupt_plist_unsigned_and_tampered_bundle() {
+        let tmp = TempDir::new("stage-bundle-verify");
+        let updates_root = tmp.path().join("updates");
+        let target_app = tmp.path().join("installed/Agent Desk.app");
+        let base_release = |version: &str, bytes: &[u8]| UpdateReleaseInfo {
+            version: version.to_string(),
+            tag: format!("v{version}"),
+            published_at: None,
+            notes: String::new(),
+            download_url: "https://github.com/owner/repo/releases/download/v0.2.0/update.zip"
+                .to_string(),
+            dmg_url: None,
+            sha256: sha256_hex(bytes),
+            size_bytes: Some(bytes.len() as u64),
+        };
+
+        // 1. Signed bundle with wrong CFBundleIdentifier is rejected.
+        let wrong_id_src = tmp.path().join("wrong-id-src");
+        fs::create_dir_all(&wrong_id_src).unwrap();
+        let wrong_id_app = create_app_bundle_with_options(
+            &wrong_id_src,
+            "Agent Desk.app",
+            "wrong",
+            "com.evil.impostor",
+            true,
+        );
+        let wrong_id_zip = tmp.path().join("wrong-id.zip");
+        zip_app_bundle(&wrong_id_app, &wrong_id_zip);
+        let wrong_id_bytes = fs::read(&wrong_id_zip).unwrap();
+        let err = prepare_staged_update(
+            &base_release("0.2.1", &wrong_id_bytes),
+            &target_app,
+            &updates_root,
+            &MockTransport::with_archive(wrong_id_bytes),
+            &|_| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, UpdateError::InvalidBundle(msg) if msg.contains("CFBundleIdentifier")),
+            "expected CFBundleIdentifier InvalidBundle error, got {err:?}"
+        );
+
+        // 2. Corrupt Info.plist is rejected.
+        let corrupt_src = tmp.path().join("corrupt-src");
+        fs::create_dir_all(&corrupt_src).unwrap();
+        let corrupt_app = create_app_bundle(&corrupt_src, "Agent Desk.app", "corrupt");
+        fs::write(corrupt_app.join("Contents/Info.plist"), "<plist>broken").unwrap();
+        let corrupt_zip = tmp.path().join("corrupt.zip");
+        zip_app_bundle(&corrupt_app, &corrupt_zip);
+        let corrupt_bytes = fs::read(&corrupt_zip).unwrap();
+        let err = prepare_staged_update(
+            &base_release("0.2.2", &corrupt_bytes),
+            &target_app,
+            &updates_root,
+            &MockTransport::with_archive(corrupt_bytes),
+            &|_| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, UpdateError::InvalidBundle(_)),
+            "expected InvalidBundle for corrupt Info.plist, got {err:?}"
+        );
+
+        // 3. Unsigned bundle with valid CFBundleIdentifier is rejected.
+        let unsigned_src = tmp.path().join("unsigned-src");
+        fs::create_dir_all(&unsigned_src).unwrap();
+        let unsigned_app = create_app_bundle_with_options(
+            &unsigned_src,
+            "Agent Desk.app",
+            "unsigned",
+            EXPECTED_BUNDLE_ID,
+            false,
+        );
+        let unsigned_zip = tmp.path().join("unsigned.zip");
+        zip_app_bundle(&unsigned_app, &unsigned_zip);
+        let unsigned_bytes = fs::read(&unsigned_zip).unwrap();
+        let err = prepare_staged_update(
+            &base_release("0.2.3", &unsigned_bytes),
+            &target_app,
+            &updates_root,
+            &MockTransport::with_archive(unsigned_bytes),
+            &|_| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, UpdateError::InvalidBundle(msg) if msg.contains("code signature")),
+            "expected code signature InvalidBundle error, got {err:?}"
+        );
+
+        // 4. Signed bundle tampered with after signing is rejected.
+        let tampered_src = tmp.path().join("tampered-src");
+        fs::create_dir_all(&tampered_src).unwrap();
+        let tampered_app = create_app_bundle(&tampered_src, "Agent Desk.app", "ok");
+        fs::write(
+            tampered_app.join("Contents/MacOS/agent-desk"),
+            "#!/bin/sh\necho tampered\n",
+        )
+        .unwrap();
+        let tampered_zip = tmp.path().join("tampered.zip");
+        zip_app_bundle(&tampered_app, &tampered_zip);
+        let tampered_bytes = fs::read(&tampered_zip).unwrap();
+        let err = prepare_staged_update(
+            &base_release("0.2.4", &tampered_bytes),
+            &target_app,
+            &updates_root,
+            &MockTransport::with_archive(tampered_bytes),
+            &|_| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, UpdateError::InvalidBundle(msg) if msg.contains("code signature")),
+            "expected code signature InvalidBundle error for tampered bundle, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn validate_staging_root_bounds_enforces_strict_nesting_and_non_ancestor() {
+        let tmp = TempDir::new("staging-bounds");
+        let updates_root = tmp.path().join("updates");
+        let sibling_updates = tmp.path().join("updates-evil");
+        let valid_stage = updates_root.join("staging-0.2.0-1");
+        let evil_stage = sibling_updates.join("staging-0.2.0-1");
+        let symlink_stage = updates_root.join("staging-symlink");
+        fs::create_dir_all(&valid_stage).unwrap();
+        fs::create_dir_all(&evil_stage).unwrap();
+        symlink(&evil_stage, &symlink_stage).unwrap();
+
+        let external_target = tmp.path().join("Applications/Agent Desk.app");
+        assert!(
+            validate_staging_root_bounds(&valid_stage, &updates_root, &external_target).is_ok()
+        );
+
+        // Equal to updates_root rejected.
+        assert!(matches!(
+            validate_staging_root_bounds(&updates_root, &updates_root, &external_target),
+            Err(UpdateError::InvalidBundle(_))
+        ));
+
+        // Outside updates_root (even with matching string prefix) rejected.
+        assert!(matches!(
+            validate_staging_root_bounds(&evil_stage, &updates_root, &external_target),
+            Err(UpdateError::InvalidBundle(_))
+        ));
+
+        // Symlink staging_root rejected.
+        assert!(matches!(
+            validate_staging_root_bounds(&symlink_stage, &updates_root, &external_target),
+            Err(UpdateError::InvalidBundle(_))
+        ));
+
+        // Target nested inside staging_root (staging_root is ancestor of target) rejected.
+        let nested_target = valid_stage.join("extracted/Agent Desk.app");
+        assert!(matches!(
+            validate_staging_root_bounds(&valid_stage, &updates_root, &nested_target),
+            Err(UpdateError::InvalidBundle(_))
+        ));
+
+        // staging_root equal to target rejected.
+        let app_stage = updates_root.join("Agent Desk.app");
+        fs::create_dir_all(&app_stage).unwrap();
+        assert!(matches!(
+            validate_staging_root_bounds(&app_stage, &updates_root, &app_stage),
+            Err(UpdateError::InvalidBundle(_))
+        ));
+    }
+
+    #[test]
+    fn apply_script_continues_past_post_swap_cleanup_failure() {
+        let mut tmp = TempDir::new("apply-cleanup-warn");
+        let apps_dir = tmp.path().join("Apps");
+        fs::create_dir_all(&apps_dir).unwrap();
+        let target_app = create_app_bundle(&apps_dir, "Agent Desk.app", "v1");
+        let locked_dir = target_app.join("Contents/Resources/locked");
+        fs::create_dir_all(&locked_dir).unwrap();
+        fs::write(locked_dir.join("keep.txt"), "locked").unwrap();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        tmp.restore_mode_on_drop(locked_dir, 0o755);
+        tmp.restore_mode_on_drop(
+            apps_dir.join("Agent Desk.app.update-backup/Contents/Resources/locked"),
+            0o755,
+        );
+
+        let updates_root = tmp.path().join("updates");
+        let staging_root = updates_root.join("staging-0.2.0-1");
+        fs::create_dir_all(&staging_root).unwrap();
+        let staged_app = create_app_bundle(&staging_root, "Agent Desk.app", "v2");
+
+        let log_path = updates_root.join("last-update.log");
+        let script_path = updates_root.join("apply.sh");
+        let staged = StagedUpdate {
+            version: "0.2.0".to_string(),
+            staged_app_path: staged_app,
+            target_app_path: target_app.clone(),
+            staging_root,
+        };
+
+        let mut exited = Command::new("/usr/bin/true").spawn().unwrap();
+        let dead_pid = exited.id();
+        let _ = exited.wait().unwrap();
+
+        let script = generate_apply_script(dead_pid, &staged, &log_path, false);
+        fs::write(&script_path, script).unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let status = Command::new("/bin/sh").arg(&script_path).status().unwrap();
+        assert!(
+            status.success(),
+            "apply script should succeed even when post-swap backup cleanup fails"
+        );
+        let plist = fs::read_to_string(target_app.join("Contents/Info.plist")).unwrap();
+        assert!(plist.contains("v2"), "expected v2 after swap, got: {plist}");
+        let log_text = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log_text.contains("WARNING: failed to remove backup"),
+            "expected backup removal warning in log, got: {log_text}"
+        );
+        assert!(
+            log_text.contains("Update swap complete"),
+            "expected completion line in log, got: {log_text}"
+        );
     }
 }

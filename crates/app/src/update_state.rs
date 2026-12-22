@@ -311,6 +311,17 @@ impl AppUpdateState {
         self.settings.dismissed_version = Some(version.clone());
         Some(version)
     }
+
+    /// Resets non-busy status to [`UpdateUiStatus::Idle`] when [`Self::effective_repo`]
+    /// differs from `previous_effective_repo`, clearing stale `Unconfigured` errors or releases.
+    pub fn reset_status_if_repo_changed(&mut self, previous_effective_repo: Option<&str>) -> bool {
+        let after_repo = self.effective_repo();
+        if after_repo.as_deref() != previous_effective_repo && !self.is_busy() {
+            self.status = UpdateUiStatus::Idle;
+            return true;
+        }
+        false
+    }
 }
 
 fn normalize_version_tag(raw: &str) -> &str {
@@ -637,5 +648,68 @@ mod tests {
                 .expect("reason")
                 .contains("/Applications")
         );
+    }
+
+    #[test]
+    fn reset_status_if_repo_changed_clears_stale_error_and_release_unless_busy() {
+        // Unconfigured error cleared when saving a new valid repo.
+        let mut state = AppUpdateState::new(
+            "0.1.0".to_string(),
+            UpdateSettings::default(),
+            None,
+            self_update_capability(),
+        );
+        state.apply_check_result(true, 1_700_000_000_000, Ok(UpdateCheckResult::Unconfigured));
+        let before = state.effective_repo();
+        state.settings.repo = "acme/agent-desk".to_string();
+        assert!(state.reset_status_if_repo_changed(before.as_deref()));
+        assert_eq!(state.status, UpdateUiStatus::Idle);
+
+        // Stale release cleared when switching to a different repo.
+        state.apply_check_result(
+            false,
+            1_700_000_001_000,
+            Ok(UpdateCheckResult::UpdateAvailable(sample_release("0.2.0"))),
+        );
+        let before = state.effective_repo();
+        state.settings.repo = "other/repo".to_string();
+        assert!(state.reset_status_if_repo_changed(before.as_deref()));
+        assert_eq!(state.status, UpdateUiStatus::Idle);
+
+        // Effective repo unchanged (explicit override matches compile-time default) preserves status.
+        let mut default_state = AppUpdateState::new(
+            "0.1.0".to_string(),
+            UpdateSettings::default(),
+            Some("acme/agent-desk".to_string()),
+            self_update_capability(),
+        );
+        let release = sample_release("0.2.0");
+        default_state.apply_check_result(
+            false,
+            1_700_000_002_000,
+            Ok(UpdateCheckResult::UpdateAvailable(release.clone())),
+        );
+        let before = default_state.effective_repo();
+        default_state.settings.repo = "acme/agent-desk".to_string();
+        assert!(!default_state.reset_status_if_repo_changed(before.as_deref()));
+        assert_eq!(default_state.status, UpdateUiStatus::Available(release));
+
+        // Busy download status is preserved even if repo changes.
+        let before = state.effective_repo();
+        state.begin_download(sample_release("0.3.0"));
+        state.settings.repo = "third/repo".to_string();
+        assert!(!state.reset_status_if_repo_changed(before.as_deref()));
+        assert!(matches!(state.status, UpdateUiStatus::Downloading { .. }));
+
+        // Clearing repo back to None when idle resets Available -> Idle.
+        state.apply_check_result(
+            false,
+            1_700_000_003_000,
+            Ok(UpdateCheckResult::UpdateAvailable(sample_release("0.3.0"))),
+        );
+        let before = state.effective_repo();
+        state.settings.repo.clear();
+        assert!(state.reset_status_if_repo_changed(before.as_deref()));
+        assert_eq!(state.status, UpdateUiStatus::Idle);
     }
 }

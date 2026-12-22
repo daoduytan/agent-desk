@@ -101,6 +101,27 @@ pub(crate) fn primary_update_action_label(
     }
 }
 
+/// Returns `true` when clicking the top banner's primary action should open `Settings -> General`
+/// so the user immediately sees live download/verify progress and any error/retry UI.
+pub(crate) fn should_open_settings_on_banner_primary(capability: &InstallCapability) -> bool {
+    matches!(capability, InstallCapability::SelfUpdate { .. })
+}
+
+/// Updates `draft` when `next_text` differs from the last observed value, clearing `error`.
+/// Returns `true` when an existing error was cleared and the view should re-render.
+pub(crate) fn sync_update_repo_draft_on_edit(
+    draft: &mut String,
+    error: &mut Option<String>,
+    next_text: &str,
+) -> bool {
+    if draft.as_str() == next_text {
+        return false;
+    }
+    draft.clear();
+    draft.push_str(next_text);
+    error.take().is_some()
+}
+
 /// Extracts a short `YYYY-MM-DD` date prefix from an ISO-8601 `published_at` string.
 pub(crate) fn release_published_date(published_at: Option<&str>) -> Option<&str> {
     let trimmed = published_at?.trim();
@@ -345,6 +366,7 @@ impl AgentDeskView {
             }
         };
 
+        let before_repo = self.update_state.effective_repo();
         let prev_repo = self.update_state.settings.repo.clone();
         self.update_state.settings.repo = normalized.clone();
         if let Err(err) = self.persist_update_settings() {
@@ -354,7 +376,10 @@ impl AgentDeskView {
             return;
         }
 
+        self.update_state
+            .reset_status_if_repo_changed(before_repo.as_deref());
         self.update_repo_error = None;
+        self.update_repo_draft = normalized.clone();
         if raw != normalized {
             self.update_repo_input.update(cx, |input, cx| {
                 input.restore_text(normalized, cx);
@@ -397,11 +422,9 @@ impl AgentDeskView {
             return None;
         };
 
-        let is_self_update = matches!(
-            self.update_state.install_capability,
-            InstallCapability::SelfUpdate { .. }
-        );
-        let primary_label = if is_self_update {
+        let open_settings_on_primary =
+            should_open_settings_on_banner_primary(&self.update_state.install_capability);
+        let primary_label = if open_settings_on_primary {
             "Update & Restart"
         } else {
             "Download DMG"
@@ -465,7 +488,10 @@ impl AgentDeskView {
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.btn_primary_ink)
-                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                                .on_click(cx.listener(move |this, _event, window, cx| {
+                                    if open_settings_on_primary {
+                                        this.open_settings_modal(SettingsTab::General, window, cx);
+                                    }
                                     this.trigger_update_install(release_for_primary.clone(), cx);
                                 }))
                                 .child(primary_label),
@@ -1202,5 +1228,48 @@ mod tests {
         assert!((update_progress_bar_fraction(&applying, None) - 1.0).abs() < f32::EPSILON);
 
         assert!(update_progress_bar_fraction(&UpdateUiStatus::Idle, None).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn banner_primary_opens_settings_only_for_self_update() {
+        let self_cap = InstallCapability::SelfUpdate {
+            app_bundle_path: PathBuf::from("/Applications/Agent Desk.app"),
+        };
+        let manual_cap = InstallCapability::ManualDownloadOnly {
+            reason: ManualOnlyReason::NotRunningFromAppBundle,
+        };
+        assert!(should_open_settings_on_banner_primary(&self_cap));
+        assert!(!should_open_settings_on_banner_primary(&manual_cap));
+    }
+
+    #[test]
+    fn sync_update_repo_draft_on_edit_only_clears_error_when_text_changes() {
+        let mut draft = "bad repo".to_string();
+        let mut error = Some("invalid update repository".to_string());
+
+        // Non-content notification (e.g. focus/selection change) preserves error.
+        assert!(!sync_update_repo_draft_on_edit(
+            &mut draft, &mut error, "bad repo"
+        ));
+        assert_eq!(draft, "bad repo");
+        assert_eq!(error.as_deref(), Some("invalid update repository"));
+
+        // Actual text edit updates draft, clears error, and requests redraw.
+        assert!(sync_update_repo_draft_on_edit(
+            &mut draft,
+            &mut error,
+            "acme/desk"
+        ));
+        assert_eq!(draft, "acme/desk");
+        assert_eq!(error, None);
+
+        // Subsequent edit without an existing error updates draft without redundant redraw.
+        assert!(!sync_update_repo_draft_on_edit(
+            &mut draft,
+            &mut error,
+            "acme/desk-2"
+        ));
+        assert_eq!(draft, "acme/desk-2");
+        assert_eq!(error, None);
     }
 }
