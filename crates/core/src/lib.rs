@@ -28,6 +28,7 @@ pub mod projects;
 pub mod qr;
 pub mod questions;
 pub mod settings_store;
+pub mod shell_env;
 pub mod skills;
 pub mod spotlight;
 pub mod time_parse;
