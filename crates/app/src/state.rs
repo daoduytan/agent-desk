@@ -18191,7 +18191,9 @@ mod tests {
                 ..ChatMessage::default()
             },
         ];
-        assert!(is_in_progress_streaming_assistant_message(&persisted, 1, turn));
+        assert!(is_in_progress_streaming_assistant_message(
+            &persisted, 1, turn
+        ));
 
         // TurnCompleted clears overrides for s-stream while keeping s-other intact.
         state.apply_acp_event(

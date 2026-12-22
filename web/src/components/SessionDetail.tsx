@@ -141,7 +141,9 @@ import { MarkdownContent } from "./MarkdownContent";
 import { PermissionCard } from "./PermissionCard";
 import { QuestionWizardCard } from "./QuestionWizardCard";
 import { ScrollToBottomButton } from "./ScrollToBottomButton";
+import { StreamingTurnView } from "./StreamingTurnView";
 import { ToolGroup } from "./ToolGroup";
+import { streamingTurnWatchKey } from "../lib/streamingTurn";
 import {
   buildChatStreamItems,
   shouldHideRedundantSubagentToolBlock,
@@ -835,14 +837,15 @@ export function SessionDetail({
     }
   }, [activeWorkflow]);
 
+  const streamingWatchKey = streamingTurnWatchKey(streamingTurn);
+
   useEffect(() => {
     if (tab !== "chat") return;
     chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [
     tab,
     messages.length,
-    streamingTurn?.assistantText,
-    streamingTurn?.thoughtText,
+    streamingWatchKey,
     pendingPermissions.length,
     activeWorkflow?.status,
     activeWorkflow?.currentStepIndex,
@@ -2661,30 +2664,7 @@ export function SessionDetail({
                   </div>
                 )}
 
-                <div className="msg-row msg-row--assistant">
-                  <div className="msg-bubble msg-bubble--assistant msg-bubble--streaming">
-                    <div className="streaming-header">
-                      <span>Agent đang phản hồi</span>
-                      <span className="streaming-dots">
-                        <span />
-                        <span />
-                        <span />
-                      </span>
-                    </div>
-
-                    {streamingTurn.thoughtText.trim().length > 0 && (
-                      <CollapsibleBlock
-                        label="💭 Đang suy nghĩ..."
-                        content={streamingTurn.thoughtText}
-                        defaultOpen={streamingTurn.assistantText.trim().length === 0}
-                      />
-                    )}
-
-                    {streamingTurn.assistantText.trim().length > 0 && (
-                      <MarkdownContent content={streamingTurn.assistantText} />
-                    )}
-                  </div>
-                </div>
+                <StreamingTurnView turn={streamingTurn} />
               </>
             )}
 
@@ -2764,7 +2744,7 @@ export function SessionDetail({
           </div>
           <ScrollToBottomButton
             targetRef={chatScrollRef}
-            watchKey={`${session.id}:${messages.length}:${streamingTurn?.assistantText.length ?? 0}`}
+            watchKey={`${session.id}:${messages.length}:${streamingWatchKey}`}
           />
           </div>
 

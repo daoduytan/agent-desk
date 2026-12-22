@@ -59,12 +59,7 @@ pub struct StreamingTimeline {
 
 impl StreamingTimeline {
     /// Applies one streaming update into `self.blocks`.
-    pub fn apply_update(
-        &mut self,
-        kind: AcpUpdateKind,
-        text: &str,
-        tool: Option<&AcpToolUpdate>,
-    ) {
+    pub fn apply_update(&mut self, kind: AcpUpdateKind, text: &str, tool: Option<&AcpToolUpdate>) {
         apply_streaming_update(&mut self.blocks, &mut self.next_seq, kind, text, tool);
     }
 }
@@ -126,7 +121,8 @@ fn apply_output_to_call(call: &mut StreamingToolCall, output: &str, append: bool
     if append {
         call.output.push_str(output);
         if call.output.len() > MAX_STREAMING_TOOL_OUTPUT_BYTES {
-            let (tail, truncated) = truncate_tail_utf8(&call.output, MAX_STREAMING_TOOL_OUTPUT_BYTES);
+            let (tail, truncated) =
+                truncate_tail_utf8(&call.output, MAX_STREAMING_TOOL_OUTPUT_BYTES);
             call.output = tail;
             call.output_truncated = call.output_truncated || truncated;
         }
@@ -273,7 +269,8 @@ pub fn apply_streaming_update(
                         update_existing_call(existing, tool_update);
                         return;
                     }
-                    let call = build_new_call(upstream_id.to_string(), true, text, Some(tool_update));
+                    let call =
+                        build_new_call(upstream_id.to_string(), true, text, Some(tool_update));
                     if let Some(StreamingBlock::ToolGroup { calls, .. }) = blocks.last_mut() {
                         calls.push(call);
                     } else {
@@ -636,14 +633,20 @@ mod tests {
             text: "hmm".to_string(),
         })
         .unwrap();
-        assert_eq!(thinking, json!({ "kind": "thinking", "id": "think-1", "text": "hmm" }));
+        assert_eq!(
+            thinking,
+            json!({ "kind": "thinking", "id": "think-1", "text": "hmm" })
+        );
 
         let text = serde_json::to_value(StreamingBlock::AssistantText {
             id: "text-2".to_string(),
             text: "hello".to_string(),
         })
         .unwrap();
-        assert_eq!(text, json!({ "kind": "assistantText", "id": "text-2", "text": "hello" }));
+        assert_eq!(
+            text,
+            json!({ "kind": "assistantText", "id": "text-2", "text": "hello" })
+        );
 
         let group = serde_json::to_value(StreamingBlock::ToolGroup {
             id: "tools-3".to_string(),

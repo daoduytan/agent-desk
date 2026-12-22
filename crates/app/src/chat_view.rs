@@ -4086,11 +4086,7 @@ impl AgentDeskView {
                 })
         });
 
-        let sid_owned = self
-            .state
-            .selected_session_id
-            .clone()
-            .unwrap_or_default();
+        let sid_owned = self.state.selected_session_id.clone().unwrap_or_default();
 
         let assistant_meta = div()
             .flex()
@@ -4166,27 +4162,25 @@ impl AgentDeskView {
                 let is_last = idx.saturating_add(1) == block_count;
                 match block {
                     StreamingBlock::Thinking { id, text } => {
-                        assistant_area = assistant_area.child(
-                            self.render_streaming_thinking_block(
+                        assistant_area =
+                            assistant_area.child(self.render_streaming_thinking_block(
                                 &sid_owned,
                                 id,
                                 text,
                                 is_last,
                                 p,
                                 view_entity.clone(),
-                            ),
-                        );
+                            ));
                     }
                     StreamingBlock::ToolGroup { id, calls } => {
-                        assistant_area = assistant_area.child(
-                            self.render_streaming_tool_group_block(
+                        assistant_area =
+                            assistant_area.child(self.render_streaming_tool_group_block(
                                 &sid_owned,
                                 id,
                                 calls,
                                 p,
                                 view_entity.clone(),
-                            ),
-                        );
+                            ));
                     }
                     StreamingBlock::AssistantText { id, text } => {
                         assistant_area = assistant_area.child(render_markdown(

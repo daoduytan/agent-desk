@@ -17,9 +17,9 @@ pub use manager::{
 pub use wire::{
     AcpPermissionOption, AcpToolStatus, AcpToolUpdate, AcpUpdateKind, AgentModelInfo,
     CLINE_IMAGE_UNSUPPORTED_CODE, ParsedAcpModels, ParsedPermissionRequest, ParsedSessionUpdate,
-    PendingPermissionInfo, RpcError, RpcIncoming, RpcNotification, RpcOutgoingResponse, RpcRequest, build_acp_prompt_blocks,
-    build_acp_prompt_text, build_cline_prompt_blocks, build_initialize_params,
-    build_permission_cancelled_result, build_permission_selected_result,
+    PendingPermissionInfo, RpcError, RpcIncoming, RpcNotification, RpcOutgoingResponse, RpcRequest,
+    build_acp_prompt_blocks, build_acp_prompt_text, build_cline_prompt_blocks,
+    build_initialize_params, build_permission_cancelled_result, build_permission_selected_result,
     build_session_cancel_params, build_session_load_params, build_session_new_params,
     build_session_prompt_params, build_session_prompt_params_with_blocks,
     build_session_set_config_option_params, build_session_set_mode_params,

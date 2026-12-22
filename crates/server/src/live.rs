@@ -1762,7 +1762,10 @@ mod tests {
         );
         let min_turn = live.streaming_turns.get("s-min").expect("minimal turn");
         assert_eq!(min_turn.blocks.len(), 1);
-        assert!(matches!(&min_turn.blocks[0], StreamingBlock::ToolGroup { .. }));
+        assert!(matches!(
+            &min_turn.blocks[0],
+            StreamingBlock::ToolGroup { .. }
+        ));
 
         live.apply_acp_event(
             &AcpEvent::TurnStarted {
@@ -1812,7 +1815,9 @@ mod tests {
             3_040,
         );
         assert_eq!(
-            live.last_completed_outputs.get("s-para").map(String::as_str),
+            live.last_completed_outputs
+                .get("s-para")
+                .map(String::as_str),
             Some("Part 1\n\nPart 2")
         );
     }

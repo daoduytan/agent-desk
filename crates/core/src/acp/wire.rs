@@ -929,12 +929,7 @@ fn truncate_utf8_prefix(input: &str, max_bytes: usize) -> String {
 }
 
 fn parse_tool_status(raw: Option<&str>) -> AcpToolStatus {
-    match raw
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
         "completed" | "done" | "succeeded" | "success" => AcpToolStatus::Completed,
         "failed" | "error" | "cancelled" | "canceled" | "rejected" | "denied" => {
             AcpToolStatus::Failed
@@ -965,7 +960,11 @@ fn format_tool_args_value(value: Option<&Value>) -> String {
 
 fn derive_tool_title_from_input(tool_name: &str, raw_input: Option<&Value>) -> Option<String> {
     let map = raw_input?.as_object()?;
-    let prefix = if tool_name.is_empty() { "tool" } else { tool_name };
+    let prefix = if tool_name.is_empty() {
+        "tool"
+    } else {
+        tool_name
+    };
     for key in ["command", "CommandLine", "path", "Path", "query"] {
         if let Some(val) = extract_non_empty_arg(map, key) {
             let one_line = val.split_whitespace().collect::<Vec<_>>().join(" ");

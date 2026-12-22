@@ -358,7 +358,8 @@ pub fn map_update_notification(session_id: &str, method: &str, params: &Value) -
             let is_failed = matches!(
                 raw_status.as_str(),
                 "failed" | "declined" | "error" | "cancelled" | "canceled" | "interrupted"
-            ) || (item.get("type").and_then(Value::as_str) == Some("commandExecution")
+            ) || (item.get("type").and_then(Value::as_str)
+                == Some("commandExecution")
                 && exit_code.is_some_and(|code| code != 0));
             let status = if is_failed {
                 AcpToolStatus::Failed
