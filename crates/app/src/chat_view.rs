@@ -9,9 +9,11 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use agent_desk_core::acp::AcpToolStatus;
 use agent_desk_core::models::{
     AgentType, ChatMessage, PromptAttachment, Session, SessionStatus, SubagentInfo,
 };
+use agent_desk_core::streaming::{StreamingBlock, StreamingToolCall, streaming_tool_group_badges};
 use agent_desk_core::workflow::WorkflowRunStatus;
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, Entity, ExternalPaths, FontWeight, ListOffset,
@@ -60,6 +62,62 @@ fn centered_chat_row(pb_px: f32, content: impl IntoElement) -> Div {
             .mx_auto()
             .child(content),
     )
+}
+
+/// Formats the summary header label for a live streaming tool group.
+pub fn streaming_tool_group_header_label(calls: &[StreamingToolCall]) -> String {
+    let total = calls.len();
+    let running = calls
+        .iter()
+        .filter(|c| c.status == AcpToolStatus::Running)
+        .count();
+    if running > 0 {
+        if total == 1 {
+            "Running 1 tool...".to_string()
+        } else {
+            let done = total.saturating_sub(running);
+            format!("Running tools ({done}/{total})")
+        }
+    } else if total == 1 {
+        "Ran 1 tool step".to_string()
+    } else {
+        format!("Ran {total} tool steps")
+    }
+}
+
+/// Formats the header label for a live streaming thinking block.
+pub fn streaming_thinking_header_label(is_last: bool, expanded: bool, text: &str) -> String {
+    if expanded {
+        if is_last {
+            "Thinking...".to_string()
+        } else {
+            "Thinking".to_string()
+        }
+    } else {
+        let one_line = collapse_one_line(text);
+        let preview = truncate_chars(&one_line, THINKING_PREVIEW_MAX_CHARS);
+        if preview.is_empty() {
+            "Thinking".to_string()
+        } else {
+            format!("Thinking — {preview}")
+        }
+    }
+}
+
+/// Returns `true` when the streaming turn header should show the secondary
+/// activity chip (non-empty activity and no tool call currently running in `blocks`).
+pub fn should_show_streaming_header_activity(activity: &str, blocks: &[StreamingBlock]) -> bool {
+    if activity.trim().is_empty() {
+        return false;
+    }
+    let has_running_tool = blocks.iter().any(|block| {
+        matches!(
+            block,
+            StreamingBlock::ToolGroup { calls, .. }
+                if calls.iter().any(|c| c.status == AcpToolStatus::Running)
+        )
+    });
+    !has_running_tool
 }
 
 /// Renders the streaming turn's active tool/status chip with `min_w(0)` +
@@ -4028,12 +4086,26 @@ impl AgentDeskView {
                 })
         });
 
+        let sid_owned = self
+            .state
+            .selected_session_id
+            .clone()
+            .unwrap_or_default();
+
         let assistant_meta = div()
             .flex()
             .items_center()
             .gap(px(7.0))
             .w_full()
             .min_w(px(0.0))
+            .child(
+                div()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(p.accent_primary),
+            )
             .child(
                 div()
                     .text_size(px(12.0))
@@ -4044,15 +4116,27 @@ impl AgentDeskView {
             .child(
                 div()
                     .px(px(7.0))
-                    .py(px(1.0))
+                    .py(px(1.5))
                     .rounded(px(999.0))
                     .border_1()
                     .border_color(p.status_positive_border)
                     .bg(p.status_positive_surface)
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.status_positive_ink)
-                    .child("Running"),
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(crate::ui_kit::status_spinner(
+                        "stream-header-spinner",
+                        crate::ui_kit::StatusSpinnerTone::Running,
+                        px(11.0),
+                        p,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.status_positive_ink)
+                            .child("Running"),
+                    ),
             );
 
         let mut assistant_area = div()
@@ -4065,7 +4149,7 @@ impl AgentDeskView {
             .gap(px(8.0))
             .child(assistant_meta);
 
-        if !turn.activity.trim().is_empty() {
+        if should_show_streaming_header_activity(&turn.activity, &turn.blocks) {
             assistant_area = assistant_area.child(
                 div()
                     .w_full()
@@ -4076,57 +4160,72 @@ impl AgentDeskView {
             );
         }
 
-        if !turn.thinking_text.trim().is_empty() {
-            assistant_area = assistant_area.child(
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .p(px(9.0))
-                    .rounded(px(7.0))
-                    .border_1()
-                    .border_color(p.border_hairline)
-                    .bg(p.bg_card)
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_muted)
-                            .child("Thinking"),
-                    )
-                    .child(
-                        div()
-                            .id("stream-thinking-scroll")
-                            .w_full()
-                            .min_w(px(0.0))
-                            .max_h(px(160.0))
-                            .overflow_y_scroll()
-                            .text_size(px(12.0))
-                            .line_height(px(18.0))
-                            .text_color(p.text_secondary)
-                            .child(turn.thinking_text.clone()),
-                    ),
-            );
-        }
-
-        if !turn.assistant_text.is_empty() {
-            assistant_area = assistant_area.child(render_markdown(
-                &turn.assistant_text,
-                "stream-assistant",
-                p,
-                p.text_primary,
-            ));
-        } else if turn.thinking_text.trim().is_empty() {
-            assistant_area = assistant_area.child(
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .text_size(px(13.0))
-                    .text_color(p.text_muted)
-                    .child("Thinking..."),
-            );
+        if !turn.blocks.is_empty() {
+            let block_count = turn.blocks.len();
+            for (idx, block) in turn.blocks.iter().enumerate() {
+                let is_last = idx.saturating_add(1) == block_count;
+                match block {
+                    StreamingBlock::Thinking { id, text } => {
+                        assistant_area = assistant_area.child(
+                            self.render_streaming_thinking_block(
+                                &sid_owned,
+                                id,
+                                text,
+                                is_last,
+                                p,
+                                view_entity.clone(),
+                            ),
+                        );
+                    }
+                    StreamingBlock::ToolGroup { id, calls } => {
+                        assistant_area = assistant_area.child(
+                            self.render_streaming_tool_group_block(
+                                &sid_owned,
+                                id,
+                                calls,
+                                p,
+                                view_entity.clone(),
+                            ),
+                        );
+                    }
+                    StreamingBlock::AssistantText { id, text } => {
+                        assistant_area = assistant_area.child(render_markdown(
+                            text,
+                            &format!("stream-md-{id}"),
+                            p,
+                            p.text_primary,
+                        ));
+                    }
+                }
+            }
+        } else {
+            if !turn.thinking_text.trim().is_empty() {
+                assistant_area = assistant_area.child(self.render_streaming_thinking_block(
+                    &sid_owned,
+                    "legacy-think",
+                    &turn.thinking_text,
+                    turn.assistant_text.trim().is_empty(),
+                    p,
+                    view_entity.clone(),
+                ));
+            }
+            if !turn.assistant_text.is_empty() {
+                assistant_area = assistant_area.child(render_markdown(
+                    &turn.assistant_text,
+                    "stream-assistant",
+                    p,
+                    p.text_primary,
+                ));
+            } else if turn.thinking_text.trim().is_empty() {
+                assistant_area = assistant_area.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .text_size(px(13.0))
+                        .text_color(p.text_muted)
+                        .child("Thinking..."),
+                );
+            }
         }
 
         div()
@@ -4136,6 +4235,439 @@ impl AgentDeskView {
             .gap(px(12.0))
             .when_some(user_bubble, |el, bubble| el.child(bubble))
             .child(assistant_area)
+    }
+
+    fn render_streaming_thinking_block(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        text: &str,
+        is_last: bool,
+        p: &'static ThemeTokens,
+        view_entity: Entity<Self>,
+    ) -> Stateful<Div> {
+        let expanded = self
+            .state
+            .is_streaming_thinking_expanded(session_id, block_id, is_last);
+        let label = streaming_thinking_header_label(is_last, expanded, text);
+        let hover_bg = p.bg_hover;
+        let toggle_sid = session_id.to_string();
+        let toggle_bid = block_id.to_string();
+
+        let mut header = div()
+            .id(SharedString::from(format!(
+                "stream-think-toggle-{block_id}"
+            )))
+            .w_full()
+            .min_w(px(0.0))
+            .rounded(px(5.0))
+            .hover(move |style| style.bg(hover_bg))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .on_click(move |_event, _window, cx| {
+                let sid = toggle_sid.clone();
+                let bid = toggle_bid.clone();
+                view_entity.update(cx, |this, cx| {
+                    this.handle_toggle_streaming_thinking(sid, bid, is_last, cx);
+                });
+            })
+            .child(icon(
+                if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                },
+                p.text_muted,
+                px(13.0),
+            ));
+
+        if is_last && expanded {
+            header = header.child(crate::ui_kit::status_spinner(
+                SharedString::from(format!("stream-think-spin-{block_id}")),
+                crate::ui_kit::StatusSpinnerTone::Running,
+                px(11.0),
+                p,
+            ));
+        }
+
+        header = header.child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(12.0))
+                .text_color(p.text_muted)
+                .child(label),
+        );
+
+        let mut card = div()
+            .id(SharedString::from(format!("stream-think-{block_id}")))
+            .w_full()
+            .min_w(px(0.0))
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_deep)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(header);
+
+        if expanded {
+            card = card.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "stream-think-scroll-{block_id}"
+                    )))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .max_h(px(180.0))
+                    .overflow_y_scroll()
+                    .pl(px(19.0))
+                    .text_size(px(12.0))
+                    .line_height(px(18.0))
+                    .text_color(p.text_secondary)
+                    .child(text.to_string()),
+            );
+        }
+
+        card
+    }
+
+    fn render_streaming_tool_group_block(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        calls: &[StreamingToolCall],
+        p: &'static ThemeTokens,
+        view_entity: Entity<Self>,
+    ) -> Stateful<Div> {
+        let expanded = self
+            .state
+            .is_streaming_tool_group_expanded(session_id, block_id);
+        let running_count = calls
+            .iter()
+            .filter(|c| c.status == AcpToolStatus::Running)
+            .count();
+        let failed_count = calls
+            .iter()
+            .filter(|c| c.status == AcpToolStatus::Failed)
+            .count();
+        let header_label = streaming_tool_group_header_label(calls);
+        let badges = streaming_tool_group_badges(calls);
+        let hover_bg = p.bg_hover;
+
+        let mut badges_row = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+        for (name, count) in badges {
+            let text = if count > 1 {
+                format!("{name} ×{count}")
+            } else {
+                name
+            };
+            badges_row = badges_row.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(4.0))
+                    .bg(p.bg_raised)
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .font_family("Menlo")
+                    .text_size(px(10.5))
+                    .text_color(p.text_muted)
+                    .child(text),
+            );
+        }
+
+        let group_icon: AnyElement = if running_count > 0 {
+            crate::ui_kit::status_spinner(
+                SharedString::from(format!("stream-tg-spin-{block_id}")),
+                crate::ui_kit::StatusSpinnerTone::Running,
+                px(12.0),
+                p,
+            )
+        } else if failed_count > 0 {
+            icon(IconName::AlertTriangle, p.status_negative_ink, px(13.0)).into_any_element()
+        } else {
+            icon(IconName::Terminal, p.link_ink, px(13.0)).into_any_element()
+        };
+
+        let toggle_sid = session_id.to_string();
+        let toggle_bid = block_id.to_string();
+        let toggle_entity = view_entity.clone();
+        let header = div()
+            .id(SharedString::from(format!("stream-tg-toggle-{block_id}")))
+            .w_full()
+            .min_w(px(0.0))
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(7.0))
+            .hover(move |s| s.bg(hover_bg))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .on_click(move |_event, _window, cx| {
+                let sid = toggle_sid.clone();
+                let bid = toggle_bid.clone();
+                toggle_entity.update(cx, |this, cx| {
+                    this.handle_toggle_streaming_tool_group(sid, bid, cx);
+                });
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon(
+                        if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        },
+                        p.text_muted,
+                        px(13.0),
+                    ))
+                    .child(group_icon)
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child(header_label),
+                    ),
+            )
+            .child(badges_row);
+
+        let mut card = div()
+            .id(SharedString::from(format!("stream-tg-{block_id}")))
+            .w_full()
+            .min_w(px(0.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
+            .flex()
+            .flex_col()
+            .child(header);
+
+        if expanded {
+            let mut list_box = div()
+                .w_full()
+                .min_w(px(0.0))
+                .border_t_1()
+                .border_color(p.border_hairline)
+                .px(px(10.0))
+                .py(px(6.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0));
+
+            for (step_idx, call) in calls.iter().enumerate() {
+                let has_detail = !call.args.is_empty() || !call.output.is_empty();
+                let step_expanded = has_detail
+                    && self
+                        .state
+                        .is_streaming_tool_step_expanded(session_id, &call.id);
+                let step_icon: AnyElement = match call.status {
+                    AcpToolStatus::Running => crate::ui_kit::status_spinner(
+                        SharedString::from(format!(
+                            "stream-step-spin-{block_id}-{step_idx}-{}",
+                            call.id
+                        )),
+                        crate::ui_kit::StatusSpinnerTone::Running,
+                        px(12.0),
+                        p,
+                    ),
+                    AcpToolStatus::Completed => {
+                        icon(IconName::CheckCircle, p.status_positive_ink, px(12.0))
+                            .into_any_element()
+                    }
+                    AcpToolStatus::Failed => {
+                        icon(IconName::XCircle, p.status_negative_ink, px(12.0)).into_any_element()
+                    }
+                };
+                let short_title = truncate_with_ellipsis(&call.title, TOOL_LABEL_MAX_CHARS);
+                let step_text_color = match call.status {
+                    AcpToolStatus::Failed => p.status_negative_ink,
+                    AcpToolStatus::Running => p.text_primary,
+                    AcpToolStatus::Completed => p.text_secondary,
+                };
+
+                let mut step_row = div()
+                    .id(SharedString::from(format!(
+                        "stream-step-{block_id}-{step_idx}-{}",
+                        call.id
+                    )))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(step_icon)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .font_family("Menlo")
+                                    .text_size(px(11.5))
+                                    .text_color(step_text_color)
+                                    .child(short_title),
+                            ),
+                    );
+
+                if has_detail {
+                    let step_sid = session_id.to_string();
+                    let step_cid = call.id.clone();
+                    let step_entity = view_entity.clone();
+                    step_row = step_row
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .child(icon(
+                            if step_expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            },
+                            p.text_muted,
+                            px(12.0),
+                        ))
+                        .on_click(move |_event, _window, cx| {
+                            let sid = step_sid.clone();
+                            let cid = step_cid.clone();
+                            step_entity.update(cx, |this, cx| {
+                                this.handle_toggle_streaming_tool_step(sid, cid, cx);
+                            });
+                        });
+                }
+
+                let mut step_wrap = div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(step_row);
+
+                if step_expanded {
+                    let mut detail_box = div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .p(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(p.bg_raised)
+                        .border_1()
+                        .border_color(p.border_hairline)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0));
+
+                    if !call.args.is_empty() {
+                        detail_box = detail_box.child(
+                            div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_muted)
+                                        .child("Arguments"),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "stream-step-args-{block_id}-{step_idx}-{}",
+                                            call.id
+                                        )))
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .max_h(px(140.0))
+                                        .overflow_y_scroll()
+                                        .font_family("Menlo")
+                                        .text_size(px(11.0))
+                                        .line_height(px(16.0))
+                                        .text_color(p.text_primary)
+                                        .child(call.args.clone()),
+                                ),
+                        );
+                    }
+
+                    if !call.output.is_empty() {
+                        let mut out_col = div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_muted)
+                                    .child("Output"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "stream-step-out-{block_id}-{step_idx}-{}",
+                                        call.id
+                                    )))
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .max_h(px(220.0))
+                                    .overflow_y_scroll()
+                                    .font_family("Menlo")
+                                    .text_size(px(11.0))
+                                    .line_height(px(16.0))
+                                    .text_color(p.text_primary)
+                                    .child(call.output.clone()),
+                            );
+                        if call.output_truncated {
+                            out_col = out_col.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_muted)
+                                    .child("Showing latest output (truncated)"),
+                            );
+                        }
+                        detail_box = detail_box.child(out_col);
+                    }
+
+                    step_wrap = step_wrap.child(detail_box);
+                }
+
+                list_box = list_box.child(step_wrap);
+            }
+
+            card = card.child(list_box);
+        }
+
+        card
     }
 
     pub(crate) fn render_message_attachments(
@@ -4410,5 +4942,108 @@ mod tests {
             false
         ));
         assert!(should_show_chat_header_status_indicator(warn_spin, false));
+    }
+
+    #[test]
+    fn streaming_tool_group_header_label_formats_running_and_completed_counts() {
+        use agent_desk_core::acp::AcpToolStatus;
+        use agent_desk_core::streaming::StreamingToolCall;
+
+        let make_call = |id: &str, status: AcpToolStatus| StreamingToolCall {
+            id: id.into(),
+            has_upstream_id: true,
+            tool_name: "run_command".into(),
+            title: format!("cmd {id}"),
+            status,
+            args: String::new(),
+            output: String::new(),
+            output_truncated: false,
+        };
+
+        assert_eq!(
+            streaming_tool_group_header_label(&[make_call("1", AcpToolStatus::Running)]),
+            "Running 1 tool..."
+        );
+        assert_eq!(
+            streaming_tool_group_header_label(&[
+                make_call("1", AcpToolStatus::Completed),
+                make_call("2", AcpToolStatus::Completed),
+                make_call("3", AcpToolStatus::Running),
+            ]),
+            "Running tools (2/3)"
+        );
+        assert_eq!(
+            streaming_tool_group_header_label(&[make_call("1", AcpToolStatus::Completed)]),
+            "Ran 1 tool step"
+        );
+        assert_eq!(
+            streaming_tool_group_header_label(&[
+                make_call("1", AcpToolStatus::Completed),
+                make_call("2", AcpToolStatus::Failed),
+                make_call("3", AcpToolStatus::Completed),
+            ]),
+            "Ran 3 tool steps"
+        );
+    }
+
+    #[test]
+    fn streaming_thinking_header_label_formats_active_expanded_and_collapsed_preview() {
+        assert_eq!(
+            streaming_thinking_header_label(true, true, "Inspecting Cargo.toml"),
+            "Thinking..."
+        );
+        assert_eq!(
+            streaming_thinking_header_label(false, true, "Inspecting Cargo.toml"),
+            "Thinking"
+        );
+        assert_eq!(
+            streaming_thinking_header_label(false, false, "Inspecting Cargo.toml"),
+            "Thinking — Inspecting Cargo.toml"
+        );
+    }
+
+    #[test]
+    fn should_show_streaming_header_activity_hides_when_tool_running() {
+        use agent_desk_core::acp::AcpToolStatus;
+        use agent_desk_core::streaming::{StreamingBlock, StreamingToolCall};
+
+        assert!(!should_show_streaming_header_activity("   ", &[]));
+        assert!(should_show_streaming_header_activity("Planning", &[]));
+
+        let running_blocks = vec![StreamingBlock::ToolGroup {
+            id: "tools-1".into(),
+            calls: vec![StreamingToolCall {
+                id: "t1".into(),
+                has_upstream_id: true,
+                tool_name: "run_command".into(),
+                title: "run_command: ls".into(),
+                status: AcpToolStatus::Running,
+                args: String::new(),
+                output: String::new(),
+                output_truncated: false,
+            }],
+        }];
+        assert!(!should_show_streaming_header_activity(
+            "Running ls",
+            &running_blocks
+        ));
+
+        let done_blocks = vec![StreamingBlock::ToolGroup {
+            id: "tools-1".into(),
+            calls: vec![StreamingToolCall {
+                id: "t1".into(),
+                has_upstream_id: true,
+                tool_name: "run_command".into(),
+                title: "run_command: ls".into(),
+                status: AcpToolStatus::Completed,
+                args: String::new(),
+                output: String::new(),
+                output_truncated: false,
+            }],
+        }];
+        assert!(should_show_streaming_header_activity(
+            "Summarizing",
+            &done_blocks
+        ));
     }
 }

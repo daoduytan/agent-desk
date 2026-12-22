@@ -150,7 +150,7 @@ fn update_existing_call(call: &mut StreamingToolCall, tool: &AcpToolUpdate) {
         call.tool_name = tool.tool_name.trim().to_string();
     }
     let incoming_title = tool.title.trim();
-    if !incoming_title.is_empty() && !(tool.output_append && !call.title.trim().is_empty()) {
+    if !incoming_title.is_empty() && (!tool.output_append || call.title.trim().is_empty()) {
         call.title = incoming_title.to_string();
     }
     match tool.status {

@@ -1012,10 +1012,10 @@ fn extract_tool_content_item(val: &Value) -> Option<String> {
     {
         return Some(text.to_string());
     }
-    if let Some(nested) = obj.get("content") {
-        if let Some(nested_text) = extract_tool_content_output(Some(nested)) {
-            return Some(nested_text);
-        }
+    if let Some(nested) = obj.get("content")
+        && let Some(nested_text) = extract_tool_content_output(Some(nested))
+    {
+        return Some(nested_text);
     }
     None
 }

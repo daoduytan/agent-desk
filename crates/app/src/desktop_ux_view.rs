@@ -2232,40 +2232,151 @@ impl AgentDeskView {
             }
         }
         if let Some(turn) = self.state.streaming_turns.get(session_id) {
-            msg_list = msg_list.child(
-                div()
-                    .w_full()
-                    .p(px(10.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(p.status_positive_border)
-                    .bg(p.bg_card)
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.status_positive_ink)
-                            .child("Streaming..."),
-                    )
-                    .child(if turn.assistant_text.trim().is_empty() {
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(p.text_muted)
-                            .child("Thinking...")
-                            .into_any_element()
-                    } else {
-                        crate::markdown::render_markdown(
-                            &turn.assistant_text,
-                            &format!("sec-stream-{pane_id}"),
+            let mut stream_card = div()
+                .w_full()
+                .min_w(px(0.0))
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(p.status_positive_border)
+                .bg(p.bg_card)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(crate::ui_kit::status_spinner(
+                            SharedString::from(format!("sec-stream-spin-{pane_id}")),
+                            crate::ui_kit::StatusSpinnerTone::Running,
+                            px(11.0),
                             p,
-                            p.text_primary,
-                        )
-                        .into_any_element()
-                    }),
-            );
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.status_positive_ink)
+                                .child("Streaming..."),
+                        ),
+                );
+
+            if !turn.blocks.is_empty() {
+                let block_count = turn.blocks.len();
+                for (b_idx, block) in turn.blocks.iter().enumerate() {
+                    let is_last = b_idx.saturating_add(1) == block_count;
+                    match block {
+                        agent_desk_core::streaming::StreamingBlock::Thinking { text, .. } => {
+                            let label = crate::chat_view::streaming_thinking_header_label(
+                                is_last, false, text,
+                            );
+                            stream_card = stream_card.child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .px(px(7.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(p.bg_deep)
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_muted)
+                                    .child(label),
+                            );
+                        }
+                        agent_desk_core::streaming::StreamingBlock::ToolGroup { calls, .. } => {
+                            let mut tools_col = div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .px(px(7.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(p.border_hairline)
+                                .bg(p.bg_deep)
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0));
+                            for (c_idx, call) in calls.iter().enumerate() {
+                                let st_icon: gpui::AnyElement = match call.status {
+                                    agent_desk_core::acp::AcpToolStatus::Running => {
+                                        crate::ui_kit::status_spinner(
+                                            SharedString::from(format!(
+                                                "sec-step-spin-{pane_id}-{b_idx}-{c_idx}"
+                                            )),
+                                            crate::ui_kit::StatusSpinnerTone::Running,
+                                            px(11.0),
+                                            p,
+                                        )
+                                    }
+                                    agent_desk_core::acp::AcpToolStatus::Completed => {
+                                        crate::icons::icon(
+                                            crate::icons::IconName::CheckCircle,
+                                            p.status_positive_ink,
+                                            px(11.0),
+                                        )
+                                        .into_any_element()
+                                    }
+                                    agent_desk_core::acp::AcpToolStatus::Failed => {
+                                        crate::icons::icon(
+                                            crate::icons::IconName::XCircle,
+                                            p.status_negative_ink,
+                                            px(11.0),
+                                        )
+                                        .into_any_element()
+                                    }
+                                };
+                                tools_col = tools_col.child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(st_icon)
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .truncate()
+                                                .font_family("Menlo")
+                                                .text_size(px(11.0))
+                                                .text_color(p.text_secondary)
+                                                .child(call.title.clone()),
+                                        ),
+                                );
+                            }
+                            stream_card = stream_card.child(tools_col);
+                        }
+                        agent_desk_core::streaming::StreamingBlock::AssistantText { id, text } => {
+                            stream_card = stream_card.child(crate::markdown::render_markdown(
+                                text,
+                                &format!("sec-stream-{pane_id}-{id}"),
+                                p,
+                                p.text_primary,
+                            ));
+                        }
+                    }
+                }
+            } else if turn.assistant_text.trim().is_empty() {
+                stream_card = stream_card.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(p.text_muted)
+                        .child("Thinking..."),
+                );
+            } else {
+                stream_card = stream_card.child(crate::markdown::render_markdown(
+                    &turn.assistant_text,
+                    &format!("sec-stream-{pane_id}"),
+                    p,
+                    p.text_primary,
+                ));
+            }
+
+            msg_list = msg_list.child(stream_card);
         }
 
         let scroll_handle = self.secondary_pane_scrolls.get(pane_id);
