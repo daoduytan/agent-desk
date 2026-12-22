@@ -2678,10 +2678,12 @@ mod tests {
         let mut paths = WorkspacePaths::from_home(&home);
         paths.antigravity_brain_dir = brain;
 
-        let mut session = Session::default();
-        session.id = "sess-1".to_string();
-        session.agent_type = AgentType::Antigravity;
-        session.workspace_path = ws.to_string_lossy().to_string();
+        let session = Session {
+            id: "sess-1".to_string(),
+            agent_type: AgentType::Antigravity,
+            workspace_path: ws.to_string_lossy().to_string(),
+            ..Default::default()
+        };
         (root, ws, paths, session)
     }
 
@@ -2900,23 +2902,29 @@ mod tests {
         fs::write(sess_brain.join("plan.md"), "# Plan\n").unwrap();
         fs::write(sess_brain.join(".system_generated/secret.md"), "hidden").unwrap();
 
-        let mut tool_msg = ChatMessage::default();
-        tool_msg.role = "tool".to_string();
-        tool_msg.tool_name = "edit_file".to_string();
-        tool_msg.tool_args = r#"{"Path":"src/app.rs"}"#.to_string();
-
-        let mut chat_msg = ChatMessage::default();
-        chat_msg.role = "assistant".to_string();
-        chat_msg.content = "See [guide](docs/guide.md#L1) for details.".to_string();
-
-        let mut user_msg = ChatMessage::default();
-        user_msg.role = "user".to_string();
-        user_msg.attachments = vec![PromptAttachment {
-            kind: "workspace".to_string(),
-            rel_path: "src/app.rs".to_string(),
-            name: "app.rs".to_string(),
+        let tool_msg = ChatMessage {
+            role: "tool".to_string(),
+            tool_name: "edit_file".to_string(),
+            tool_args: r#"{"Path":"src/app.rs"}"#.to_string(),
             ..Default::default()
-        }];
+        };
+
+        let chat_msg = ChatMessage {
+            role: "assistant".to_string(),
+            content: "See [guide](docs/guide.md#L1) for details.".to_string(),
+            ..Default::default()
+        };
+
+        let user_msg = ChatMessage {
+            role: "user".to_string(),
+            attachments: vec![PromptAttachment {
+                kind: "workspace".to_string(),
+                rel_path: "src/app.rs".to_string(),
+                name: "app.rs".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
 
         let messages = vec![tool_msg, chat_msg, user_msg];
         let ctx = SessionFileContext {

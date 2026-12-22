@@ -3,7 +3,7 @@
 //! Inline Review Comments & Review Tray).
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use agent_desk_core::models::{ChatMessage, Session};
 pub use agent_desk_core::session_files::{
@@ -683,6 +683,7 @@ pub fn extract_code_lines_quote(content: &str, start_line: usize, end_line: usiz
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::Path;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempDir(PathBuf);
