@@ -2060,6 +2060,10 @@ pub struct AgentDeskView {
     pub(crate) markdown_panel: crate::markdown_panel_state::MarkdownPanelState,
     /// Editable Markdown buffer hosted inside `MarkdownPanel` Edit mode.
     pub(crate) markdown_panel_editor: Entity<ComposerView>,
+    /// Inline review comment text input inside `MarkdownPanel` / `CodeReadView`.
+    pub(crate) markdown_comment_input: Entity<ComposerView>,
+    /// Overall review note text input inside the Review Tray.
+    pub(crate) markdown_review_note_input: Entity<ComposerView>,
     /// Scroll handle for `MarkdownPanel` Read mode.
     pub(crate) markdown_panel_scroll: ScrollHandle,
     /// Open project `…` context menu popover (spec §4.6), rendered at root.
@@ -2345,6 +2349,39 @@ impl AgentDeskView {
                     }
                 }
             });
+
+        let md_comment_submit_weak = cx.entity().downgrade();
+        let markdown_comment_input = cx.new(|cx| {
+            let mut input = ComposerView::new(
+                "Write a review comment...",
+                move |_text, _window, cx| {
+                    let _ = md_comment_submit_weak.update(cx, |this, cx| {
+                        this.handle_submit_inline_comment(cx);
+                    });
+                },
+                cx,
+            );
+            input.set_clear_on_submit(false);
+            input.set_borderless(true);
+            input
+        });
+
+        let md_review_note_submit_weak = cx.entity().downgrade();
+        let markdown_review_note_input = cx.new(|cx| {
+            let mut input = ComposerView::new(
+                "Overall review note (optional)...",
+                move |_text, _window, cx| {
+                    let _ = md_review_note_submit_weak.update(cx, |this, cx| {
+                        this.handle_submit_review_tray(cx);
+                    });
+                },
+                cx,
+            );
+            input.set_allow_empty_submit(true);
+            input.set_clear_on_submit(false);
+            input.set_borderless(true);
+            input
+        });
 
         let rename_submit_weak = cx.entity().downgrade();
         let rename_esc_weak = cx.entity().downgrade();
@@ -3220,6 +3257,8 @@ impl AgentDeskView {
             diff_split_drag: None,
             markdown_panel: crate::markdown_panel_state::MarkdownPanelState::default(),
             markdown_panel_editor,
+            markdown_comment_input,
+            markdown_review_note_input,
             markdown_panel_scroll: ScrollHandle::new(),
             sidebar_popover: None,
             inbox_view_switcher_open: false,

@@ -248,7 +248,10 @@ pub fn is_markdown_path(path: &str) -> bool {
     {
         return false;
     }
-    matches!(file_ext_lower(trimmed).as_deref(), Some(".md" | ".markdown"))
+    matches!(
+        file_ext_lower(trimmed).as_deref(),
+        Some(".md" | ".markdown")
+    )
 }
 
 fn clean_posix_slashes(raw: &str) -> String {
@@ -872,7 +875,8 @@ fn build_plain_excerpt(raw_markdown: &str) -> String {
 
 fn strip_list_marker(line: &str) -> Option<&str> {
     let bytes = line.as_bytes();
-    if bytes.len() >= 2 && matches!(bytes[0], b'-' | b'*' | b'+') && bytes[1].is_ascii_whitespace() {
+    if bytes.len() >= 2 && matches!(bytes[0], b'-' | b'*' | b'+') && bytes[1].is_ascii_whitespace()
+    {
         return Some(line[2..].trim_start());
     }
     let mut digits = 0;
@@ -1046,21 +1050,23 @@ pub fn split_markdown_blocks_with_lines(content: &str) -> Vec<MarkdownReviewBloc
     let mut current_heading: Option<String> = None;
     let mut i = 0;
 
-    let push_block =
-        |blocks: &mut Vec<MarkdownReviewBlock>, start_idx: usize, end_idx: usize, heading: &Option<String>| {
-            let start_line = start_idx + 1;
-            let end_line = end_idx + 1;
-            let raw_markdown = lines[start_idx..=end_idx].join("\n");
-            let plain_excerpt = build_plain_excerpt(&raw_markdown);
-            blocks.push(MarkdownReviewBlock {
-                id: format!("block-{start_line}-{end_line}"),
-                start_line,
-                end_line,
-                heading: heading.clone(),
-                raw_markdown,
-                plain_excerpt,
-            });
-        };
+    let push_block = |blocks: &mut Vec<MarkdownReviewBlock>,
+                      start_idx: usize,
+                      end_idx: usize,
+                      heading: &Option<String>| {
+        let start_line = start_idx + 1;
+        let end_line = end_idx + 1;
+        let raw_markdown = lines[start_idx..=end_idx].join("\n");
+        let plain_excerpt = build_plain_excerpt(&raw_markdown);
+        blocks.push(MarkdownReviewBlock {
+            id: format!("block-{start_line}-{end_line}"),
+            start_line,
+            end_line,
+            heading: heading.clone(),
+            raw_markdown,
+            plain_excerpt,
+        });
+    };
 
     // Optional YAML frontmatter
     if lines.first().is_some_and(|l| l.trim() == "---")
@@ -1459,7 +1465,10 @@ fn normalize_incoming_path(raw: &str) -> Result<String, SessionFileError> {
     Ok(no_frag.to_string())
 }
 
-fn resolve_path_via_nearest_ancestor(target: &Path, depth: usize) -> Result<PathBuf, SessionFileError> {
+fn resolve_path_via_nearest_ancestor(
+    target: &Path,
+    depth: usize,
+) -> Result<PathBuf, SessionFileError> {
     if depth > MAX_SYMLINK_DEPTH {
         return Err(SessionFileError::Forbidden(
             "symlink depth exceeded".to_string(),
@@ -1541,11 +1550,9 @@ fn allowed_roots(ctx: &SessionFileContext<'_>) -> (Vec<AllowedRoot>, Vec<Allowed
     let ws_raw = ctx.session.workspace_path.trim();
     if !ws_raw.is_empty() {
         let mut ws_root: Option<PathBuf> = None;
-        if let Ok(valid_ws) = validate_attachment_workspace_root(
-            ws_raw,
-            ctx.allowed_workspace_roots,
-            ctx.home_dir,
-        ) && let Ok(eval_ws) = fs::canonicalize(&valid_ws)
+        if let Ok(valid_ws) =
+            validate_attachment_workspace_root(ws_raw, ctx.allowed_workspace_roots, ctx.home_dir)
+            && let Ok(eval_ws) = fs::canonicalize(&valid_ws)
             && eval_ws.is_dir()
         {
             ws_root = Some(clean_lexical_path(&eval_ws));
@@ -1624,10 +1631,7 @@ fn allowed_roots(ctx: &SessionFileContext<'_>) -> (Vec<AllowedRoot>, Vec<Allowed
         add_brain_root(&ctx.session.id, None);
         let mut seen_subs: HashSet<String> = HashSet::new();
         for sub in &ctx.session.subagents {
-            if sub.id.is_empty()
-                || sub.id == ctx.session.id
-                || !seen_subs.insert(sub.id.clone())
-            {
+            if sub.id.is_empty() || sub.id == ctx.session.id || !seen_subs.insert(sub.id.clone()) {
                 continue;
             }
             add_brain_root(&sub.id, Some(sub.id.clone()));
@@ -1858,9 +1862,7 @@ fn resolve_candidate_in_root(
             };
             let rel_slash = path_to_slash(rel);
             if rel_slash.is_empty() {
-                return Err(SessionFileError::Forbidden(
-                    "invalid path".to_string(),
-                ));
+                return Err(SessionFileError::Forbidden("invalid path".to_string()));
             }
             if root.scope == SessionFileScope::Artifact && is_system_generated_rel_path(&rel_slash)
             {
@@ -1978,20 +1980,18 @@ fn resolve_target_with_roots(
         let (resolved_abs, exists) = match fs::symlink_metadata(&clean_abs) {
             Ok(_) => match fs::canonicalize(&clean_abs) {
                 Ok(eval) => (clean_lexical_path(&eval), true),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
-                    resolve_path_via_nearest_ancestor(&clean_abs, 0)?,
-                    false,
-                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    (resolve_path_via_nearest_ancestor(&clean_abs, 0)?, false)
+                }
                 Err(_) => {
                     return Err(SessionFileError::Forbidden(
                         "cannot resolve absolute path".to_string(),
                     ));
                 }
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
-                resolve_path_via_nearest_ancestor(&clean_abs, 0)?,
-                false,
-            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                (resolve_path_via_nearest_ancestor(&clean_abs, 0)?, false)
+            }
             Err(_) => {
                 return Err(SessionFileError::Forbidden(
                     "cannot inspect absolute path".to_string(),
@@ -2071,12 +2071,7 @@ fn resolve_target_with_roots(
             "path escapes workspace root".to_string(),
         ));
     }
-    validate_session_target_path(
-        SessionFileScope::Workspace,
-        &cleaned_rel,
-        "",
-        markdown_only,
-    )?;
+    validate_session_target_path(SessionFileScope::Workspace, &cleaned_rel, "", markdown_only)?;
     if ws_roots.is_empty() {
         return Err(SessionFileError::Forbidden(
             "session has no accessible workspace root".to_string(),
@@ -2131,7 +2126,9 @@ fn system_time_to_rfc3339_and_ms(st: SystemTime) -> (Option<String>, i64) {
         return (None, 0);
     };
     let secs = dur.as_secs() as i64;
-    let ms = secs.saturating_mul(1000).saturating_add(i64::from(dur.subsec_millis()));
+    let ms = secs
+        .saturating_mul(1000)
+        .saturating_add(i64::from(dur.subsec_millis()));
     let days = secs.div_euclid(86_400);
     let sod = secs.rem_euclid(86_400);
     let hour = sod / 3600;
@@ -2367,10 +2364,7 @@ fn extract_markdown_links_from_text(content: &str) -> Vec<String> {
         if bytes[i] == b']' && bytes[i + 1] == b'(' {
             let start = i + 2;
             let mut end = start;
-            while end < bytes.len()
-                && bytes[end] != b')'
-                && !bytes[end].is_ascii_whitespace()
-            {
+            while end < bytes.len() && bytes[end] != b')' && !bytes[end].is_ascii_whitespace() {
                 end += 1;
             }
             if end < bytes.len() && bytes[end] == b')' && end > start {
@@ -2508,7 +2502,8 @@ pub fn list_session_files(
     let mut seen_raw_paths: HashSet<String> = HashSet::new();
     let mut add_tool_or_attachment_path = |raw: &str, touched: bool, mentioned: bool| {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || !seen_raw_paths.insert(format!("{touched}:{mentioned}:{trimmed}")) {
+        if trimmed.is_empty() || !seen_raw_paths.insert(format!("{touched}:{mentioned}:{trimmed}"))
+        {
             return;
         }
         let Ok(mut target) = resolve_target_with_roots(

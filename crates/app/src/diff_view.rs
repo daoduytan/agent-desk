@@ -591,13 +591,13 @@ impl AgentDeskView {
                 );
         }
         if file.status != DiffFileStatus::Deleted
-            && crate::markdown_panel_state::is_markdown_path(path)
+            && !file.is_binary
             && let Some(sess) = self.state.active_session()
             && !sess.workspace_path.trim().is_empty()
         {
             let sid = sess.id.clone();
-            let ws_c = sess.workspace_path.clone();
             let rel_c = path.to_string();
+            let is_md = crate::markdown_panel_state::is_markdown_path(path);
             let view_ent = view_entity.clone();
             let hover_bg = p.bg_hover;
             right = right.child(
@@ -619,14 +619,21 @@ impl AgentDeskView {
                     .on_click(move |_event, _window, cx| {
                         cx.stop_propagation();
                         let s = sid.clone();
-                        let w = ws_c.clone();
                         let r = rel_c.clone();
                         view_ent.update(cx, |this, cx| {
-                            this.handle_open_markdown_panel(s, w, r, cx);
+                            this.handle_open_session_file(s, r, None, None, cx);
                         });
                     })
-                    .child(icon(IconName::Book, p.accent_primary, px(11.0)))
-                    .child("View"),
+                    .child(icon(
+                        if is_md {
+                            IconName::Book
+                        } else {
+                            IconName::Code
+                        },
+                        p.accent_primary,
+                        px(11.0),
+                    ))
+                    .child("Open & review"),
             );
         }
         if file.status != DiffFileStatus::Deleted

@@ -21,7 +21,10 @@ use gpui::{
 use serde_json::Value;
 
 use crate::icons::{IconName, icon};
-use crate::markdown::{MarkdownSelectionCtx, render_markdown, render_markdown_selectable};
+use crate::markdown::{
+    MarkdownFileLinkCtx, MarkdownSelectionCtx, render_markdown_selectable,
+    render_markdown_with_file_links,
+};
 use crate::quote_reply::{quote_from_chat_message, quote_from_tool_output};
 use crate::shell_layout::{DIFF_SPLIT_DEFAULT_PCT, DiffSplitDrag, ShellLayout};
 use crate::state::{
@@ -1838,7 +1841,16 @@ impl AgentDeskView {
         }
 
         let is_diff_mode = self.state.chat_view_mode == ChatViewMode::Diff;
+        let is_files_open = self.markdown_panel.is_open_for_session(&sess.id);
+        let has_files_dirty_or_comments = self
+            .markdown_panel
+            .has_dirty_or_comments_for_session(&sess.id);
         let diff_color = if is_diff_mode {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        let files_color = if is_files_open {
             p.text_primary
         } else {
             p.text_secondary
@@ -1895,6 +1907,33 @@ impl AgentDeskView {
                         px(12.0),
                     ))
                     .child(if is_diff_mode { "Chat" } else { "Diff" }),
+            )
+            .child(sep())
+            .child(
+                flat_btn("bottom-bar-files-toggle", files_color)
+                    .when(is_files_open, |el| el.bg(p.bg_raised))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.handle_toggle_files_panel(cx);
+                    }))
+                    .child(icon(
+                        IconName::Book,
+                        if is_files_open {
+                            p.accent_primary
+                        } else {
+                            p.text_muted
+                        },
+                        px(12.0),
+                    ))
+                    .child("Files")
+                    .when(has_files_dirty_or_comments, |el| {
+                        el.child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(p.accent_amber_ink),
+                        )
+                    }),
             );
 
         div()
@@ -3674,6 +3713,7 @@ impl AgentDeskView {
             let ws_path = find_session_workspace_path(&self.state, &source_session_id);
             container = container.child(self.render_message_attachments_themed(
                 &msg.attachments,
+                Some(&source_session_id),
                 ws_path.as_deref(),
                 p,
                 &view_entity,
@@ -3976,24 +4016,32 @@ impl AgentDeskView {
             let rel_time = format_relative_time(turn.started_at_ms, now_ms);
             let mut user_prompt_area = div().w_full().min_w(px(0.0)).flex().flex_col().gap(px(6.0));
             if !turn.attachments.is_empty() {
-                let ws_path = self
-                    .state
-                    .selected_session_id
-                    .as_deref()
-                    .and_then(|sid| find_session_workspace_path(&self.state, sid));
+                let active_sid = self.state.selected_session_id.as_deref();
+                let ws_path =
+                    active_sid.and_then(|sid| find_session_workspace_path(&self.state, sid));
                 user_prompt_area = user_prompt_area.child(self.render_message_attachments_themed(
                     &turn.attachments,
+                    active_sid,
                     ws_path.as_deref(),
                     p,
                     view_entity,
                 ));
             }
             if !turn.user_prompt.trim().is_empty() {
-                user_prompt_area = user_prompt_area.child(render_markdown(
+                let link_ctx =
+                    self.state
+                        .selected_session_id
+                        .as_deref()
+                        .map(|sid| MarkdownFileLinkCtx {
+                            view_entity,
+                            session_id: sid,
+                        });
+                user_prompt_area = user_prompt_area.child(render_markdown_with_file_links(
                     &turn.user_prompt,
                     "stream-user",
                     p,
                     p.msg_user_ink,
+                    link_ctx,
                 ));
             }
 
@@ -4112,11 +4160,20 @@ impl AgentDeskView {
         }
 
         if !turn.assistant_text.is_empty() {
-            assistant_area = assistant_area.child(render_markdown(
+            let link_ctx =
+                self.state
+                    .selected_session_id
+                    .as_deref()
+                    .map(|sid| MarkdownFileLinkCtx {
+                        view_entity,
+                        session_id: sid,
+                    });
+            assistant_area = assistant_area.child(render_markdown_with_file_links(
                 &turn.assistant_text,
                 "stream-assistant",
                 p,
                 p.text_primary,
+                link_ctx,
             ));
         } else if turn.thinking_text.trim().is_empty() {
             assistant_area = assistant_area.child(
@@ -4145,20 +4202,33 @@ impl AgentDeskView {
         view_entity: &Entity<Self>,
     ) -> Div {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
-        self.render_message_attachments_themed(attachments, workspace_path, p, view_entity)
+        self.render_message_attachments_themed(
+            attachments,
+            self.state.selected_session_id.as_deref(),
+            workspace_path,
+            p,
+            view_entity,
+        )
     }
 
     pub(crate) fn render_message_attachments_themed(
         &self,
         attachments: &[PromptAttachment],
+        session_id: Option<&str>,
         workspace_path: Option<&str>,
         p: &'static ThemeTokens,
         view_entity: &Entity<Self>,
     ) -> Div {
         let mut wrap = div().flex().flex_wrap().gap(px(6.0));
         for (ix, att) in attachments.iter().enumerate() {
-            wrap =
-                wrap.child(self.render_message_attachment(ix, att, workspace_path, p, view_entity));
+            wrap = wrap.child(self.render_message_attachment(
+                ix,
+                att,
+                session_id,
+                workspace_path,
+                p,
+                view_entity,
+            ));
         }
         wrap
     }
@@ -4167,6 +4237,7 @@ impl AgentDeskView {
         &self,
         ix: usize,
         att: &PromptAttachment,
+        session_id: Option<&str>,
         workspace_path: Option<&str>,
         p: &'static ThemeTokens,
         view_entity: &Entity<Self>,
@@ -4202,6 +4273,50 @@ impl AgentDeskView {
                         this.open_image_lightbox(path, name, window, cx);
                     });
                 })
+                .into_any_element();
+        }
+        if att.kind == "workspace"
+            && !att.rel_path.trim().is_empty()
+            && let Some(sid) = session_id.filter(|s| !s.trim().is_empty())
+        {
+            let open_sid = sid.to_string();
+            let open_rel = att.rel_path.clone();
+            let entity = view_entity.clone();
+            let hover_bg = p.bg_hover;
+            let is_md = crate::markdown_panel_state::is_markdown_path(&att.rel_path);
+            return div()
+                .id(SharedString::from(format!("msg-att-ws-{ix}-{}", att.id)))
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(p.border_hairline)
+                .bg(p.bg_raised)
+                .hover(move |s| s.bg(hover_bg))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(11.5))
+                .text_color(p.link_ink)
+                .on_click(move |_event, _window, cx| {
+                    cx.stop_propagation();
+                    let s = open_sid.clone();
+                    let r = open_rel.clone();
+                    entity.update(cx, |this, cx| {
+                        this.handle_open_session_file(s, r, None, None, cx);
+                    });
+                })
+                .child(icon(
+                    if is_md {
+                        IconName::Book
+                    } else {
+                        IconName::Code
+                    },
+                    p.accent_primary,
+                    px(12.0),
+                ))
+                .child(name)
                 .into_any_element();
         }
         div()
