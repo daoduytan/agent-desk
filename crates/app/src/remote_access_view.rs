@@ -2434,6 +2434,7 @@ impl AgentDeskView {
         body = body.child(
             div()
                 .w_full()
+                .min_w_0()
                 .px(px(14.0))
                 .py(px(11.0))
                 .rounded(px(9.0))

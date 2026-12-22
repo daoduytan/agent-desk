@@ -38,8 +38,49 @@ use crate::view::{
 
 const THINKING_PREVIEW_MAX_CHARS: usize = 80;
 const TOOL_LABEL_MAX_CHARS: usize = 104;
+/// Maximum reading width for centered rows in the chat stream (matches composer bar).
+const CHAT_COLUMN_MAX_WIDTH: f32 = 860.0;
 /// Distance in pixels from the bottom of the stream before showing the ScrollToBottom FAB.
 pub const SCROLL_TO_BOTTOM_THRESHOLD_PX: f32 = 120.0;
+
+/// Wraps a chat stream row in a block container with an `mx_auto` centered
+/// `860px` column.
+///
+/// Using block layout instead of a `.flex().justify_center()` row wrapper
+/// prevents Taffy's flex-base-size `MinContent` pass from combining with inner
+/// `min_w(0)` markdown containers to measure GPUI `StyledText` with
+/// `wrap_width = Some(0.0)` and caching a collapsed 1-character-wide layout
+/// whenever a sibling (such as a long streaming activity chip) pushes the row's
+/// min-content width up to the column width during resize/streaming.
+fn centered_chat_row(pb_px: f32, content: impl IntoElement) -> Div {
+    div().w_full().px(px(20.0)).pb(px(pb_px)).child(
+        div()
+            .w_full()
+            .max_w(px(CHAT_COLUMN_MAX_WIDTH))
+            .mx_auto()
+            .child(content),
+    )
+}
+
+/// Renders the streaming turn's active tool/status chip with `min_w(0)` +
+/// `truncate()` so long commands never force the streaming turn wider than the
+/// chat column on window resize.
+fn streaming_activity_chip(activity: &str, p: &ThemeTokens) -> Div {
+    div()
+        .min_w(px(0.0))
+        .max_w_full()
+        .truncate()
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(p.border_hairline)
+        .bg(p.bg_raised)
+        .font_family("Menlo")
+        .text_size(px(11.0))
+        .text_color(p.link_ink)
+        .child(truncate_with_ellipsis(activity, TOOL_LABEL_MAX_CHARS))
+}
 
 /// Returns `true` when the chat stream is tall enough and scrolled up at least `threshold_px`.
 pub fn should_show_scroll_to_bottom(max_scroll_y: f32, scroll_y: f32, threshold_px: f32) -> bool {
@@ -51,6 +92,20 @@ pub fn should_show_scroll_to_bottom(max_scroll_y: f32, scroll_y: f32, threshold_
     }
     let dist = (max_scroll_y - scroll_y.max(0.0)).max(0.0);
     dist >= threshold_px
+}
+
+/// Returns `true` when the chat header should render the session status indicator.
+/// Error badges always show; running/waiting spinners are hidden in the header only
+/// while the composer stop button already displays the active local turn state.
+pub(crate) fn should_show_chat_header_status_indicator(
+    indicator: crate::ui_kit::SessionStatusIndicator,
+    composer_shows_stop: bool,
+) -> bool {
+    match indicator {
+        crate::ui_kit::SessionStatusIndicator::Hidden => false,
+        crate::ui_kit::SessionStatusIndicator::ErrorBadge => true,
+        crate::ui_kit::SessionStatusIndicator::Spinner(_) => !composer_shows_stop,
+    }
 }
 
 /// Returns expandable tool output or arguments for a step inside a collapsible `ToolGroup`.
@@ -507,312 +562,252 @@ impl AgentDeskView {
         let is_diff_split = diff_split_widths.is_some();
         let is_chat_visible = self.state.chat_view_mode == ChatViewMode::Chat || is_diff_split;
 
-        let body: AnyElement =
-            if let Some(draft) = draft {
-                self.render_draft_empty_state(draft)
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .bg(p.bg_session_detail)
-                    .into_any_element()
-            } else if active_session.is_none() {
-                let empty_text = if self.state.snapshot.sessions.is_empty() {
-                    "No sessions available in this workspace yet."
-                } else {
-                    "Select a session from the inbox to view its conversation."
-                };
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .p(px(16.0))
-                    .child(themed_empty_card(empty_text, p))
-                    .into_any_element()
-            } else if is_markdown_panel_open && !is_diff_split {
-                self.render_markdown_panel(p, cx).into_any_element()
-            } else if is_diff_mode && !is_diff_split {
-                let sid = active_session.map(|s| s.id.as_str()).unwrap_or_default();
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .child(self.render_diff_split_header(sid, p, cx))
-                    .child(self.render_diff_body(p, cx))
-                    .into_any_element()
-            } else if self.chat_rows.is_empty() {
-                let empty_msg = match &self.state.chat_view_mode {
-                    ChatViewMode::Subagent { subagent_id, .. } => {
-                        if self.state.subagent_loading.as_deref() == Some(subagent_id.as_str()) {
-                            "Loading subagent progress..."
-                        } else if self.state.subagent_error.is_some() {
-                            "Failed to load subagent history."
-                        } else {
-                            "No messages recorded for this subagent yet."
-                        }
-                    }
-                    ChatViewMode::Chat
-                    | ChatViewMode::Diff
-                    | ChatViewMode::Workflows
-                    | ChatViewMode::PullRequests
-                    | ChatViewMode::Extensions => {
-                        chat_empty_state_text(self.state.load_error.as_deref())
-                    }
-                };
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .p(px(16.0))
-                    .child(themed_empty_card(empty_msg, p))
-                    .into_any_element()
+        let body: AnyElement = if let Some(draft) = draft {
+            self.render_draft_empty_state(draft)
+                .flex_1()
+                .min_h(px(0.0))
+                .bg(p.bg_session_detail)
+                .into_any_element()
+        } else if active_session.is_none() {
+            let empty_text = if self.state.snapshot.sessions.is_empty() {
+                "No sessions available in this workspace yet."
             } else {
-                let view_entity = cx.entity().clone();
-                list(self.chat_list.clone(), move |ix, _window, cx| {
-                    let view = view_entity.read(cx);
-                    let Some(row) = view.chat_rows.get(ix) else {
-                        return div().into_any_element();
-                    };
-                    match row {
-                        ChatRow::LoadMore { hidden_older } => {
-                            let entity = view_entity.clone();
-                            let hover_bg = p.bg_hover;
-                            div()
-                                .w_full()
-                                .px(px(20.0))
-                                .pb(px(12.0))
-                                .flex()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .id("load-more-messages-btn")
-                                        .px(px(12.0))
-                                        .py(px(6.0))
-                                        .rounded(px(8.0))
-                                        .border_1()
-                                        .border_color(p.border_hairline)
-                                        .bg(p.bg_card)
-                                        .hover(move |style| style.bg(hover_bg))
-                                        .cursor_pointer()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text_secondary)
-                                        .on_click(move |_event, _window, cx| {
-                                            entity.update(cx, |this, cx| {
-                                                this.handle_load_more_messages(cx);
-                                            });
-                                        })
-                                        .child(format!("Load older messages ({hidden_older})")),
-                                )
-                                .into_any_element()
-                        }
-                        ChatRow::BranchDivider => div()
-                            .w_full()
-                            .px(px(20.0))
-                            .pb(px(16.0))
-                            .flex()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .max_w(px(860.0))
-                                    .child(view.render_branch_divider_row(p, view_entity.clone())),
-                            )
-                            .into_any_element(),
-                        ChatRow::ToolGroup { message_indices } => {
-                            let group_messages = match &view.state.chat_view_mode {
-                                ChatViewMode::Subagent { subagent_id, .. } => view
-                                    .state
-                                    .subagent_messages
-                                    .get(subagent_id)
-                                    .map(Vec::as_slice)
-                                    .unwrap_or(&[]),
-                                ChatViewMode::Chat
-                                | ChatViewMode::Diff
-                                | ChatViewMode::Workflows
-                                | ChatViewMode::PullRequests
-                                | ChatViewMode::Extensions => view
-                                    .state
-                                    .selected_session_id
-                                    .as_deref()
-                                    .and_then(|sid| view.state.messages_by_session.get(sid))
-                                    .map(Vec::as_slice)
-                                    .unwrap_or(&[]),
-                            };
-                            let md_chips = crate::markdown_panel_state::extract_markdown_tool_files(
-                                group_messages,
-                                message_indices,
-                            );
-                            let chip_target = view
-                                .state
-                                .active_session()
-                                .filter(|s| !s.workspace_path.trim().is_empty())
-                                .map(|s| (s.id.clone(), s.workspace_path.clone()));
-                            let mut wrap = div()
-                                .w_full()
-                                .max_w(px(860.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(view.render_tool_group_row(
-                                    ix,
-                                    message_indices,
-                                    p,
-                                    view_entity.clone(),
-                                ));
-                            if !md_chips.is_empty()
-                                && let Some((sid, ws)) = chip_target
-                            {
-                                let hover_bg = p.bg_hover;
-                                let mut chip_row = div().w_full().flex().flex_wrap().gap(px(6.0));
-                                for (chip_ix, chip) in md_chips.into_iter().enumerate() {
-                                    let open_entity = view_entity.clone();
-                                    let s = sid.clone();
-                                    let w = ws.clone();
-                                    let rel = chip.path;
-                                    let label = format!("{} · {}", chip.name, chip.action.label());
-                                    chip_row = chip_row.child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "md-tool-chip-{ix}-{chip_ix}"
-                                            )))
-                                            .px(px(8.0))
-                                            .py(px(3.5))
-                                            .rounded(px(6.0))
-                                            .border_1()
-                                            .border_color(p.border_hairline)
-                                            .bg(p.bg_raised)
-                                            .hover(move |st| st.bg(hover_bg))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text_secondary)
-                                            .on_click(move |_event, _window, cx| {
-                                                let s_c = s.clone();
-                                                let w_c = w.clone();
-                                                let r_c = rel.clone();
-                                                open_entity.update(cx, |this, cx| {
-                                                    this.handle_open_markdown_panel(
-                                                        s_c, w_c, r_c, cx,
-                                                    );
-                                                });
-                                            })
-                                            .child(icon(IconName::Book, p.accent_primary, px(12.0)))
-                                            .child(label),
-                                    );
-                                }
-                                wrap = wrap.child(chip_row);
-                            }
-                            div()
-                                .w_full()
-                                .px(px(20.0))
-                                .pb(px(12.0))
-                                .flex()
-                                .justify_center()
-                                .child(wrap)
-                                .into_any_element()
-                        }
-                        ChatRow::Message { message_index } => {
-                            let msg = match &view.state.chat_view_mode {
-                                ChatViewMode::Subagent { subagent_id, .. } => view
-                                    .state
-                                    .subagent_messages
-                                    .get(subagent_id)
-                                    .and_then(|msgs| msgs.get(*message_index)),
-                                ChatViewMode::Chat
-                                | ChatViewMode::Diff
-                                | ChatViewMode::Workflows
-                                | ChatViewMode::PullRequests
-                                | ChatViewMode::Extensions => {
-                                    view.state.selected_session_id.as_deref().and_then(
-                                        |session_id| {
-                                            view.state
-                                                .messages_by_session
-                                                .get(session_id)
-                                                .and_then(|msgs| msgs.get(*message_index))
-                                        },
-                                    )
-                                }
-                            };
-                            let Some(msg) = msg else {
-                                return div().into_any_element();
-                            };
-                            div()
-                                .w_full()
-                                .px(px(20.0))
-                                .pb(px(18.0))
-                                .flex()
-                                .justify_center()
-                                .child(div().w_full().max_w(px(860.0)).child(
-                                    view.render_message_item(
-                                        ix,
-                                        msg,
-                                        now_ms,
-                                        p,
-                                        view_entity.clone(),
-                                    ),
-                                ))
-                                .into_any_element()
-                        }
-                        ChatRow::SubagentGroup { entries } => div()
+                "Select a session from the inbox to view its conversation."
+            };
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .p(px(16.0))
+                .child(themed_empty_card(empty_text, p))
+                .into_any_element()
+        } else if is_markdown_panel_open && !is_diff_split {
+            self.render_markdown_panel(p, cx).into_any_element()
+        } else if is_diff_mode && !is_diff_split {
+            let sid = active_session.map(|s| s.id.as_str()).unwrap_or_default();
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex()
+                .flex_col()
+                .child(self.render_diff_split_header(sid, p, cx))
+                .child(self.render_diff_body(p, cx))
+                .into_any_element()
+        } else if self.chat_rows.is_empty() {
+            let empty_msg = match &self.state.chat_view_mode {
+                ChatViewMode::Subagent { subagent_id, .. } => {
+                    if self.state.subagent_loading.as_deref() == Some(subagent_id.as_str()) {
+                        "Loading subagent progress..."
+                    } else if self.state.subagent_error.is_some() {
+                        "Failed to load subagent history."
+                    } else {
+                        "No messages recorded for this subagent yet."
+                    }
+                }
+                ChatViewMode::Chat
+                | ChatViewMode::Diff
+                | ChatViewMode::Workflows
+                | ChatViewMode::PullRequests
+                | ChatViewMode::Extensions => {
+                    chat_empty_state_text(self.state.load_error.as_deref())
+                }
+            };
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .p(px(16.0))
+                .child(themed_empty_card(empty_msg, p))
+                .into_any_element()
+        } else {
+            let view_entity = cx.entity().clone();
+            list(self.chat_list.clone(), move |ix, _window, cx| {
+                let view = view_entity.read(cx);
+                let Some(row) = view.chat_rows.get(ix) else {
+                    return div().into_any_element();
+                };
+                match row {
+                    ChatRow::LoadMore { hidden_older } => {
+                        let entity = view_entity.clone();
+                        let hover_bg = p.bg_hover;
+                        div()
                             .w_full()
                             .px(px(20.0))
                             .pb(px(12.0))
                             .flex()
                             .justify_center()
-                            .child(div().w_full().max_w(px(860.0)).child(
-                                view.render_inline_subagent_group(
-                                    ix,
-                                    entries,
-                                    p,
-                                    view_entity.clone(),
-                                ),
-                            ))
-                            .into_any_element(),
-                        ChatRow::SubagentsFallback { subagent_ids } => {
-                            let Some(sess) = view.state.active_session() else {
-                                return div().into_any_element();
-                            };
-                            let Some(card) = view.render_subagents_fallback_row(
-                                sess,
-                                subagent_ids,
-                                p,
-                                view_entity.clone(),
-                            ) else {
-                                return div().into_any_element();
-                            };
-                            div()
-                                .w_full()
-                                .px(px(20.0))
-                                .pb(px(12.0))
-                                .flex()
-                                .justify_center()
-                                .child(div().w_full().max_w(px(860.0)).child(card))
-                                .into_any_element()
-                        }
-                        ChatRow::StreamingTurn => {
-                            let Some(turn) = view.state.active_streaming_turn() else {
-                                return div().into_any_element();
-                            };
-                            div()
-                                .w_full()
-                                .px(px(20.0))
-                                .pb(px(18.0))
-                                .flex()
-                                .justify_center()
-                                .child(div().w_full().max_w(px(860.0)).child(
-                                    view.render_streaming_turn(turn, now_ms, p, &view_entity),
-                                ))
-                                .into_any_element()
-                        }
+                            .child(
+                                div()
+                                    .id("load-more-messages-btn")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(p.border_hairline)
+                                    .bg(p.bg_card)
+                                    .hover(move |style| style.bg(hover_bg))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_secondary)
+                                    .on_click(move |_event, _window, cx| {
+                                        entity.update(cx, |this, cx| {
+                                            this.handle_load_more_messages(cx);
+                                        });
+                                    })
+                                    .child(format!("Load older messages ({hidden_older})")),
+                            )
+                            .into_any_element()
                     }
-                })
-                .flex_1()
-                .min_h(px(0.0))
-                .size_full()
-                .py(px(16.0))
-                .into_any_element()
-            };
+                    ChatRow::BranchDivider => centered_chat_row(
+                        16.0,
+                        view.render_branch_divider_row(p, view_entity.clone()),
+                    )
+                    .into_any_element(),
+                    ChatRow::ToolGroup { message_indices } => {
+                        let group_messages = match &view.state.chat_view_mode {
+                            ChatViewMode::Subagent { subagent_id, .. } => view
+                                .state
+                                .subagent_messages
+                                .get(subagent_id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]),
+                            ChatViewMode::Chat
+                            | ChatViewMode::Diff
+                            | ChatViewMode::Workflows
+                            | ChatViewMode::PullRequests
+                            | ChatViewMode::Extensions => view
+                                .state
+                                .selected_session_id
+                                .as_deref()
+                                .and_then(|sid| view.state.messages_by_session.get(sid))
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]),
+                        };
+                        let md_chips = crate::markdown_panel_state::extract_markdown_tool_files(
+                            group_messages,
+                            message_indices,
+                        );
+                        let chip_target = view
+                            .state
+                            .active_session()
+                            .filter(|s| !s.workspace_path.trim().is_empty())
+                            .map(|s| (s.id.clone(), s.workspace_path.clone()));
+                        let mut wrap = div().w_full().flex().flex_col().gap(px(6.0)).child(
+                            view.render_tool_group_row(ix, message_indices, p, view_entity.clone()),
+                        );
+                        if !md_chips.is_empty()
+                            && let Some((sid, ws)) = chip_target
+                        {
+                            let hover_bg = p.bg_hover;
+                            let mut chip_row = div().w_full().flex().flex_wrap().gap(px(6.0));
+                            for (chip_ix, chip) in md_chips.into_iter().enumerate() {
+                                let open_entity = view_entity.clone();
+                                let s = sid.clone();
+                                let w = ws.clone();
+                                let rel = chip.path;
+                                let label = format!("{} · {}", chip.name, chip.action.label());
+                                chip_row = chip_row.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "md-tool-chip-{ix}-{chip_ix}"
+                                        )))
+                                        .px(px(8.0))
+                                        .py(px(3.5))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(p.border_hairline)
+                                        .bg(p.bg_raised)
+                                        .hover(move |st| st.bg(hover_bg))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_secondary)
+                                        .on_click(move |_event, _window, cx| {
+                                            let s_c = s.clone();
+                                            let w_c = w.clone();
+                                            let r_c = rel.clone();
+                                            open_entity.update(cx, |this, cx| {
+                                                this.handle_open_markdown_panel(s_c, w_c, r_c, cx);
+                                            });
+                                        })
+                                        .child(icon(IconName::Book, p.accent_primary, px(12.0)))
+                                        .child(label),
+                                );
+                            }
+                            wrap = wrap.child(chip_row);
+                        }
+                        centered_chat_row(12.0, wrap).into_any_element()
+                    }
+                    ChatRow::Message { message_index } => {
+                        let msg = match &view.state.chat_view_mode {
+                            ChatViewMode::Subagent { subagent_id, .. } => view
+                                .state
+                                .subagent_messages
+                                .get(subagent_id)
+                                .and_then(|msgs| msgs.get(*message_index)),
+                            ChatViewMode::Chat
+                            | ChatViewMode::Diff
+                            | ChatViewMode::Workflows
+                            | ChatViewMode::PullRequests
+                            | ChatViewMode::Extensions => view
+                                .state
+                                .selected_session_id
+                                .as_deref()
+                                .and_then(|session_id| {
+                                    view.state
+                                        .messages_by_session
+                                        .get(session_id)
+                                        .and_then(|msgs| msgs.get(*message_index))
+                                }),
+                        };
+                        let Some(msg) = msg else {
+                            return div().into_any_element();
+                        };
+                        centered_chat_row(
+                            18.0,
+                            view.render_message_item(ix, msg, now_ms, p, view_entity.clone()),
+                        )
+                        .into_any_element()
+                    }
+                    ChatRow::SubagentGroup { entries } => centered_chat_row(
+                        12.0,
+                        view.render_inline_subagent_group(ix, entries, p, view_entity.clone()),
+                    )
+                    .into_any_element(),
+                    ChatRow::SubagentsFallback { subagent_ids } => {
+                        let Some(sess) = view.state.active_session() else {
+                            return div().into_any_element();
+                        };
+                        let Some(card) = view.render_subagents_fallback_row(
+                            sess,
+                            subagent_ids,
+                            p,
+                            view_entity.clone(),
+                        ) else {
+                            return div().into_any_element();
+                        };
+                        centered_chat_row(12.0, card).into_any_element()
+                    }
+                    ChatRow::StreamingTurn => {
+                        let Some(turn) = view.state.active_streaming_turn() else {
+                            return div().into_any_element();
+                        };
+                        centered_chat_row(
+                            18.0,
+                            view.render_streaming_turn(turn, now_ms, p, &view_entity),
+                        )
+                        .into_any_element()
+                    }
+                }
+            })
+            .flex_1()
+            .min_h(px(0.0))
+            .size_full()
+            .py(px(16.0))
+            .into_any_element()
+        };
 
         let mut col = div()
             .flex_1()
@@ -1012,9 +1007,6 @@ impl AgentDeskView {
             if let Some(queue_strip) = self.render_composer_queue_strip(cx) {
                 col = col.child(queue_strip);
             }
-            if let Some(picker_popover) = self.render_composer_picker_popover(cx) {
-                col = col.child(picker_popover);
-            }
             if let Some(popup) = self.render_at_mention_popup(cx) {
                 col = col.child(popup);
             }
@@ -1028,7 +1020,10 @@ impl AgentDeskView {
                 col = col.child(notice);
             }
 
-            col = col.child(self.render_composer_bar(window, cx));
+            let composer_pane_width = diff_split_widths
+                .map(|(left_w, _)| left_w)
+                .unwrap_or(available_width);
+            col = col.child(self.render_composer_bar(composer_pane_width, window, cx));
             if draft.is_none()
                 && let Some(sess) = active_session
             {
@@ -3269,13 +3264,18 @@ impl AgentDeskView {
                 effective_status,
                 waiting_subagents,
             );
-            if let Some(el) = crate::ui_kit::session_status_indicator(
-                gpui::ElementId::Name(format!("chat-hdr-spin-{}", sess.id).into()),
-                indicator,
-                px(14.0),
-                false,
-                p,
-            ) {
+            let composer_shows_stop = self.state.composer_eligibility()
+                == ComposerEligibility::QueueWhileBusy
+                || self.state.is_local_turn_active(&sess.id);
+            if should_show_chat_header_status_indicator(indicator, composer_shows_stop)
+                && let Some(el) = crate::ui_kit::session_status_indicator(
+                    gpui::ElementId::Name(format!("chat-hdr-spin-{}", sess.id).into()),
+                    indicator,
+                    px(14.0),
+                    false,
+                    p,
+                )
+            {
                 header_right = header_right.child(el);
             }
 
@@ -4134,64 +4134,53 @@ impl AgentDeskView {
                 })
         });
 
-        let mut assistant_meta = div()
+        let assistant_meta = div()
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(8.0))
+            .gap(px(7.0))
             .w_full()
+            .min_w(px(0.0))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_secondary)
-                            .child("Assistant"),
-                    )
-                    .child(
-                        div()
-                            .px(px(7.0))
-                            .py(px(1.0))
-                            .rounded(px(999.0))
-                            .border_1()
-                            .border_color(p.status_positive_border)
-                            .bg(p.status_positive_surface)
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.status_positive_ink)
-                            .child("Running"),
-                    ),
-            );
-
-        if !turn.activity.trim().is_empty() {
-            assistant_meta = assistant_meta.child(
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_secondary)
+                    .child("Assistant"),
+            )
+            .child(
                 div()
                     .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(999.0))
                     .border_1()
-                    .border_color(p.border_hairline)
-                    .bg(p.bg_raised)
-                    .font_family("Menlo")
+                    .border_color(p.status_positive_border)
+                    .bg(p.status_positive_surface)
                     .text_size(px(11.0))
-                    .text_color(p.link_ink)
-                    .child(truncate_with_ellipsis(&turn.activity, TOOL_LABEL_MAX_CHARS)),
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.status_positive_ink)
+                    .child("Running"),
             );
-        }
 
         let mut assistant_area = div()
             .w_full()
-            .max_w(px(860.0))
+            .min_w(px(0.0))
             .px(px(4.0))
             .py(px(4.0))
             .flex()
             .flex_col()
             .gap(px(8.0))
             .child(assistant_meta);
+
+        if !turn.activity.trim().is_empty() {
+            assistant_area = assistant_area.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .child(streaming_activity_chip(&turn.activity, p)),
+            );
+        }
 
         if !turn.thinking_text.trim().is_empty() {
             assistant_area = assistant_area.child(
@@ -4252,7 +4241,7 @@ impl AgentDeskView {
             .flex_col()
             .gap(px(12.0))
             .when_some(user_bubble, |el, bubble| el.child(bubble))
-            .child(div().w_full().flex().child(assistant_area))
+            .child(assistant_area)
     }
 
     pub(crate) fn render_message_attachments(
@@ -4464,5 +4453,68 @@ mod tests {
             expandable_tool_output(&with_out, "run_command: echo ok").as_deref(),
             Some("ok\nline2")
         );
+    }
+
+    #[test]
+    fn centered_chat_row_avoids_flex_row_min_content_collapse() {
+        let mut row = centered_chat_row(18.0, div());
+        // Must stay Block (None -> Display::Block), never Display::Flex, so Taffy
+        // does not run a row-flex MinContent pass that poisons inner StyledText.
+        assert_ne!(row.style().display, Some(gpui::Display::Flex));
+        assert_eq!(row.style().size.width, Some(gpui::relative(1.0).into()));
+    }
+
+    #[test]
+    fn streaming_activity_chip_truncates_and_allows_shrinking() {
+        let p = crate::theme::palette(
+            crate::theme::ColorSchemeId::Default,
+            crate::theme::ThemeMode::Light,
+        );
+        let mut chip = streaming_activity_chip(
+            "run_command: cargo test --workspace --all-targets --nocapture",
+            p,
+        );
+        assert_eq!(chip.style().min_size.width, Some(px(0.0).into()));
+        assert!(
+            chip.style()
+                .text
+                .as_ref()
+                .and_then(|t| t.text_overflow.as_ref())
+                .is_some()
+        );
+        assert_eq!(chip.style().overflow.x, Some(gpui::Overflow::Hidden));
+    }
+
+    #[test]
+    fn chat_header_status_indicator_suppresses_duplicate_spinner_only_when_composer_shows_stop() {
+        use crate::ui_kit::{SessionStatusIndicator, StatusSpinnerTone};
+
+        let running_spin = SessionStatusIndicator::Spinner(StatusSpinnerTone::Running);
+        let warn_spin = SessionStatusIndicator::Spinner(StatusSpinnerTone::Warn);
+
+        assert!(!should_show_chat_header_status_indicator(
+            SessionStatusIndicator::Hidden,
+            false
+        ));
+        assert!(should_show_chat_header_status_indicator(
+            SessionStatusIndicator::ErrorBadge,
+            true
+        ));
+        assert!(should_show_chat_header_status_indicator(
+            SessionStatusIndicator::ErrorBadge,
+            false
+        ));
+        // Local turn active: composer stop button owns the running/warn indicator.
+        assert!(!should_show_chat_header_status_indicator(
+            running_spin,
+            true
+        ));
+        assert!(!should_show_chat_header_status_indicator(warn_spin, true));
+        // External Running / WaitingPermission without a local turn: keep header spinner.
+        assert!(should_show_chat_header_status_indicator(
+            running_spin,
+            false
+        ));
+        assert!(should_show_chat_header_status_indicator(warn_spin, false));
     }
 }

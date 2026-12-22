@@ -318,7 +318,7 @@ impl AgentDeskView {
             .id("top-bar-tools-menu")
             .absolute()
             .top(px(TITLEBAR_BAND_HEIGHT + 4.0))
-            .right(px(10.0))
+            .right(px(42.0))
             .w(px(216.0))
             .p(px(4.0))
             .rounded(px(8.0))

@@ -456,6 +456,83 @@ fn composer_placeholder(
     }
 }
 
+/// Visual variant for the Go-style composer stop/running button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComposerStopButtonVariant {
+    /// Session is running with no draft (or locked): accent tint + spinning ring.
+    Primary,
+    /// Session is running and user has a draft: subtle accent tint + softer spinning ring.
+    Secondary,
+    /// Session is waiting for permission approval: amber tint, no spinning ring.
+    Warn,
+}
+
+/// Resolved composer footer action buttons matching Go's `SessionChatPane`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ComposerActionLayout {
+    pub show_send: bool,
+    pub send_enabled: bool,
+    pub send_dimmed: bool,
+    pub stop_variant: Option<ComposerStopButtonVariant>,
+}
+
+/// Resolves whether the composer shows the send button, the stop/running button, or both.
+pub(crate) fn resolve_composer_action_layout(
+    eligibility: ComposerEligibility,
+    active_local_turn: bool,
+    is_waiting_permission: bool,
+    has_draft: bool,
+    has_attach: bool,
+    attach_send_enabled: bool,
+) -> ComposerActionLayout {
+    let can_stop = eligibility == ComposerEligibility::QueueWhileBusy || active_local_turn;
+    if can_stop {
+        let can_queue_draft = eligibility == ComposerEligibility::QueueWhileBusy && has_draft;
+        let stop_variant = if is_waiting_permission {
+            ComposerStopButtonVariant::Warn
+        } else if can_queue_draft {
+            ComposerStopButtonVariant::Secondary
+        } else {
+            ComposerStopButtonVariant::Primary
+        };
+        let send_enabled = if has_attach {
+            attach_send_enabled
+        } else {
+            true
+        };
+        return ComposerActionLayout {
+            show_send: can_queue_draft,
+            send_enabled,
+            send_dimmed: false,
+            stop_variant: Some(stop_variant),
+        };
+    }
+
+    let send_enabled =
+        eligibility == ComposerEligibility::Enabled && (!has_attach || attach_send_enabled);
+    ComposerActionLayout {
+        show_send: true,
+        send_enabled,
+        send_dimmed: send_enabled && !has_draft,
+        stop_variant: None,
+    }
+}
+
+/// Computes a safe floating popover width for composer pickers so they never overflow
+/// narrow windows or split chat panes.
+pub(crate) fn clamp_composer_popover_width(
+    desired_width: f32,
+    anchor_left_offset: f32,
+    available_chat_width: f32,
+) -> f32 {
+    if !available_chat_width.is_finite() || available_chat_width <= 0.0 {
+        return desired_width;
+    }
+    // Outer bar px(20)*2 + inner card px(12)*2 + right safety gutter (16px).
+    let max_fit = (available_chat_width - 80.0 - anchor_left_offset.max(0.0)).max(200.0);
+    desired_width.min(max_fit)
+}
+
 /// Returns `true` when the Composer Send button can dispatch an attached workflow run.
 pub(crate) fn composer_attach_send_enabled(
     eligibility: ComposerEligibility,
@@ -1926,6 +2003,7 @@ pub struct AgentDeskView {
     pub(crate) ext_skills_input: Entity<ComposerView>,
     pub(crate) ext_kv_key_input: Entity<ComposerView>,
     pub(crate) ext_kv_val_input: Entity<ComposerView>,
+    pub(crate) model_search_input: Entity<ComposerView>,
     pub(crate) active_wizard_perm_id: Option<String>,
     pub(crate) synced_wizard_target: Option<(String, usize)>,
     pub(crate) synced_wf_checkpoint_key: Option<(String, isize)>,
@@ -1978,8 +2056,6 @@ pub struct AgentDeskView {
     pub(crate) markdown_panel_editor: Entity<ComposerView>,
     /// Scroll handle for `MarkdownPanel` Read mode.
     pub(crate) markdown_panel_scroll: ScrollHandle,
-    /// Whether the main Composer is currently displaying Markdown preview instead of raw input.
-    pub(crate) composer_preview_mode: bool,
     /// Open project `…` context menu popover (spec §4.6), rendered at root.
     pub(crate) sidebar_popover: Option<SidebarPopoverState>,
     /// Whether the Inbox filter popover is currently open (rendered at root).
@@ -2490,8 +2566,47 @@ impl AgentDeskView {
         let ext_skills_input = make_wf_modal_input("Skills CSV / Model ID...", true, cx);
         let ext_kv_key_input = make_wf_modal_input("KEY", true, cx);
         let ext_kv_val_input = make_wf_modal_input("VALUE", true, cx);
+        let model_search_input = {
+            let submit_weak = cx.entity().downgrade();
+            let esc_weak = cx.entity().downgrade();
+            cx.new(|cx| {
+                let mut input = ComposerView::new(
+                    "Search models...",
+                    move |query, window, cx| {
+                        let _ = submit_weak.update(cx, |this, cx| {
+                            if !query.trim().is_empty() {
+                                this.handle_submit_model_search(window, cx);
+                            }
+                        });
+                    },
+                    cx,
+                );
+                input.set_single_line(true);
+                input.set_borderless(true);
+                input.set_allow_empty_submit(false);
+                input.set_clear_on_submit(false);
+                input.set_on_escape(move |window, cx| {
+                    let _ = esc_weak.update(cx, |this, cx| {
+                        this.handle_close_composer_pickers(cx);
+                        let handle = this.composer.read(cx).focus_handle().clone();
+                        window.focus(&handle);
+                    });
+                });
+                input
+            })
+        };
 
         let wf_observe_subscriptions = vec![
+            cx.observe(&model_search_input, |this, input, cx| {
+                if !this.state.agent_picker_open && !this.state.model_picker_open {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.model_picker_search != text {
+                    this.state.model_picker_search = text;
+                    cx.notify();
+                }
+            }),
             cx.observe(&ext_search_input, |this, input, cx| {
                 let text = input.read(cx).content().to_string();
                 this.observe_ext_input_change("search", text, cx);
@@ -3040,6 +3155,7 @@ impl AgentDeskView {
             ext_skills_input,
             ext_kv_key_input,
             ext_kv_val_input,
+            model_search_input,
             active_wizard_perm_id: None,
             synced_wizard_target: None,
             synced_wf_checkpoint_key: None,
@@ -3087,7 +3203,6 @@ impl AgentDeskView {
             markdown_panel: crate::markdown_panel_state::MarkdownPanelState::default(),
             markdown_panel_editor,
             markdown_panel_scroll: ScrollHandle::new(),
-            composer_preview_mode: false,
             sidebar_popover: None,
             inbox_filter_open: false,
             inbox_filter_anchor: Point::default(),
@@ -4875,7 +4990,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn start_edit_group(
+    pub(crate) fn start_edit_group(
         &mut self,
         group: SessionGroup,
         window: &mut Window,
@@ -5587,11 +5702,12 @@ impl AgentDeskView {
                 if self.composer_plus_menu_open
                     || self.composer_thread_menu_open
                     || self.composer_draft_project_menu_open
+                    || self.state.agent_picker_open
+                    || self.state.model_picker_open
+                    || self.state.skill_picker_open
+                    || self.state.workflows.attach_popover_open
                 {
-                    self.composer_plus_menu_open = false;
-                    self.composer_thread_menu_open = false;
-                    self.composer_draft_project_menu_open = false;
-                    cx.notify();
+                    self.handle_close_composer_pickers(cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -5714,7 +5830,6 @@ impl AgentDeskView {
     pub(crate) fn sync_chat_list_reset(&mut self) {
         if self.last_text_layout_session_id != self.state.selected_session_id {
             self.text_layouts.clear();
-            self.composer_preview_mode = false;
             self.last_text_layout_session_id = self.state.selected_session_id.clone();
         }
         let next_rows = self.state.build_chat_rows();
@@ -6008,7 +6123,7 @@ impl AgentDeskView {
         let disabled = !eligibility.is_editable();
         if disabled {
             self.state.close_composer_pickers();
-            self.composer_preview_mode = false;
+            self.clear_model_search_input(cx);
         }
         let draft_agent = self
             .state
@@ -6434,6 +6549,7 @@ impl AgentDeskView {
         if model_locked {
             self.state.draft_selected_model = None;
             self.state.model_picker_open = false;
+            self.clear_model_search_input(cx);
         }
         if !supported && let Some(key) = current_attachment_draft_key(&self.state) {
             let image_ids: Vec<u64> = self
@@ -6478,6 +6594,43 @@ impl AgentDeskView {
         }
         self.flush_wizard_input_to_draft(cx);
         match self.state.begin_new_session_draft() {
+            Ok(()) => {
+                self.state.load_error = None;
+                self.sync_composer_state(cx);
+                self.sync_wizard_input_to_active_step(cx);
+                self.handle_voice_target_changed(cx);
+                let focus_handle = self.composer.read(cx).focus_handle().clone();
+                window.focus(&focus_handle);
+            }
+            Err(msg) => {
+                self.state.load_error = Some(msg);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_begin_new_session_draft_for_group(
+        &mut self,
+        project_name: &str,
+        group_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .state
+            .new_session_draft
+            .as_ref()
+            .is_some_and(|draft| draft.submitting)
+        {
+            let focus_handle = self.composer.read(cx).focus_handle().clone();
+            window.focus(&focus_handle);
+            return;
+        }
+        self.flush_wizard_input_to_draft(cx);
+        match self
+            .state
+            .begin_new_session_draft_for_group(project_name, group_id)
+        {
             Ok(()) => {
                 self.state.load_error = None;
                 self.sync_composer_state(cx);
@@ -6799,7 +6952,6 @@ impl AgentDeskView {
         let quote_target_key = self.state.current_quote_target_key();
         let pending_quote = self.state.take_active_pending_quote();
         let raw_prompt = prompt.trim().to_string();
-        self.composer_preview_mode = false;
 
         let restore_quote = |state: &mut WorkspaceState| {
             if let (Some(key), Some(q)) = (quote_target_key.as_ref(), pending_quote.as_ref()) {
@@ -9127,7 +9279,33 @@ impl AgentDeskView {
         self.state.active_composer_agent_type()
     }
 
-    fn handle_toggle_agent_picker(&mut self, cx: &mut Context<Self>) {
+    fn clear_model_search_input(&mut self, cx: &mut Context<Self>) {
+        self.state.model_picker_search.clear();
+        self.model_search_input.update(cx, |input, cx| {
+            if !input.content().is_empty() {
+                input.restore_text(String::new(), cx);
+            }
+        });
+    }
+
+    fn handle_submit_model_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_agent = self.state.active_composer_agent_type();
+        let query = self.state.model_picker_search.clone();
+        if query.trim().is_empty() || agent_model_locked(&active_agent) {
+            return;
+        }
+        let first_id = {
+            let models = self.state.models_for_agent(&active_agent);
+            WorkspaceState::filter_agent_models(models, &query)
+                .first()
+                .map(|m| m.id.clone())
+        };
+        if let Some(id) = first_id {
+            self.handle_select_model(Some(id), window, cx);
+        }
+    }
+
+    fn handle_toggle_agent_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.state.composer_eligibility().is_editable()
             || self.state.new_session_draft.is_some()
         {
@@ -9137,6 +9315,16 @@ impl AgentDeskView {
         self.composer_thread_menu_open = false;
         self.composer_draft_project_menu_open = false;
         self.state.toggle_agent_picker();
+        self.clear_model_search_input(cx);
+        if self.state.agent_picker_open {
+            let active_agent = self.state.active_composer_agent_type();
+            if !agent_model_locked(&active_agent)
+                && !self.state.models_for_agent(&active_agent).is_empty()
+            {
+                let handle = self.model_search_input.read(cx).focus_handle().clone();
+                window.focus(&handle);
+            }
+        }
         cx.notify();
     }
 
@@ -9145,11 +9333,12 @@ impl AgentDeskView {
             return;
         };
         self.state.set_session_target_agent(&sid, agent);
+        self.clear_model_search_input(cx);
         self.sync_composer_state(cx);
         cx.notify();
     }
 
-    fn handle_toggle_model_picker(&mut self, cx: &mut Context<Self>) {
+    fn handle_toggle_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.state.composer_eligibility().is_editable()
             || agent_model_locked(&self.active_composer_agent_type())
         {
@@ -9159,6 +9348,14 @@ impl AgentDeskView {
         self.composer_thread_menu_open = false;
         self.composer_draft_project_menu_open = false;
         self.state.toggle_model_picker();
+        self.clear_model_search_input(cx);
+        if self.state.model_picker_open {
+            let active_agent = self.state.active_composer_agent_type();
+            if !self.state.models_for_agent(&active_agent).is_empty() {
+                let handle = self.model_search_input.read(cx).focus_handle().clone();
+                window.focus(&handle);
+            }
+        }
         cx.notify();
     }
 
@@ -9351,8 +9548,16 @@ impl AgentDeskView {
         self.persist_and_sync_coding_agent_settings(next, cx);
     }
 
-    fn handle_select_model(&mut self, model_id: Option<String>, cx: &mut Context<Self>) {
+    fn handle_select_model(
+        &mut self,
+        model_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.state.set_model_for_active(model_id);
+        self.clear_model_search_input(cx);
+        let focus_handle = self.composer.read(cx).focus_handle().clone();
+        window.focus(&focus_handle);
         cx.notify();
     }
 
@@ -9385,6 +9590,7 @@ impl AgentDeskView {
         self.composer_thread_menu_open = false;
         self.composer_draft_project_menu_open = false;
         self.state.close_composer_pickers();
+        self.clear_model_search_input(cx);
         cx.notify();
     }
 
@@ -12528,32 +12734,14 @@ impl AgentDeskView {
         )
     }
 
-    pub(crate) fn render_composer_picker_popover(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if !self.state.composer_eligibility().is_editable() {
-            return None;
-        }
-        if self.state.agent_picker_open && self.state.new_session_draft.is_none() {
-            Some(self.render_agent_picker_popover(cx))
-        } else if self.state.model_picker_open {
-            Some(self.render_model_picker_popover(cx))
-        } else if self.state.skill_picker_open {
-            Some(self.render_skill_picker_popover(cx))
-        } else {
-            self.render_composer_attach_popover(cx)
-        }
-    }
-
-    fn render_agent_picker_popover(&self, cx: &mut Context<Self>) -> Div {
-        self.render_unified_agent_model_popover(true, cx)
-    }
-
     /// Unified Go-style `AgentModelPicker` dropdown with a top coding-agent logo tab bar
-    /// and a scrollable model list directly underneath.
+    /// and a scrollable model list directly underneath, anchored above the composer trigger pill.
     fn render_unified_agent_model_popover(
         &self,
         show_agent_tabs: bool,
+        popover_width: f32,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         use crate::icons::{IconName, agent_logo, icon};
 
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
@@ -12573,6 +12761,10 @@ impl AgentDeskView {
         let default_selected = !has_explicit_override;
         let is_refreshing = self.state.models_refreshing;
         let is_model_locked = agent_model_locked(&active_agent);
+        let search_query = self.state.model_picker_search.clone();
+        let has_search_query = !search_query.trim().is_empty();
+        let filtered_models = WorkspaceState::filter_agent_models(agent_models, &search_query);
+        let show_search_bar = !is_model_locked && !agent_models.is_empty();
 
         let mut card = div()
             .w_full()
@@ -12742,6 +12934,60 @@ impl AgentDeskView {
             );
         card = card.child(header);
 
+        if show_search_bar {
+            let search_bar = div()
+                .w_full()
+                .px(px(8.0))
+                .py(px(6.0))
+                .border_b_1()
+                .border_color(p.border_hairline)
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .bg(p.bg_raised)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon(IconName::Search, p.text_muted, px(13.0)).flex_shrink_0())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .child(self.model_search_input.clone()),
+                        )
+                        .when(has_search_query, |el| {
+                            el.child(
+                                div()
+                                    .id("model-picker-search-clear-btn")
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(4.0))
+                                    .hover(|s| s.bg(p.menu_hover_bg))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .on_click(cx.listener(|this, _event, window, cx| {
+                                        this.clear_model_search_input(cx);
+                                        let handle =
+                                            this.model_search_input.read(cx).focus_handle().clone();
+                                        window.focus(&handle);
+                                        cx.notify();
+                                    }))
+                                    .child(icon(IconName::X, p.text_muted, px(11.0))),
+                            )
+                        }),
+                );
+            card = card.child(search_bar);
+        }
+
         let mut list_box = div()
             .id("model-picker-scroll")
             .w_full()
@@ -12780,59 +13026,61 @@ impl AgentDeskView {
                     )),
             );
         } else {
-            let def_label = agent_default_id
-                .as_deref()
-                .map(|id| {
-                    self.state
-                        .model_display_label_for_agent(&active_agent, Some(id))
-                })
-                .unwrap_or_else(|| "Default".to_string());
-            list_box = list_box.child(
-                div()
-                    .id("model-option-default")
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(if default_selected {
-                        p.menu_active_bg
-                    } else {
-                        Rgba {
-                            a: 0.0,
-                            ..p.menu_bg
-                        }
+            if !has_search_query {
+                let def_label = agent_default_id
+                    .as_deref()
+                    .map(|id| {
+                        self.state
+                            .model_display_label_for_agent(&active_agent, Some(id))
                     })
-                    .hover(|s| s.bg(p.menu_hover_bg))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.handle_select_model(None, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .min_w(px(0.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if default_selected {
-                                        p.text_primary
-                                    } else {
-                                        p.text_secondary
-                                    })
-                                    .child(format!("Default · {def_label}")),
-                            ),
-                    )
-                    .when(default_selected, |el| {
-                        el.child(icon(IconName::Check, p.accent_primary, px(13.0)))
-                    }),
-            );
+                    .unwrap_or_else(|| "Default".to_string());
+                list_box = list_box.child(
+                    div()
+                        .id("model-option-default")
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(if default_selected {
+                            p.menu_active_bg
+                        } else {
+                            Rgba {
+                                a: 0.0,
+                                ..p.menu_bg
+                            }
+                        })
+                        .hover(|s| s.bg(p.menu_hover_bg))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.handle_select_model(None, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if default_selected {
+                                            p.text_primary
+                                        } else {
+                                            p.text_secondary
+                                        })
+                                        .child(format!("Default · {def_label}")),
+                                ),
+                        )
+                        .when(default_selected, |el| {
+                            el.child(icon(IconName::Check, p.accent_primary, px(13.0)))
+                        }),
+                );
+            }
 
             if agent_models.is_empty() {
                 list_box = list_box.child(
@@ -12843,8 +13091,17 @@ impl AgentDeskView {
                         .text_color(p.text_muted)
                         .child("No model list loaded yet. Click refresh to fetch."),
                 );
+            } else if filtered_models.is_empty() {
+                list_box = list_box.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(10.0))
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(format!("No models match \"{}\".", search_query.trim())),
+                );
             } else {
-                for (idx, model) in agent_models.iter().enumerate() {
+                for (idx, model) in filtered_models.into_iter().enumerate() {
                     let is_selected = has_explicit_override
                         && active_effective.as_deref() == Some(model.id.as_str());
                     let is_default_tag =
@@ -12876,8 +13133,8 @@ impl AgentDeskView {
                             .items_center()
                             .justify_between()
                             .gap(px(8.0))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                this.handle_select_model(Some(model_id.clone()), cx);
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                this.handle_select_model(Some(model_id.clone()), window, cx);
                             }))
                             .child(
                                 div()
@@ -12925,22 +13182,26 @@ impl AgentDeskView {
         }
 
         div()
-            .w_full()
-            .flex_shrink_0()
-            .px(px(20.0))
-            .pt(px(4.0))
-            .pb(px(4.0))
-            .bg(p.bg_session_detail)
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(860.0))
-                    .mx_auto()
-                    .child(card.child(list_box)),
-            )
+            .id("agent-model-picker-popover")
+            .absolute()
+            .bottom(px(36.0))
+            .left(px(0.0))
+            .w(px(popover_width))
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(|_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .child(card.child(list_box))
     }
 
-    fn render_composer_attach_popover(&self, cx: &mut Context<Self>) -> Option<Div> {
+    fn render_composer_attach_popover(
+        &self,
+        popover_width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         if !self.state.workflows.attach_popover_open || is_workflow_attach_disabled(&self.state) {
             return None;
@@ -13315,27 +13576,28 @@ impl AgentDeskView {
 
         Some(
             div()
-                .w_full()
-                .flex_shrink_0()
-                .px(px(16.0))
-                .pt(px(8.0))
-                .pb(px(4.0))
-                .border_t_1()
-                .border_color(p.border_hairline)
-                .bg(p.bg_session_detail)
-                .child(
-                    div()
-                        .w_full()
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(p.border_strong)
-                        .bg(p.bg_card)
-                        .flex()
-                        .flex_col()
-                        .child(header)
-                        .child(quick_actions)
-                        .child(list_box),
-                ),
+                .id("wf-attach-popover")
+                .absolute()
+                .bottom(px(36.0))
+                .left(px(0.0))
+                .w(px(popover_width))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(p.menu_border)
+                .bg(p.menu_bg)
+                .shadow_lg()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(|_event, _window, cx| {
+                    cx.stop_propagation();
+                })
+                .child(header)
+                .child(quick_actions)
+                .child(list_box),
         )
     }
 
@@ -13509,11 +13771,11 @@ impl AgentDeskView {
         )
     }
 
-    fn render_model_picker_popover(&self, cx: &mut Context<Self>) -> Div {
-        self.render_unified_agent_model_popover(self.state.new_session_draft.is_none(), cx)
-    }
-
-    fn render_skill_picker_popover(&self, cx: &mut Context<Self>) -> Div {
+    fn render_skill_picker_popover(
+        &self,
+        popover_width: f32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let skills = self.state.active_skills();
         let header = div()
@@ -13657,26 +13919,27 @@ impl AgentDeskView {
         }
 
         div()
-            .w_full()
-            .flex_shrink_0()
-            .px(px(16.0))
-            .pt(px(8.0))
-            .pb(px(4.0))
-            .border_t_1()
-            .border_color(p.border_hairline)
-            .bg(p.bg_session_detail)
-            .child(
-                div()
-                    .w_full()
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .bg(p.bg_card)
-                    .flex()
-                    .flex_col()
-                    .child(header)
-                    .child(list_box),
-            )
+            .id("skill-picker-popover")
+            .absolute()
+            .bottom(px(36.0))
+            .left(px(0.0))
+            .w(px(popover_width))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(p.menu_border)
+            .bg(p.menu_bg)
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(|_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .child(header)
+            .child(list_box)
     }
 
     // ---------- Prompt attachment rendering ----------
@@ -13958,7 +14221,12 @@ impl AgentDeskView {
         Some(box_el)
     }
 
-    pub(crate) fn render_composer_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_composer_bar(
+        &self,
+        available_chat_width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let composer_focused = self.composer.read(cx).focus_handle().is_focused(window);
         let tinted = |color: Rgba, alpha: f32| Rgba { a: alpha, ..color };
@@ -14031,6 +14299,7 @@ impl AgentDeskView {
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         let next = !this.composer_plus_menu_open;
                         this.state.close_composer_pickers();
+                        this.clear_model_search_input(cx);
                         this.composer_thread_menu_open = false;
                         this.composer_draft_project_menu_open = false;
                         this.composer_plus_menu_open = next;
@@ -14168,6 +14437,16 @@ impl AgentDeskView {
                         .when(attach_disabled, |row| row.opacity(0.45)),
                     );
                 el.child(menu)
+            })
+            .when(skill_open && !plus_open, |el| {
+                let w = clamp_composer_popover_width(360.0, 0.0, available_chat_width);
+                el.child(self.render_skill_picker_popover(w, cx))
+            })
+            .when(attach_open && editable && !plus_open && !skill_open, |el| {
+                let w = clamp_composer_popover_width(380.0, 0.0, available_chat_width);
+                el.when_some(self.render_composer_attach_popover(w, cx), |el, popover| {
+                    el.child(popover)
+                })
             });
 
         // Go-style single compact `Agent · Model ▾` capsule pill.
@@ -14206,11 +14485,14 @@ impl AgentDeskView {
             .when(editable, |el| {
                 el.hover(move |style| style.bg(chip_hover))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _event, window, cx| {
                         if show_agent_segment {
-                            this.handle_toggle_agent_picker(cx);
+                            this.handle_toggle_agent_picker(window, cx);
                         } else {
-                            this.handle_toggle_model_picker(cx);
+                            this.handle_toggle_model_picker(window, cx);
                         }
                     }))
             })
@@ -14251,6 +14533,16 @@ impl AgentDeskView {
                 )
             });
 
+        let agent_model_wrap = div()
+            .relative()
+            .min_w(px(0.0))
+            .max_w(px(320.0))
+            .child(agent_model_pill)
+            .when(model_picker_open_any, |el| {
+                let w = clamp_composer_popover_width(320.0, 34.0, available_chat_width);
+                el.child(self.render_unified_agent_model_popover(show_agent_segment, w, cx))
+            });
+
         let toolbar_row = div()
             .w_full()
             .flex()
@@ -14258,65 +14550,114 @@ impl AgentDeskView {
             .gap(px(6.0))
             .min_w(px(0.0))
             .child(plus_wrap)
-            .child(agent_model_pill);
+            .child(agent_model_wrap);
 
+        let composer_content = self.composer.read(cx).content().to_string();
+        let has_composer_text = !composer_content.trim().is_empty();
+        let has_composer_attachments = !composer_attachment_items(&self.state).is_empty();
+        let has_pending_quote = self.state.active_pending_quote().is_some();
+        let has_draft =
+            has_composer_text || has_attach || has_composer_attachments || has_pending_quote;
+        let is_waiting_permission = self.state.new_session_draft.is_none()
+            && self.state.active_session().is_some_and(|s| {
+                self.state.effective_session_status(s) == SessionStatus::WaitingPermission
+            });
         let attach_send_enabled = composer_attach_send_enabled(
             eligibility,
             !attach_disabled,
             self.state.workflows.offline_unavailable,
             self.wf_attach_submit_in_flight || self.state.workflows.action_pending,
         );
+        let action_layout = resolve_composer_action_layout(
+            eligibility,
+            active_local_turn,
+            is_waiting_permission,
+            has_draft,
+            has_attach,
+            attach_send_enabled,
+        );
         let send_hover = p.btn_primary_hover;
-        let send_btn_enabled = || {
-            div()
-                .id("composer-send-btn")
-                .w(px(30.0))
-                .h(px(30.0))
-                .rounded_full()
-                .bg(p.btn_primary_bg)
-                .hover(move |style| style.bg(send_hover))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .on_click(cx.listener(|this, _event, window, cx| {
-                    this.handle_submit_from_button(window, cx);
-                }))
-                .child(crate::icons::icon(
-                    crate::icons::IconName::ArrowUp,
-                    p.btn_primary_ink,
-                    px(15.0),
-                ))
+        let send_btn = |enabled: bool, dimmed: bool| -> AnyElement {
+            if enabled {
+                div()
+                    .id("composer-send-btn")
+                    .w(px(32.0))
+                    .h(px(32.0))
+                    .rounded_full()
+                    .bg(p.btn_primary_bg)
+                    .when(dimmed, |el| el.opacity(0.38))
+                    .when(!dimmed, |el| {
+                        el.hover(move |style| style.bg(send_hover)).cursor_pointer()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.handle_submit_from_button(window, cx);
+                    }))
+                    .child(crate::icons::icon(
+                        crate::icons::IconName::ArrowUp,
+                        p.btn_primary_ink,
+                        px(15.0),
+                    ))
+                    .into_any_element()
+            } else {
+                div()
+                    .id("composer-send-btn-disabled")
+                    .w(px(32.0))
+                    .h(px(32.0))
+                    .rounded_full()
+                    .bg(p.bg_hover)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(crate::icons::icon(
+                        crate::icons::IconName::ArrowUp,
+                        p.text_muted,
+                        px(15.0),
+                    ))
+                    .into_any_element()
+            }
         };
-        let send_btn_disabled = || {
-            div()
-                .id("composer-send-btn-disabled")
-                .w(px(30.0))
-                .h(px(30.0))
-                .rounded_full()
-                .bg(p.bg_hover)
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .child(crate::icons::icon(
-                    crate::icons::IconName::ArrowUp,
-                    p.text_muted,
-                    px(15.0),
-                ))
-        };
-        let stop_hover = tinted(p.status_negative, 0.28);
-        let stop_btn = || {
+        let stop_btn = |variant: ComposerStopButtonVariant| -> AnyElement {
+            let (bg, border, icon_color, ring_color) = match variant {
+                ComposerStopButtonVariant::Primary => (
+                    tinted(p.accent_primary, 0.14),
+                    tinted(p.accent_primary, 0.28),
+                    p.accent_primary,
+                    Some(p.accent_primary),
+                ),
+                ComposerStopButtonVariant::Secondary => (
+                    tinted(p.accent_primary, 0.08),
+                    tinted(p.accent_primary, 0.24),
+                    tinted(p.accent_primary, 0.80),
+                    Some(tinted(p.accent_primary, 0.65)),
+                ),
+                ComposerStopButtonVariant::Warn => (
+                    p.accent_amber_surface,
+                    p.accent_amber_border,
+                    p.accent_amber_ink,
+                    None,
+                ),
+            };
+            let neg_surface = p.status_negative_surface;
+            let neg_border = p.status_negative_border;
+            let neg_ink = p.status_negative_ink;
+            let group_id = gpui::SharedString::from("composer-stop-btn-group");
+
             div()
                 .id("composer-stop-btn")
-                .w(px(30.0))
-                .h(px(30.0))
+                .group(group_id.clone())
+                .relative()
+                .w(px(32.0))
+                .h(px(32.0))
                 .rounded_full()
                 .border_1()
-                .border_color(p.status_negative_border)
-                .bg(p.status_negative_surface)
-                .hover(move |style| style.bg(stop_hover))
+                .border_color(border)
+                .bg(bg)
+                .hover(move |style| style.bg(neg_surface).border_color(neg_border))
                 .cursor_pointer()
                 .flex()
                 .items_center()
@@ -14325,64 +14666,53 @@ impl AgentDeskView {
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.handle_cancel_active_turn(cx);
                 }))
-                .child(crate::icons::icon(
-                    crate::icons::IconName::Square,
-                    p.status_negative_ink,
-                    px(11.0),
-                ))
+                .when_some(ring_color, |el, rc| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .group_hover(group_id.clone(), |s| s.opacity(0.0))
+                            .child(
+                                crate::icons::icon(
+                                    crate::icons::IconName::StopRingSpinner,
+                                    rc,
+                                    px(32.0),
+                                )
+                                .with_animation(
+                                    "composer-stop-ring-spin",
+                                    crate::motion::composer_stop_spin_animation(),
+                                    |svg, delta| {
+                                        svg.with_transformation(gpui::Transformation::rotate(
+                                            gpui::radians(crate::motion::spinner_rotation_radians(
+                                                delta,
+                                            )),
+                                        ))
+                                    },
+                                ),
+                            ),
+                    )
+                })
+                .child(
+                    crate::icons::icon(crate::icons::IconName::Square, icon_color, px(11.0))
+                        .group_hover(group_id, move |s| s.text_color(neg_ink)),
+                )
+                .into_any_element()
         };
 
-        let action_btn: AnyElement = if eligibility == ComposerEligibility::QueueWhileBusy {
-            let primary_btn: AnyElement = if has_attach {
-                if attach_send_enabled {
-                    send_btn_enabled().into_any_element()
-                } else {
-                    send_btn_disabled().into_any_element()
-                }
-            } else {
-                div()
-                    .id("composer-queue-btn")
-                    .h(px(30.0))
-                    .px(px(12.0))
-                    .rounded_full()
-                    .bg(p.btn_primary_bg)
-                    .hover(move |style| style.bg(send_hover))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(4.0))
-                    .flex_shrink_0()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.btn_primary_ink)
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.handle_submit_from_button(window, cx);
-                    }))
-                    .child(crate::icons::icon(
-                        crate::icons::IconName::ArrowUp,
-                        p.btn_primary_ink,
-                        px(13.0),
-                    ))
-                    .child("Queue")
-                    .into_any_element()
-            };
-            div()
+        let action_btn: AnyElement = match (action_layout.stop_variant, action_layout.show_send) {
+            (Some(variant), true) => div()
                 .flex()
                 .items_center()
                 .gap(px(6.0))
                 .flex_shrink_0()
-                .child(primary_btn)
-                .child(stop_btn())
-                .into_any_element()
-        } else if active_local_turn {
-            stop_btn().into_any_element()
-        } else if eligibility == ComposerEligibility::Enabled
-            && (!has_attach || attach_send_enabled)
-        {
-            send_btn_enabled().into_any_element()
-        } else {
-            send_btn_disabled().into_any_element()
+                .child(stop_btn(variant))
+                .child(send_btn(action_layout.send_enabled, false))
+                .into_any_element(),
+            (Some(variant), false) => stop_btn(variant),
+            (None, _) => send_btn(action_layout.send_enabled, action_layout.send_dimmed),
         };
 
         // Go-style outer wrapper: generous horizontal margin, no heavy edge-to-edge top border.
@@ -14516,10 +14846,6 @@ impl AgentDeskView {
         }
 
         // Unified Go-style composer card: borderless textarea on top, tools + send footer inside.
-        let composer_content = self.composer.read(cx).content().to_string();
-        let has_composer_text = !composer_content.trim().is_empty();
-        let preview_active = editable && self.composer_preview_mode && has_composer_text;
-        let show_preview_toggle = editable && (has_composer_text || self.composer_preview_mode);
         let show_send_hint =
             editable && !active_local_turn && eligibility == ComposerEligibility::Enabled;
         let composer_footer = div()
@@ -14538,55 +14864,6 @@ impl AgentDeskView {
                     .items_center()
                     .gap(px(8.0))
                     .flex_shrink_0()
-                    .when(show_preview_toggle, |el| {
-                        let preview_bg = if preview_active {
-                            tinted(p.accent_primary, 0.16)
-                        } else {
-                            p.bg_raised
-                        };
-                        let preview_border = if preview_active {
-                            p.accent_primary
-                        } else {
-                            p.border_hairline
-                        };
-                        let preview_ink = if preview_active {
-                            p.text_primary
-                        } else {
-                            p.text_secondary
-                        };
-                        el.child(
-                            div()
-                                .id("composer-preview-toggle-btn")
-                                .h(px(26.0))
-                                .px(px(8.0))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(preview_border)
-                                .bg(preview_bg)
-                                .hover(move |style| style.bg(chip_hover))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(preview_ink)
-                                .on_click(cx.listener(|this, _event, window, cx| {
-                                    this.composer_preview_mode = !this.composer_preview_mode;
-                                    if !this.composer_preview_mode {
-                                        let h = this.composer.read(cx).focus_handle().clone();
-                                        window.focus(&h);
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(crate::icons::icon(
-                                    crate::icons::IconName::Eye,
-                                    preview_ink,
-                                    px(12.0),
-                                ))
-                                .child(if preview_active { "Edit" } else { "Preview" }),
-                        )
-                    })
                     .when(show_send_hint, |el| {
                         el.child(
                             div()
@@ -14652,37 +14929,8 @@ impl AgentDeskView {
             );
         }
 
-        if preview_active {
-            composer_card = composer_card.child(
-                div()
-                    .id("composer-markdown-preview-scroll")
-                    .w_full()
-                    .min_h(px(64.0))
-                    .max_h(px(220.0))
-                    .overflow_y_scroll()
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_muted)
-                            .child("Markdown preview"),
-                    )
-                    .child(crate::markdown::render_markdown(
-                        &composer_content,
-                        "composer-md-preview",
-                        p,
-                        p.text_primary,
-                    )),
-            );
-        } else {
-            composer_card =
-                composer_card.child(div().w_full().min_w(px(0.0)).child(self.composer.clone()));
-        }
+        composer_card =
+            composer_card.child(div().w_full().min_w(px(0.0)).child(self.composer.clone()));
         composer_card = composer_card.child(composer_footer);
 
         // Go-style compact Project + Sub-session (`ChatThreadBar`) context strip above the card.
@@ -14707,7 +14955,7 @@ impl AgentDeskView {
                 .id("composer-draft-project-pill")
                 .h(px(24.0))
                 .px(px(8.0))
-                .rounded_full()
+                .rounded(px(6.0))
                 .border_1()
                 .border_color(if menu_open {
                     p.accent_primary
@@ -14729,6 +14977,7 @@ impl AgentDeskView {
                             this.composer_plus_menu_open = false;
                             this.composer_thread_menu_open = false;
                             this.state.close_composer_pickers();
+                            this.clear_model_search_input(cx);
                             this.composer_draft_project_menu_open =
                                 !this.composer_draft_project_menu_open;
                             cx.notify();
@@ -14849,7 +15098,7 @@ impl AgentDeskView {
                 .id("composer-project-pill")
                 .h(px(24.0))
                 .px(px(8.0))
-                .rounded_full()
+                .rounded(px(6.0))
                 .border_1()
                 .border_color(p.border_hairline)
                 .bg(p.bg_raised)
@@ -14947,7 +15196,7 @@ impl AgentDeskView {
                     .id("composer-thread-pill")
                     .h(px(24.0))
                     .px(px(8.0))
-                    .rounded_full()
+                    .rounded(px(6.0))
                     .border_1()
                     .border_color(if thread_open {
                         p.accent_primary
@@ -14980,6 +15229,7 @@ impl AgentDeskView {
                         this.composer_plus_menu_open = false;
                         this.composer_draft_project_menu_open = false;
                         this.state.close_composer_pickers();
+                        this.clear_model_search_input(cx);
                         this.composer_thread_menu_open = !this.composer_thread_menu_open;
                         cx.notify();
                     }))
@@ -18015,10 +18265,13 @@ impl AgentDeskView {
             &self.ext_skills_input,
             &self.ext_kv_key_input,
             &self.ext_kv_val_input,
+            &self.model_search_input,
         ] {
             input.update(cx, |view, _| view.set_theme(input_theme));
         }
         self.composer
+            .update(cx, |view, _| view.set_borderless(true));
+        self.model_search_input
             .update(cx, |view, _| view.set_borderless(true));
     }
 }
@@ -18054,16 +18307,20 @@ impl Render for AgentDeskView {
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
                     this.clear_chat_text_selection(cx);
-                    if this.state.tools_dropdown_open
-                        || this.composer_plus_menu_open
+                    let any_composer_popover = this.composer_plus_menu_open
                         || this.composer_thread_menu_open
                         || this.composer_draft_project_menu_open
-                    {
+                        || this.state.agent_picker_open
+                        || this.state.model_picker_open
+                        || this.state.skill_picker_open
+                        || this.state.workflows.attach_popover_open;
+                    if this.state.tools_dropdown_open || any_composer_popover {
                         this.state.tools_dropdown_open = false;
-                        this.composer_plus_menu_open = false;
-                        this.composer_thread_menu_open = false;
-                        this.composer_draft_project_menu_open = false;
-                        cx.notify();
+                        if any_composer_popover {
+                            this.handle_close_composer_pickers(cx);
+                        } else {
+                            cx.notify();
+                        }
                     }
                 }),
             )
@@ -21332,5 +21589,143 @@ mod tests {
             compute_chat_list_splice(&rows, &prev_snap, &rows, &next_fb_snap),
             Some((3..4, 1))
         );
+    }
+
+    #[test]
+    fn resolve_composer_action_layout_matches_go_semantics() {
+        // Idle without draft: send enabled but dimmed, no stop button.
+        assert_eq!(
+            resolve_composer_action_layout(
+                ComposerEligibility::Enabled,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            ComposerActionLayout {
+                show_send: true,
+                send_enabled: true,
+                send_dimmed: true,
+                stop_variant: None,
+            }
+        );
+
+        // Idle with draft: send enabled and solid, no stop button.
+        assert_eq!(
+            resolve_composer_action_layout(
+                ComposerEligibility::Enabled,
+                false,
+                false,
+                true,
+                false,
+                false,
+            ),
+            ComposerActionLayout {
+                show_send: true,
+                send_enabled: true,
+                send_dimmed: false,
+                stop_variant: None,
+            }
+        );
+
+        // Running without draft: primary spinning stop button replaces send.
+        assert_eq!(
+            resolve_composer_action_layout(
+                ComposerEligibility::QueueWhileBusy,
+                true,
+                false,
+                false,
+                false,
+                false,
+            ),
+            ComposerActionLayout {
+                show_send: false,
+                send_enabled: true,
+                send_dimmed: false,
+                stop_variant: Some(ComposerStopButtonVariant::Primary),
+            }
+        );
+
+        // Running with draft: circular send/queue + secondary spinning stop button.
+        assert_eq!(
+            resolve_composer_action_layout(
+                ComposerEligibility::QueueWhileBusy,
+                true,
+                false,
+                true,
+                false,
+                false,
+            ),
+            ComposerActionLayout {
+                show_send: true,
+                send_enabled: true,
+                send_dimmed: false,
+                stop_variant: Some(ComposerStopButtonVariant::Secondary),
+            }
+        );
+
+        // Waiting permission while running: amber Warn stop button (no ring).
+        assert_eq!(
+            resolve_composer_action_layout(
+                ComposerEligibility::QueueWhileBusy,
+                true,
+                true,
+                false,
+                false,
+                false,
+            ),
+            ComposerActionLayout {
+                show_send: false,
+                send_enabled: true,
+                send_dimmed: false,
+                stop_variant: Some(ComposerStopButtonVariant::Warn),
+            }
+        );
+
+        // Workflow-locked with active local turn: primary stop button, no send.
+        assert_eq!(
+            resolve_composer_action_layout(
+                ComposerEligibility::DisabledWorkflowLocked,
+                true,
+                false,
+                true,
+                false,
+                false,
+            ),
+            ComposerActionLayout {
+                show_send: false,
+                send_enabled: true,
+                send_dimmed: false,
+                stop_variant: Some(ComposerStopButtonVariant::Primary),
+            }
+        );
+
+        // Disabled session without active turn: disabled send button, no stop button.
+        assert_eq!(
+            resolve_composer_action_layout(
+                ComposerEligibility::DisabledNoWorkspacePath,
+                false,
+                false,
+                true,
+                false,
+                false,
+            ),
+            ComposerActionLayout {
+                show_send: true,
+                send_enabled: false,
+                send_dimmed: false,
+                stop_variant: None,
+            }
+        );
+    }
+
+    #[test]
+    fn clamp_composer_popover_width_clamps_for_narrow_panes_and_preserves_floor() {
+        assert_eq!(clamp_composer_popover_width(320.0, 34.0, 800.0), 320.0);
+        assert_eq!(clamp_composer_popover_width(380.0, 0.0, 400.0), 320.0);
+        assert_eq!(clamp_composer_popover_width(320.0, 34.0, 360.0), 246.0);
+        assert_eq!(clamp_composer_popover_width(360.0, 0.0, 240.0), 200.0);
+        assert_eq!(clamp_composer_popover_width(320.0, 34.0, 0.0), 320.0);
     }
 }

@@ -104,10 +104,12 @@ pub enum IconName {
     Volume2,
     // Session status spinner
     StatusSpinner,
+    // Composer stop button ring spinner
+    StopRingSpinner,
 }
 
 impl IconName {
-    pub const ALL: [Self; 70] = [
+    pub const ALL: [Self; 71] = [
         Self::Terminal,
         Self::Settings,
         Self::Search,
@@ -178,6 +180,7 @@ impl IconName {
         Self::RotateCcw,
         Self::Volume2,
         Self::StatusSpinner,
+        Self::StopRingSpinner,
     ];
 
     /// Asset path looked up by [`AgentDeskAssets`], e.g. `"icons/terminal.svg"`.
@@ -253,6 +256,7 @@ impl IconName {
             Self::RotateCcw => "icons/rotate-ccw.svg",
             Self::Volume2 => "icons/volume-2.svg",
             Self::StatusSpinner => "icons/status-spinner.svg",
+            Self::StopRingSpinner => "icons/stop-ring-spinner.svg",
         }
     }
 
@@ -334,6 +338,7 @@ fn icon_bytes(name: IconName) -> &'static [u8] {
         IconName::RotateCcw => include_bytes!("../assets/icons/rotate-ccw.svg"),
         IconName::Volume2 => include_bytes!("../assets/icons/volume-2.svg"),
         IconName::StatusSpinner => include_bytes!("../assets/icons/status-spinner.svg"),
+        IconName::StopRingSpinner => include_bytes!("../assets/icons/stop-ring-spinner.svg"),
     }
 }
 
@@ -578,6 +583,20 @@ mod tests {
         assert!(svg.contains("stroke=\"currentColor\""));
         assert!(svg.contains("stroke-opacity=\"0.2\""));
         assert!(svg.contains("<circle"));
+        assert!(svg.contains("<path"));
+    }
+
+    #[test]
+    fn stop_ring_spinner_icon_is_present_and_uses_current_color() {
+        let assets = AgentDeskAssets;
+        assert!(IconName::ALL.contains(&IconName::StopRingSpinner));
+        let bytes = assets
+            .load(IconName::StopRingSpinner.asset_path())
+            .expect("load")
+            .expect("stop-ring-spinner.svg bytes");
+        let svg = std::str::from_utf8(&bytes).expect("utf8");
+        assert!(svg.contains("viewBox=\"0 0 24 24\""));
+        assert!(svg.contains("stroke=\"currentColor\""));
         assert!(svg.contains("<path"));
     }
 

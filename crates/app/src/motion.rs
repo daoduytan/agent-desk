@@ -25,6 +25,8 @@ pub const LAYOUT_MS: u64 = 190;
 pub const PULSE_MS: u64 = 1400;
 /// Repeating rotation period for session status spinners (matches Go reference).
 pub const SPINNER_MS: u64 = 750;
+/// Repeating rotation period for the composer stop button ring spinner (matches Go reference).
+pub const COMPOSER_STOP_SPIN_MS: u64 = 1150;
 
 /// Restrained vertical offset for dropdown/popover enter motion (px).
 pub const OVERLAY_OFFSET_Y: f32 = 4.0;
@@ -192,6 +194,10 @@ pub fn spinner_rotation_animation() -> Animation {
     Animation::new(Duration::from_millis(SPINNER_MS)).repeat()
 }
 
+pub fn composer_stop_spin_animation() -> Animation {
+    Animation::new(Duration::from_millis(COMPOSER_STOP_SPIN_MS)).repeat()
+}
+
 /// Crisp enter animation for dropdowns, popovers, context menus, and reveals.
 pub fn with_overlay_enter<E: IntoElement + Styled + 'static>(
     el: E,
@@ -333,6 +339,7 @@ mod tests {
     fn spinner_rotation_radians_maps_unit_interval_and_clamps_invalid_deltas() {
         use std::f32::consts::{PI, TAU};
         assert_eq!(SPINNER_MS, 750);
+        assert_eq!(COMPOSER_STOP_SPIN_MS, 1150);
         assert!((spinner_rotation_radians(0.0) - 0.0).abs() < 1e-6);
         assert!((spinner_rotation_radians(0.5) - PI).abs() < 1e-5);
         assert!((spinner_rotation_radians(1.0) - TAU).abs() < 1e-5);
