@@ -5,7 +5,9 @@ use std::fs;
 use serde_json::{Value, json};
 
 use crate::acp::AcpEvent;
-use crate::acp::wire::{AcpUpdateKind, PendingPermissionInfo, build_acp_prompt_text};
+use crate::acp::wire::{
+    AcpToolStatus, AcpToolUpdate, AcpUpdateKind, PendingPermissionInfo, build_acp_prompt_text,
+};
 use crate::attachments::{
     ATTACHMENT_KIND_UPLOAD, MAX_IMAGE_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES,
     ResolvedPromptAttachment,
@@ -110,8 +112,160 @@ fn update_event(session_id: &str, kind: AcpUpdateKind, text: String) -> Option<A
             session_id: session_id.to_string(),
             kind,
             text,
+            tool: None,
         })
     }
+}
+
+fn tool_update_event(session_id: &str, text: String, tool: AcpToolUpdate) -> Option<AcpEvent> {
+    if text.trim().is_empty() && tool.tool_call_id.trim().is_empty() && tool.title.trim().is_empty()
+    {
+        return None;
+    }
+    Some(AcpEvent::Update {
+        session_id: session_id.to_string(),
+        kind: AcpUpdateKind::ToolActivity,
+        text,
+        tool: Some(tool),
+    })
+}
+
+fn extract_codex_item_id(params: &Value, item: Option<&Value>) -> String {
+    item.and_then(|v| v.get("id"))
+        .or_else(|| params.get("itemId"))
+        .or_else(|| params.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn format_codex_tool_item(
+    item: &Value,
+    exit_code: Option<i64>,
+) -> Option<(String, String, String, String)> {
+    let item_type = item.get("type").and_then(Value::as_str)?;
+    match item_type {
+        "commandExecution" => {
+            let command = item
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if command.is_empty() {
+                return None;
+            }
+            let exit_suffix = exit_code
+                .filter(|&code| code != 0)
+                .map(|code| format!(" (exit {code})"))
+                .unwrap_or_default();
+            let text = format!("Đang chạy lệnh: {command}");
+            let title = format!("run_command: {command}{exit_suffix}");
+            let args = serde_json::to_string(&json!({ "command": command })).unwrap_or_default();
+            Some((text, "run_command".to_string(), title, args))
+        }
+        "fileChange" => {
+            let paths: Vec<&str> = item
+                .get("changes")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| c.get("path").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (text, title) = if paths.is_empty() {
+                ("Đang sửa tệp".to_string(), "file_change".to_string())
+            } else {
+                let joined = paths.join(", ");
+                (
+                    format!("Đang sửa tệp: {joined}"),
+                    format!("file_change: {joined}"),
+                )
+            };
+            let args = if paths.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(&json!({ "paths": paths })).unwrap_or_default()
+            };
+            Some((text, "file_change".to_string(), title, args))
+        }
+        "mcpToolCall" => {
+            let server = item
+                .get("server")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let tool = item
+                .get("tool")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let tool_name = match (server.is_empty(), tool.is_empty()) {
+                (true, true) => return None,
+                (false, true) => server.to_string(),
+                (true, false) => tool.to_string(),
+                (false, false) => format!("{server}.{tool}"),
+            };
+            let text = format!("Đang gọi {tool_name}");
+            let args = item
+                .get("arguments")
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::to_string_pretty(v).ok())
+                .unwrap_or_default();
+            Some((text, tool_name.clone(), tool_name, args))
+        }
+        "webSearch" => {
+            let query = item
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if query.is_empty() {
+                return None;
+            }
+            let text = format!("Tìm web: {query}");
+            let title = format!("web_search: {query}");
+            let args = serde_json::to_string(&json!({ "query": query })).unwrap_or_default();
+            Some((text, "web_search".to_string(), title, args))
+        }
+        "plan" => Some((
+            "Đang lập kế hoạch".to_string(),
+            "plan".to_string(),
+            "plan".to_string(),
+            String::new(),
+        )),
+        _ => None,
+    }
+}
+
+fn extract_codex_item_output(item: &Value) -> String {
+    for key in ["aggregatedOutput", "output", "result"] {
+        if let Some(val) = item.get(key) {
+            match val {
+                Value::String(s) if !s.is_empty() => return s.clone(),
+                Value::Null | Value::String(_) => {}
+                other => {
+                    if let Ok(s) = serde_json::to_string_pretty(other)
+                        && !s.trim().is_empty()
+                    {
+                        return s;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(err_msg) = item
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return err_msg.to_string();
+    }
+    String::new()
 }
 
 /// Maps a Codex streaming notification to an [`AcpEvent::Update`].
@@ -130,81 +284,101 @@ pub fn map_update_notification(session_id: &str, method: &str, params: &Value) -
             update_event(session_id, AcpUpdateKind::AgentThoughtChunk, delta()?)
         }
         "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
-            let text = delta()?;
-            let trimmed = text
+            let raw_delta = delta()?;
+            if raw_delta.is_empty() {
+                return None;
+            }
+            let item_id = extract_codex_item_id(params, None);
+            let trimmed = raw_delta
                 .lines()
                 .rev()
                 .map(str::trim)
-                .find(|line| !line.is_empty())?
+                .find(|line| !line.is_empty())
+                .unwrap_or("")
                 .to_string();
-            update_event(session_id, AcpUpdateKind::ToolActivity, trimmed)
+            if item_id.is_empty() && trimmed.is_empty() {
+                return None;
+            }
+            let tool_name = if method == "item/fileChange/outputDelta" {
+                "file_change"
+            } else {
+                "run_command"
+            };
+            let title = if item_id.is_empty() {
+                trimmed.clone()
+            } else {
+                String::new()
+            };
+            tool_update_event(
+                session_id,
+                trimmed,
+                AcpToolUpdate {
+                    tool_call_id: item_id,
+                    tool_name: tool_name.to_string(),
+                    title,
+                    status: AcpToolStatus::Running,
+                    args: String::new(),
+                    output: raw_delta,
+                    output_append: true,
+                },
+            )
         }
         "item/started" => {
             let item = params.get("item")?;
-            let item_type = item.get("type").and_then(Value::as_str)?;
-            let text = match item_type {
-                "commandExecution" => {
-                    let command = item
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    if command.is_empty() {
-                        return None;
-                    }
-                    format!("Đang chạy lệnh: {command}")
-                }
-                "fileChange" => {
-                    let paths: Vec<&str> = item
-                        .get("changes")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|c| c.get("path").and_then(Value::as_str))
-                                .map(str::trim)
-                                .filter(|p| !p.is_empty())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if paths.is_empty() {
-                        "Đang sửa tệp".to_string()
-                    } else {
-                        format!("Đang sửa tệp: {}", paths.join(", "))
-                    }
-                }
-                "mcpToolCall" => {
-                    let server = item
-                        .get("server")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    let tool = item
-                        .get("tool")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    match (server.is_empty(), tool.is_empty()) {
-                        (true, true) => return None,
-                        (false, true) => format!("Đang gọi {server}"),
-                        (true, false) => format!("Đang gọi {tool}"),
-                        (false, false) => format!("Đang gọi {server}.{tool}"),
-                    }
-                }
-                "webSearch" => {
-                    let query = item
-                        .get("query")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    if query.is_empty() {
-                        return None;
-                    }
-                    format!("Tìm web: {query}")
-                }
-                "plan" => "Đang lập kế hoạch".to_string(),
-                _ => return None,
+            let (text, tool_name, title, args) = format_codex_tool_item(item, None)?;
+            let item_id = extract_codex_item_id(params, Some(item));
+            tool_update_event(
+                session_id,
+                text,
+                AcpToolUpdate {
+                    tool_call_id: item_id,
+                    tool_name,
+                    title,
+                    status: AcpToolStatus::Running,
+                    args,
+                    output: String::new(),
+                    output_append: false,
+                },
+            )
+        }
+        "item/completed" => {
+            let item = params.get("item")?;
+            let exit_code = item
+                .get("exitCode")
+                .or_else(|| item.get("exit_code"))
+                .and_then(Value::as_i64);
+            let (_, tool_name, title, args) = format_codex_tool_item(item, exit_code)?;
+            let item_id = extract_codex_item_id(params, Some(item));
+            let raw_status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let is_failed = matches!(
+                raw_status.as_str(),
+                "failed" | "declined" | "error" | "cancelled" | "canceled" | "interrupted"
+            ) || (item.get("type").and_then(Value::as_str) == Some("commandExecution")
+                && exit_code.is_some_and(|code| code != 0));
+            let status = if is_failed {
+                AcpToolStatus::Failed
+            } else {
+                AcpToolStatus::Completed
             };
-            update_event(session_id, AcpUpdateKind::ToolActivity, text)
+            let output = extract_codex_item_output(item);
+            tool_update_event(
+                session_id,
+                String::new(),
+                AcpToolUpdate {
+                    tool_call_id: item_id,
+                    tool_name,
+                    title,
+                    status,
+                    args,
+                    output,
+                    output_append: false,
+                },
+            )
         }
         _ => None,
     }
@@ -584,6 +758,7 @@ mod tests {
                 session_id: "codex-th-1".to_string(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "Xin ".to_string(),
+                tool: None,
             }
         );
 
@@ -685,6 +860,142 @@ mod tests {
     }
 
     #[test]
+    fn map_update_notification_extracts_structured_codex_tools_and_item_completed() {
+        let started = map_update_notification(
+            "codex-th-1",
+            "item/started",
+            &json!({
+                "item": { "id": "cmd-1", "type": "commandExecution", "command": "cargo test" }
+            }),
+        )
+        .expect("started command");
+        match started {
+            AcpEvent::Update {
+                kind: AcpUpdateKind::ToolActivity,
+                text,
+                tool: Some(tool),
+                ..
+            } => {
+                assert_eq!(text, "Đang chạy lệnh: cargo test");
+                assert_eq!(tool.tool_call_id, "cmd-1");
+                assert_eq!(tool.tool_name, "run_command");
+                assert_eq!(tool.title, "run_command: cargo test");
+                assert_eq!(tool.status, crate::acp::AcpToolStatus::Running);
+                assert!(tool.args.contains("cargo test"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let delta = map_update_notification(
+            "codex-th-1",
+            "item/commandExecution/outputDelta",
+            &json!({ "itemId": "cmd-1", "delta": "line 1\nline 2\n" }),
+        )
+        .expect("output delta");
+        match delta {
+            AcpEvent::Update {
+                kind: AcpUpdateKind::ToolActivity,
+                text,
+                tool: Some(tool),
+                ..
+            } => {
+                assert_eq!(text, "line 2");
+                assert_eq!(tool.tool_call_id, "cmd-1");
+                assert_eq!(tool.tool_name, "run_command");
+                assert_eq!(tool.title, "");
+                assert_eq!(tool.output, "line 1\nline 2\n");
+                assert!(tool.output_append);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let newline_delta = map_update_notification(
+            "codex-th-1",
+            "item/commandExecution/outputDelta",
+            &json!({ "itemId": "cmd-1", "delta": "\n" }),
+        )
+        .expect("newline output delta with itemId should be preserved");
+        match newline_delta {
+            AcpEvent::Update {
+                text,
+                tool: Some(tool),
+                ..
+            } => {
+                assert_eq!(text, "");
+                assert_eq!(tool.output, "\n");
+                assert!(tool.output_append);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let completed_ok = map_update_notification(
+            "codex-th-1",
+            "item/completed",
+            &json!({
+                "item": {
+                    "id": "cmd-1",
+                    "type": "commandExecution",
+                    "command": "cargo test",
+                    "status": "completed",
+                    "exitCode": 0,
+                    "aggregatedOutput": "ok"
+                }
+            }),
+        )
+        .expect("completed ok");
+        match completed_ok {
+            AcpEvent::Update {
+                kind: AcpUpdateKind::ToolActivity,
+                text,
+                tool: Some(tool),
+                ..
+            } => {
+                assert_eq!(text, "");
+                assert_eq!(tool.tool_call_id, "cmd-1");
+                assert_eq!(tool.status, crate::acp::AcpToolStatus::Completed);
+                assert_eq!(tool.output, "ok");
+                assert!(!tool.output_append);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let completed_fail = map_update_notification(
+            "codex-th-1",
+            "item/completed",
+            &json!({
+                "item": {
+                    "id": "cmd-2",
+                    "type": "commandExecution",
+                    "command": "cargo test",
+                    "status": "completed",
+                    "exitCode": 101
+                }
+            }),
+        )
+        .expect("completed fail");
+        match completed_fail {
+            AcpEvent::Update {
+                tool: Some(tool), ..
+            } => {
+                assert_eq!(tool.status, crate::acp::AcpToolStatus::Failed);
+                assert_eq!(tool.title, "run_command: cargo test (exit 101)");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        for non_tool in ["agentMessage", "reasoning", "userMessage"] {
+            assert!(
+                map_update_notification(
+                    "codex-th-1",
+                    "item/completed",
+                    &json!({ "item": { "id": "x", "type": non_tool } }),
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn map_update_notification_preserves_whitespace_only_message_and_thought_deltas() {
         for delta in [" ", "\n", "\n\n", "  "] {
             let msg = map_update_notification(
@@ -699,6 +1010,7 @@ mod tests {
                     session_id: "codex-th-1".to_string(),
                     kind: AcpUpdateKind::AgentMessageChunk,
                     text: delta.to_string(),
+                    tool: None,
                 }
             );
 
@@ -714,6 +1026,7 @@ mod tests {
                     session_id: "codex-th-1".to_string(),
                     kind: AcpUpdateKind::AgentThoughtChunk,
                     text: delta.to_string(),
+                    tool: None,
                 }
             );
         }

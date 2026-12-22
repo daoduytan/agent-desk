@@ -3841,6 +3841,7 @@ impl WorkspaceState {
                 session_id,
                 kind,
                 text,
+                ..
             } => {
                 if let Some(turn) = self.streaming_turns.get_mut(&session_id) {
                     match kind {
@@ -8470,6 +8471,7 @@ mod tests {
                 session_id: "s-live".into(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "Đang ".into(),
+                tool: None,
             },
             2100,
         );
@@ -8480,6 +8482,7 @@ mod tests {
                 session_id: "s-live".into(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "xử lý".into(),
+                tool: None,
             },
             2150,
         );
@@ -8488,6 +8491,7 @@ mod tests {
                 session_id: "s-live".into(),
                 kind: AcpUpdateKind::AgentThoughtChunk,
                 text: "Phân tích ".into(),
+                tool: None,
             },
             2200,
         );
@@ -8496,6 +8500,7 @@ mod tests {
                 session_id: "s-live".into(),
                 kind: AcpUpdateKind::AgentThoughtChunk,
                 text: "Cargo.toml".into(),
+                tool: None,
             },
             2210,
         );
@@ -8504,6 +8509,7 @@ mod tests {
                 session_id: "s-live".into(),
                 kind: AcpUpdateKind::ToolActivity,
                 text: "cargo check".into(),
+                tool: None,
             },
             2250,
         );
@@ -8512,6 +8518,7 @@ mod tests {
                 session_id: "s-live".into(),
                 kind: AcpUpdateKind::OtherSummary,
                 text: String::new(),
+                tool: None,
             },
             2260,
         );
@@ -16625,6 +16632,7 @@ mod tests {
                 session_id: "codex-1".into(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "Checking files.".into(),
+                tool: None,
             },
             1_010,
         );
@@ -16633,6 +16641,7 @@ mod tests {
                 session_id: "codex-1".into(),
                 kind: AcpUpdateKind::ToolActivity,
                 text: "read_file: main.rs".into(),
+                tool: None,
             },
             1_020,
         );
@@ -16641,6 +16650,7 @@ mod tests {
                 session_id: "codex-1".into(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "Found the root cause.".into(),
+                tool: None,
             },
             1_030,
         );
@@ -17923,6 +17933,7 @@ mod tests {
                 session_id: "agy-live-sum".to_string(),
                 kind: AcpUpdateKind::ToolActivity,
                 text: "Đang chạy cargo test".to_string(),
+                tool: None,
             },
             1_100,
         );
@@ -17942,6 +17953,7 @@ mod tests {
                 session_id: "agy-live-sum".to_string(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "Đã hoàn tất cập nhật live summary.\nDòng phụ".to_string(),
+                tool: None,
             },
             1_200,
         );

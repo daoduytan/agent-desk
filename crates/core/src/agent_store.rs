@@ -411,6 +411,7 @@ pub fn record_agent_acp_event(
             session_id,
             kind,
             text,
+            ..
         } => {
             let Some(agent_type) = agent_type_from_session_id(session_id) else {
                 return Ok(());
@@ -434,7 +435,9 @@ pub fn record_agent_acp_event(
                 AcpUpdateKind::AgentMessageChunk => assistant.content.push_str(text),
                 AcpUpdateKind::AgentThoughtChunk => assistant.thinking.push_str(text),
                 AcpUpdateKind::ToolActivity | AcpUpdateKind::OtherSummary => {
-                    assistant.tool_args = text.clone();
+                    if !text.trim().is_empty() {
+                        assistant.tool_args = text.clone();
+                    }
                 }
             }
             save_agent_message(store, &assistant)
@@ -655,6 +658,7 @@ mod tests {
                 session_id: sid.to_string(),
                 kind: AcpUpdateKind::AgentThoughtChunk,
                 text: "thinking...".to_string(),
+                tool: None,
             },
             1700000000210,
         )
@@ -665,6 +669,7 @@ mod tests {
                 session_id: sid.to_string(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "Hello ".to_string(),
+                tool: None,
             },
             1700000000220,
         )
@@ -675,6 +680,7 @@ mod tests {
                 session_id: sid.to_string(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "world".to_string(),
+                tool: None,
             },
             1700000000230,
         )
@@ -870,6 +876,7 @@ mod tests {
                     session_id: sid.to_string(),
                     kind: AcpUpdateKind::AgentMessageChunk,
                     text: "reply".to_string(),
+                    tool: None,
                 },
                 300,
             )
@@ -1004,6 +1011,7 @@ mod tests {
                 session_id: "codex-1".to_string(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "codex reply".to_string(),
+                tool: None,
             },
             200,
         )
@@ -1045,6 +1053,7 @@ mod tests {
                 session_id: "cline-sum-1".to_string(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "Đã sửa xong summary cho session.\nXem chi tiết bên dưới.".to_string(),
+                tool: None,
             },
             200,
         )

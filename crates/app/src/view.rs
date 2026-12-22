@@ -652,35 +652,43 @@ fn coalesce_acp_events(events: Vec<AcpEvent>) -> Vec<AcpEvent> {
             session_id,
             kind,
             text,
+            tool,
         } = ev
         {
             if let Some(AcpEvent::Update {
                 session_id: prev_sid,
                 kind: prev_kind,
                 text: prev_text,
+                tool: prev_tool,
             }) = out.last_mut()
                 && *prev_sid == session_id
                 && *prev_kind == kind
             {
                 match kind {
-                    AcpUpdateKind::AgentMessageChunk | AcpUpdateKind::AgentThoughtChunk => {
+                    AcpUpdateKind::AgentMessageChunk | AcpUpdateKind::AgentThoughtChunk
+                        if prev_tool.is_none() && tool.is_none() =>
+                    {
                         prev_text.push_str(&text);
+                        continue;
                     }
-                    AcpUpdateKind::ToolActivity => {
+                    AcpUpdateKind::ToolActivity if prev_tool.is_none() && tool.is_none() => {
                         *prev_text = text;
+                        continue;
                     }
                     AcpUpdateKind::OtherSummary => {
                         if !text.is_empty() {
                             *prev_text = text;
                         }
+                        continue;
                     }
+                    _ => {}
                 }
-                continue;
             }
             out.push(AcpEvent::Update {
                 session_id,
                 kind,
                 text,
+                tool,
             });
         } else {
             out.push(ev);
@@ -22020,26 +22028,31 @@ mod tests {
                 session_id: "s1".into(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "Xin ".into(),
+                tool: None,
             },
             AcpEvent::Update {
                 session_id: "s1".into(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "chào".into(),
+                tool: None,
             },
             AcpEvent::Update {
                 session_id: "s1".into(),
                 kind: AcpUpdateKind::ToolActivity,
                 text: "step 1".into(),
+                tool: None,
             },
             AcpEvent::Update {
                 session_id: "s1".into(),
                 kind: AcpUpdateKind::ToolActivity,
                 text: "step 2".into(),
+                tool: None,
             },
             AcpEvent::Update {
                 session_id: "s1".into(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "xong".into(),
+                tool: None,
             },
             AcpEvent::TurnCompleted {
                 session_id: "s1".into(),
@@ -22056,6 +22069,7 @@ mod tests {
                 session_id: "s1".into(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "Xin chào".into(),
+                tool: None,
             }
         );
         assert_eq!(
@@ -22064,6 +22078,7 @@ mod tests {
                 session_id: "s1".into(),
                 kind: AcpUpdateKind::ToolActivity,
                 text: "step 2".into(),
+                tool: None,
             }
         );
         assert_eq!(
@@ -22072,6 +22087,7 @@ mod tests {
                 session_id: "s1".into(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "xong".into(),
+                tool: None,
             }
         );
         assert!(matches!(merged[3], AcpEvent::TurnCompleted { .. }));

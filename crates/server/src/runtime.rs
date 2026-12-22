@@ -2627,6 +2627,7 @@ mod tests {
                 session_id: "s-bridge".to_string(),
                 kind: agent_desk_core::acp::AcpUpdateKind::AgentMessageChunk,
                 text: "Step 0 live output".to_string(),
+                tool: None,
             },
             now_ms + 20,
         );

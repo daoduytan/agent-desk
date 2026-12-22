@@ -145,6 +145,7 @@ impl RuntimeInner {
                 session_id,
                 kind,
                 text,
+                tool,
             } => {
                 let primary_id = peer_routes
                     .get(&session_id)
@@ -154,6 +155,7 @@ impl RuntimeInner {
                     session_id: primary_id,
                     kind,
                     text,
+                    tool,
                 }
             }
             AcpEvent::PermissionRequested(mut info) => {
@@ -1969,11 +1971,13 @@ mod tests {
             session_id: "codex-peer-99".to_string(),
             kind: AcpUpdateKind::AgentMessageChunk,
             text: "chunk-1 ".to_string(),
+            tool: None,
         });
         runtime.emit_synthetic_event(AcpEvent::Update {
             session_id: "codex-peer-99".to_string(),
             kind: AcpUpdateKind::AgentMessageChunk,
             text: "chunk-2".to_string(),
+            tool: None,
         });
         runtime.emit_synthetic_event(AcpEvent::PermissionRequested(PendingPermissionInfo {
             id: "perm-99".to_string(),

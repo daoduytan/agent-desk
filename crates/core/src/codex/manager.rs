@@ -1700,11 +1700,13 @@ mod tests {
             session_id: "codex-th-1".to_string(),
             kind: AcpUpdateKind::AgentMessageChunk,
             text: "Xin ".to_string(),
+            tool: None,
         }));
         assert!(events.contains(&AcpEvent::Update {
             session_id: "codex-th-1".to_string(),
             kind: AcpUpdateKind::AgentMessageChunk,
             text: "chào".to_string(),
+            tool: None,
         }));
         assert_eq!(
             events.last(),

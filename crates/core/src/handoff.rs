@@ -643,6 +643,7 @@ pub fn record_multi_agent_acp_event(
             session_id,
             kind,
             text,
+            ..
         } => {
             let messages = load_multi_agent_messages(store, session_id);
             let step = current_assistant_step(&messages);
@@ -670,7 +671,9 @@ pub fn record_multi_agent_acp_event(
                 AcpUpdateKind::AgentMessageChunk => assistant.content.push_str(text),
                 AcpUpdateKind::AgentThoughtChunk => assistant.thinking.push_str(text),
                 AcpUpdateKind::ToolActivity | AcpUpdateKind::OtherSummary => {
-                    assistant.tool_args = text.clone();
+                    if !text.trim().is_empty() {
+                        assistant.tool_args = text.clone();
+                    }
                 }
             }
             save_multi_agent_message(store, &assistant)?;

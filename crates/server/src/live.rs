@@ -238,6 +238,7 @@ impl ServerLiveState {
                 session_id,
                 kind,
                 text,
+                ..
             } => {
                 if let Some(synth) = self.synthetic_sessions.get_mut(session_id) {
                     synth.updated_at_ms = now_ms;
@@ -689,6 +690,7 @@ mod tests {
                 session_id: "s-new".to_string(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "Hello ".to_string(),
+                tool: None,
             },
             1_100,
         );
@@ -697,6 +699,7 @@ mod tests {
                 session_id: "s-new".to_string(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: " world\n".to_string(),
+                tool: None,
             },
             1_150,
         );
@@ -705,6 +708,7 @@ mod tests {
                 session_id: "s-new".to_string(),
                 kind: AcpUpdateKind::AgentThoughtChunk,
                 text: "  step 1\n".to_string(),
+                tool: None,
             },
             1_200,
         );
@@ -713,6 +717,7 @@ mod tests {
                 session_id: "s-new".to_string(),
                 kind: AcpUpdateKind::AgentThoughtChunk,
                 text: "step 2 ".to_string(),
+                tool: None,
             },
             1_250,
         );
@@ -721,6 +726,7 @@ mod tests {
                 session_id: "s-new".to_string(),
                 kind: AcpUpdateKind::ToolActivity,
                 text: "Running cargo test".to_string(),
+                tool: None,
             },
             1_300,
         );
@@ -729,6 +735,7 @@ mod tests {
                 session_id: "s-new".to_string(),
                 kind: AcpUpdateKind::OtherSummary,
                 text: "Plan updated".to_string(),
+                tool: None,
             },
             1_350,
         );
@@ -746,6 +753,7 @@ mod tests {
                 session_id: "s-orphan".to_string(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: " delta ".to_string(),
+                tool: None,
             },
             1_400,
         );
@@ -759,6 +767,7 @@ mod tests {
                 session_id: "s-thought-orphan".to_string(),
                 kind: AcpUpdateKind::AgentThoughtChunk,
                 text: "\nponder ".to_string(),
+                tool: None,
             },
             1_410,
         );
@@ -1292,6 +1301,7 @@ mod tests {
                 session_id: "s-live".to_string(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: full_answer,
+                tool: None,
             },
             1_050,
         );
@@ -1328,6 +1338,7 @@ mod tests {
                 session_id: "s-live".to_string(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "Running command: cargo test".to_string(),
+                tool: None,
             },
             1_250,
         );
@@ -1356,6 +1367,7 @@ mod tests {
                     session_id: "s-live".to_string(),
                     kind: AcpUpdateKind::AgentMessageChunk,
                     text: "Should not cache".to_string(),
+                    tool: None,
                 },
                 1_450,
             );
@@ -1528,6 +1540,7 @@ mod tests {
                 session_id: "cline-live-1".to_string(),
                 kind: AcpUpdateKind::ToolActivity,
                 text: "Đang đọc workspace.rs".to_string(),
+                tool: None,
             },
             1_100,
         );
@@ -1541,6 +1554,7 @@ mod tests {
                 session_id: "cline-live-1".to_string(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "Đã tìm ra nguyên nhân gốc.\nXem chi tiết".to_string(),
+                tool: None,
             },
             1_200,
         );

@@ -15,9 +15,9 @@ pub use manager::{
     SubagentParentResolver,
 };
 pub use wire::{
-    AcpPermissionOption, AcpUpdateKind, AgentModelInfo, CLINE_IMAGE_UNSUPPORTED_CODE,
-    ParsedAcpModels, ParsedPermissionRequest, ParsedSessionUpdate, PendingPermissionInfo, RpcError,
-    RpcIncoming, RpcNotification, RpcOutgoingResponse, RpcRequest, build_acp_prompt_blocks,
+    AcpPermissionOption, AcpToolStatus, AcpToolUpdate, AcpUpdateKind, AgentModelInfo,
+    CLINE_IMAGE_UNSUPPORTED_CODE, ParsedAcpModels, ParsedPermissionRequest, ParsedSessionUpdate,
+    PendingPermissionInfo, RpcError, RpcIncoming, RpcNotification, RpcOutgoingResponse, RpcRequest, build_acp_prompt_blocks,
     build_acp_prompt_text, build_cline_prompt_blocks, build_initialize_params,
     build_permission_cancelled_result, build_permission_selected_result,
     build_session_cancel_params, build_session_load_params, build_session_new_params,

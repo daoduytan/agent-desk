@@ -187,12 +187,44 @@ pub enum AcpUpdateKind {
     OtherSummary,
 }
 
+/// Lifecycle state of a single tool call inside a live streaming turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpToolStatus {
+    #[default]
+    Running,
+    Completed,
+    Failed,
+}
+
+/// Optional structured tool-call payload attached to [`AcpEvent::Update`]
+/// when `kind == AcpUpdateKind::ToolActivity`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AcpToolUpdate {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool_call_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default)]
+    pub status: AcpToolStatus,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub args: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_append: bool,
+}
+
 /// Normalized `session/update` payload extracted from server notifications.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedSessionUpdate {
     pub session_id: String,
     pub kind: AcpUpdateKind,
     pub text: String,
+    pub tool: Option<AcpToolUpdate>,
 }
 
 /// Candidate decision option advertised in `session/request_permission`.
@@ -882,6 +914,139 @@ fn extract_content_text(content: Option<&Value>, preserve_whitespace: bool) -> O
     None
 }
 
+const MAX_WIRE_TOOL_ARGS_BYTES: usize = 16 * 1024;
+const MAX_WIRE_DIFF_PREVIEW_BYTES: usize = 4 * 1024;
+
+fn truncate_utf8_prefix(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_string()
+}
+
+fn parse_tool_status(raw: Option<&str>) -> AcpToolStatus {
+    match raw
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "completed" | "done" | "succeeded" | "success" => AcpToolStatus::Completed,
+        "failed" | "error" | "cancelled" | "canceled" | "rejected" | "denied" => {
+            AcpToolStatus::Failed
+        }
+        _ => AcpToolStatus::Running,
+    }
+}
+
+fn format_tool_args_value(value: Option<&Value>) -> String {
+    let Some(val) = value else {
+        return String::new();
+    };
+    let raw = match val {
+        Value::Null => return String::new(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return String::new();
+            }
+            trimmed.to_string()
+        }
+        Value::Object(map) if map.is_empty() => return String::new(),
+        Value::Array(arr) if arr.is_empty() => return String::new(),
+        other => serde_json::to_string_pretty(other).unwrap_or_default(),
+    };
+    truncate_utf8_prefix(&raw, MAX_WIRE_TOOL_ARGS_BYTES)
+}
+
+fn derive_tool_title_from_input(tool_name: &str, raw_input: Option<&Value>) -> Option<String> {
+    let map = raw_input?.as_object()?;
+    let prefix = if tool_name.is_empty() { "tool" } else { tool_name };
+    for key in ["command", "CommandLine", "path", "Path", "query"] {
+        if let Some(val) = extract_non_empty_arg(map, key) {
+            let one_line = val.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !one_line.is_empty() {
+                return Some(format!("{prefix}: {one_line}"));
+            }
+        }
+    }
+    None
+}
+
+fn format_diff_content_item(obj: &Map<String, Value>) -> Option<String> {
+    let path = obj
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file");
+    let new_text = obj
+        .get("newText")
+        .or_else(|| obj.get("new_text"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if new_text.trim().is_empty() {
+        return Some(format!("Diff: {path}"));
+    }
+    let snippet = truncate_utf8_prefix(new_text, MAX_WIRE_DIFF_PREVIEW_BYTES);
+    Some(format!("Diff: {path}\n{snippet}"))
+}
+
+fn extract_tool_content_item(val: &Value) -> Option<String> {
+    let obj = val.as_object()?;
+    let item_type = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if item_type == "diff" {
+        return format_diff_content_item(obj);
+    }
+    if let Some(text) = obj.get("text").and_then(Value::as_str)
+        && !text.is_empty()
+    {
+        return Some(text.to_string());
+    }
+    if let Some(nested) = obj.get("content") {
+        if let Some(nested_text) = extract_tool_content_output(Some(nested)) {
+            return Some(nested_text);
+        }
+    }
+    None
+}
+
+fn extract_tool_content_output(content: Option<&Value>) -> Option<String> {
+    let val = content?;
+    match val {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Object(_) => extract_tool_content_item(val),
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().filter_map(extract_tool_content_item).collect();
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        _ => None,
+    }
+}
+
+fn extract_raw_output(val: Option<&Value>) -> Option<String> {
+    let v = val?;
+    match v {
+        Value::Null => None,
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::String(_) => None,
+        Value::Object(m) if m.is_empty() => None,
+        Value::Array(a) if a.is_empty() => None,
+        other => serde_json::to_string_pretty(other)
+            .ok()
+            .filter(|s| !s.trim().is_empty()),
+    }
+}
+
 /// Parses an ACP `session/update` notification parameter object into a [`ParsedSessionUpdate`].
 pub fn parse_session_update(params: &Value) -> Option<ParsedSessionUpdate> {
     let obj = params.as_object()?;
@@ -915,7 +1080,6 @@ pub fn parse_session_update(params: &Value) -> Option<ParsedSessionUpdate> {
 
     let content_text = extract_content_text(update.get("content"), preserve_whitespace);
     let has_content_text = content_text.is_some();
-    let text = content_text.or_else(|| (!title.is_empty()).then(|| title.to_string()))?;
 
     let kind = if is_message_chunk {
         AcpUpdateKind::AgentMessageChunk
@@ -931,10 +1095,105 @@ pub fn parse_session_update(params: &Value) -> Option<ParsedSessionUpdate> {
         AcpUpdateKind::OtherSummary
     };
 
+    if kind != AcpUpdateKind::ToolActivity {
+        let text = content_text.or_else(|| (!title.is_empty()).then(|| title.to_string()))?;
+        return Some(ParsedSessionUpdate {
+            session_id,
+            kind,
+            text,
+            tool: None,
+        });
+    }
+
+    let tool_call_id = update
+        .get("toolCallId")
+        .or_else(|| update.get("callId"))
+        .or_else(|| update.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let raw_tool_name = update
+        .get("toolName")
+        .or_else(|| update.get("name"))
+        .or_else(|| update.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let tool_name = if raw_tool_name.eq_ignore_ascii_case("other") {
+        String::new()
+    } else {
+        raw_tool_name.to_string()
+    };
+    let status = parse_tool_status(update.get("status").and_then(Value::as_str));
+    let raw_input = update
+        .get("rawInput")
+        .or_else(|| update.get("arguments"))
+        .or_else(|| update.get("input"));
+    let args = format_tool_args_value(raw_input);
+
+    let derived_title = if !title.is_empty() {
+        title.to_string()
+    } else if let Some(from_input) = derive_tool_title_from_input(&tool_name, raw_input) {
+        from_input
+    } else if !tool_name.is_empty() {
+        tool_name.clone()
+    } else {
+        String::new()
+    };
+
+    let delta_output = update
+        .get("delta")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let (mut output, output_append) = if let Some(delta) = delta_output {
+        (delta, true)
+    } else if let Some(raw_out) = extract_raw_output(update.get("rawOutput")) {
+        (raw_out, false)
+    } else if let Some(content_out) = extract_tool_content_output(update.get("content")) {
+        (content_out, false)
+    } else {
+        (String::new(), false)
+    };
+
+    let used_content_as_fallback_text =
+        derived_title.is_empty() && tool_call_id.is_empty() && has_content_text;
+    if used_content_as_fallback_text {
+        output.clear();
+    }
+
+    let text = if !derived_title.is_empty() {
+        derived_title.clone()
+    } else if let Some(ct) = content_text {
+        ct
+    } else if !tool_call_id.is_empty() {
+        String::new()
+    } else {
+        return None;
+    };
+
+    let tool_title = if !derived_title.is_empty() {
+        derived_title
+    } else if used_content_as_fallback_text {
+        text.clone()
+    } else {
+        String::new()
+    };
+
     Some(ParsedSessionUpdate {
         session_id,
         kind,
         text,
+        tool: Some(AcpToolUpdate {
+            tool_call_id,
+            tool_name,
+            title: tool_title,
+            status,
+            args,
+            output,
+            output_append,
+        }),
     })
 }
 
@@ -1259,6 +1518,7 @@ mod tests {
                 session_id: "sess-1".to_string(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "Hello world".to_string(),
+                tool: None,
             }
         );
 
@@ -1276,6 +1536,7 @@ mod tests {
                 session_id: "sess-1".to_string(),
                 kind: AcpUpdateKind::AgentThoughtChunk,
                 text: "Analyzing files...".to_string(),
+                tool: None,
             }
         );
 
@@ -1293,6 +1554,11 @@ mod tests {
                 session_id: "sess-1".to_string(),
                 kind: AcpUpdateKind::ToolActivity,
                 text: "Running cargo test".to_string(),
+                tool: Some(AcpToolUpdate {
+                    title: "Running cargo test".to_string(),
+                    status: AcpToolStatus::Running,
+                    ..AcpToolUpdate::default()
+                }),
             }
         );
 
@@ -1309,6 +1575,11 @@ mod tests {
                 session_id: "sess-1".to_string(),
                 kind: AcpUpdateKind::ToolActivity,
                 text: "Reading Cargo.toml".to_string(),
+                tool: Some(AcpToolUpdate {
+                    title: "Reading Cargo.toml".to_string(),
+                    status: AcpToolStatus::Running,
+                    ..AcpToolUpdate::default()
+                }),
             }
         );
 
@@ -1330,6 +1601,7 @@ mod tests {
                 session_id: "sess-1".to_string(),
                 kind: AcpUpdateKind::OtherSummary,
                 text: "Step 1 Step 2".to_string(),
+                tool: None,
             }
         );
 
@@ -1354,6 +1626,99 @@ mod tests {
             }))
             .is_none()
         );
+    }
+
+    #[test]
+    fn parse_session_update_extracts_structured_acp_tool_call_and_updates() {
+        let start = parse_session_update(&json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-1",
+                "title": "Read Cargo.toml",
+                "kind": "read",
+                "status": "in_progress",
+                "rawInput": { "path": "Cargo.toml" }
+            }
+        }))
+        .expect("structured tool_call should parse");
+        assert_eq!(start.kind, AcpUpdateKind::ToolActivity);
+        assert_eq!(start.text, "Read Cargo.toml");
+        let start_tool = start.tool.expect("tool metadata should be present");
+        assert_eq!(start_tool.tool_call_id, "tc-1");
+        assert_eq!(start_tool.tool_name, "read");
+        assert_eq!(start_tool.title, "Read Cargo.toml");
+        assert_eq!(start_tool.status, AcpToolStatus::Running);
+        assert!(start_tool.args.contains("Cargo.toml"));
+        assert!(start_tool.output.is_empty());
+        assert!(!start_tool.output_append);
+
+        let completed = parse_session_update(&json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-1",
+                "status": "completed",
+                "content": [
+                    {
+                        "type": "content",
+                        "content": { "type": "text", "text": "[workspace]" }
+                    }
+                ]
+            }
+        }))
+        .expect("completed tool_call_update should parse");
+        let completed_tool = completed.tool.expect("completed tool metadata");
+        assert_eq!(completed_tool.tool_call_id, "tc-1");
+        assert_eq!(completed_tool.status, AcpToolStatus::Completed);
+        assert_eq!(completed_tool.output, "[workspace]");
+        assert!(!completed_tool.output_append);
+
+        let status_only = parse_session_update(&json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-2",
+                "status": "completed"
+            }
+        }))
+        .expect("status-only tool_call_update should parse");
+        assert_eq!(status_only.kind, AcpUpdateKind::ToolActivity);
+        assert_eq!(status_only.text, "");
+        let status_tool = status_only.tool.expect("status-only tool metadata");
+        assert_eq!(status_tool.tool_call_id, "tc-2");
+        assert_eq!(status_tool.status, AcpToolStatus::Completed);
+
+        let failed_diff = parse_session_update(&json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-3",
+                "status": "failed",
+                "content": [
+                    {
+                        "type": "diff",
+                        "path": "src/main.rs",
+                        "oldText": "a",
+                        "newText": "b"
+                    }
+                ]
+            }
+        }))
+        .expect("failed diff update should parse");
+        let diff_tool = failed_diff.tool.expect("diff tool metadata");
+        assert_eq!(diff_tool.status, AcpToolStatus::Failed);
+        assert!(diff_tool.output.contains("src/main.rs"));
+
+        let msg = parse_session_update(&json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "ok" }
+            }
+        }))
+        .expect("msg");
+        assert!(msg.tool.is_none());
     }
 
     #[test]

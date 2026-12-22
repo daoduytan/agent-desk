@@ -1009,6 +1009,7 @@ mod tests {
                     session_id: sid.to_string(),
                     kind: AcpUpdateKind::AgentMessageChunk,
                     text: "From live cache".to_string(),
+                    tool: None,
                 },
                 1_010,
             );

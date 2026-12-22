@@ -15,7 +15,7 @@ use crate::acp::client::{
     resolve_cursor_binary, resolve_devin_binary, resolve_opencode_binary,
 };
 use crate::acp::wire::{
-    AcpUpdateKind, AgentModelInfo, CLINE_IMAGE_UNSUPPORTED_CODE, ParsedAcpModels,
+    AcpToolUpdate, AcpUpdateKind, AgentModelInfo, CLINE_IMAGE_UNSUPPORTED_CODE, ParsedAcpModels,
     PendingPermissionInfo, build_acp_prompt_blocks, build_cline_prompt_blocks,
     build_initialize_params, build_permission_cancelled_result, build_permission_selected_result,
     build_session_cancel_params, build_session_load_params, build_session_new_params,
@@ -241,6 +241,8 @@ pub enum AcpEvent {
         session_id: String,
         kind: AcpUpdateKind,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<AcpToolUpdate>,
     },
     PermissionRequested(PendingPermissionInfo),
     PermissionResolved {
@@ -2284,6 +2286,7 @@ fn handle_server_notification(inner: &Arc<ManagerInner>, method: &str, params: &
             session_id: inner.to_app_session_id(&parsed.session_id),
             kind: parsed.kind,
             text: parsed.text,
+            tool: parsed.tool,
         });
     }
 }
@@ -2896,16 +2899,23 @@ mod tests {
                     session_id: "sess-1".to_string(),
                     kind: AcpUpdateKind::AgentThoughtChunk,
                     text: "Thinking...".to_string(),
+                    tool: None,
                 },
                 AcpEvent::Update {
                     session_id: "sess-1".to_string(),
                     kind: AcpUpdateKind::ToolActivity,
                     text: "Reading lib.rs".to_string(),
+                    tool: Some(AcpToolUpdate {
+                        title: "Reading lib.rs".to_string(),
+                        status: crate::acp::AcpToolStatus::Running,
+                        ..AcpToolUpdate::default()
+                    }),
                 },
                 AcpEvent::Update {
                     session_id: "sess-1".to_string(),
                     kind: AcpUpdateKind::AgentMessageChunk,
                     text: "Done!".to_string(),
+                    tool: None,
                 },
                 AcpEvent::TurnCompleted {
                     session_id: "sess-1".to_string(),
@@ -4724,6 +4734,7 @@ mod tests {
                 session_id: "sess-fanout".to_string(),
                 kind: AcpUpdateKind::AgentMessageChunk,
                 text: "hello fanout".to_string(),
+                tool: None,
             },
             AcpEvent::TurnCompleted {
                 session_id: "sess-fanout".to_string(),
@@ -4880,6 +4891,7 @@ mod tests {
             session_id: "sess-1".to_string(),
             kind: AcpUpdateKind::AgentThoughtChunk,
             text: "thinking".to_string(),
+            tool: None,
         })
         .expect("Update should serialize");
         assert_eq!(
@@ -4890,6 +4902,42 @@ mod tests {
                     "sessionId": "sess-1",
                     "kind": "agentThoughtChunk",
                     "text": "thinking",
+                }
+            })
+        );
+
+        let tool_update_json = serde_json::to_value(AcpEvent::Update {
+            session_id: "sess-1".to_string(),
+            kind: AcpUpdateKind::ToolActivity,
+            text: "run_command: ls".to_string(),
+            tool: Some(crate::acp::AcpToolUpdate {
+                tool_call_id: "tc-1".to_string(),
+                tool_name: "run_command".to_string(),
+                title: "run_command: ls".to_string(),
+                status: crate::acp::AcpToolStatus::Running,
+                args: "{\"command\":\"ls\"}".to_string(),
+                output: "a.rs\n".to_string(),
+                output_append: true,
+            }),
+        })
+        .expect("Tool update should serialize");
+        assert_eq!(
+            tool_update_json,
+            json!({
+                "kind": "update",
+                "data": {
+                    "sessionId": "sess-1",
+                    "kind": "toolActivity",
+                    "text": "run_command: ls",
+                    "tool": {
+                        "toolCallId": "tc-1",
+                        "toolName": "run_command",
+                        "title": "run_command: ls",
+                        "status": "running",
+                        "args": "{\"command\":\"ls\"}",
+                        "output": "a.rs\n",
+                        "outputAppend": true,
+                    }
                 }
             })
         );
