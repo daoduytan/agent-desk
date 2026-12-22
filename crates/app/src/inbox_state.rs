@@ -212,6 +212,173 @@ pub fn build_inbox_header_model(state: &WorkspaceState, now_ms: i64) -> InboxHea
     }
 }
 
+/// A group item nested inside a project in the Inbox header view switcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxSwitcherGroupItem {
+    pub id: String,
+    pub name: String,
+    pub session_count: usize,
+    pub is_selected: bool,
+}
+
+/// A project item shown in the Inbox header view switcher dropdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxSwitcherProjectItem {
+    pub name: String,
+    pub session_count: usize,
+    pub icon: IconName,
+    pub color: Option<String>,
+    pub has_running: bool,
+    pub has_waiting: bool,
+    pub is_selected: bool,
+    pub groups: Vec<InboxSwitcherGroupItem>,
+}
+
+/// Pure model for the Inbox header dropdown switcher (`All`, `Running`,
+/// `Recently finished`, and Projects with nested Groups).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxViewSwitcherModel {
+    pub all_count: usize,
+    pub active_count: usize,
+    pub finished_count: usize,
+    pub has_unread_finished: bool,
+    pub is_all_selected: bool,
+    pub is_running_selected: bool,
+    pub is_finished_selected: bool,
+    pub projects: Vec<InboxSwitcherProjectItem>,
+}
+
+/// Builds the Column 2 header view switcher model including projects and their groups.
+pub fn build_inbox_view_switcher_model(
+    state: &WorkspaceState,
+    now_ms: i64,
+) -> InboxViewSwitcherModel {
+    let all_count = state.snapshot.sessions.len();
+    let mut active_count = 0usize;
+    let mut finished_count = 0usize;
+    let mut has_unread_finished = false;
+
+    for sess in &state.snapshot.sessions {
+        let eff = state.effective_session_status(sess);
+        if matches!(
+            eff,
+            SessionStatus::Running | SessionStatus::WaitingPermission
+        ) {
+            active_count = active_count.saturating_add(1);
+        }
+        if is_recently_finished_session(eff, sess.last_completed_at_ms, now_ms) {
+            finished_count = finished_count.saturating_add(1);
+            if state.is_session_unread_completed(&sess.id) {
+                has_unread_finished = true;
+            }
+        }
+    }
+
+    let selected_project_key = state
+        .selected_project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase());
+    let selected_group_id = state
+        .selected_group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let status_filter = state.status_filter();
+
+    let is_all_selected =
+        selected_project_key.is_none() && status_filter == SessionStatusFilter::All;
+    let is_running_selected =
+        selected_project_key.is_none() && status_filter == SessionStatusFilter::Running;
+    let is_finished_selected =
+        selected_project_key.is_none() && status_filter == SessionStatusFilter::RecentlyFinished;
+
+    let projects = state
+        .project_entries()
+        .into_iter()
+        .map(|entry| {
+            let entry_key = entry.name.trim().to_lowercase();
+            let proj_selected = selected_project_key.as_deref() == Some(entry_key.as_str());
+
+            let mut has_running = false;
+            let mut has_waiting = false;
+            for sess in &state.snapshot.sessions {
+                if sess.project_name.trim().to_lowercase() != entry_key {
+                    continue;
+                }
+                match state.effective_session_status(sess) {
+                    SessionStatus::WaitingPermission => has_waiting = true,
+                    SessionStatus::Running => has_running = true,
+                    SessionStatus::Idle | SessionStatus::Error => {}
+                }
+            }
+
+            let groups = state
+                .groups_for_project_name(&entry.name)
+                .into_iter()
+                .map(|grp| {
+                    let gid = grp.id.trim();
+                    let session_count = state
+                        .snapshot
+                        .sessions
+                        .iter()
+                        .filter(|s| {
+                            s.project_name.trim().to_lowercase() == entry_key
+                                && s.group_id.trim() == gid
+                        })
+                        .count();
+                    InboxSwitcherGroupItem {
+                        id: grp.id.clone(),
+                        name: grp.name.clone(),
+                        session_count,
+                        is_selected: proj_selected && selected_group_id == Some(gid),
+                    }
+                })
+                .collect();
+
+            InboxSwitcherProjectItem {
+                color: project_color_name(&state.project_appearance, &entry.name)
+                    .map(str::to_string),
+                icon: project_icon_name(&state.project_appearance, &entry.name),
+                name: entry.name,
+                session_count: entry.session_count,
+                has_running,
+                has_waiting,
+                is_selected: proj_selected && selected_group_id.is_none(),
+                groups,
+            }
+        })
+        .collect();
+
+    InboxViewSwitcherModel {
+        all_count,
+        active_count,
+        finished_count,
+        has_unread_finished,
+        is_all_selected,
+        is_running_selected,
+        is_finished_selected,
+        projects,
+    }
+}
+
+/// Estimates the height of the Inbox view switcher popover for viewport clamping.
+pub fn switcher_popover_estimate_height(model: &InboxViewSwitcherModel) -> f32 {
+    let fixed_views = 3.0 * 30.0;
+    let divider_and_header = 9.0 + 24.0;
+    let mut proj_rows = 0.0f32;
+    if model.projects.is_empty() {
+        proj_rows = 30.0;
+    } else {
+        for proj in &model.projects {
+            proj_rows += 30.0;
+            proj_rows += proj.groups.len() as f32 * 26.0;
+        }
+    }
+    (12.0 + fixed_views + divider_and_header + proj_rows).min(420.0)
+}
+
 /// Lists the active filter pills displayed under the Inbox header.
 #[allow(dead_code)]
 pub fn active_filter_pills(state: &WorkspaceState) -> Vec<ActiveFilterPill> {
@@ -951,5 +1118,96 @@ mod tests {
             strip_markdown_summary("**Fixed** `bug` in _parser_ ## now"),
             "Fixed bug in parser now"
         );
+    }
+
+    #[test]
+    fn inbox_view_switcher_model_lists_projects_groups_counts_and_selection() {
+        use agent_desk_core::models::Project;
+
+        let now = 1_700_000_000_000_i64;
+        let mut s_alpha_g1 = make_session("s1");
+        s_alpha_g1.project_name = "Alpha".to_string();
+        s_alpha_g1.group_id = "g1".to_string();
+        s_alpha_g1.status = SessionStatus::Running;
+
+        let mut s_alpha_root = make_session("s2");
+        s_alpha_root.project_name = "Alpha".to_string();
+        s_alpha_root.last_completed_at_ms = Some(now - 10_000);
+
+        let mut s_beta_wait = make_session("s3");
+        s_beta_wait.project_name = "Beta".to_string();
+        s_beta_wait.status = SessionStatus::WaitingPermission;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![
+                Project {
+                    id: "p1".to_string(),
+                    name: "Alpha".to_string(),
+                    path: "/tmp/alpha".to_string(),
+                    ..Project::default()
+                },
+                Project {
+                    id: "p2".to_string(),
+                    name: "Beta".to_string(),
+                    path: "/tmp/beta".to_string(),
+                    ..Project::default()
+                },
+            ],
+            groups: vec![
+                SessionGroup {
+                    id: "g1".to_string(),
+                    project_id: "p1".to_string(),
+                    name: "Backend".to_string(),
+                },
+                SessionGroup {
+                    id: "g2".to_string(),
+                    project_id: "p1".to_string(),
+                    name: "UI".to_string(),
+                },
+            ],
+            sessions: vec![s_alpha_g1, s_alpha_root, s_beta_wait],
+            ..WorkspaceSnapshot::default()
+        });
+        state.unread_completed_session_ids.insert("s2".to_string());
+
+        let m_all = build_inbox_view_switcher_model(&state, now);
+        assert_eq!(m_all.all_count, 3);
+        assert_eq!(m_all.active_count, 2);
+        assert_eq!(m_all.finished_count, 1);
+        assert!(m_all.has_unread_finished);
+        assert!(m_all.is_all_selected);
+        assert!(!m_all.is_running_selected);
+        assert_eq!(m_all.projects.len(), 2);
+
+        let alpha = &m_all.projects[0];
+        assert_eq!(alpha.name, "Alpha");
+        assert_eq!(alpha.session_count, 2);
+        assert!(alpha.has_running);
+        assert!(!alpha.has_waiting);
+        assert_eq!(alpha.groups.len(), 2);
+        assert_eq!(alpha.groups[0].name, "Backend");
+        assert_eq!(alpha.groups[0].session_count, 1);
+        assert_eq!(alpha.groups[1].name, "UI");
+        assert_eq!(alpha.groups[1].session_count, 0);
+
+        let beta = &m_all.projects[1];
+        assert_eq!(beta.name, "Beta");
+        assert!(beta.has_waiting);
+        assert!(!beta.has_running);
+        assert!(beta.groups.is_empty());
+
+        state.select_project_from_spotlight("Alpha");
+        let m_proj = build_inbox_view_switcher_model(&state, now);
+        assert!(!m_proj.is_all_selected);
+        assert!(m_proj.projects[0].is_selected);
+        assert!(!m_proj.projects[0].groups[0].is_selected);
+
+        state.select_group_from_spotlight("g1", "Alpha");
+        let m_grp = build_inbox_view_switcher_model(&state, now);
+        assert!(!m_grp.projects[0].is_selected);
+        assert!(m_grp.projects[0].groups[0].is_selected);
+
+        let h = switcher_popover_estimate_height(&m_grp);
+        assert!(h > 120.0 && h <= 420.0);
     }
 }
