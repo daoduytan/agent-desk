@@ -175,7 +175,7 @@ fn collect_visible_subagents(node: &SplitLayoutNode, out: &mut Vec<(String, Stri
 }
 
 impl AgentDeskView {
-    pub(crate) fn all_text_inputs(&self) -> [&Entity<ComposerView>; 54] {
+    pub(crate) fn all_text_inputs(&self) -> [&Entity<ComposerView>; 55] {
         [
             &self.composer,
             &self.markdown_panel_editor,
@@ -231,6 +231,7 @@ impl AgentDeskView {
             &self.ext_skills_input,
             &self.ext_kv_key_input,
             &self.ext_kv_val_input,
+            &self.model_search_input,
         ]
     }
 

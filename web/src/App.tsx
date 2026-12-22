@@ -1462,6 +1462,28 @@ export function App() {
     setNewSessionOpen(true);
   }, []);
 
+  const voiceViewContext: VoiceViewContext = useMemo(
+    () =>
+      activeSession && activeSubagentId
+        ? {
+            screen: "subagent",
+            activeSessionId: activeSession.id,
+            activeSubagentId,
+          }
+        : activeSession
+          ? {
+              screen: "chat",
+              activeSessionId: activeSession.id,
+              activeSubagentId: null,
+            }
+          : {
+              screen: "other",
+              activeSessionId: null,
+              activeSubagentId: null,
+            },
+    [activeSession, activeSubagentId]
+  );
+
   if (booting) {
     return (
       <div className="app-shell">
@@ -1490,28 +1512,6 @@ export function App() {
       </div>
     );
   }
-
-  const voiceViewContext: VoiceViewContext = useMemo(
-    () =>
-      activeSession && activeSubagentId
-        ? {
-            screen: "subagent",
-            activeSessionId: activeSession.id,
-            activeSubagentId,
-          }
-        : activeSession
-          ? {
-              screen: "chat",
-              activeSessionId: activeSession.id,
-              activeSubagentId: null,
-            }
-          : {
-              screen: "other",
-              activeSessionId: null,
-              activeSubagentId: null,
-            },
-    [activeSession, activeSubagentId]
-  );
 
   return (
     <VoiceRuntimeProvider viewContext={voiceViewContext}>

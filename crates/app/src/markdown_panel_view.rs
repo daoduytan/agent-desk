@@ -482,25 +482,21 @@ impl AgentDeskView {
                         .child(self.markdown_panel_editor.clone()),
                 );
             } else {
-                panel = panel.child(
-                    div()
-                        .id("markdown-panel-read-scroll")
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .w_full()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.markdown_panel_scroll)
-                        .px(px(20.0))
-                        .py(px(16.0))
-                        .flex()
-                        .justify_center()
-                        .child(div().w_full().max_w(px(760.0)).child(render_markdown(
-                            &doc.content,
-                            "md-panel-doc",
-                            p,
-                            p.text_primary,
-                        ))),
-                );
+                panel =
+                    panel.child(
+                        div()
+                            .id("markdown-panel-read-scroll")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.markdown_panel_scroll)
+                            .px(px(20.0))
+                            .py(px(16.0))
+                            .child(div().w_full().max_w(px(760.0)).mx_auto().child(
+                                render_markdown(&doc.content, "md-panel-doc", p, p.text_primary),
+                            )),
+                    );
             }
         } else {
             panel = panel.child(

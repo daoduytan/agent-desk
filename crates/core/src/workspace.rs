@@ -179,6 +179,9 @@ pub fn load_workspace_snapshot_with_meta(
     let mut base_statuses = HashMap::with_capacity(sessions.len());
     let mut waiting_subagents_hints = HashSet::new();
     for sess in &sessions {
+        let completed_after_update = sess
+            .last_completed_at_ms
+            .is_some_and(|c| c > 0 && c >= sess.updated_at_ms);
         let summary_meta = if sess.agent_type == AgentType::Antigravity
             && !sess.is_multi_agent
             && summaries_available
@@ -189,7 +192,7 @@ pub fn load_workspace_snapshot_with_meta(
         };
         let base_status = match summary_meta {
             Some((raw_running, _)) => {
-                if raw_running {
+                if raw_running && !completed_after_update {
                     SessionStatus::Running
                 } else if sess.status == SessionStatus::Error {
                     SessionStatus::Error
@@ -202,6 +205,7 @@ pub fn load_workspace_snapshot_with_meta(
         base_statuses.insert(sess.id.clone(), base_status);
         if let Some((_, waiting_hint)) = summary_meta
             && waiting_hint
+            && !completed_after_update
             && base_status == SessionStatus::Idle
         {
             waiting_subagents_hints.insert(sess.id.clone());
@@ -1066,6 +1070,13 @@ fn apply_session_overlays(sess: &mut Session, hub_data: &HubData) {
 
     if let Some(&completed_ms) = hub_data.session_completed_at.get(&sess.id) {
         sess.last_completed_at_ms = Some(completed_ms);
+        if completed_ms > 0
+            && sess.status == SessionStatus::Running
+            && completed_ms >= sess.updated_at_ms
+        {
+            sess.status = SessionStatus::Idle;
+            sess.activity.clear();
+        }
     }
 
     if let Some(meta) = hub_data.session_agent_meta.get(&sess.id) {
@@ -1566,6 +1577,146 @@ mod tests {
         assert_eq!(snapshot.projects[2].path, "/ws/zeta-repo");
         assert_eq!(snapshot.labels.len(), 1);
         assert_eq!(snapshot.labels[0].name, "Bug");
+    }
+
+    #[test]
+    fn apply_session_overlays_clears_stale_running_when_completed_at_is_newer() {
+        let mut hub_data = HubData::default();
+        hub_data
+            .session_completed_at
+            .insert("s-stale".to_string(), 1_797_844_674_000);
+        hub_data
+            .session_completed_at
+            .insert("s-rerun".to_string(), 1_797_844_600_000);
+
+        // Stale Running session: completedAt (09:17:54Z) >= updatedAt (09:17:38Z).
+        let mut stale = Session {
+            id: "s-stale".to_string(),
+            status: SessionStatus::Running,
+            activity: "Finalize merge and merge into main".to_string(),
+            updated_at_ms: 1_797_844_658_000,
+            ..Session::default()
+        };
+        apply_session_overlays(&mut stale, &hub_data);
+        assert_eq!(stale.last_completed_at_ms, Some(1_797_844_674_000));
+        assert_eq!(stale.status, SessionStatus::Idle);
+        assert!(stale.activity.is_empty());
+
+        // Actively re-running session: updatedAt > previous completedAt.
+        let mut rerun = Session {
+            id: "s-rerun".to_string(),
+            status: SessionStatus::Running,
+            activity: "Running new turn".to_string(),
+            updated_at_ms: 1_797_844_658_000,
+            ..Session::default()
+        };
+        apply_session_overlays(&mut rerun, &hub_data);
+        assert_eq!(rerun.last_completed_at_ms, Some(1_797_844_600_000));
+        assert_eq!(rerun.status, SessionStatus::Running);
+        assert_eq!(rerun.activity, "Running new turn");
+    }
+
+    #[test]
+    fn load_workspace_snapshot_with_meta_clears_stale_running_and_waiting_hint_when_completed_at_is_newer()
+     {
+        let home = TempHome::new("stale-running-summary");
+        let paths = WorkspacePaths::from_home(home.path());
+        let now_ms: i64 = 1_797_844_700_000;
+        let updated_ms: i64 = 1_797_844_658_000;
+        let newer_completed_ms: i64 = 1_797_844_674_000;
+        let older_completed_ms: i64 = 1_797_844_600_000;
+
+        {
+            let conn = create_hub_db(&paths.hub_db);
+            insert_kv(
+                &conn,
+                "session_completed_at",
+                "root-stale-run",
+                &format!(r#"{{"completedAt":{newer_completed_ms}}}"#),
+            );
+            insert_kv(
+                &conn,
+                "session_completed_at",
+                "root-stale-wait",
+                &format!(r#"{{"completedAt":{newer_completed_ms}}}"#),
+            );
+            insert_kv(
+                &conn,
+                "session_completed_at",
+                "root-active-rerun",
+                &format!(r#"{{"completedAt":{older_completed_ms}}}"#),
+            );
+        }
+
+        {
+            let conn = create_summaries_db(&paths.antigravity_summaries_db);
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, 'p1', '', 0, ?5, 0, ?6)",
+                (
+                    "root-stale-run",
+                    "Stale Running",
+                    r#"["file:///ws/repo"]"#,
+                    "CASCADE_RUN_STATUS_RUNNING",
+                    0_i64,
+                    updated_ms,
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, 'p1', '', 0, ?5, 0, ?6)",
+                (
+                    "root-stale-wait",
+                    "Stale Waiting",
+                    r#"["file:///ws/repo"]"#,
+                    "CASCADE_RUN_STATUS_IDLE",
+                    1_i64,
+                    updated_ms,
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, 'p1', '', 0, ?5, 0, ?6)",
+                (
+                    "root-active-rerun",
+                    "Active Rerun",
+                    r#"["file:///ws/repo"]"#,
+                    "CASCADE_RUN_STATUS_RUNNING",
+                    0_i64,
+                    updated_ms,
+                ),
+            )
+            .unwrap();
+        }
+
+        let meta = load_workspace_snapshot_with_meta(&paths, None, now_ms).unwrap();
+        let sessions: HashMap<&str, &Session> = meta
+            .snapshot
+            .sessions
+            .iter()
+            .map(|s| (s.id.as_str(), s))
+            .collect();
+
+        assert_eq!(
+            meta.base_statuses.get("root-stale-run").copied(),
+            Some(SessionStatus::Idle)
+        );
+        assert_eq!(sessions["root-stale-run"].status, SessionStatus::Idle);
+        assert!(!sessions["root-stale-run"].waiting_subagents);
+        assert!(sessions["root-stale-run"].activity.is_empty());
+
+        assert_eq!(
+            meta.base_statuses.get("root-stale-wait").copied(),
+            Some(SessionStatus::Idle)
+        );
+        assert!(!meta.waiting_subagents_hints.contains("root-stale-wait"));
+        assert_eq!(sessions["root-stale-wait"].status, SessionStatus::Idle);
+        assert!(!sessions["root-stale-wait"].waiting_subagents);
+
+        assert_eq!(
+            meta.base_statuses.get("root-active-rerun").copied(),
+            Some(SessionStatus::Running)
+        );
+        assert_eq!(sessions["root-active-rerun"].status, SessionStatus::Running);
     }
 
     #[test]

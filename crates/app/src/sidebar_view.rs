@@ -591,6 +591,61 @@ pub fn project_menu_model(
     items
 }
 
+/// Clickable actions inside the sidebar group `…` menu (Go parity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupMenuAction {
+    NewSession,
+    ManageSessions,
+    RenameGroup,
+    DeleteGroup,
+}
+
+/// One row of the sidebar group context menu.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GroupMenuItem {
+    Action {
+        action: GroupMenuAction,
+        icon: IconName,
+        label: &'static str,
+        danger: bool,
+    },
+    Divider,
+}
+
+/// Builds the group `…` menu model matching `DesktopSidebar.tsx`.
+/// `New session` is included only when the parent project has a workspace path.
+pub fn group_menu_model(has_workspace: bool) -> Vec<GroupMenuItem> {
+    let mut items = Vec::new();
+    if has_workspace {
+        items.push(GroupMenuItem::Action {
+            action: GroupMenuAction::NewSession,
+            icon: IconName::Plus,
+            label: "New session",
+            danger: false,
+        });
+    }
+    items.push(GroupMenuItem::Action {
+        action: GroupMenuAction::ManageSessions,
+        icon: IconName::Layers,
+        label: "Manage sessions",
+        danger: false,
+    });
+    items.push(GroupMenuItem::Action {
+        action: GroupMenuAction::RenameGroup,
+        icon: IconName::Pencil,
+        label: "Rename group",
+        danger: false,
+    });
+    items.push(GroupMenuItem::Divider);
+    items.push(GroupMenuItem::Action {
+        action: GroupMenuAction::DeleteGroup,
+        icon: IconName::Trash,
+        label: "Delete group",
+        danger: true,
+    });
+    items
+}
+
 /// Lifecycle color token key resolved against [`ThemeTokens`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleColor {
@@ -658,12 +713,37 @@ pub fn footer_node_label(node_name: &str, port: u16) -> String {
 // Task 9 — Sidebar (Column 1) render + interaction (spec §4.5/§4.6)
 // ===========================================================================
 
-/// State for the project `…` context menu, rendered as a root-level overlay so
-/// it is never clipped by the sidebar scroll area (spec §4.4/§4.6).
+/// Target entity for the sidebar `…` context menu popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SidebarPopoverTarget {
+    Project {
+        project_name: String,
+    },
+    Group {
+        project_name: String,
+        project_id: String,
+        group_id: String,
+    },
+}
+
+/// State for the project/group `…` context menu, rendered as a root-level
+/// overlay so it is never clipped by the sidebar scroll area (spec §4.4/§4.6).
 #[derive(Debug, Clone)]
 pub(crate) struct SidebarPopoverState {
-    pub project_name: String,
+    pub target: SidebarPopoverTarget,
     pub position: Point<Pixels>,
+}
+
+/// Estimated pixel height of the group menu for [`ui_kit::clamp_menu_position`].
+fn group_menu_height_px(items: &[GroupMenuItem]) -> f32 {
+    let mut height = 12.0f32;
+    for item in items {
+        height += match item {
+            GroupMenuItem::Action { .. } => 32.0,
+            GroupMenuItem::Divider => 10.0,
+        };
+    }
+    height
 }
 
 /// Estimated pixel height of the project menu for [`ui_kit::clamp_menu_position`];
@@ -858,7 +938,27 @@ impl AgentDeskView {
     ) {
         self.close_inbox_overlays(cx);
         self.sidebar_popover = Some(SidebarPopoverState {
-            project_name,
+            target: SidebarPopoverTarget::Project { project_name },
+            position,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_sidebar_group_menu(
+        &mut self,
+        project_name: String,
+        project_id: String,
+        group_id: String,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_inbox_overlays(cx);
+        self.sidebar_popover = Some(SidebarPopoverState {
+            target: SidebarPopoverTarget::Group {
+                project_name,
+                project_id,
+                group_id,
+            },
             position,
         });
         cx.notify();
@@ -1451,10 +1551,13 @@ impl AgentDeskView {
 
             let row_id = ElementId::named_usize("sidebar-project", idx);
             let hover_group = SharedString::from(format!("sidebar-project-hover-{idx}"));
-            let is_menu_open = self
-                .sidebar_popover
-                .as_ref()
-                .is_some_and(|pop| pop.project_name.eq_ignore_ascii_case(&entry.name));
+            let is_menu_open = self.sidebar_popover.as_ref().is_some_and(|pop| {
+                matches!(
+                    &pop.target,
+                    SidebarPopoverTarget::Project { project_name }
+                        if project_name.eq_ignore_ascii_case(&entry.name)
+                )
+            });
             let menu_name = entry.name.clone();
             let more_button = ui_kit::icon_button(
                 ElementId::named_usize("sidebar-project-menu", idx),
@@ -1569,43 +1672,67 @@ impl AgentDeskView {
             .flex_col()
             .gap(px(1.0));
 
-        let menu_project_id = self
+        let fallback_project_id = self
             .state
             .resolve_project_id_for_name(project_name)
             .unwrap_or_else(|| format!("inferred:{}", normalize_project_key(project_name)));
 
-        for (g_idx, grp) in groups.iter().enumerate() {
+        for grp in groups {
             let g_active = self.state.selected_group_id.as_deref() == Some(grp.id.as_str())
                 && self.state.chat_view_mode == ChatViewMode::Chat;
             let stats = group_stats.get(&grp.id).copied().unwrap_or_default();
             let gid = grp.id.clone();
             let row_id = ElementId::from(SharedString::from(format!("sidebar-group-{}", grp.id)));
             let hover_group = SharedString::from(format!("sidebar-group-hover-{}", grp.id));
-            let menu_project = menu_project_id.clone();
+            let is_menu_open = self.sidebar_popover.as_ref().is_some_and(|pop| {
+                matches!(
+                    &pop.target,
+                    SidebarPopoverTarget::Group { group_id, .. } if group_id == &grp.id
+                )
+            });
+            let menu_project_name = project_name.to_string();
+            let menu_project_id = if !grp.project_id.trim().is_empty() {
+                grp.project_id.clone()
+            } else {
+                fallback_project_id.clone()
+            };
+            let menu_group_id = grp.id.clone();
             let more_button = ui_kit::icon_button(
-                ElementId::named_usize("sidebar-group-menu", g_idx),
+                ElementId::from(SharedString::from(format!("sidebar-group-menu-{}", grp.id))),
                 IconName::MoreHorizontal,
                 px(22.0),
                 px(14.0),
-                false,
+                is_menu_open,
                 p,
             )
-            .opacity(0.0)
+            .opacity(if is_menu_open { 1.0 } else { 0.0 })
             .group_hover(hover_group.clone(), |style| style.opacity(1.0))
             .absolute()
             .right(px(5.0))
             .top(px(5.0))
-            .on_click(cx.listener(move |this, _event, window, cx| {
-                cx.stop_propagation();
-                this.open_group_manager_modal(menu_project.clone(), window, cx);
-            }));
+            .on_click(cx.listener(
+                move |this, event: &gpui::ClickEvent, _window, cx| {
+                    cx.stop_propagation();
+                    this.open_sidebar_group_menu(
+                        menu_project_name.clone(),
+                        menu_project_id.clone(),
+                        menu_group_id.clone(),
+                        event.position(),
+                        cx,
+                    );
+                },
+            ));
 
+            let trailing_opacity = if is_menu_open { 0.0 } else { 1.0 };
             let mut trailing = div()
                 .flex()
                 .items_center()
                 .gap(px(5.0))
                 .flex_shrink_0()
-                .group_hover(hover_group.clone(), |style| style.opacity(0.0));
+                .opacity(trailing_opacity);
+            if !is_menu_open {
+                trailing = trailing.group_hover(hover_group.clone(), |style| style.opacity(0.0));
+            }
             if stats.has_waiting {
                 trailing = trailing.child(ui_kit::status_dot(p.accent_amber, px(6.0)));
             } else if stats.has_running {
@@ -2009,6 +2136,46 @@ impl AgentDeskView {
         }
     }
 
+    /// Dispatches a group menu action; the popover always closes first.
+    pub(crate) fn sidebar_group_menu_action(
+        &mut self,
+        project_name: String,
+        project_id: String,
+        group_id: String,
+        action: GroupMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_sidebar_popover(cx);
+        match action {
+            GroupMenuAction::NewSession => {
+                self.handle_begin_new_session_draft_for_group(&project_name, &group_id, window, cx);
+            }
+            GroupMenuAction::ManageSessions | GroupMenuAction::RenameGroup => {
+                let target_group = self
+                    .state
+                    .snapshot
+                    .groups
+                    .iter()
+                    .find(|grp| grp.id == group_id)
+                    .cloned();
+                self.open_group_manager_modal(project_id, window, cx);
+                if let Some(group) = target_group {
+                    self.start_edit_group(group, window, cx);
+                }
+            }
+            GroupMenuAction::DeleteGroup => {
+                self.open_group_manager_modal(project_id, window, cx);
+                if !self.state.metadata_pending
+                    && matches!(self.state.active_modal, ActiveModal::GroupManager { .. })
+                {
+                    self.state.group_form.request_delete(group_id);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
     /// Root-level overlay: transparent click-catcher + clamped menu card
     /// (spec §4.4 popover_menu). Rendered before modals/lightbox.
     pub(crate) fn render_sidebar_popover(
@@ -2018,36 +2185,122 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
-        let items = self.sidebar_project_menu_items(&popover.project_name);
-        let menu_size = size(px(254.0), px(project_menu_height_px(&items)));
-        let (x, y) =
-            ui_kit::clamp_menu_position(popover.position, window.viewport_size(), menu_size);
-        let project_name = popover.project_name.clone();
+        let menu = match &popover.target {
+            SidebarPopoverTarget::Project { project_name } => {
+                let items = self.sidebar_project_menu_items(project_name);
+                let menu_size = size(px(254.0), px(project_menu_height_px(&items)));
+                let (x, y) = ui_kit::clamp_menu_position(
+                    popover.position,
+                    window.viewport_size(),
+                    menu_size,
+                );
+                let project_name = project_name.clone();
 
-        let mut menu = div()
-            .id("sidebar-project-menu-card")
-            .absolute()
-            .left(x)
-            .top(y)
-            .w(px(254.0))
-            .flex()
-            .flex_col()
-            .p(px(4.0))
-            .bg(ui_kit::popover_menu_bg(p))
-            .text_color(p.text_primary)
-            .border_1()
-            .border_color(p.menu_border)
-            .rounded(px(10.0))
-            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(|_event, _window, cx| {
-                cx.stop_propagation();
-            });
+                let mut card = div()
+                    .id("sidebar-project-menu-card")
+                    .absolute()
+                    .left(x)
+                    .top(y)
+                    .w(px(254.0))
+                    .flex()
+                    .flex_col()
+                    .p(px(4.0))
+                    .bg(ui_kit::popover_menu_bg(p))
+                    .text_color(p.text_primary)
+                    .border_1()
+                    .border_color(p.menu_border)
+                    .rounded(px(10.0))
+                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_event, _window, cx| {
+                        cx.stop_propagation();
+                    });
 
-        for (idx, item) in items.iter().enumerate() {
-            menu = menu.child(self.render_project_menu_entry(idx, item, &project_name, cx, p));
-        }
+                for (idx, item) in items.iter().enumerate() {
+                    card =
+                        card.child(self.render_project_menu_entry(idx, item, &project_name, cx, p));
+                }
+                card
+            }
+            SidebarPopoverTarget::Group {
+                project_name,
+                project_id,
+                group_id,
+            } => {
+                let has_workspace = self
+                    .state
+                    .resolve_project_workspace_for_name(project_name)
+                    .is_some();
+                let items = group_menu_model(has_workspace);
+                let menu_size = size(px(220.0), px(group_menu_height_px(&items)));
+                let (x, y) = ui_kit::clamp_menu_position(
+                    popover.position,
+                    window.viewport_size(),
+                    menu_size,
+                );
+
+                let mut card = div()
+                    .id("sidebar-group-menu-card")
+                    .absolute()
+                    .left(x)
+                    .top(y)
+                    .w(px(220.0))
+                    .flex()
+                    .flex_col()
+                    .p(px(4.0))
+                    .bg(ui_kit::popover_menu_bg(p))
+                    .text_color(p.text_primary)
+                    .border_1()
+                    .border_color(p.menu_border)
+                    .rounded(px(10.0))
+                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_event, _window, cx| {
+                        cx.stop_propagation();
+                    });
+
+                for (idx, item) in items.iter().enumerate() {
+                    let entry = match item {
+                        GroupMenuItem::Action {
+                            action,
+                            icon: icon_name,
+                            label,
+                            danger,
+                        } => {
+                            let action = *action;
+                            let p_name = project_name.clone();
+                            let p_id = project_id.clone();
+                            let g_id = group_id.clone();
+                            ui_kit::menu_item_row(
+                                ElementId::named_usize("group-menu-action", idx),
+                                Some(*icon_name),
+                                *label,
+                                *danger,
+                                false,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                this.sidebar_group_menu_action(
+                                    p_name.clone(),
+                                    p_id.clone(),
+                                    g_id.clone(),
+                                    action,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                        }
+                        GroupMenuItem::Divider => ui_kit::menu_divider(p).into_any_element(),
+                    };
+                    card = card.child(entry);
+                }
+                card
+            }
+        };
 
         div()
             .id("sidebar-popover-overlay")
@@ -2437,6 +2690,56 @@ mod tests {
             .filter(|item| matches!(item, ProjectMenuItem::Divider))
             .count();
         assert_eq!(dividers, 2);
+    }
+
+    fn group_actions(items: &[GroupMenuItem]) -> Vec<GroupMenuAction> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                GroupMenuItem::Action { action, .. } => Some(*action),
+                GroupMenuItem::Divider => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn group_menu_model_with_and_without_workspace() {
+        let with_ws = group_menu_model(true);
+        assert_eq!(
+            group_actions(&with_ws),
+            vec![
+                GroupMenuAction::NewSession,
+                GroupMenuAction::ManageSessions,
+                GroupMenuAction::RenameGroup,
+                GroupMenuAction::DeleteGroup,
+            ]
+        );
+        assert!(matches!(
+            with_ws.last(),
+            Some(GroupMenuItem::Action {
+                action: GroupMenuAction::DeleteGroup,
+                danger: true,
+                ..
+            })
+        ));
+        assert_eq!(
+            with_ws
+                .iter()
+                .filter(|item| matches!(item, GroupMenuItem::Divider))
+                .count(),
+            1
+        );
+
+        let without_ws = group_menu_model(false);
+        assert_eq!(
+            group_actions(&without_ws),
+            vec![
+                GroupMenuAction::ManageSessions,
+                GroupMenuAction::RenameGroup,
+                GroupMenuAction::DeleteGroup,
+            ]
+        );
+        assert!(group_menu_height_px(&with_ws) > group_menu_height_px(&without_ws));
     }
 
     #[test]

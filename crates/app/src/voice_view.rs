@@ -768,7 +768,6 @@ impl AgentDeskView {
                         && self.state.new_session_draft.is_none();
                     if can_auto_send {
                         if !self.state.composer_eligibility().is_editable() {
-                            self.composer_preview_mode = false;
                             self.composer.update(cx, |composer, cx| {
                                 composer.restore_text(merged, cx);
                             });
@@ -777,7 +776,6 @@ impl AgentDeskView {
                                 "Cannot send right now in the current session state.".to_string(),
                             ));
                         } else if self.state.workflows.attach.is_some() {
-                            self.composer_preview_mode = false;
                             self.composer.update(cx, |composer, cx| {
                                 composer.restore_text(merged, cx);
                             });
@@ -793,7 +791,6 @@ impl AgentDeskView {
                             self.submit_prompt_with_optional_window(merged, None, cx);
                         }
                     } else {
-                        self.composer_preview_mode = false;
                         self.composer.update(cx, |composer, cx| {
                             composer.restore_text(merged, cx);
                         });

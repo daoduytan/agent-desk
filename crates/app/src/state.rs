@@ -1165,6 +1165,7 @@ pub struct WorkspaceState {
     pub installed_skills: Vec<SkillInfo>,
     pub agent_picker_open: bool,
     pub model_picker_open: bool,
+    pub model_picker_search: String,
     pub skill_picker_open: bool,
     pub active_modal: ActiveModal,
     /// Independent image lightbox overlay (NOT an [`ActiveModal`]); renders
@@ -1286,6 +1287,7 @@ impl WorkspaceState {
             installed_skills: Vec::new(),
             agent_picker_open: false,
             model_picker_open: false,
+            model_picker_search: String::new(),
             skill_picker_open: false,
             active_modal: ActiveModal::None,
             image_lightbox: None,
@@ -3004,6 +3006,58 @@ impl WorkspaceState {
         Ok(())
     }
 
+    /// Opens a new-session draft scoped to `project_name` and `group_id`
+    /// without mutating the current sidebar project/group filter.
+    pub fn begin_new_session_draft_for_group(
+        &mut self,
+        project_name: &str,
+        group_id: &str,
+    ) -> Result<(), String> {
+        if self
+            .new_session_draft
+            .as_ref()
+            .is_some_and(|draft| draft.submitting)
+        {
+            return Ok(());
+        }
+
+        let Some((resolved_project, workspace_path)) =
+            self.resolve_project_workspace_for_name(project_name)
+        else {
+            return Err("Không tìm thấy workspace path hợp lệ để tạo phiên mới.".to_string());
+        };
+
+        let target_gid = group_id.trim();
+        let Some(group) = self
+            .snapshot
+            .groups
+            .iter()
+            .find(|grp| grp.id.trim() == target_gid)
+        else {
+            return Err("Không tìm thấy nhóm để tạo phiên mới.".to_string());
+        };
+
+        self.new_session_draft = Some(NewSessionDraft {
+            project_name: resolved_project,
+            workspace_path,
+            submitting: false,
+            parent_session_id: None,
+            parent_session_title: None,
+            group_id: Some(group.id.clone()),
+            group_name: Some(group.name.clone()),
+            branch_source: None,
+            agent_type: self.coding_agent_settings.effective_default_agent(),
+        });
+        self.chat_view_mode = ChatViewMode::Chat;
+        self.subagent_loading = None;
+        self.subagent_error = None;
+        self.close_composer_pickers();
+        self.workflows.set_attach(None);
+        self.active_header_popover = ActiveHeaderPopover::None;
+        self.inline_rename = None;
+        Ok(())
+    }
+
     /// Opens a draft for creating a 1-level sub-conversation under `parent_session_id`'s root session.
     pub fn begin_sub_session_draft(&mut self, parent_session_id: &str) -> bool {
         if self
@@ -3826,6 +3880,10 @@ impl WorkspaceState {
                     SessionStatus::Idle
                 };
                 self.update_synthetic_session_status(&session_id, final_synth_status, now_ms);
+                if let Some(base_status) = self.base_session_statuses.get_mut(&session_id) {
+                    *base_status = final_synth_status;
+                }
+                self.waiting_subagents_hints.remove(&session_id);
 
                 if !cancelled && !has_error {
                     if let Some(synth) = self.synthetic_sessions.get_mut(&session_id) {
@@ -4093,14 +4151,16 @@ impl WorkspaceState {
         }
     }
 
-    fn resolve_selected_project_workspace(&self) -> Option<(String, String)> {
-        let selected_name = self.selected_project.as_deref()?;
-        let selected_key = normalize_project_key(selected_name);
-        if selected_key.is_empty() {
+    pub fn resolve_project_workspace_for_name(
+        &self,
+        project_name: &str,
+    ) -> Option<(String, String)> {
+        let target_key = normalize_project_key(project_name);
+        if target_key.is_empty() {
             return None;
         }
         if let Some(project) = self.snapshot.projects.iter().find(|project| {
-            normalize_project_key(&project.name) == selected_key && !project.path.trim().is_empty()
+            normalize_project_key(&project.name) == target_key && !project.path.trim().is_empty()
         }) {
             return Some((
                 project.name.trim().to_string(),
@@ -4111,13 +4171,13 @@ impl WorkspaceState {
             .sessions
             .iter()
             .find(|session| {
-                normalize_project_key(&session.project_name) == selected_key
+                normalize_project_key(&session.project_name) == target_key
                     && !session.workspace_path.trim().is_empty()
             })
             .map(|session| {
                 let name = session.project_name.trim();
                 let display = if name.is_empty() {
-                    selected_name.trim()
+                    project_name.trim()
                 } else {
                     name
                 };
@@ -4126,6 +4186,11 @@ impl WorkspaceState {
                     session.workspace_path.trim().to_string(),
                 )
             })
+    }
+
+    fn resolve_selected_project_workspace(&self) -> Option<(String, String)> {
+        let selected_name = self.selected_project.as_deref()?;
+        self.resolve_project_workspace_for_name(selected_name)
     }
 
     fn resolve_active_session_workspace(&self) -> Option<(String, String)> {
@@ -4675,6 +4740,7 @@ impl WorkspaceState {
             self.selected_model_by_session.remove(session_id);
         }
         self.agent_picker_open = false;
+        self.model_picker_search.clear();
     }
 
     /// Returns the discovered model slice for `agent` (falling back to legacy
@@ -4686,6 +4752,32 @@ impl WorkspaceState {
         } else {
             slice
         }
+    }
+
+    /// Filters `models` by `query` against `id`, `name`, and `provider` (explicit or
+    /// derived from `provider/model` prefix), case-insensitively — matching Go's `AgentModelPicker`.
+    pub fn filter_agent_models<'a>(
+        models: &'a [AgentModelInfo],
+        query: &str,
+    ) -> Vec<&'a AgentModelInfo> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return models.iter().collect();
+        }
+        models
+            .iter()
+            .filter(|m| {
+                let id = m.id.to_ascii_lowercase();
+                let name = m.name.to_ascii_lowercase();
+                let derived_provider = id.split_once('/').map(|(p, _)| p).unwrap_or("");
+                let provider = if m.provider.trim().is_empty() {
+                    derived_provider.to_string()
+                } else {
+                    m.provider.to_ascii_lowercase()
+                };
+                id.contains(&q) || name.contains(&q) || provider.contains(&q)
+            })
+            .collect()
     }
 
     /// Returns the default model id for `agent`, prioritizing the user's saved
@@ -4885,7 +4977,9 @@ impl WorkspaceState {
                     .remove(&(session_id, target_agent));
             }
         }
+        self.agent_picker_open = false;
         self.model_picker_open = false;
+        self.model_picker_search.clear();
     }
 
     /// Resolves a user-facing display label for `model_id` scoped to `agent`.
@@ -4935,6 +5029,7 @@ impl WorkspaceState {
     /// Toggles the agent picker popover, closing overlapping composer and header popovers when opening.
     pub fn toggle_agent_picker(&mut self) {
         self.agent_picker_open = !self.agent_picker_open;
+        self.model_picker_search.clear();
         if self.agent_picker_open {
             self.model_picker_open = false;
             self.skill_picker_open = false;
@@ -4946,6 +5041,7 @@ impl WorkspaceState {
     /// Toggles the model picker popover, closing the agent/skill/attach pickers and header popovers when opening.
     pub fn toggle_model_picker(&mut self) {
         self.model_picker_open = !self.model_picker_open;
+        self.model_picker_search.clear();
         if self.model_picker_open {
             self.agent_picker_open = false;
             self.skill_picker_open = false;
@@ -4980,6 +5076,7 @@ impl WorkspaceState {
     pub fn close_composer_pickers(&mut self) {
         self.agent_picker_open = false;
         self.model_picker_open = false;
+        self.model_picker_search.clear();
         self.skill_picker_open = false;
         self.workflows.attach_popover_open = false;
     }
@@ -8418,6 +8515,58 @@ mod tests {
             SessionStatus::Idle
         );
         assert!(!state.has_external_running_status(live_sess));
+
+        // 6b. TurnCompleted clears stale base_session_statuses + waiting_subagents_hints
+        //     for non-synthetic snapshot sessions as well.
+        let mut snap_sess = Session {
+            id: "s-disk-running".into(),
+            title: "Disk Session".into(),
+            status: SessionStatus::Running,
+            waiting_subagents: true,
+            activity: "Working...".into(),
+            updated_at_ms: 3000,
+            ..Session::default()
+        };
+        snap_sess.agent_type = AgentType::Antigravity;
+        let mut disk_state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![snap_sess],
+            ..WorkspaceSnapshot::default()
+        });
+        disk_state
+            .waiting_subagents_hints
+            .insert("s-disk-running".into());
+        disk_state.streaming_turns.insert(
+            "s-disk-running".into(),
+            StreamingTurn {
+                user_prompt: "hi".into(),
+                assistant_text: "done".into(),
+                thinking_text: String::new(),
+                activity: String::new(),
+                started_at_ms: 3000,
+                attachments: Vec::new(),
+                baseline_user_count: Some(0),
+            },
+        );
+        let _ = disk_state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "s-disk-running".into(),
+                cancelled: false,
+                error: None,
+            },
+            3100,
+        );
+        let disk_after = disk_state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "s-disk-running")
+            .unwrap();
+        assert_eq!(
+            disk_state.effective_session_status(disk_after),
+            SessionStatus::Idle
+        );
+        assert!(!disk_after.waiting_subagents);
+        assert!(disk_after.activity.is_empty());
 
         // 7. ProcessExited while idle is a silent no-op (after clearing other permission).
         let _ = state.apply_acp_event(
@@ -17363,6 +17512,159 @@ mod tests {
             vec![SecondaryPaneChatSlot::SubagentsFallback {
                 subagent_ids: vec!["sub-old-active".into(), "sub-old-done".into()],
             }]
+        );
+    }
+
+    #[test]
+    fn filter_agent_models_matches_id_name_and_provider_case_insensitively() {
+        let models = vec![
+            AgentModelInfo {
+                id: "anthropic/claude-sonnet-4".into(),
+                name: "Claude Sonnet 4".into(),
+                provider: String::new(),
+                is_default: true,
+            },
+            AgentModelInfo {
+                id: "gpt-5-codex".into(),
+                name: "GPT-5 Codex".into(),
+                provider: "OpenAI".into(),
+                is_default: false,
+            },
+            AgentModelInfo {
+                id: "gemini-2.5-pro".into(),
+                name: "Gemini 2.5 Pro".into(),
+                provider: "google".into(),
+                is_default: false,
+            },
+        ];
+
+        assert_eq!(WorkspaceState::filter_agent_models(&models, "").len(), 3);
+        assert_eq!(WorkspaceState::filter_agent_models(&models, "   ").len(), 3);
+
+        let by_derived_provider = WorkspaceState::filter_agent_models(&models, "ANTHROPIC");
+        assert_eq!(by_derived_provider.len(), 1);
+        assert_eq!(by_derived_provider[0].id, "anthropic/claude-sonnet-4");
+
+        let by_explicit_provider = WorkspaceState::filter_agent_models(&models, "openai");
+        assert_eq!(by_explicit_provider.len(), 1);
+        assert_eq!(by_explicit_provider[0].id, "gpt-5-codex");
+
+        let by_name = WorkspaceState::filter_agent_models(&models, "gemini 2.5");
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].id, "gemini-2.5-pro");
+
+        let by_id = WorkspaceState::filter_agent_models(&models, "sonnet-4");
+        assert_eq!(by_id.len(), 1);
+        assert_eq!(by_id[0].id, "anthropic/claude-sonnet-4");
+
+        assert!(WorkspaceState::filter_agent_models(&models, "nonexistent").is_empty());
+    }
+
+    #[test]
+    fn model_picker_search_clears_on_toggle_close_agent_switch_and_model_select() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.snapshot.sessions.push(Session {
+            id: "s-search".into(),
+            title: "Search test".into(),
+            agent_type: AgentType::Antigravity,
+            status: SessionStatus::Idle,
+            workspace_path: "/tmp/ws".into(),
+            ..Session::default()
+        });
+        state.selected_session_id = Some("s-search".into());
+
+        state.toggle_agent_picker();
+        state.model_picker_search = "claude".into();
+        state.close_composer_pickers();
+        assert!(state.model_picker_search.is_empty());
+
+        state.toggle_model_picker();
+        state.model_picker_search = "gpt".into();
+        state.toggle_model_picker();
+        assert!(state.model_picker_search.is_empty());
+
+        state.toggle_agent_picker();
+        state.model_picker_search = "gemini".into();
+        state.set_session_target_agent("s-search", AgentType::Codex);
+        assert!(state.model_picker_search.is_empty());
+
+        state.toggle_model_picker();
+        state.model_picker_search = "mini".into();
+        state.set_model_for_active(Some("gpt-5-mini".into()));
+        assert!(!state.model_picker_open);
+        assert!(!state.agent_picker_open);
+        assert!(state.model_picker_search.is_empty());
+
+        // Unified AgentModelPicker on an existing session opens via `toggle_agent_picker`;
+        // picking a model must also close `agent_picker_open` and clear search.
+        state.toggle_agent_picker();
+        assert!(state.agent_picker_open);
+        state.model_picker_search = "codex".into();
+        state.set_model_for_active(Some("gpt-5-codex".into()));
+        assert!(!state.agent_picker_open);
+        assert!(!state.model_picker_open);
+        assert!(state.model_picker_search.is_empty());
+    }
+
+    #[test]
+    fn begin_new_session_draft_for_group_sets_project_workspace_and_group() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![Project {
+                id: "proj-1".into(),
+                name: "alpha".into(),
+                path: "/tmp/alpha".into(),
+                ..Project::default()
+            }],
+            groups: vec![SessionGroup {
+                id: "grp-1".into(),
+                project_id: "proj-1".into(),
+                name: "Backend".into(),
+            }],
+            ..WorkspaceSnapshot::default()
+        });
+        state.selected_project = Some("other".into());
+        state.selected_group_id = None;
+
+        state
+            .begin_new_session_draft_for_group("alpha", "grp-1")
+            .expect("draft for group should open");
+
+        let draft = state.new_session_draft.as_ref().expect("draft exists");
+        assert_eq!(draft.project_name, "alpha");
+        assert_eq!(draft.workspace_path, "/tmp/alpha");
+        assert_eq!(draft.group_id.as_deref(), Some("grp-1"));
+        assert_eq!(draft.group_name.as_deref(), Some("Backend"));
+        assert_eq!(state.selected_project.as_deref(), Some("other"));
+        assert_eq!(state.selected_group_id, None);
+    }
+
+    #[test]
+    fn begin_new_session_draft_for_group_rejects_missing_workspace_or_group() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![Project {
+                id: "proj-1".into(),
+                name: "alpha".into(),
+                path: "".into(),
+                ..Project::default()
+            }],
+            groups: vec![SessionGroup {
+                id: "grp-1".into(),
+                project_id: "proj-1".into(),
+                name: "Backend".into(),
+            }],
+            ..WorkspaceSnapshot::default()
+        });
+
+        assert!(
+            state
+                .begin_new_session_draft_for_group("alpha", "grp-1")
+                .is_err()
+        );
+        state.snapshot.projects[0].path = "/tmp/alpha".into();
+        assert!(
+            state
+                .begin_new_session_draft_for_group("alpha", "missing")
+                .is_err()
         );
     }
 }

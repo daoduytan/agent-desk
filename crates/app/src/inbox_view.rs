@@ -35,6 +35,25 @@ const FILTER_POPOVER_WIDTH_PX: f32 = 304.0;
 const FILTER_POPOVER_MAX_HEIGHT_PX: f32 = 460.0;
 const SESSION_MENU_WIDTH_PX: f32 = 228.0;
 
+const INBOX_HEADER_TITLE_SIZE_PX: f32 = 13.5;
+const SESSION_CARD_TITLE_SIZE_PX: f32 = 13.0;
+const SESSION_CARD_TITLE_LINE_HEIGHT_PX: f32 = 18.0;
+const SUB_SESSION_TITLE_SIZE_PX: f32 = 12.0;
+const SUB_SESSION_TITLE_LINE_HEIGHT_PX: f32 = 17.0;
+const SESSION_CARD_SUMMARY_SIZE_PX: f32 = 11.5;
+
+/// Returns `(font_size_px, line_height_px)` for a session row title in Column 2.
+fn session_title_typography(is_child: bool) -> (f32, f32) {
+    if is_child {
+        (SUB_SESSION_TITLE_SIZE_PX, SUB_SESSION_TITLE_LINE_HEIGHT_PX)
+    } else {
+        (
+            SESSION_CARD_TITLE_SIZE_PX,
+            SESSION_CARD_TITLE_LINE_HEIGHT_PX,
+        )
+    }
+}
+
 fn tinted(color: Rgba, alpha: f32) -> Rgba {
     Rgba { a: alpha, ..color }
 }
@@ -465,7 +484,7 @@ impl AgentDeskView {
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
-                .text_size(px(13.5))
+                .text_size(px(INBOX_HEADER_TITLE_SIZE_PX))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text_primary)
                 .child(header_model.title),
@@ -1612,13 +1631,14 @@ impl AgentDeskView {
         if is_unread {
             top_left = top_left.child(ui_kit::status_dot(p.status_positive, px(7.0)));
         }
+        let (title_size, title_line_height) = session_title_typography(false);
         top_left = top_left.child(
             div()
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
-                .text_size(px(14.0))
-                .line_height(px(20.0))
+                .text_size(px(title_size))
+                .line_height(px(title_line_height))
                 .font_weight(if emphasize_title {
                     FontWeight::SEMIBOLD
                 } else {
@@ -2036,7 +2056,7 @@ impl AgentDeskView {
                             .flex_1()
                             .min_w(px(0.0))
                             .truncate()
-                            .text_size(px(11.5))
+                            .text_size(px(SESSION_CARD_SUMMARY_SIZE_PX))
                             .text_color(p.status_positive_ink)
                             .child(activity_text.to_string()),
                     ),
@@ -2047,7 +2067,7 @@ impl AgentDeskView {
                     .w_full()
                     .min_w(px(0.0))
                     .truncate()
-                    .text_size(px(11.5))
+                    .text_size(px(SESSION_CARD_SUMMARY_SIZE_PX))
                     .text_color(p.text_muted)
                     .child(summary),
             );
@@ -2183,7 +2203,7 @@ impl AgentDeskView {
                     } else {
                         p.text_muted
                     },
-                    px(12.5),
+                    px(12.0),
                 )
                 .flex_shrink_0(),
             );
@@ -2196,12 +2216,14 @@ impl AgentDeskView {
         if is_unread {
             top_left = top_left.child(ui_kit::status_dot(p.status_positive, px(6.5)));
         }
+        let (sub_title_size, sub_title_line_height) = session_title_typography(true);
         top_left = top_left.child(
             div()
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
-                .text_size(px(12.5))
+                .text_size(px(sub_title_size))
+                .line_height(px(sub_title_line_height))
                 .font_weight(if is_selected || is_unread {
                     FontWeight::SEMIBOLD
                 } else {
@@ -2545,6 +2567,27 @@ impl AgentDeskView {
 mod tests {
     use super::*;
     use crate::theme::{ColorSchemeId, ThemeMode, palette};
+
+    #[test]
+    fn inbox_title_typography_hierarchy() {
+        let (root_size, root_line_height) = session_title_typography(false);
+        let (sub_size, sub_line_height) = session_title_typography(true);
+
+        assert!(
+            root_size < INBOX_HEADER_TITLE_SIZE_PX,
+            "session card title ({root_size}px) must sit below column header ({INBOX_HEADER_TITLE_SIZE_PX}px)"
+        );
+        assert_eq!((root_size, root_line_height), (13.0, 18.0));
+        assert!(
+            sub_size < root_size,
+            "sub-session title ({sub_size}px) must sit below root session title ({root_size}px)"
+        );
+        assert_eq!((sub_size, sub_line_height), (12.0, 17.0));
+        assert!(
+            sub_size > SESSION_CARD_SUMMARY_SIZE_PX,
+            "sub-session title ({sub_size}px) must stay above card summary ({SESSION_CARD_SUMMARY_SIZE_PX}px)"
+        );
+    }
 
     #[test]
     fn inbox_filter_popover_height_and_empty_copy() {
