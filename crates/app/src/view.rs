@@ -1986,6 +1986,11 @@ pub struct AgentDeskView {
     pub(crate) ra_name_input: Entity<ComposerView>,
     pub(crate) ra_port_input: Entity<ComposerView>,
     pub(crate) ra_roots_input: Entity<ComposerView>,
+    pub(crate) update_repo_input: Entity<ComposerView>,
+    pub(crate) update_repo_error: Option<String>,
+    pub(crate) update_state: crate::update_state::AppUpdateState,
+    pub(crate) update_transport: Arc<dyn agent_desk_core::updater::UpdateHttpTransport>,
+    pub(crate) update_event_tx: mpsc::Sender<crate::update_state::UpdateBackgroundEvent>,
     pub(crate) pm_create_name_input: Entity<ComposerView>,
     pub(crate) pm_create_parent_input: Entity<ComposerView>,
     pub(crate) pm_clone_url_input: Entity<ComposerView>,
@@ -2021,6 +2026,8 @@ pub struct AgentDeskView {
     _acp_pump_task: Task<()>,
     _server_ui_pump_task: Option<Task<()>>,
     _voice_event_pump_task: Task<()>,
+    _update_event_pump_task: Task<()>,
+    _update_auto_check_task: Option<Task<()>>,
     pub(crate) voice_runtime: Arc<DesktopVoiceRuntime>,
     pub(crate) voice_req_seq: u64,
     pub(crate) voice_stt_starting: bool,
@@ -2538,6 +2545,56 @@ impl AgentDeskView {
             false,
             cx,
         );
+        let initial_update_settings = settings_store
+            .as_deref()
+            .and_then(|store| store.get_update_settings().ok())
+            .unwrap_or_default();
+        let compile_time_update_repo = option_env!("AGENT_DESK_UPDATE_REPO").map(str::to_string);
+        let install_capability = std::env::current_exe()
+            .map(|exe| agent_desk_core::updater::detect_install_capability(&exe))
+            .unwrap_or(
+                agent_desk_core::updater::InstallCapability::ManualDownloadOnly {
+                    reason: agent_desk_core::updater::ManualOnlyReason::NotRunningFromAppBundle,
+                },
+            );
+        let update_state = crate::update_state::AppUpdateState::new(
+            env!("CARGO_PKG_VERSION").to_string(),
+            initial_update_settings.clone(),
+            compile_time_update_repo,
+            install_capability,
+        );
+        let update_transport: Arc<dyn agent_desk_core::updater::UpdateHttpTransport> =
+            match agent_desk_server::ReqwestUpdateTransport::new(env!("CARGO_PKG_VERSION")) {
+                Ok(transport) => Arc::new(transport),
+                Err(err) => {
+                    eprintln!("agent-desk: failed to initialize update HTTP transport: {err}");
+                    Arc::new(agent_desk_core::updater::UnavailableUpdateTransport)
+                }
+            };
+        let (update_event_tx, mut update_event_rx) =
+            mpsc::channel::<crate::update_state::UpdateBackgroundEvent>();
+        let update_repo_input = {
+            let save_weak = cx.entity().downgrade();
+            let initial_repo = initial_update_settings.repo;
+            cx.new(|cx| {
+                let mut input = ComposerView::new(
+                    "owner/repo",
+                    move |_text, _window, cx| {
+                        let _ = save_weak.update(cx, |this, cx| {
+                            this.save_update_repo_from_input(cx);
+                        });
+                    },
+                    cx,
+                );
+                input.set_single_line(true);
+                input.set_allow_empty_submit(true);
+                input.set_clear_on_submit(false);
+                if !initial_repo.is_empty() {
+                    input.restore_text(initial_repo, cx);
+                }
+                input
+            })
+        };
         let pm_create_name_input = make_wf_modal_input("VD: my-awesome-app...", true, cx);
         let pm_create_parent_input =
             make_wf_modal_input("/Users/dev/Documents/my-project...", true, cx);
@@ -2869,6 +2926,14 @@ impl AgentDeskView {
                     cx.notify();
                 }
             }),
+            cx.observe(&update_repo_input, |this, _input, cx| {
+                if this.state.active_modal != ActiveModal::Settings {
+                    return;
+                }
+                if this.update_repo_error.take().is_some() {
+                    cx.notify();
+                }
+            }),
             cx.observe(&wf_tpl_name_input, |this, input, cx| {
                 let text = input.read(cx).content().to_string();
                 this.handle_wf_tpl_name_changed(text, cx);
@@ -3067,6 +3132,37 @@ impl AgentDeskView {
                 }
             }
         });
+        let update_event_pump_task = cx.spawn(async move |this, cx| {
+            loop {
+                let (ev, rx_back) = cx
+                    .background_executor()
+                    .spawn(async move { (update_event_rx.recv().ok(), update_event_rx) })
+                    .await;
+                update_event_rx = rx_back;
+                let Some(ev) = ev else {
+                    break;
+                };
+                if this
+                    .update(cx, |view, cx| view.handle_update_background_event(ev, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let update_auto_check_task =
+            if update_state.settings.auto_check && update_state.effective_repo().is_some() {
+                Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(3)).await;
+                    let _ = this.update(cx, |view, cx| {
+                        if view.update_state.settings.auto_check {
+                            view.trigger_update_check(false, cx);
+                        }
+                    });
+                }))
+            } else {
+                None
+            };
 
         let access_urls = server_handle
             .as_ref()
@@ -3150,6 +3246,11 @@ impl AgentDeskView {
             ra_name_input,
             ra_port_input,
             ra_roots_input,
+            update_repo_input,
+            update_repo_error: None,
+            update_state,
+            update_transport,
+            update_event_tx,
             pm_create_name_input,
             pm_create_parent_input,
             pm_clone_url_input,
@@ -3185,6 +3286,8 @@ impl AgentDeskView {
             _acp_pump_task: acp_pump_task,
             _server_ui_pump_task: server_ui_pump_task,
             _voice_event_pump_task: voice_event_pump_task,
+            _update_event_pump_task: update_event_pump_task,
+            _update_auto_check_task: update_auto_check_task,
             voice_runtime,
             voice_req_seq: 0,
             voice_stt_starting: false,
@@ -3952,6 +4055,7 @@ impl AgentDeskView {
             self.ra_name_input.read(cx).focus_handle(),
             self.ra_port_input.read(cx).focus_handle(),
             self.ra_roots_input.read(cx).focus_handle(),
+            self.update_repo_input.read(cx).focus_handle(),
             self.pm_create_name_input.read(cx).focus_handle(),
             self.pm_create_parent_input.read(cx).focus_handle(),
             self.pm_clone_url_input.read(cx).focus_handle(),
@@ -18940,6 +19044,7 @@ impl AgentDeskView {
             &self.ra_name_input,
             &self.ra_port_input,
             &self.ra_roots_input,
+            &self.update_repo_input,
             &self.pm_create_name_input,
             &self.pm_create_parent_input,
             &self.pm_clone_url_input,
@@ -19031,6 +19136,9 @@ impl Render for AgentDeskView {
             .on_action(|_: &CloseWindow, window, _| window.remove_window());
 
         root = root.child(self.render_top_bar(p, cx));
+        if let Some(banner) = self.render_update_banner(p, cx) {
+            root = root.child(banner);
+        }
         let mut columns = div().flex().flex_row().flex_1().min_h(px(0.0)).w_full();
 
         // Column 1 — resizable sidebar (spec §4.5/§4.6) with crisp enter/exit slide.

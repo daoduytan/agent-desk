@@ -33,9 +33,8 @@ mod text_select;
 mod theme;
 mod top_bar;
 mod ui_kit;
-// Pure desktop update state; wired into GPUI views in Task 6.
-#[allow(dead_code)]
 mod update_state;
+mod update_view;
 mod view;
 mod voice_dispatch;
 mod voice_state;
