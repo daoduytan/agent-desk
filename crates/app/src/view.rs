@@ -3811,6 +3811,7 @@ impl AgentDeskView {
 
     pub(crate) fn sync_subagent_polling(&mut self, cx: &mut Context<Self>) {
         let should_poll = self.state.has_any_active_subagent_for_poll()
+            || self.state.has_any_external_running_session_for_poll()
             || self.has_active_subagent_in_split_layout();
         if !should_poll {
             self._subagent_poll_task = None;
@@ -3824,6 +3825,7 @@ impl AgentDeskView {
             let _ = this.update(cx, |view, cx| {
                 view._subagent_poll_task = None;
                 let still_poll = view.state.has_any_active_subagent_for_poll()
+                    || view.state.has_any_external_running_session_for_poll()
                     || view.has_active_subagent_in_split_layout();
                 if !still_poll {
                     return;
@@ -6536,8 +6538,20 @@ impl AgentDeskView {
             AcpEvent::SessionCreated { session_id, .. } => Some(session_id.clone()),
             _ => None,
         };
+        let started_session_id = match &event {
+            AcpEvent::TurnStarted { session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        };
         let completed_session_id = match &event {
             AcpEvent::TurnCompleted { session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        };
+        let completed_clean_session_id = match &event {
+            AcpEvent::TurnCompleted {
+                session_id,
+                cancelled: false,
+                error: None,
+            } => Some(session_id.clone()),
             _ => None,
         };
         match &event {
@@ -6576,6 +6590,22 @@ impl AgentDeskView {
         };
 
         let now_ms = now_epoch_ms();
+        if let Some(store) = self.settings_store.as_deref() {
+            if let Some(sid) = created_session_id
+                .as_deref()
+                .or(started_session_id.as_deref())
+            {
+                let _ =
+                    agent_desk_core::metadata::set_session_completed_at(store, sid, None, now_ms);
+            } else if let Some(sid) = completed_clean_session_id.as_deref() {
+                let _ = agent_desk_core::metadata::set_session_completed_at(
+                    store,
+                    sid,
+                    Some(now_ms),
+                    now_ms,
+                );
+            }
+        }
         let prev_load_error = self.state.load_error.clone();
         let prev_selected_id_before_event = self.state.selected_session_id.clone();
         // Chips belonging to the draft that just became a session are consumed
@@ -13227,34 +13257,6 @@ impl AgentDeskView {
             );
         }
         card.child(actions)
-    }
-
-    pub(crate) fn render_external_running_notice(
-        &self,
-        active_session: Option<&Session>,
-    ) -> Option<Div> {
-        if !should_show_external_running_notice(&self.state, active_session) {
-            return None;
-        }
-        let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
-        Some(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .px(px(16.0))
-                .py(px(6.0))
-                .border_t_1()
-                .border_color(p.border_hairline)
-                .bg(Rgba {
-                    a: 0.12,
-                    ..p.accent_primary
-                })
-                .text_size(px(12.0))
-                .text_color(p.link_ink)
-                .child(
-                    "This session appears active in another app — you can still send if it has finished.",
-                ),
-        )
     }
 
     pub(crate) fn render_composer_queue_strip(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -20153,16 +20155,6 @@ impl Render for StandaloneSessionWindow {
     }
 }
 
-fn should_show_external_running_notice(
-    state: &WorkspaceState,
-    active_session: Option<&Session>,
-) -> bool {
-    active_session.is_some_and(|sess| {
-        state.composer_eligibility() == ComposerEligibility::Enabled
-            && state.has_external_running_status(sess)
-    })
-}
-
 fn clamp_modal_dimension(existing: Option<gpui::Length>, viewport_max_px: f32) -> gpui::Length {
     match existing {
         Some(gpui::Length::Definite(gpui::DefiniteLength::Absolute(
@@ -20567,119 +20559,6 @@ mod tests {
             Some("s-b"),
             &rows_a,
             &rows_b
-        ));
-    }
-
-    #[test]
-    fn external_running_notice_only_shows_when_composer_is_enabled() {
-        use agent_desk_core::models::{AgentType, WorkspaceSnapshot};
-
-        let make_running =
-            |id: &str, agent_type: AgentType, is_multi_agent: bool, ws: &str| Session {
-                id: id.into(),
-                agent_type,
-                status: SessionStatus::Running,
-                is_multi_agent,
-                workspace_path: ws.into(),
-                ..Default::default()
-            };
-
-        // Eligible Antigravity externally running session -> show notice.
-        let eligible = make_running("s-agy", AgentType::Antigravity, false, "/tmp/repo");
-        let state_eligible = WorkspaceState::new(WorkspaceSnapshot {
-            sessions: vec![eligible],
-            ..Default::default()
-        });
-        assert!(should_show_external_running_notice(
-            &state_eligible,
-            state_eligible.active_session()
-        ));
-
-        // Externally running unsupported-agent session (DisabledNonAntigravity) -> hide notice.
-        let non_agy = make_running(
-            "s-other",
-            AgentType::Other("unknown".into()),
-            false,
-            "/tmp/repo",
-        );
-        let state_non_agy = WorkspaceState::new(WorkspaceSnapshot {
-            sessions: vec![non_agy],
-            ..Default::default()
-        });
-        assert!(!should_show_external_running_notice(
-            &state_non_agy,
-            state_non_agy.active_session()
-        ));
-
-        // Externally running multi-agent Antigravity session is now editable -> show notice.
-        let multi = make_running("s-multi", AgentType::Antigravity, true, "/tmp/repo");
-        let state_multi = WorkspaceState::new(WorkspaceSnapshot {
-            sessions: vec![multi],
-            ..Default::default()
-        });
-        assert!(should_show_external_running_notice(
-            &state_multi,
-            state_multi.active_session()
-        ));
-
-        // Externally running session without workspace path (DisabledNoWorkspacePath) -> hide notice.
-        let no_ws = make_running("s-nows", AgentType::Antigravity, false, "");
-        let state_no_ws = WorkspaceState::new(WorkspaceSnapshot {
-            sessions: vec![no_ws],
-            ..Default::default()
-        });
-        assert!(!should_show_external_running_notice(
-            &state_no_ws,
-            state_no_ws.active_session()
-        ));
-
-        // Idle eligible session -> hide notice.
-        let idle = Session {
-            id: "s-idle".into(),
-            agent_type: AgentType::Antigravity,
-            status: SessionStatus::Idle,
-            workspace_path: "/tmp/repo".into(),
-            ..Default::default()
-        };
-        let state_idle = WorkspaceState::new(WorkspaceSnapshot {
-            sessions: vec![idle],
-            ..Default::default()
-        });
-        assert!(!should_show_external_running_notice(
-            &state_idle,
-            state_idle.active_session()
-        ));
-
-        // Local active turn (QueueWhileBusy) -> hide external running notice.
-        let mut state_busy = WorkspaceState::new(WorkspaceSnapshot {
-            sessions: vec![make_running(
-                "s-local",
-                AgentType::Antigravity,
-                false,
-                "/tmp/repo",
-            )],
-            ..Default::default()
-        });
-        state_busy.streaming_turns.insert(
-            "s-local".into(),
-            StreamingTurn {
-                user_prompt: "hi".into(),
-                assistant_text: String::new(),
-                thinking_text: String::new(),
-                activity: String::new(),
-                started_at_ms: 1,
-                attachments: Vec::new(),
-                baseline_user_count: None,
-                ..StreamingTurn::default()
-            },
-        );
-        assert_eq!(
-            state_busy.composer_eligibility(),
-            ComposerEligibility::QueueWhileBusy
-        );
-        assert!(!should_show_external_running_notice(
-            &state_busy,
-            state_busy.active_session()
         ));
     }
 

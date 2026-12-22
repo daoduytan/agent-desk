@@ -1781,6 +1781,111 @@ mod tests {
     }
 
     #[test]
+    fn load_workspace_snapshot_with_meta_respects_state_db_session_completed_at() {
+        let home = TempHome::new("state-db-completed-at");
+        let paths = WorkspacePaths::from_home(home.path());
+        let store = SettingsStore::open(home.path().join(".agent-desk/state.db")).unwrap();
+
+        let now_ms = 1_797_845_000_000_i64;
+        let updated_ms = now_ms - 5_000;
+
+        {
+            let conn = create_summaries_db(&paths.antigravity_summaries_db);
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, 'p1', '', 0, ?5, 0, ?6)",
+                (
+                    "root-stale-run",
+                    "Stale Running",
+                    r#"["file:///ws/repo"]"#,
+                    "CASCADE_RUN_STATUS_RUNNING",
+                    0_i64,
+                    updated_ms,
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, 'p1', '', 0, ?5, 0, ?6)",
+                (
+                    "root-stale-wait",
+                    "Stale Waiting",
+                    r#"["file:///ws/repo"]"#,
+                    "CASCADE_RUN_STATUS_IDLE",
+                    1_i64,
+                    updated_ms,
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, 'p1', '', 0, ?5, 0, ?6)",
+                (
+                    "root-active-rerun",
+                    "Active Rerun",
+                    r#"["file:///ws/repo"]"#,
+                    "CASCADE_RUN_STATUS_RUNNING",
+                    0_i64,
+                    updated_ms,
+                ),
+            )
+            .unwrap();
+        }
+
+        crate::metadata::set_session_completed_at(
+            &store,
+            "root-stale-run",
+            Some(updated_ms + 500),
+            updated_ms + 500,
+        )
+        .unwrap();
+        crate::metadata::set_session_completed_at(
+            &store,
+            "root-stale-wait",
+            Some(updated_ms),
+            updated_ms,
+        )
+        .unwrap();
+        crate::metadata::set_session_completed_at(
+            &store,
+            "root-active-rerun",
+            Some(updated_ms - 500),
+            updated_ms - 500,
+        )
+        .unwrap();
+
+        let meta = load_workspace_snapshot_with_meta(&paths, Some(&store), now_ms).unwrap();
+        let sessions: HashMap<&str, &Session> = meta
+            .snapshot
+            .sessions
+            .iter()
+            .map(|s| (s.id.as_str(), s))
+            .collect();
+
+        assert_eq!(
+            meta.base_statuses.get("root-stale-run").copied(),
+            Some(SessionStatus::Idle)
+        );
+        assert_eq!(sessions["root-stale-run"].status, SessionStatus::Idle);
+        assert_eq!(
+            sessions["root-stale-run"].last_completed_at_ms,
+            Some(updated_ms + 500)
+        );
+        assert!(!sessions["root-stale-run"].waiting_subagents);
+
+        assert_eq!(
+            meta.base_statuses.get("root-stale-wait").copied(),
+            Some(SessionStatus::Idle)
+        );
+        assert!(!meta.waiting_subagents_hints.contains("root-stale-wait"));
+        assert_eq!(sessions["root-stale-wait"].status, SessionStatus::Idle);
+        assert!(!sessions["root-stale-wait"].waiting_subagents);
+
+        assert_eq!(
+            meta.base_statuses.get("root-active-rerun").copied(),
+            Some(SessionStatus::Running)
+        );
+        assert_eq!(sessions["root-active-rerun"].status, SessionStatus::Running);
+    }
+
+    #[test]
     fn load_session_messages_prefers_transcript_for_antigravity_and_falls_back_to_hub() {
         let home = TempHome::new("messages");
         let paths = WorkspacePaths::from_home(home.path());

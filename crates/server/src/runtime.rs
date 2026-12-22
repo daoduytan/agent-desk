@@ -1960,6 +1960,29 @@ fn handle_acp_bridge_event(
         eprintln!("[agent-desk-server] warning: failed to save cached model catalog: {err}");
     }
 
+    if let Some(store) = settings_store {
+        if let Some(sid) = created_sid.as_deref().or(started_sid.as_deref()) {
+            if let Err(err) =
+                agent_desk_core::metadata::set_session_completed_at(store, sid, None, now_ms)
+            {
+                eprintln!(
+                    "[agent-desk-server] warning: failed to clear session_completed_at for {sid}: {err}"
+                );
+            }
+        } else if let Some((sid, false, None)) = completed_info.as_ref()
+            && let Err(err) = agent_desk_core::metadata::set_session_completed_at(
+                store,
+                sid,
+                Some(now_ms),
+                now_ms,
+            )
+        {
+            eprintln!(
+                "[agent-desk-server] warning: failed to persist session_completed_at for {sid}: {err}"
+            );
+        }
+    }
+
     if let Some(sync) = bridge_sync {
         if let Some(ref sid) = created_sid {
             sync.record_session_created(sid);
@@ -2727,6 +2750,100 @@ mod tests {
         assert_eq!(manual_push.tag, "done-s-early-new");
 
         engine.shutdown();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn handle_acp_bridge_event_persists_and_clears_session_completed_at_in_state_db() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-server-completed-at-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let store = SettingsStore::open(temp_dir.join("state.db")).unwrap();
+
+        let live = RwLock::new(ServerLiveState::default());
+        let (ws_tx, _ws_rx) = broadcast::channel::<WsServerMessage>(8);
+        let ui_event_tx: Mutex<Vec<mpsc::Sender<ServerUiEvent>>> = Mutex::new(Vec::new());
+
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            None,
+            None,
+            None,
+            None,
+            Some(&store),
+            AcpEvent::TurnCompleted {
+                session_id: "s-srv".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            10_000,
+        );
+        let (overrides, _) = agent_desk_core::metadata::read_state_overrides(&store).unwrap();
+        assert_eq!(
+            overrides.session_completed_at.get("s-srv"),
+            Some(&agent_desk_core::metadata::SessionCompletedAtOverride {
+                completed_at_ms: Some(10_000),
+                updated_at_ms: 10_000,
+            })
+        );
+
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            None,
+            None,
+            None,
+            None,
+            Some(&store),
+            AcpEvent::TurnStarted {
+                session_id: "s-srv".to_string(),
+                prompt: "next".to_string(),
+                attachments: Vec::new(),
+            },
+            12_000,
+        );
+        let (overrides, _) = agent_desk_core::metadata::read_state_overrides(&store).unwrap();
+        assert_eq!(
+            overrides.session_completed_at.get("s-srv"),
+            Some(&agent_desk_core::metadata::SessionCompletedAtOverride {
+                completed_at_ms: None,
+                updated_at_ms: 12_000,
+            })
+        );
+
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            None,
+            None,
+            None,
+            None,
+            Some(&store),
+            AcpEvent::TurnCompleted {
+                session_id: "s-srv".to_string(),
+                cancelled: true,
+                error: None,
+            },
+            13_000,
+        );
+        let (overrides, _) = agent_desk_core::metadata::read_state_overrides(&store).unwrap();
+        assert_eq!(
+            overrides.session_completed_at.get("s-srv"),
+            Some(&agent_desk_core::metadata::SessionCompletedAtOverride {
+                completed_at_ms: None,
+                updated_at_ms: 12_000,
+            })
+        );
+
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

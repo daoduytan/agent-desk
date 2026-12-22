@@ -1170,8 +1170,6 @@ impl AgentDeskView {
                 && let Some(lock_notice) = self.render_workflow_locked_notice(&sess.id, cx)
             {
                 col = col.child(lock_notice);
-            } else if let Some(notice) = self.render_external_running_notice(active_session) {
-                col = col.child(notice);
             }
 
             let composer_pane_width = diff_split_widths

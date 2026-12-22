@@ -12,7 +12,7 @@ pub use crate::hub_reader::SessionProjectOverride;
 use crate::hub_reader::{clean_unix_path, dedupe_trimmed_non_empty, path_basename, read_hub_data};
 use crate::models::{
     ChatMessage, CoreError, Project, Session, SessionBranchOrigin, SessionGroup, SessionLabel,
-    SessionLifecycleState, WorkspaceSnapshot,
+    SessionLifecycleState, SessionStatus, WorkspaceSnapshot,
 };
 use crate::settings_store::{SettingsStore, SettingsTx};
 use crate::workspace::{WorkspacePaths, compare_name_then_id, workspace_basename};
@@ -42,6 +42,7 @@ pub(crate) const BUCKET_DELETED_PROJECT: &str = "deleted_project";
 pub(crate) const BUCKET_HIDDEN_PROJECT: &str = "hidden_project";
 const BUCKET_SESSION_TITLE: &str = "session_title";
 const BUCKET_SESSION_PIN: &str = "session_pin";
+const BUCKET_SESSION_COMPLETED_AT: &str = "session_completed_at";
 const BUCKET_SESSION_LIFECYCLE: &str = "session_lifecycle";
 const BUCKET_SESSION_LABEL_DEF: &str = "session_label_def";
 const BUCKET_DELETED_LABEL: &str = "deleted_label";
@@ -118,6 +119,13 @@ pub enum TitleOverride {
     Cleared,
 }
 
+/// Session completion timestamp override persisted in `state.db`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionCompletedAtOverride {
+    pub completed_at_ms: Option<i64>,
+    pub updated_at_ms: i64,
+}
+
 /// Writable project/session/label/group/hierarchy overrides and tombstones read from `state.db`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StateOverrides {
@@ -126,6 +134,7 @@ pub struct StateOverrides {
     pub hidden_project_overrides: HashMap<String, bool>,
     pub session_titles: HashMap<String, TitleOverride>,
     pub session_pins: HashMap<String, Option<i64>>,
+    pub session_completed_at: HashMap<String, SessionCompletedAtOverride>,
     pub session_lifecycles: HashMap<String, Option<SessionLifecycleState>>,
     pub labels: HashMap<String, SessionLabel>,
     pub deleted_labels: HashSet<String>,
@@ -235,6 +244,29 @@ pub fn apply_state_overrides_to_session(
 
     if let Some(origin) = overrides.session_branch_origins.get(&sess.id) {
         sess.branch_origin = Some(origin.clone());
+    }
+
+    if let Some(&completed_override) = overrides.session_completed_at.get(&sess.id) {
+        match completed_override.completed_at_ms {
+            Some(completed_ms) if completed_ms > 0 => {
+                let effective = sess
+                    .last_completed_at_ms
+                    .map_or(completed_ms, |existing| existing.max(completed_ms));
+                sess.last_completed_at_ms = Some(effective);
+                if sess.status == SessionStatus::Running && effective >= sess.updated_at_ms {
+                    sess.status = SessionStatus::Idle;
+                    sess.activity.clear();
+                }
+            }
+            _ => {
+                if sess
+                    .last_completed_at_ms
+                    .is_some_and(|existing| existing <= completed_override.updated_at_ms)
+                {
+                    sess.last_completed_at_ms = None;
+                }
+            }
+        }
     }
 }
 
@@ -508,6 +540,32 @@ pub fn set_session_pin(
     Ok(pinned_at)
 }
 
+/// Records or clears a session's last completion timestamp in `state.db`.
+///
+/// Storing `Some(ts)` suppresses stale disk `Running` states older than or equal to `ts` across
+/// workspace reloads and restarts. Storing `None` records a clear marker timestamped at `now_ms`
+/// so an earlier `hub.db` completion is cleared when a new turn starts without shadowing newer
+/// completions written externally.
+pub fn set_session_completed_at(
+    store: &SettingsStore,
+    session_id: &str,
+    completed_at_ms: Option<i64>,
+    now_ms: i64,
+) -> Result<Option<i64>, MetadataError> {
+    let sid = validate_session_id(session_id)?;
+    let completed_at = completed_at_ms.map(|ts| ts.max(1));
+    let updated_at = now_ms.max(1);
+    let payload = to_json_string(
+        &SessionCompletedAtRecord {
+            completed_at,
+            updated_at,
+        },
+        BUCKET_SESSION_COMPLETED_AT,
+    )?;
+    store.set_kv(BUCKET_SESSION_COMPLETED_AT, sid, &payload)?;
+    Ok(completed_at)
+}
+
 /// Persists a session workflow lifecycle state in `state.db`, mapping `""` to `{"state": null}`
 /// (`Active`) to override any non-active lifecycle in `hub.db`.
 pub fn set_session_lifecycle(
@@ -748,6 +806,7 @@ pub(crate) fn tombstone_sessions_tx(
         for bucket in [
             BUCKET_SESSION_TITLE,
             BUCKET_SESSION_PIN,
+            BUCKET_SESSION_COMPLETED_AT,
             BUCKET_SESSION_LIFECYCLE,
             BUCKET_SESSION_LABELS,
             BUCKET_SESSION_PROJECT,
@@ -1961,6 +2020,7 @@ pub(crate) fn read_state_overrides_tx(
     )?;
     read_session_titles_bucket(tx, &mut overrides.session_titles, &mut warnings)?;
     read_session_pins_bucket(tx, &mut overrides.session_pins, &mut warnings)?;
+    read_session_completed_at_bucket(tx, &mut overrides.session_completed_at, &mut warnings)?;
     read_session_lifecycles_bucket(tx, &mut overrides.session_lifecycles, &mut warnings)?;
     read_session_labels_bucket(tx, &mut overrides.session_labels, &mut warnings)?;
     read_session_projects_bucket(tx, &mut overrides.session_projects, &mut warnings)?;
@@ -2156,6 +2216,37 @@ fn read_session_pins_bucket(
             continue;
         };
         target.insert(trimmed_id.to_string(), rec.pinned_at.filter(|&ms| ms > 0));
+    }
+    Ok(())
+}
+
+fn read_session_completed_at_bucket(
+    tx: &SettingsTx<'_>,
+    target: &mut HashMap<String, SessionCompletedAtOverride>,
+    warnings: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    for (raw_id, payload) in tx.list_bucket(BUCKET_SESSION_COMPLETED_AT)? {
+        let trimmed_id = raw_id.trim();
+        if trimmed_id.is_empty() {
+            continue;
+        }
+        let Some(rec) = parse_state_row::<SessionCompletedAtRecord>(
+            warnings,
+            BUCKET_SESSION_COMPLETED_AT,
+            &raw_id,
+            &payload,
+        ) else {
+            continue;
+        };
+        let completed_at_ms = rec.completed_at.filter(|&ms| ms > 0);
+        let updated_at_ms = rec.updated_at.max(completed_at_ms.unwrap_or(0)).max(0);
+        target.insert(
+            trimmed_id.to_string(),
+            SessionCompletedAtOverride {
+                completed_at_ms,
+                updated_at_ms,
+            },
+        );
     }
     Ok(())
 }
@@ -2668,6 +2759,14 @@ struct SessionTitleReadRecord {
 #[serde(rename_all = "camelCase")]
 struct SessionPinRecord {
     pinned_at: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionCompletedAtRecord {
+    completed_at: Option<i64>,
+    #[serde(default)]
+    updated_at: i64,
 }
 
 #[derive(Serialize)]
@@ -3647,6 +3746,89 @@ mod tests {
         assert!(warnings.is_empty());
         assert_eq!(overrides.session_pins.get("s-zero"), Some(&Some(1)));
         assert_eq!(overrides.session_pins.get("s-neg"), Some(&Some(1)));
+    }
+
+    #[test]
+    fn set_session_completed_at_persists_clears_respects_newer_hub_and_cleans_up_on_delete() {
+        let env = TempEnv::new("session-completed-at");
+        let store = env.open_store();
+
+        assert_eq!(
+            set_session_completed_at(&store, "s-1", Some(5_000), 5_000).unwrap(),
+            Some(5_000)
+        );
+        let (overrides, warnings) = read_state_overrides(&store).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(
+            overrides.session_completed_at.get("s-1"),
+            Some(&SessionCompletedAtOverride {
+                completed_at_ms: Some(5_000),
+                updated_at_ms: 5_000,
+            })
+        );
+
+        let valid_labels = HashSet::new();
+        let mut stale_running = Session {
+            id: "s-1".to_string(),
+            status: SessionStatus::Running,
+            activity: "Working...".to_string(),
+            updated_at_ms: 4_900,
+            ..Session::default()
+        };
+        apply_state_overrides_to_session(&mut stale_running, "Base", &overrides, &valid_labels);
+        assert_eq!(stale_running.last_completed_at_ms, Some(5_000));
+        assert_eq!(stale_running.status, SessionStatus::Idle);
+        assert!(stale_running.activity.is_empty());
+
+        // Newer hub.db completion wins over an older state.db completion.
+        let mut newer_hub = Session {
+            id: "s-1".to_string(),
+            status: SessionStatus::Idle,
+            last_completed_at_ms: Some(6_000),
+            updated_at_ms: 5_500,
+            ..Session::default()
+        };
+        apply_state_overrides_to_session(&mut newer_hub, "Base", &overrides, &valid_labels);
+        assert_eq!(newer_hub.last_completed_at_ms, Some(6_000));
+
+        // Clearing completion removes older hub.db completion but preserves a newer hub.db completion.
+        assert_eq!(
+            set_session_completed_at(&store, "s-1", None, 5_500).unwrap(),
+            None
+        );
+        let (cleared_overrides, warnings) = read_state_overrides(&store).unwrap();
+        assert!(warnings.is_empty());
+
+        let mut older_hub = Session {
+            id: "s-1".to_string(),
+            status: SessionStatus::Running,
+            last_completed_at_ms: Some(5_000),
+            updated_at_ms: 5_400,
+            ..Session::default()
+        };
+        apply_state_overrides_to_session(&mut older_hub, "Base", &cleared_overrides, &valid_labels);
+        assert_eq!(older_hub.last_completed_at_ms, None);
+        assert_eq!(older_hub.status, SessionStatus::Running);
+
+        let mut newer_hub_after_clear = Session {
+            id: "s-1".to_string(),
+            status: SessionStatus::Idle,
+            last_completed_at_ms: Some(6_000),
+            updated_at_ms: 5_800,
+            ..Session::default()
+        };
+        apply_state_overrides_to_session(
+            &mut newer_hub_after_clear,
+            "Base",
+            &cleared_overrides,
+            &valid_labels,
+        );
+        assert_eq!(newer_hub_after_clear.last_completed_at_ms, Some(6_000));
+
+        // Deleting the session cleans up its session_completed_at record.
+        delete_session(&store, "s-1", false, 7_000).unwrap();
+        let (after_delete, _) = read_state_overrides(&store).unwrap();
+        assert!(!after_delete.session_completed_at.contains_key("s-1"));
     }
 
     #[test]

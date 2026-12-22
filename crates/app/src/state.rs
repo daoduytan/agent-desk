@@ -1181,6 +1181,8 @@ pub struct WorkspaceState {
     pub subagent_error: Option<String>,
     pub subagent_stopping_ids: HashSet<String>,
     pub stopped_subagents: HashMap<String, i64>,
+    pub local_completed_at: HashMap<String, i64>,
+    pub stopped_sessions: HashMap<String, i64>,
     pub diff_by_session: HashMap<String, SessionDiffState>,
     pub queued_prompts: HashMap<String, VecDeque<QueuedPrompt>>,
     /// Session ids with a queued prompt currently being dispatched to ACP
@@ -1317,6 +1319,8 @@ impl WorkspaceState {
             subagent_error: None,
             subagent_stopping_ids: HashSet::new(),
             stopped_subagents: HashMap::new(),
+            local_completed_at: HashMap::new(),
+            stopped_sessions: HashMap::new(),
             diff_by_session: HashMap::new(),
             queued_prompts: HashMap::new(),
             dispatching_queued_sessions: HashSet::new(),
@@ -1506,6 +1510,7 @@ impl WorkspaceState {
             self.select_default_session();
         }
         self.refresh_pre_perm_baselines_from_snapshot();
+        self.apply_local_completion_and_stop_guards(now_ms);
         self.apply_subagent_overlays_to_snapshot(now_ms);
         for sess in &self.snapshot.sessions {
             if prev_active_ids.contains(&sess.id)
@@ -1518,6 +1523,54 @@ impl WorkspaceState {
             {
                 self.unread_completed_session_ids.insert(sess.id.clone());
             }
+        }
+    }
+
+    /// Applies in-memory local completion timestamps and short stop guards (`< 8_000` ms)
+    /// across `self.snapshot.sessions` so a freshly finished or stopped local turn does not
+    /// regress back to stale disk `Running` while `conversation_summaries.db` flushes.
+    fn apply_local_completion_and_stop_guards(&mut self, now_ms: i64) {
+        self.stopped_sessions
+            .retain(|_, stopped_at| now_ms.saturating_sub(*stopped_at) < SUBAGENT_STOP_GUARD_MS);
+        let mut pruned_completed = Vec::new();
+        let mut pruned_stopped = Vec::new();
+        for session in &mut self.snapshot.sessions {
+            if let Some(&completed_ms) = self.local_completed_at.get(&session.id) {
+                if completed_ms >= session.updated_at_ms {
+                    let effective = session
+                        .last_completed_at_ms
+                        .map_or(completed_ms, |existing| existing.max(completed_ms));
+                    session.last_completed_at_ms = Some(effective);
+                    if self.base_session_statuses.get(&session.id) == Some(&SessionStatus::Running)
+                    {
+                        self.base_session_statuses
+                            .insert(session.id.clone(), SessionStatus::Idle);
+                        session.activity.clear();
+                    }
+                    self.waiting_subagents_hints.remove(&session.id);
+                } else {
+                    pruned_completed.push(session.id.clone());
+                }
+            }
+            if let Some(&stopped_at) = self.stopped_sessions.get(&session.id) {
+                if stopped_at >= session.updated_at_ms {
+                    if self.base_session_statuses.get(&session.id) == Some(&SessionStatus::Running)
+                    {
+                        self.base_session_statuses
+                            .insert(session.id.clone(), SessionStatus::Idle);
+                        session.activity.clear();
+                    }
+                    self.waiting_subagents_hints.remove(&session.id);
+                } else {
+                    pruned_stopped.push(session.id.clone());
+                }
+            }
+        }
+        for sid in pruned_completed {
+            self.local_completed_at.remove(&sid);
+        }
+        for sid in pruned_stopped {
+            self.stopped_sessions.remove(&sid);
         }
     }
 
@@ -2476,6 +2529,15 @@ impl WorkspaceState {
                 .sessions
                 .iter()
                 .any(|session| self.effective_waiting_subagents(session))
+    }
+
+    /// Returns `true` when any session currently reports `Running` from disk without a local active
+    /// turn, so background polling can pick up its transition back to `Idle` automatically.
+    pub fn has_any_external_running_session_for_poll(&self) -> bool {
+        self.snapshot
+            .sessions
+            .iter()
+            .any(|session| self.has_external_running_status(session))
     }
 
     /// Returns `true` when `session_id` or any attached subagent is running, awaiting permission,
@@ -3934,6 +3996,8 @@ impl WorkspaceState {
                 }
 
                 self.session_errors.remove(&session_id);
+                self.local_completed_at.remove(&session_id);
+                self.stopped_sessions.remove(&session_id);
                 self.streaming_pending_assistant_break.remove(&session_id);
                 self.streaming_pending_thinking_break.remove(&session_id);
                 self.clear_streaming_ui_overrides(&session_id);
@@ -3977,6 +4041,8 @@ impl WorkspaceState {
                 ..
             } => {
                 self.session_errors.remove(&session_id);
+                self.local_completed_at.remove(&session_id);
+                self.stopped_sessions.remove(&session_id);
                 self.streaming_pending_assistant_break.remove(&session_id);
                 self.streaming_pending_thinking_break.remove(&session_id);
                 self.clear_streaming_ui_overrides(&session_id);
@@ -4132,6 +4198,8 @@ impl WorkspaceState {
                 self.waiting_subagents_hints.remove(&session_id);
 
                 if !cancelled && !has_error {
+                    self.local_completed_at.insert(session_id.clone(), now_ms);
+                    self.stopped_sessions.remove(&session_id);
                     if let Some(synth) = self.synthetic_sessions.get_mut(&session_id) {
                         synth.last_completed_at_ms = Some(now_ms);
                     }
@@ -4146,6 +4214,8 @@ impl WorkspaceState {
                     if !self.is_active_chat_session(&session_id) {
                         self.unread_completed_session_ids.insert(session_id.clone());
                     }
+                } else if cancelled && !has_error {
+                    self.stopped_sessions.insert(session_id.clone(), now_ms);
                 }
 
                 if let Some(err) = error {
@@ -5692,6 +5762,8 @@ impl WorkspaceState {
         }
         self.base_session_statuses.remove(sid);
         self.waiting_subagents_hints.remove(sid);
+        self.local_completed_at.remove(sid);
+        self.stopped_sessions.remove(sid);
         self.pre_perm_subagents
             .retain(|(parent_id, _), _| parent_id != sid);
         self.pre_perm_parent_summaries.remove(sid);
@@ -8939,6 +9011,157 @@ mod tests {
         assert!(state.pending_permissions.is_empty());
         assert_eq!(state.load_error.as_deref(), Some("agy exited with code 1"));
         assert_eq!(state.active_session_error(), Some("agy exited with code 1"));
+    }
+
+    #[test]
+    fn local_completion_and_stop_guards_prevent_stale_running_after_reload_and_poll_external_running()
+     {
+        let mut s_disk = Session {
+            id: "s-guard".into(),
+            title: "Guarded Session".into(),
+            agent_type: AgentType::Antigravity,
+            workspace_path: "/tmp/repo".into(),
+            status: SessionStatus::Running,
+            waiting_subagents: true,
+            activity: "Working...".into(),
+            updated_at_ms: 4_900,
+            ..Session::default()
+        };
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s_disk.clone()],
+            ..WorkspaceSnapshot::default()
+        });
+
+        // External Running session (no local streaming turn) triggers external-running poll.
+        assert!(state.has_any_external_running_session_for_poll());
+
+        // Start a local turn -> local turn does NOT trigger external-running poll.
+        let _ = state.apply_acp_event(
+            AcpEvent::TurnStarted {
+                session_id: "s-guard".into(),
+                prompt: "hello".into(),
+                attachments: Vec::new(),
+            },
+            4_950,
+        );
+        assert!(!state.has_any_external_running_session_for_poll());
+
+        // Complete normally at t = 5_000, then immediately reload stale disk snapshot (updated_at_ms = 4_900).
+        let _ = state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "s-guard".into(),
+                cancelled: false,
+                error: None,
+            },
+            5_000,
+        );
+        let stale_meta = WorkspaceSnapshotWithMeta {
+            snapshot: WorkspaceSnapshot {
+                sessions: vec![s_disk.clone()],
+                ..WorkspaceSnapshot::default()
+            },
+            base_statuses: [("s-guard".into(), SessionStatus::Running)]
+                .into_iter()
+                .collect(),
+            waiting_subagents_hints: ["s-guard".into()].into_iter().collect(),
+        };
+        state.replace_snapshot_with_meta(stale_meta, None, 5_010);
+        let after_reload = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "s-guard")
+            .unwrap();
+        assert_eq!(
+            state.effective_session_status(after_reload),
+            SessionStatus::Idle
+        );
+        assert_eq!(after_reload.last_completed_at_ms, Some(5_000));
+        assert!(!after_reload.waiting_subagents);
+        assert!(after_reload.activity.is_empty());
+        assert!(!state.has_any_external_running_session_for_poll());
+
+        // A genuinely newer external turn (updated_at_ms = 6_000 > 5_000) shows Running and polls.
+        s_disk.updated_at_ms = 6_000;
+        let rerun_meta = WorkspaceSnapshotWithMeta {
+            snapshot: WorkspaceSnapshot {
+                sessions: vec![s_disk.clone()],
+                ..WorkspaceSnapshot::default()
+            },
+            base_statuses: [("s-guard".into(), SessionStatus::Running)]
+                .into_iter()
+                .collect(),
+            waiting_subagents_hints: HashSet::new(),
+        };
+        state.replace_snapshot_with_meta(rerun_meta, None, 6_010);
+        let after_rerun = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "s-guard")
+            .unwrap();
+        assert_eq!(
+            state.effective_session_status(after_rerun),
+            SessionStatus::Running
+        );
+        assert!(state.has_any_external_running_session_for_poll());
+
+        // Start a local turn and Stop it (cancelled: true) at t = 10_000.
+        let _ = state.apply_acp_event(
+            AcpEvent::TurnStarted {
+                session_id: "s-guard".into(),
+                prompt: "stop me".into(),
+                attachments: Vec::new(),
+            },
+            9_900,
+        );
+        let _ = state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "s-guard".into(),
+                cancelled: true,
+                error: None,
+            },
+            10_000,
+        );
+        s_disk.updated_at_ms = 9_950;
+        let stale_after_stop = WorkspaceSnapshotWithMeta {
+            snapshot: WorkspaceSnapshot {
+                sessions: vec![s_disk.clone()],
+                ..WorkspaceSnapshot::default()
+            },
+            base_statuses: [("s-guard".into(), SessionStatus::Running)]
+                .into_iter()
+                .collect(),
+            waiting_subagents_hints: ["s-guard".into()].into_iter().collect(),
+        };
+        // Within 8s stop guard -> suppressed to Idle without setting last_completed_at_ms.
+        state.replace_snapshot_with_meta(stale_after_stop.clone(), None, 11_000);
+        let stopped_sess = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "s-guard")
+            .unwrap();
+        assert_eq!(
+            state.effective_session_status(stopped_sess),
+            SessionStatus::Idle
+        );
+        assert_eq!(stopped_sess.last_completed_at_ms, None);
+        assert!(!state.has_any_external_running_session_for_poll());
+
+        // After 8s stop guard expires -> if disk STILL reports Running, it surfaces and polls.
+        state.replace_snapshot_with_meta(stale_after_stop, None, 19_000);
+        let expired_sess = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "s-guard")
+            .unwrap();
+        assert_eq!(
+            state.effective_session_status(expired_sess),
+            SessionStatus::Running
+        );
+        assert!(state.has_any_external_running_session_for_poll());
     }
 
     #[test]
