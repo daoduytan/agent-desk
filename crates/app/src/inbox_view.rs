@@ -1716,11 +1716,7 @@ impl AgentDeskView {
             .child(top_left)
             .child(top_trailing);
 
-        let activity_text = if effective_status == SessionStatus::Running {
-            sess.activity.trim()
-        } else {
-            ""
-        };
+        let activity_text = self.state.effective_session_activity(sess);
         let summary_text = if activity_text.is_empty() {
             let cleaned = strip_markdown_summary(&sess.summary);
             if !cleaned.is_empty() && !cleaned.eq_ignore_ascii_case(sess.title.trim()) {
@@ -2380,11 +2376,7 @@ impl AgentDeskView {
         let ctx_sid = sess.id.clone();
         let ctx_entity = view_entity;
 
-        let activity_text = if effective_status == SessionStatus::Running {
-            sess.activity.trim()
-        } else {
-            ""
-        };
+        let activity_text = self.state.effective_session_activity(sess);
         let summary_text = if activity_text.is_empty() {
             let cleaned = strip_markdown_summary(&sess.summary);
             if !cleaned.is_empty() && !cleaned.eq_ignore_ascii_case(sess.title.trim()) {

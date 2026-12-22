@@ -5,7 +5,8 @@ use crate::AppInfo;
 use crate::acp::PendingPermissionInfo;
 use crate::antigravity::{
     AntigravitySummariesBundle, ConversationSummary, DEFAULT_SUBAGENT_SUMMARY_LIMIT,
-    MAX_SUBAGENT_LINEAGE_DEPTH, RawSubagentSummary, SubagentHint, extract_parent_subagent_hints,
+    MAX_SUBAGENT_LINEAGE_DEPTH, RawSubagentSummary, SubagentHint, clean_session_summary,
+    extract_parent_subagent_hints, extract_transcript_preview,
     load_conversation_summaries_and_subagents, load_subagent_summary_by_id,
     parse_subagent_transcript_details, parse_transcript, resolve_root_parent_id,
     resolve_subagent_display_name, resolve_subagent_lineage,
@@ -129,6 +130,8 @@ pub fn load_workspace_snapshot_with_meta(
     // Append app-managed agent sessions (Cline, Cursor, Devin, OpenCode, Codex) stored in `state.db`
     // without overriding hub/Antigravity sessions that share an id, and honoring tombstones and peer ownership.
     if let Some(store) = store {
+        let mut loaded_agent_sessions = Vec::new();
+        let mut missing_summary_ids = HashSet::new();
         for mut sess in crate::agent_store::load_agent_sessions(store) {
             let id = sess.id.trim().to_string();
             if id.is_empty()
@@ -146,6 +149,19 @@ pub fn load_workspace_snapshot_with_meta(
             {
                 sess.agent_type = derived;
             }
+            if sess.summary.trim().is_empty() {
+                missing_summary_ids.insert(id.clone());
+            }
+            loaded_agent_sessions.push((id, sess));
+        }
+        let backfilled =
+            crate::agent_store::load_latest_agent_summaries(store, &missing_summary_ids);
+        for (id, mut sess) in loaded_agent_sessions {
+            if sess.summary.trim().is_empty()
+                && let Some(summary) = backfilled.get(&id)
+            {
+                sess.summary = summary.clone();
+            }
             merged.insert(id, sess);
         }
     }
@@ -155,6 +171,24 @@ pub fn load_workspace_snapshot_with_meta(
         apply_state_overrides_to_session(sess, &base_title, &local_overrides, &valid_label_ids);
         if let Some(meta) = state_agent_metas.get(&sess.id) {
             apply_state_agent_meta_overlay(sess, meta);
+        }
+    }
+    if let Some(store) = store {
+        let missing_multi_ids: HashSet<String> = merged
+            .values()
+            .filter(|sess| sess.is_multi_agent && sess.summary.trim().is_empty())
+            .map(|sess| sess.id.clone())
+            .collect();
+        if !missing_multi_ids.is_empty() {
+            let multi_summaries =
+                crate::handoff::load_latest_multi_agent_summaries(store, &missing_multi_ids);
+            for (id, summary) in multi_summaries {
+                if let Some(sess) = merged.get_mut(&id)
+                    && sess.summary.trim().is_empty()
+                {
+                    sess.summary = summary;
+                }
+            }
         }
     }
 
@@ -209,6 +243,33 @@ pub fn load_workspace_snapshot_with_meta(
             && base_status == SessionStatus::Idle
         {
             waiting_subagents_hints.insert(sess.id.clone());
+        }
+    }
+
+    for sess in &mut sessions {
+        let base_status = base_statuses.get(&sess.id).copied().unwrap_or(sess.status);
+        let needs_summary = sess.summary.trim().is_empty();
+        let needs_activity = sess.agent_type == AgentType::Antigravity
+            && base_status == SessionStatus::Running
+            && sess.activity.trim().is_empty();
+        if (needs_summary || needs_activity)
+            && let Some(tx_path) = subagent_transcript_path(paths, &sess.id)
+            && let Ok(preview) = extract_transcript_preview(&tx_path)
+        {
+            if needs_summary && !preview.summary.is_empty() {
+                sess.summary = preview.summary;
+            }
+            if needs_activity && !preview.activity.is_empty() {
+                sess.activity = preview.activity;
+            }
+        }
+        if sess.summary.trim().is_empty()
+            && let Some(hub_sess) = hub_data.sessions.get(&sess.id)
+        {
+            let cleaned = clean_session_summary(&hub_sess.summary);
+            if !cleaned.is_empty() {
+                sess.summary = cleaned;
+            }
         }
     }
 
@@ -3920,5 +3981,193 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].content, "from ledger");
         assert_eq!(msgs[0].backend_session_id, "codex-peer-hidden");
+    }
+
+    #[test]
+    fn load_workspace_snapshot_populates_summaries_from_transcript_hub_fallback_and_stores() {
+        let dir = TempHome::new("summary-backfill");
+        let paths = WorkspacePaths::from_home(dir.path());
+        let store = SettingsStore::open(dir.path().join("state.db")).unwrap();
+        let now_ms = 1_797_645_100_000i64;
+
+        // 1. Seed hub.db with fallback summary for an Antigravity session without a transcript.
+        std::fs::create_dir_all(paths.hub_db.parent().unwrap()).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&paths.hub_db).unwrap();
+            conn.execute_batch("CREATE TABLE kv_records (bucket TEXT, id TEXT, payload TEXT);")
+                .unwrap();
+            let hub_only_payload = serde_json::json!({
+                "id": "agy-hub-fallback",
+                "agentType": "antigravity",
+                "workspacePath": "/ws/app",
+                "projectName": "app",
+                "title": "Old Hub Session",
+                "summary": "[AGENT_MANAGER_HANDOFF_START]\nmeta\n[AGENT_MANAGER_HANDOFF_END]\nFallback từ hub.db",
+                "status": "idle",
+                "updatedAt": 1_797_645_000_000i64
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO kv_records (bucket, id, payload) VALUES ('session', 'agy-hub-fallback', ?1)",
+                [hub_only_payload],
+            )
+            .unwrap();
+        }
+
+        // 2. Seed conversation_summaries.db with:
+        //    - agy-idle: has transcript.jsonl
+        //    - agy-run: running with transcript.jsonl tool activity
+        //    - agy-hub-fallback: no transcript.jsonl (falls back to hub.db summary)
+        //    - agy-multi: multi-agent session whose latest message lives in multi_agent_message
+        std::fs::create_dir_all(paths.antigravity_summaries_db.parent().unwrap()).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&paths.antigravity_summaries_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    workspace_uris TEXT,
+                    status TEXT,
+                    project_id TEXT,
+                    parent_conversation_id TEXT,
+                    nesting_depth INTEGER,
+                    not_fully_idle INTEGER,
+                    killed INTEGER,
+                    last_modified_time TEXT
+                );",
+            )
+            .unwrap();
+            for (id, title, status) in [
+                ("agy-idle", "Idle Session", "CASCADE_RUN_STATUS_IDLE"),
+                ("agy-run", "Running Session", "CASCADE_RUN_STATUS_RUNNING"),
+                (
+                    "agy-hub-fallback",
+                    "Old Hub Session",
+                    "CASCADE_RUN_STATUS_IDLE",
+                ),
+                (
+                    "agy-multi",
+                    "Multi Agent Session",
+                    "CASCADE_RUN_STATUS_IDLE",
+                ),
+            ] {
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, '', '', 0, 0, 0, ?5)",
+                    (
+                        id,
+                        title,
+                        r#"["file:///ws/app"]"#,
+                        status,
+                        "2026-12-19T01:00:00Z",
+                    ),
+                )
+                .unwrap();
+            }
+        }
+
+        // Transcript for agy-idle
+        let idle_tx = paths
+            .antigravity_brain_dir
+            .join("agy-idle/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(idle_tx.parent().unwrap()).unwrap();
+        std::fs::write(
+            &idle_tx,
+            [
+                r#"{"step_index":0,"source":"USER","type":"USER_INPUT","content":"<USER_REQUEST>\nHỏi câu 1\n</USER_REQUEST>"}"#,
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Câu trả lời mới nhất của Antigravity.\nDòng 2"}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        // Transcript for agy-run
+        let run_tx = paths
+            .antigravity_brain_dir
+            .join("agy-run/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(run_tx.parent().unwrap()).unwrap();
+        std::fs::write(
+            &run_tx,
+            [
+                r#"{"step_index":0,"source":"USER","type":"USER_INPUT","content":"<USER_REQUEST>\nChạy kiểm tra\n</USER_REQUEST>"}"#,
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Đang tiến hành kiểm tra workspace.","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo test","toolSummary":"Chạy cargo test"}}]}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        // 3. Multi-agent ledger entry for agy-multi
+        let meta = crate::handoff::SessionAgentMeta {
+            primary_backend_agent: Some(AgentType::Antigravity),
+            active_agent: Some(AgentType::Codex),
+            updated_at_ms: now_ms,
+            ..Default::default()
+        };
+        crate::handoff::save_session_agent_meta(&store, "agy-multi", &meta).unwrap();
+        crate::handoff::save_multi_agent_message(
+            &store,
+            &ChatMessage {
+                id: "agy-multi:0".to_string(),
+                session_id: "agy-multi".to_string(),
+                step_index: 0,
+                role: "assistant".to_string(),
+                content: "Tóm tắt từ multi-agent ledger".to_string(),
+                agent_type: Some(AgentType::Codex),
+                created_at_ms: now_ms,
+                ..ChatMessage::default()
+            },
+        )
+        .unwrap();
+
+        // 4. Pre-existing app-managed session in state.db with empty summary + stored message
+        crate::agent_store::save_agent_session(
+            &store,
+            &Session {
+                id: "cline-legacy".to_string(),
+                agent_type: AgentType::Cline,
+                workspace_path: "/ws/app".to_string(),
+                project_name: "app".to_string(),
+                title: "Legacy Cline".to_string(),
+                updated_at_ms: now_ms,
+                ..Session::default()
+            },
+        )
+        .unwrap();
+        crate::agent_store::save_agent_message(
+            &store,
+            &ChatMessage {
+                id: "cline-legacy:msg-1".to_string(),
+                session_id: "cline-legacy".to_string(),
+                step_index: 1,
+                role: "assistant".to_string(),
+                content: "Đã backfill summary từ agent_session_message".to_string(),
+                agent_type: Some(AgentType::Cline),
+                created_at_ms: now_ms,
+                ..ChatMessage::default()
+            },
+        )
+        .unwrap();
+
+        let snap = load_workspace_snapshot_with_store(&paths, Some(&store), now_ms).unwrap();
+        let find = |id: &str| snap.sessions.iter().find(|s| s.id == id).unwrap();
+
+        let idle = find("agy-idle");
+        assert_eq!(idle.summary, "Câu trả lời mới nhất của Antigravity.");
+        assert!(idle.activity.is_empty());
+
+        let run = find("agy-run");
+        assert_eq!(run.summary, "Đang tiến hành kiểm tra workspace.");
+        assert_eq!(run.activity, "Chạy cargo test");
+
+        let fb = find("agy-hub-fallback");
+        assert_eq!(fb.summary, "Fallback từ hub.db");
+
+        let multi = find("agy-multi");
+        assert_eq!(multi.summary, "Tóm tắt từ multi-agent ledger");
+
+        let legacy = find("cline-legacy");
+        assert_eq!(
+            legacy.summary,
+            "Đã backfill summary từ agent_session_message"
+        );
     }
 }

@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use rusqlite::types::ValueRef;
 use serde::Deserialize;
@@ -22,6 +24,8 @@ pub(crate) const MAX_SUBAGENT_LINEAGE_DEPTH: usize = 10;
 const MAX_SYSTEM_TASK_CHARS: usize = 800;
 const MAX_ACTIVITY_CHARS: usize = 90;
 const MAX_SUMMARY_CHARS: usize = 120;
+const PREVIEW_TAIL_BYTES: u64 = 64 * 1024;
+const MAX_PREVIEW_CACHE_ENTRIES: usize = 2048;
 
 const MODERN_TOP_LEVEL_SUMMARIES_SQL: &str = "SELECT conversation_id, title, workspace_uris, status, project_id, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_modified_time FROM conversation_summaries WHERE COALESCE(TRIM(parent_conversation_id), '') = '' AND COALESCE(nesting_depth, 0) <= 0 ORDER BY last_modified_time DESC LIMIT ?1";
 const LEGACY_TOP_LEVEL_SUMMARIES_SQL: &str = "SELECT conversation_id, title, workspace_uris, status, '' AS project_id, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_modified_time FROM conversation_summaries WHERE COALESCE(TRIM(parent_conversation_id), '') = '' AND COALESCE(nesting_depth, 0) <= 0 ORDER BY last_modified_time DESC LIMIT ?1";
@@ -99,6 +103,25 @@ pub struct SubagentTranscriptDetails {
     pub messages: Vec<ChatMessage>,
     pub summary: String,
     pub activity: String,
+}
+
+/// Lightweight preview (`summary` + current turn `activity`) extracted from an Antigravity transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TranscriptPreview {
+    pub summary: String,
+    pub activity: String,
+}
+
+#[derive(Debug, Clone)]
+struct CachedTranscriptPreview {
+    file_len: u64,
+    modified_ns: u128,
+    preview: TranscriptPreview,
+}
+
+fn transcript_preview_cache() -> &'static Mutex<HashMap<PathBuf, CachedTranscriptPreview>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTranscriptPreview>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Decodes a JSON array of workspace `file://` URIs into normalized filesystem paths,
@@ -690,6 +713,178 @@ pub fn parse_subagent_transcript_details(
     parse_transcript_internal(transcript_path, subagent_id, true)
 }
 
+/// Extracts a lightweight [`TranscriptPreview`] (`summary` and latest turn `activity`) from a
+/// top-level Antigravity `transcript.jsonl`, using a process-wide `(size, mtime)` cache and
+/// tail-read fast path so periodic workspace refreshes stay fast.
+pub fn extract_transcript_preview(transcript_path: &Path) -> Result<TranscriptPreview, CoreError> {
+    let meta = match std::fs::metadata(transcript_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TranscriptPreview::default());
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let file_len = meta.len();
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    if let Ok(cache) = transcript_preview_cache().lock()
+        && let Some(entry) = cache.get(transcript_path)
+        && entry.file_len == file_len
+        && entry.modified_ns == modified_ns
+    {
+        return Ok(entry.preview.clone());
+    }
+
+    let preview = if file_len > PREVIEW_TAIL_BYTES {
+        let (tail_preview, saw_user_boundary, has_non_synthetic) =
+            scan_transcript_preview_from(transcript_path, file_len - PREVIEW_TAIL_BYTES)?;
+        if has_non_synthetic && saw_user_boundary {
+            tail_preview
+        } else {
+            scan_transcript_preview_from(transcript_path, 0)?.0
+        }
+    } else {
+        scan_transcript_preview_from(transcript_path, 0)?.0
+    };
+
+    if let Ok(mut cache) = transcript_preview_cache().lock() {
+        if cache.len() >= MAX_PREVIEW_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(
+            transcript_path.to_path_buf(),
+            CachedTranscriptPreview {
+                file_len,
+                modified_ns,
+                preview: preview.clone(),
+            },
+        );
+    }
+
+    Ok(preview)
+}
+
+#[derive(Default)]
+struct ActivityAccumulator {
+    turn_focus: String,
+    turn_step: String,
+    last_tool_activity: String,
+    last_non_generic_thinking: String,
+    last_was_user_prompt: bool,
+    saw_user_boundary: bool,
+}
+
+impl ActivityAccumulator {
+    fn observe(&mut self, pl: &ParsedTranscriptLine) {
+        let is_user = pl.source.contains("USER") || pl.step_type == "USER_INPUT";
+        if is_user {
+            let stripped = strip_handoff_context(&pl.content);
+            if extract_user_request(&pl.content).is_some() || !stripped.contains("<SYSTEM_MESSAGE>")
+            {
+                self.turn_focus.clear();
+                self.turn_step.clear();
+                self.last_tool_activity.clear();
+                self.last_non_generic_thinking.clear();
+                self.last_was_user_prompt = true;
+                self.saw_user_boundary = true;
+            }
+        } else if pl.source != "SYSTEM" {
+            self.last_was_user_prompt = false;
+            self.last_non_generic_thinking.clear();
+            let thinking_trimmed = pl.thinking.trim();
+            if !thinking_trimmed.is_empty() {
+                self.last_non_generic_thinking = thinking_trimmed.to_string();
+            }
+            for (tool_name, args_opt, _) in extract_all_tool_calls(pl.tool_calls.as_ref()) {
+                let lower = tool_name.trim().to_ascii_lowercase();
+                if lower == "update_focus" {
+                    let focus = format_tool_activity(&tool_name, args_opt.as_ref());
+                    if !focus.is_empty() {
+                        self.turn_focus = focus;
+                    }
+                } else if lower == "update_steps" {
+                    self.turn_step = format_tool_activity(&tool_name, args_opt.as_ref());
+                } else {
+                    let act = format_tool_activity(&tool_name, args_opt.as_ref());
+                    if !act.is_empty() {
+                        self.last_tool_activity = act;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> String {
+        if !self.turn_focus.is_empty() {
+            self.turn_focus
+        } else if !self.turn_step.is_empty() {
+            self.turn_step
+        } else if !self.last_tool_activity.is_empty() {
+            self.last_tool_activity
+        } else if !self.last_non_generic_thinking.is_empty() {
+            "Đang suy nghĩ...".to_string()
+        } else if self.last_was_user_prompt {
+            "Đang phân tích yêu cầu...".to_string()
+        } else {
+            String::new()
+        }
+    }
+}
+
+fn scan_transcript_preview_from(
+    transcript_path: &Path,
+    start_offset: u64,
+) -> Result<(TranscriptPreview, bool, bool), CoreError> {
+    let mut by_step = BTreeMap::new();
+    let mut subagent_system_step: Option<i64> = None;
+    let mut activity_acc = ActivityAccumulator::default();
+
+    stream_transcript_steps_from_offset(
+        transcript_path,
+        start_offset,
+        |effective_step, raw_step| {
+            let step_type = raw_step.step_type.as_deref().unwrap_or("").trim();
+            let source = raw_step.source.as_deref().unwrap_or("").trim();
+            let is_user = source.contains("USER") || step_type == "USER_INPUT";
+            if step_type == "GENERIC" || (!is_user && source == "SYSTEM") {
+                return;
+            }
+            let pl = ParsedTranscriptLine {
+                effective_step,
+                source: source.to_string(),
+                step_type: step_type.to_string(),
+                status: raw_step.status.as_deref().unwrap_or("").trim().to_string(),
+                created_at: raw_step.created_at,
+                content: raw_step.content.unwrap_or_default(),
+                thinking: raw_step.thinking.unwrap_or_default(),
+                model: raw_step.model.as_deref().unwrap_or("").trim().to_string(),
+                tool_calls: raw_step.tool_calls,
+                content_truncated: false,
+            };
+            activity_acc.observe(&pl);
+            if let Some((step, msg)) = build_chat_message("", pl, false, &mut subagent_system_step)
+            {
+                by_step.insert(step, msg);
+            }
+        },
+    )?;
+
+    let messages: Vec<ChatMessage> = by_step.into_values().collect();
+    let (summary, has_non_synthetic) = extract_summary_from_messages_with_kind(&messages);
+    let saw_user_boundary = activity_acc.saw_user_boundary;
+    let activity = activity_acc.finish();
+    Ok((
+        TranscriptPreview { summary, activity },
+        saw_user_boundary,
+        has_non_synthetic,
+    ))
+}
+
 fn parse_transcript_internal(
     transcript_path: &Path,
     session_id: &str,
@@ -707,49 +902,11 @@ fn parse_transcript_internal(
 
     let mut by_step = BTreeMap::new();
     let mut subagent_system_step: Option<i64> = None;
-    let mut turn_focus = String::new();
-    let mut turn_step = String::new();
-    let mut last_tool_activity = String::new();
-    let mut last_non_generic_thinking = String::new();
-    let mut last_was_user_prompt = false;
+    let mut activity_acc = ActivityAccumulator::default();
 
     for pl in parsed_lines {
         if is_subagent {
-            let is_user = pl.source.contains("USER") || pl.step_type == "USER_INPUT";
-            if is_user {
-                let stripped = strip_handoff_context(&pl.content);
-                if extract_user_request(&pl.content).is_some()
-                    || !stripped.contains("<SYSTEM_MESSAGE>")
-                {
-                    turn_focus.clear();
-                    turn_step.clear();
-                    last_tool_activity.clear();
-                    last_was_user_prompt = true;
-                }
-            } else if pl.source != "SYSTEM" {
-                last_was_user_prompt = false;
-                last_non_generic_thinking.clear();
-                let thinking_trimmed = pl.thinking.trim();
-                if !thinking_trimmed.is_empty() {
-                    last_non_generic_thinking = thinking_trimmed.to_string();
-                }
-                for (tool_name, args_opt, _) in extract_all_tool_calls(pl.tool_calls.as_ref()) {
-                    let lower = tool_name.trim().to_ascii_lowercase();
-                    if lower == "update_focus" {
-                        let focus = format_tool_activity(&tool_name, args_opt.as_ref());
-                        if !focus.is_empty() {
-                            turn_focus = focus;
-                        }
-                    } else if lower == "update_steps" {
-                        turn_step = format_tool_activity(&tool_name, args_opt.as_ref());
-                    } else {
-                        let act = format_tool_activity(&tool_name, args_opt.as_ref());
-                        if !act.is_empty() {
-                            last_tool_activity = act;
-                        }
-                    }
-                }
-            }
+            activity_acc.observe(&pl);
         }
 
         if let Some((effective_step, msg)) =
@@ -771,35 +928,8 @@ fn parse_transcript_internal(
             activity: String::new(),
         });
     }
-    let mut summary = String::new();
-    for msg in messages.iter().rev() {
-        let trimmed = msg.content.trim();
-        if trimmed.is_empty() || is_synthetic_tool_summary(trimmed, &msg.tool_name) {
-            continue;
-        }
-        summary = clean_summary_text(trimmed);
-        break;
-    }
-    if summary.is_empty()
-        && let Some(last) = messages.last()
-        && !last.content.trim().is_empty()
-    {
-        summary = clean_summary_text(&last.content);
-    }
-
-    let activity = if !turn_focus.is_empty() {
-        turn_focus
-    } else if !turn_step.is_empty() {
-        turn_step
-    } else if !last_tool_activity.is_empty() {
-        last_tool_activity
-    } else if !last_non_generic_thinking.is_empty() {
-        "Đang suy nghĩ...".to_string()
-    } else if last_was_user_prompt {
-        "Đang phân tích yêu cầu...".to_string()
-    } else {
-        String::new()
-    };
+    let summary = extract_summary_from_messages(&messages);
+    let activity = activity_acc.finish();
 
     Ok(SubagentTranscriptDetails {
         messages,
@@ -968,13 +1098,31 @@ fn build_chat_message(
     ))
 }
 
-fn stream_transcript_steps<F>(path: &Path, mut on_step: F) -> Result<(), CoreError>
+fn stream_transcript_steps<F>(path: &Path, on_step: F) -> Result<(), CoreError>
 where
     F: FnMut(i64, RawTranscriptStep),
 {
-    let file = File::open(path)?;
+    stream_transcript_steps_from_offset(path, 0, on_step)
+}
+
+fn stream_transcript_steps_from_offset<F>(
+    path: &Path,
+    start_offset: u64,
+    mut on_step: F,
+) -> Result<(), CoreError>
+where
+    F: FnMut(i64, RawTranscriptStep),
+{
+    let mut file = File::open(path)?;
+    if start_offset > 0 {
+        file.seek(SeekFrom::Start(start_offset))?;
+    }
     let mut reader = BufReader::new(file);
     let mut line_buf = Vec::new();
+    if start_offset > 0 {
+        // Discard the partial first line after seeking into the middle of the file.
+        let _ = reader.read_until(b'\n', &mut line_buf)?;
+    }
     let mut tracker = EffectiveStepTracker::default();
 
     loop {
@@ -1515,14 +1663,62 @@ fn is_synthetic_tool_summary(content: &str, tool_name: &str) -> bool {
         || content.starts_with(&format!("{tool_name}:"))
 }
 
-fn clean_summary_text(content: &str) -> String {
-    let first_line = content
+/// Cleans arbitrary message text into a concise single-line session summary,
+/// stripping handoff markers and truncating cleanly at `120` Unicode scalar chars.
+pub fn clean_session_summary(content: &str) -> String {
+    let stripped = strip_handoff_context(content);
+    let trimmed_left = stripped.trim_start_matches([' ', '\t', '\r', '\n']);
+    if trimmed_left.starts_with(HANDOFF_START_MARKER) {
+        return String::new();
+    }
+    let first_line = stripped
         .trim()
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or("");
     truncate_chars_with_ellipsis(first_line, MAX_SUMMARY_CHARS)
+}
+
+/// Extracts the latest meaningful single-line summary from ordered chat messages,
+/// preferring non-synthetic non-system messages and falling back to the last message if needed.
+pub fn extract_summary_from_messages(messages: &[ChatMessage]) -> String {
+    extract_summary_from_messages_with_kind(messages).0
+}
+
+fn extract_summary_from_messages_with_kind(messages: &[ChatMessage]) -> (String, bool) {
+    for msg in messages.iter().rev() {
+        if msg.is_branch_context || msg.role == "system" {
+            continue;
+        }
+        let trimmed = msg.content.trim();
+        if trimmed.is_empty() || is_synthetic_tool_summary(trimmed, &msg.tool_name) {
+            continue;
+        }
+        let cleaned = clean_session_summary(trimmed);
+        if !cleaned.is_empty() {
+            return (cleaned, true);
+        }
+    }
+    for msg in messages.iter().rev() {
+        if msg.is_branch_context || msg.role == "system" {
+            continue;
+        }
+        let cleaned = clean_session_summary(&msg.content);
+        if !cleaned.is_empty() {
+            return (cleaned, false);
+        }
+    }
+    // For subagent transcripts that only have an opening system task message.
+    if let Some(last) = messages.last()
+        && !last.is_branch_context
+    {
+        let cleaned = clean_session_summary(&last.content);
+        if !cleaned.is_empty() {
+            return (cleaned, false);
+        }
+    }
+    (String::new(), false)
 }
 
 fn is_ascii_word_byte(b: u8) -> bool {
@@ -2774,5 +2970,129 @@ mod tests {
         assert_eq!(msgs[2].step_index, 5);
         assert_eq!(msgs[2].tool_name, "invoke_subagent");
         assert!(msgs[2].spawned_subagents.is_empty());
+    }
+
+    #[test]
+    fn clean_session_summary_strips_handoff_markers_and_truncates() {
+        let with_handoff = format!(
+            "{HANDOFF_START_MARKER}\nContext block\n{HANDOFF_END_MARKER}\n\n  Đã xong phần kiểm tra.\nDòng hai"
+        );
+        assert_eq!(
+            clean_session_summary(&with_handoff),
+            "Đã xong phần kiểm tra."
+        );
+
+        let unterminated = format!("{HANDOFF_START_MARKER}\nTruncated context without end marker");
+        assert_eq!(clean_session_summary(&unterminated), "");
+
+        let long = "a".repeat(150);
+        let cleaned = clean_session_summary(&long);
+        assert_eq!(cleaned.chars().count(), MAX_SUMMARY_CHARS);
+        assert!(cleaned.ends_with("..."));
+    }
+
+    #[test]
+    fn extract_summary_from_messages_skips_synthetic_system_and_branch_context() {
+        let msgs = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: "System instruction".to_string(),
+                ..ChatMessage::default()
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: "Kiểm tra bug".to_string(),
+                ..ChatMessage::default()
+            },
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: "Đã tìm thấy nguyên nhân ở workspace.rs\nChi tiết thêm".to_string(),
+                ..ChatMessage::default()
+            },
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: "Running command: cargo test".to_string(),
+                tool_name: "run_command".to_string(),
+                ..ChatMessage::default()
+            },
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: "Branch context summary".to_string(),
+                is_branch_context: true,
+                ..ChatMessage::default()
+            },
+        ];
+        assert_eq!(
+            extract_summary_from_messages(&msgs),
+            "Đã tìm thấy nguyên nhân ở workspace.rs"
+        );
+
+        let only_tool = vec![ChatMessage {
+            role: "assistant".to_string(),
+            content: "Running command: ls".to_string(),
+            tool_name: "run_command".to_string(),
+            ..ChatMessage::default()
+        }];
+        assert_eq!(
+            extract_summary_from_messages(&only_tool),
+            "Running command: ls"
+        );
+    }
+
+    #[test]
+    fn extract_transcript_preview_reads_summary_activity_large_tail_and_updates_on_change() {
+        let dir = TempDir::new("transcript-preview");
+        let tx_path = dir.path().join("transcript.jsonl");
+        let lines = [
+            r#"{"step_index":0,"source":"USER","type":"USER_INPUT","content":"<USER_REQUEST>\nKiểm tra session description\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Đã xác định xong nguyên nhân thiếu description.\nChi tiết...","tool_calls":[{"name":"read_file","args":{"Path":"/repo/workspace.rs"}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo test","toolSummary":"Chạy unit test"}}]}"#,
+        ]
+        .join("\n");
+        std::fs::write(&tx_path, &lines).unwrap();
+
+        let preview = extract_transcript_preview(&tx_path).unwrap();
+        assert_eq!(
+            preview.summary,
+            "Đã xác định xong nguyên nhân thiếu description."
+        );
+        assert_eq!(preview.activity, "Chạy unit test");
+
+        // Appending a new reply invalidates the cache and refreshes preview.
+        let updated = format!(
+            "{lines}\n{}",
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Hoàn tất cập nhật và toàn bộ test đã xanh."}"#
+        );
+        std::fs::write(&tx_path, updated).unwrap();
+        let refreshed = extract_transcript_preview(&tx_path).unwrap();
+        assert_eq!(
+            refreshed.summary,
+            "Hoàn tất cập nhật và toàn bộ test đã xanh."
+        );
+
+        // Large file (> 64 KiB) whose tail only has synthetic tool calls falls back cleanly.
+        let large_path = dir.path().join("large_transcript.jsonl");
+        let mut large = String::new();
+        large.push_str(
+            r#"{"step_index":0,"source":"USER","type":"USER_INPUT","content":"<USER_REQUEST>\nPrompt đầu tiên\n</USER_REQUEST>"}"#,
+        );
+        large.push('\n');
+        large.push_str(
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Tóm tắt quan trọng trước loạt tool dài."}"#,
+        );
+        large.push('\n');
+        let padding_arg = "x".repeat(4096);
+        for step in 2..24 {
+            large.push_str(&format!(
+                r#"{{"step_index":{step},"source":"MODEL","type":"PLANNER_RESPONSE","content":"","tool_calls":[{{"name":"read_file","args":{{"Path":"/repo/{padding_arg}.rs"}}}}]}}"#
+            ));
+            large.push('\n');
+        }
+        std::fs::write(&large_path, large).unwrap();
+        let large_preview = extract_transcript_preview(&large_path).unwrap();
+        assert_eq!(
+            large_preview.summary,
+            "Tóm tắt quan trọng trước loạt tool dài."
+        );
     }
 }

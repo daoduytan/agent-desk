@@ -3,7 +3,10 @@ use std::path::Path;
 
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
-use agent_desk_core::agent_store::agent_type_from_session_id;
+use agent_desk_core::agent_store::{
+    SESSION_STOPPED_SUMMARY, agent_type_from_session_id, format_error_summary,
+};
+use agent_desk_core::antigravity::clean_session_summary;
 use agent_desk_core::auto_approve::AutoApproveConfig;
 use agent_desk_core::coding_agent_quota::CodingAgentQuota;
 use agent_desk_core::coding_agents::{AgentDiscoveryStatus, CodingAgentSettings};
@@ -178,6 +181,7 @@ impl ServerLiveState {
                     workspace_path: workspace_path.clone(),
                     project_name: resolved_project,
                     title: title_from_prompt_or_attachments(prompt, attachments),
+                    summary: clean_session_summary(prompt),
                     status: SessionStatus::Running,
                     lifecycle_state: SessionLifecycleState::Active,
                     is_multi_agent: false,
@@ -223,6 +227,12 @@ impl ServerLiveState {
                     },
                 );
                 self.update_synthetic_session_status(session_id, SessionStatus::Running, now_ms);
+                if let Some(synth) = self.synthetic_sessions.get_mut(session_id) {
+                    synth.activity.clear();
+                    if synth.summary.trim().is_empty() {
+                        synth.summary = clean_session_summary(prompt);
+                    }
+                }
             }
             AcpEvent::Update {
                 session_id,
@@ -241,7 +251,14 @@ impl ServerLiveState {
                         let turn = self.streaming_turn_or_minimal(session_id, now_ms);
                         turn.thought_text.push_str(text);
                     }
-                    AcpUpdateKind::ToolActivity | AcpUpdateKind::OtherSummary => {}
+                    AcpUpdateKind::ToolActivity | AcpUpdateKind::OtherSummary => {
+                        let cleaned = clean_session_summary(text);
+                        if !cleaned.is_empty()
+                            && let Some(synth) = self.synthetic_sessions.get_mut(session_id)
+                        {
+                            synth.activity = cleaned;
+                        }
+                    }
                 }
             }
             AcpEvent::PermissionRequested(info) => {
@@ -260,6 +277,16 @@ impl ServerLiveState {
                 error,
             } => {
                 let finished_turn = self.streaming_turns.remove(session_id);
+                let completed_summary = if let Some(err) = error {
+                    Some(format_error_summary(err))
+                } else if *cancelled {
+                    Some(SESSION_STOPPED_SUMMARY.to_string())
+                } else if let Some(turn) = finished_turn.as_ref() {
+                    let cleaned = clean_session_summary(&turn.assistant_text);
+                    (!cleaned.is_empty()).then_some(cleaned)
+                } else {
+                    None
+                };
                 if !*cancelled
                     && error.is_none()
                     && let Some(turn) = finished_turn
@@ -282,6 +309,12 @@ impl ServerLiveState {
                     self.update_synthetic_session_status(session_id, SessionStatus::Error, now_ms);
                 } else {
                     self.update_synthetic_session_status(session_id, SessionStatus::Idle, now_ms);
+                }
+                if let Some(synth) = self.synthetic_sessions.get_mut(session_id) {
+                    synth.activity.clear();
+                    if let Some(summary) = completed_summary {
+                        synth.summary = summary;
+                    }
                 }
             }
             AcpEvent::ModelsDiscovered {
@@ -1470,5 +1503,57 @@ mod tests {
         assert!(live.pending_permissions.contains_key(ls_id));
         assert!(live.pending_permissions.contains_key(hook_id));
         assert!(!live.pending_permissions.contains_key(acp_id));
+    }
+
+    #[test]
+    fn synthetic_session_tracks_summary_and_activity_across_turn_lifecycle() {
+        let mut live = ServerLiveState::default();
+        live.apply_acp_event(
+            &AcpEvent::SessionCreated {
+                session_id: "cline-live-1".to_string(),
+                workspace_path: "/ws/app".to_string(),
+                project_name: "app".to_string(),
+                prompt: "Phân tích bug\nChi tiết".to_string(),
+                attachments: Vec::new(),
+            },
+            1_000,
+        );
+        assert_eq!(
+            live.synthetic_sessions["cline-live-1"].summary,
+            "Phân tích bug"
+        );
+
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "cline-live-1".to_string(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "Đang đọc workspace.rs".to_string(),
+            },
+            1_100,
+        );
+        assert_eq!(
+            live.synthetic_sessions["cline-live-1"].activity,
+            "Đang đọc workspace.rs"
+        );
+
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "cline-live-1".to_string(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "Đã tìm ra nguyên nhân gốc.\nXem chi tiết".to_string(),
+            },
+            1_200,
+        );
+        live.apply_acp_event(
+            &AcpEvent::TurnCompleted {
+                session_id: "cline-live-1".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            1_300,
+        );
+        let sess = &live.synthetic_sessions["cline-live-1"];
+        assert_eq!(sess.summary, "Đã tìm ra nguyên nhân gốc.");
+        assert!(sess.activity.is_empty());
     }
 }

@@ -353,6 +353,52 @@ pub fn load_multi_agent_messages(store: &SettingsStore, primary_id: &str) -> Vec
     messages
 }
 
+/// Extracts the latest single-line summary for each requested multi-agent primary session ID
+/// in a single scan of `BUCKET_MULTI_AGENT_MESSAGE`.
+pub fn load_latest_multi_agent_summaries(
+    store: &SettingsStore,
+    needed_ids: &std::collections::HashSet<String>,
+) -> HashMap<String, String> {
+    if needed_ids.is_empty() {
+        return HashMap::new();
+    }
+    let rows = match store.list_bucket(BUCKET_MULTI_AGENT_MESSAGE) {
+        Ok(rows) => rows,
+        Err(err) => {
+            eprintln!("[agent-desk] warning: failed to list multi_agent_message: {err}");
+            return HashMap::new();
+        }
+    };
+    let mut by_session: HashMap<String, Vec<ChatMessage>> = HashMap::new();
+    for (id, payload) in rows {
+        let Some((sid, _)) = id.rsplit_once(':') else {
+            continue;
+        };
+        if !needed_ids.contains(sid) {
+            continue;
+        }
+        if let Ok(msg) = serde_json::from_str::<ChatMessage>(&payload)
+            && msg.session_id.trim() == sid
+        {
+            by_session.entry(sid.to_string()).or_default().push(msg);
+        }
+    }
+    let mut out = HashMap::with_capacity(by_session.len());
+    for (sid, mut msgs) in by_session {
+        msgs.sort_by(|a, b| {
+            a.step_index
+                .cmp(&b.step_index)
+                .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let summary = crate::antigravity::extract_summary_from_messages(&msgs);
+        if !summary.is_empty() {
+            out.insert(sid, summary);
+        }
+    }
+    out
+}
+
 /// Saves (inserts or replaces) one message in the `multi_agent_message` ledger.
 pub fn save_multi_agent_message(store: &SettingsStore, msg: &ChatMessage) -> Result<(), CoreError> {
     let sid = msg.session_id.trim();
@@ -468,10 +514,11 @@ fn next_source_step_for(
         .unwrap_or(0)
 }
 
-fn update_agent_session_status(
+fn update_agent_session_status_and_summary(
     store: &SettingsStore,
     session_id: &str,
     status: SessionStatus,
+    summary: Option<String>,
     now_ms: i64,
 ) {
     if let Some(mut sess) = load_agent_sessions(store)
@@ -479,6 +526,14 @@ fn update_agent_session_status(
         .find(|s| s.id == session_id)
     {
         sess.status = status;
+        if status != SessionStatus::Running {
+            sess.activity.clear();
+        }
+        if let Some(next_summary) = summary
+            && !next_summary.trim().is_empty()
+        {
+            sess.summary = next_summary;
+        }
         sess.updated_at_ms = now_ms;
         let _ = save_agent_session(store, &sess);
     }
@@ -575,7 +630,13 @@ pub fn record_multi_agent_acp_event(
                 };
                 save_multi_agent_message(store, &user_msg)?;
             }
-            update_agent_session_status(store, session_id, SessionStatus::Running, now_ms);
+            update_agent_session_status_and_summary(
+                store,
+                session_id,
+                SessionStatus::Running,
+                None,
+                now_ms,
+            );
             Ok(true)
         }
         AcpEvent::Update {
@@ -647,7 +708,9 @@ pub fn record_multi_agent_acp_event(
             Ok(true)
         }
         AcpEvent::TurnCompleted {
-            session_id, error, ..
+            session_id,
+            cancelled,
+            error,
         } => {
             if let Some(mut meta) = meta_opt {
                 meta.updated_at_ms = now_ms.max(meta.updated_at_ms);
@@ -658,8 +721,23 @@ pub fn record_multi_agent_acp_event(
             } else {
                 SessionStatus::Idle
             };
-            update_agent_session_status(store, session_id, status, now_ms);
             let _ = normalize_session_message_order(store, session_id, now_ms)?;
+            let next_summary = if let Some(err) = error {
+                Some(crate::agent_store::format_error_summary(err))
+            } else if *cancelled {
+                Some(crate::agent_store::SESSION_STOPPED_SUMMARY.to_string())
+            } else {
+                let ledger = load_multi_agent_messages(store, session_id);
+                let extracted = crate::antigravity::extract_summary_from_messages(&ledger);
+                (!extracted.is_empty()).then_some(extracted)
+            };
+            update_agent_session_status_and_summary(
+                store,
+                session_id,
+                status,
+                next_summary,
+                now_ms,
+            );
             Ok(true)
         }
         _ => Ok(false),

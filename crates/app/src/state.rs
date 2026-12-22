@@ -11,7 +11,10 @@ use crate::project_manager_state::ProjectManagerState;
 use crate::remote_access_state::RemoteAccessModalState;
 use crate::voice_state::DesktopVoiceState;
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
-use agent_desk_core::agent_store::agent_type_from_session_id;
+use agent_desk_core::agent_store::{
+    SESSION_STOPPED_SUMMARY, agent_type_from_session_id, format_error_summary,
+};
+use agent_desk_core::antigravity::clean_session_summary;
 use agent_desk_core::attachments::{
     ATTACHMENT_KIND_UPLOAD, ATTACHMENT_KIND_WORKSPACE, EMPTY_ATTACHMENT_PROMPT_FALLBACK,
 };
@@ -2338,6 +2341,21 @@ impl WorkspaceState {
         }
     }
 
+    /// Returns the active one-line activity text for a running session, preferring live
+    /// streaming turn activity over the disk snapshot activity.
+    pub fn effective_session_activity<'a>(&'a self, session: &'a Session) -> &'a str {
+        if self.effective_session_status(session) != SessionStatus::Running {
+            return "";
+        }
+        if let Some(turn) = self.streaming_turns.get(&session.id) {
+            let live = turn.activity.trim();
+            if !live.is_empty() {
+                return live;
+            }
+        }
+        session.activity.trim()
+    }
+
     /// Returns `true` when `session` is currently waiting on active or permission-blocked subagents.
     pub fn effective_waiting_subagents(&self, session: &Session) -> bool {
         let sid = session.id.trim();
@@ -3714,6 +3732,7 @@ impl WorkspaceState {
                     workspace_path,
                     project_name: resolved_project,
                     title: title_from_prompt(&prompt),
+                    summary: clean_session_summary(&prompt),
                     parent_session_id: draft_parent_id.clone(),
                     branch_origin: draft_branch_origin,
                     group_id: draft_group_id,
@@ -3888,7 +3907,7 @@ impl WorkspaceState {
                 cancelled,
                 error,
             } => {
-                self.streaming_turns.remove(&session_id);
+                let finished_turn = self.streaming_turns.remove(&session_id);
                 self.streaming_pending_assistant_break.remove(&session_id);
                 self.streaming_pending_thinking_break.remove(&session_id);
                 self.pending_permissions.retain(|id, perm| {
@@ -3898,6 +3917,17 @@ impl WorkspaceState {
                     .retain(|id, _| self.pending_permissions.contains_key(id));
                 self.invalidate_session_diff(&session_id);
 
+                let completed_summary = if let Some(err) = error.as_deref() {
+                    Some(format_error_summary(err))
+                } else if cancelled {
+                    Some(SESSION_STOPPED_SUMMARY.to_string())
+                } else if let Some(turn) = finished_turn.as_ref() {
+                    let cleaned = clean_session_summary(&turn.assistant_text);
+                    (!cleaned.is_empty()).then_some(cleaned)
+                } else {
+                    None
+                };
+
                 let has_error = error.is_some();
                 let final_synth_status = if has_error {
                     SessionStatus::Error
@@ -3905,6 +3935,23 @@ impl WorkspaceState {
                     SessionStatus::Idle
                 };
                 self.update_synthetic_session_status(&session_id, final_synth_status, now_ms);
+                if let Some(synth) = self.synthetic_sessions.get_mut(&session_id) {
+                    synth.activity.clear();
+                    if let Some(ref summary) = completed_summary {
+                        synth.summary = summary.clone();
+                    }
+                }
+                if let Some(snap_sess) = self
+                    .snapshot
+                    .sessions
+                    .iter_mut()
+                    .find(|session| session.id == session_id)
+                {
+                    snap_sess.activity.clear();
+                    if let Some(ref summary) = completed_summary {
+                        snap_sess.summary = summary.clone();
+                    }
+                }
                 if let Some(base_status) = self.base_session_statuses.get_mut(&session_id) {
                     *base_status = final_synth_status;
                 }
@@ -18007,5 +18054,63 @@ mod tests {
         assert_eq!(popup.selected_index, 1);
         popup.move_selection(1, 2);
         assert_eq!(popup.selected_index, 0);
+    }
+
+    #[test]
+    fn live_turn_updates_effective_activity_and_populates_summary_on_completion() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.apply_acp_event(
+            AcpEvent::SessionCreated {
+                session_id: "agy-live-sum".to_string(),
+                workspace_path: "/ws/app".to_string(),
+                project_name: "app".to_string(),
+                prompt: "Kiểm tra summary live".to_string(),
+                attachments: Vec::new(),
+            },
+            1_000,
+        );
+        state.apply_acp_event(
+            AcpEvent::Update {
+                session_id: "agy-live-sum".to_string(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "Đang chạy cargo test".to_string(),
+            },
+            1_100,
+        );
+        let running = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "agy-live-sum")
+            .unwrap();
+        assert_eq!(
+            state.effective_session_activity(running),
+            "Đang chạy cargo test"
+        );
+
+        state.apply_acp_event(
+            AcpEvent::Update {
+                session_id: "agy-live-sum".to_string(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "Đã hoàn tất cập nhật live summary.\nDòng phụ".to_string(),
+            },
+            1_200,
+        );
+        state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "agy-live-sum".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            1_300,
+        );
+        let done = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "agy-live-sum")
+            .unwrap();
+        assert_eq!(done.summary, "Đã hoàn tất cập nhật live summary.");
+        assert_eq!(state.effective_session_activity(done), "");
     }
 }

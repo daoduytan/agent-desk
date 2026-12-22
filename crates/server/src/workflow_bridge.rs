@@ -1031,6 +1031,14 @@ mod tests {
 
         // 3. Falls back to session.summary when transcript has no assistant answer.
         let _ = std::fs::remove_file(&tx_path);
+        runner
+            .live
+            .write()
+            .unwrap()
+            .synthetic_sessions
+            .get_mut(sid)
+            .unwrap()
+            .summary = "From summary".to_string();
         assert_eq!(runner.extract_session_output(sid), "From summary");
 
         runner.acp.shutdown();

@@ -4,11 +4,31 @@
 //! - bucket `agent_session`, id = app session id (`<prefix><base>`), payload = JSON [`Session`].
 //! - bucket `agent_session_message`, id = `<session_id>:<step zero-padded>`, payload = JSON [`ChatMessage`].
 
+use std::collections::{HashMap, HashSet};
+
 use crate::acp::{AcpEvent, AcpUpdateKind};
+use crate::antigravity::{clean_session_summary, extract_summary_from_messages};
 use crate::models::{
     AgentType, ChatMessage, CoreError, Session, SessionLifecycleState, SessionStatus,
 };
 use crate::settings_store::SettingsStore;
+
+/// Summary shown when a user stops/cancels an active turn.
+pub const SESSION_STOPPED_SUMMARY: &str = "Đã dừng bởi người dùng";
+
+/// Formats an error string into a concise single-line session summary.
+pub fn format_error_summary(err: &str) -> String {
+    let cleaned = clean_session_summary(err);
+    if cleaned.is_empty() {
+        return "Lỗi xử lý".to_string();
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.starts_with("error:") || lower.starts_with("lỗi:") {
+        cleaned
+    } else {
+        clean_session_summary(&format!("Lỗi: {cleaned}"))
+    }
+}
 
 /// Bucket holding JSON-encoded [`Session`] records created by the app for non-hub agents.
 pub const AGENT_SESSION_BUCKET: &str = "agent_session";
@@ -158,6 +178,52 @@ pub fn load_agent_messages(store: &SettingsStore, session_id: &str) -> Vec<ChatM
     messages
 }
 
+/// Extracts the latest single-line summary for each requested app-managed session ID
+/// in a single scan of `AGENT_MESSAGE_BUCKET`.
+pub fn load_latest_agent_summaries(
+    store: &SettingsStore,
+    needed_ids: &HashSet<String>,
+) -> HashMap<String, String> {
+    if needed_ids.is_empty() {
+        return HashMap::new();
+    }
+    let rows = match store.list_bucket(AGENT_MESSAGE_BUCKET) {
+        Ok(rows) => rows,
+        Err(err) => {
+            eprintln!("[agent-desk] warning: failed to list agent_session_message bucket: {err}");
+            return HashMap::new();
+        }
+    };
+    let mut by_session: HashMap<String, Vec<ChatMessage>> = HashMap::new();
+    for (id, payload) in rows {
+        let Some((sid, _)) = id.rsplit_once(':') else {
+            continue;
+        };
+        if !needed_ids.contains(sid) {
+            continue;
+        }
+        if let Ok(msg) = serde_json::from_str::<ChatMessage>(&payload)
+            && msg.session_id.trim() == sid
+        {
+            by_session.entry(sid.to_string()).or_default().push(msg);
+        }
+    }
+    let mut out = HashMap::with_capacity(by_session.len());
+    for (sid, mut msgs) in by_session {
+        msgs.sort_by(|a, b| {
+            a.step_index
+                .cmp(&b.step_index)
+                .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let summary = extract_summary_from_messages(&msgs);
+        if !summary.is_empty() {
+            out.insert(sid, summary);
+        }
+    }
+    out
+}
+
 fn load_session_opt(store: &SettingsStore, session_id: &str) -> Option<Session> {
     load_agent_sessions(store)
         .into_iter()
@@ -204,11 +270,15 @@ pub fn record_agent_session_created(
         id: session_id.to_string(),
         agent_type: agent_type.clone(),
         title: title_from_prompt(prompt, agent_type),
+        summary: clean_session_summary(prompt),
         lifecycle_state: SessionLifecycleState::Active,
         ..Session::default()
     });
     if session.title.trim().is_empty() {
         session.title = title_from_prompt(prompt, agent_type);
+    }
+    if session.summary.trim().is_empty() {
+        session.summary = clean_session_summary(prompt);
     }
     session.agent_type = agent_type.clone();
     session.workspace_path = workspace_path.to_string();
@@ -299,7 +369,11 @@ pub fn record_agent_acp_event(
             });
             if already_recorded {
                 if let Some(mut session) = load_session_opt(store, session_id) {
+                    if session.summary.trim().is_empty() {
+                        session.summary = clean_session_summary(prompt);
+                    }
                     session.status = SessionStatus::Running;
+                    session.activity.clear();
                     session.updated_at_ms = now_ms;
                     save_agent_session(store, &session)?;
                 }
@@ -323,7 +397,11 @@ pub fn record_agent_acp_event(
                 if session.title.trim().is_empty() {
                     session.title = title_from_prompt(prompt, &agent_type);
                 }
+                if session.summary.trim().is_empty() {
+                    session.summary = clean_session_summary(prompt);
+                }
                 session.status = SessionStatus::Running;
+                session.activity.clear();
                 session.updated_at_ms = now_ms;
                 save_agent_session(store, &session)?;
             }
@@ -362,7 +440,9 @@ pub fn record_agent_acp_event(
             save_agent_message(store, &assistant)
         }
         AcpEvent::TurnCompleted {
-            session_id, error, ..
+            session_id,
+            cancelled,
+            error,
         } => {
             if agent_type_from_session_id(session_id).is_none() {
                 return Ok(());
@@ -373,6 +453,18 @@ pub fn record_agent_acp_event(
                 } else {
                     SessionStatus::Idle
                 };
+                session.activity.clear();
+                if let Some(err) = error {
+                    session.summary = format_error_summary(err);
+                } else if *cancelled {
+                    session.summary = SESSION_STOPPED_SUMMARY.to_string();
+                } else {
+                    let messages = load_agent_messages(store, session_id);
+                    let next_summary = extract_summary_from_messages(&messages);
+                    if !next_summary.is_empty() {
+                        session.summary = next_summary;
+                    }
+                }
                 session.updated_at_ms = now_ms;
                 save_agent_session(store, &session)?;
             }
@@ -927,5 +1019,136 @@ mod tests {
                 .iter()
                 .all(|s| s.id != "codex-1")
         );
+    }
+
+    #[test]
+    fn record_agent_acp_event_updates_summary_on_create_complete_error_and_cancel() {
+        let (_dir, store) = temp_store("summary-lifecycle");
+        record_agent_acp_event(
+            &store,
+            &AcpEvent::SessionCreated {
+                session_id: "cline-sum-1".to_string(),
+                workspace_path: "/ws/app".to_string(),
+                project_name: "app".to_string(),
+                prompt: "Kiểm tra lỗi summary\nChi tiết thêm".to_string(),
+                attachments: Vec::new(),
+            },
+            100,
+        )
+        .unwrap();
+        let created = load_session_opt(&store, "cline-sum-1").unwrap();
+        assert_eq!(created.summary, "Kiểm tra lỗi summary");
+
+        record_agent_acp_event(
+            &store,
+            &AcpEvent::Update {
+                session_id: "cline-sum-1".to_string(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "Đã sửa xong summary cho session.\nXem chi tiết bên dưới.".to_string(),
+            },
+            200,
+        )
+        .unwrap();
+        record_agent_acp_event(
+            &store,
+            &AcpEvent::TurnCompleted {
+                session_id: "cline-sum-1".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            300,
+        )
+        .unwrap();
+        let done = load_session_opt(&store, "cline-sum-1").unwrap();
+        assert_eq!(done.status, SessionStatus::Idle);
+        assert_eq!(done.summary, "Đã sửa xong summary cho session.");
+        assert!(done.activity.is_empty());
+
+        record_agent_acp_event(
+            &store,
+            &AcpEvent::TurnCompleted {
+                session_id: "cline-sum-1".to_string(),
+                cancelled: false,
+                error: Some("Process exited with code 1".to_string()),
+            },
+            400,
+        )
+        .unwrap();
+        let errored = load_session_opt(&store, "cline-sum-1").unwrap();
+        assert_eq!(errored.status, SessionStatus::Error);
+        assert_eq!(errored.summary, "Lỗi: Process exited with code 1");
+
+        // Cancel on a session with no assistant message falls back to stopped summary.
+        record_agent_session_created(
+            &store,
+            &AgentType::Codex,
+            "codex-cancel-1",
+            "/ws/app",
+            "app",
+            "Chạy tác vụ",
+            500,
+        )
+        .unwrap();
+        record_agent_acp_event(
+            &store,
+            &AcpEvent::TurnCompleted {
+                session_id: "codex-cancel-1".to_string(),
+                cancelled: true,
+                error: None,
+            },
+            600,
+        )
+        .unwrap();
+        let cancelled = load_session_opt(&store, "codex-cancel-1").unwrap();
+        assert_eq!(cancelled.summary, "Đã dừng bởi người dùng");
+    }
+
+    #[test]
+    fn load_latest_agent_summaries_backfills_only_requested_sessions() {
+        let (_dir, store) = temp_store("latest-summaries");
+        save_agent_message(
+            &store,
+            &ChatMessage {
+                id: "cline-a:msg-0".to_string(),
+                session_id: "cline-a".to_string(),
+                step_index: 0,
+                role: "user".to_string(),
+                content: "Prompt A".to_string(),
+                ..ChatMessage::default()
+            },
+        )
+        .unwrap();
+        save_agent_message(
+            &store,
+            &ChatMessage {
+                id: "cline-a:msg-1".to_string(),
+                session_id: "cline-a".to_string(),
+                step_index: 1,
+                role: "assistant".to_string(),
+                content: "Trả lời mới nhất của A\nDòng phụ".to_string(),
+                ..ChatMessage::default()
+            },
+        )
+        .unwrap();
+        save_agent_message(
+            &store,
+            &ChatMessage {
+                id: "cline-b:msg-0".to_string(),
+                session_id: "cline-b".to_string(),
+                step_index: 0,
+                role: "assistant".to_string(),
+                content: "Ignored because not requested".to_string(),
+                ..ChatMessage::default()
+            },
+        )
+        .unwrap();
+
+        let needed = std::collections::HashSet::from(["cline-a".to_string()]);
+        let summaries = load_latest_agent_summaries(&store, &needed);
+        assert_eq!(
+            summaries.get("cline-a").map(String::as_str),
+            Some("Trả lời mới nhất của A")
+        );
+        assert!(!summaries.contains_key("cline-b"));
     }
 }
