@@ -27,6 +27,7 @@ pub mod projectfs;
 pub mod projects;
 pub mod qr;
 pub mod questions;
+pub mod session_files;
 pub mod settings_store;
 pub mod skills;
 pub mod spotlight;
