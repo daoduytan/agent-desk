@@ -1089,7 +1089,30 @@ impl FeatureManager {
             }
         }
 
-        let run = self.workflow_engine.start_run(start_input, now_ms)?;
+        let prev_active_run_id = feature.active_run_id.clone();
+        if !prev_active_run_id.trim().is_empty() {
+            let _mu = self.lock_mu();
+            if let Ok(mut current) = self.load_feature_or_err(&fid) {
+                current.active_run_id.clear();
+                current.updated_at_ms = now_ms;
+                upsert_feature(&self.settings_store, &current)?;
+            }
+        }
+
+        let run = match self.workflow_engine.start_run(start_input, now_ms) {
+            Ok(run) => run,
+            Err(err) => {
+                if !prev_active_run_id.trim().is_empty() {
+                    let _mu = self.lock_mu();
+                    if let Ok(mut current) = self.load_feature_or_err(&fid) {
+                        current.active_run_id = prev_active_run_id;
+                        let _ = upsert_feature(&self.settings_store, &current);
+                    }
+                }
+                drop(guard);
+                return Err(err.into());
+            }
+        };
 
         {
             let mu = self.lock_mu();
@@ -2824,5 +2847,112 @@ mod tests {
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_feature_clears_stale_terminal_active_run_id_before_start() {
+        let env = TestEnv::new("stale-active-run-id");
+        let ws = env.workspace();
+
+        // Seed a terminal run still referenced by feature.active_run_id.
+        let stale_run = WorkflowRun {
+            id: "wfr-stale-term".to_string(),
+            workspace_path: ws.clone(),
+            project_name: "repo".to_string(),
+            feature_id: "feat-stale".to_string(),
+            status: WorkflowRunStatus::Failed,
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS,
+            finished_at_ms: Some(BASE_TS),
+            ..Default::default()
+        };
+        upsert_workflow_run(&env.store, &stale_run).unwrap();
+        env.seed_feature(&Feature {
+            id: "feat-stale".to_string(),
+            project_name: "repo".to_string(),
+            workspace_path: ws,
+            title: "Stale Run Feature".to_string(),
+            requirement: "Verify stale active_run_id does not block step 0".to_string(),
+            confirmed: true,
+            active_run_id: stale_run.id.clone(),
+            tasks: vec![FeatureTask {
+                id: "t1".to_string(),
+                title: "Step zero".to_string(),
+                status: FeatureTaskStatus::Todo,
+                order: 0,
+                ..Default::default()
+            }],
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS,
+            ..Default::default()
+        });
+
+        let started = env
+            .manager
+            .run_feature(
+                "feat-stale",
+                Some(FeatureAdvanceMode::Auto),
+                None,
+                BASE_TS + 10,
+            )
+            .unwrap();
+        env.engine.wait_dispatches_for_test();
+
+        assert_ne!(started.feature.active_run_id, "wfr-stale-term");
+        assert!(!started.feature.active_run_id.is_empty());
+        assert_eq!(started.feature.tasks[0].status, FeatureTaskStatus::Doing);
+        assert_eq!(started.progress.status, FeatureStatus::Running);
+
+        let new_run = env.engine.get_run(&started.feature.active_run_id).unwrap();
+        assert_eq!(
+            new_run.steps[0].status,
+            crate::workflow::WorkflowStepStatus::Completed
+        );
+
+        // Also confirm start_run failure restores prev_active_run_id.
+        let stale_fail_run = WorkflowRun {
+            id: "wfr-stale-restore".to_string(),
+            workspace_path: String::new(),
+            project_name: "repo".to_string(),
+            feature_id: "feat-stale-restore".to_string(),
+            status: WorkflowRunStatus::Cancelled,
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS,
+            finished_at_ms: Some(BASE_TS),
+            ..Default::default()
+        };
+        upsert_workflow_run(&env.store, &stale_fail_run).unwrap();
+        env.seed_feature(&Feature {
+            id: "feat-stale-restore".to_string(),
+            project_name: "repo".to_string(),
+            workspace_path: String::new(),
+            title: "Restore Stale Run".to_string(),
+            requirement: "Invalid workspace causes start_run error".to_string(),
+            confirmed: true,
+            active_run_id: stale_fail_run.id.clone(),
+            tasks: vec![FeatureTask {
+                id: "t2".to_string(),
+                title: "Cannot start".to_string(),
+                status: FeatureTaskStatus::Todo,
+                order: 0,
+                ..Default::default()
+            }],
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS,
+            ..Default::default()
+        });
+
+        assert!(
+            env.manager
+                .run_feature(
+                    "feat-stale-restore",
+                    Some(FeatureAdvanceMode::Auto),
+                    None,
+                    BASE_TS + 20,
+                )
+                .is_err()
+        );
+        let after_err = env.manager.get_view("feat-stale-restore").unwrap();
+        assert_eq!(after_err.feature.active_run_id, "wfr-stale-restore");
     }
 }
