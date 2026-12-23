@@ -21,6 +21,7 @@ import { NewSessionSheet } from "./components/NewSessionSheet";
 import { PinGate } from "./components/PinGate";
 import { ProjectsSheet } from "./components/ProjectsSheet";
 import { ExtensionsView } from "./components/ExtensionsView";
+import { FeaturesView } from "./components/FeaturesView";
 import { PullRequestsView } from "./components/PullRequestsView";
 import { SessionDetail } from "./components/SessionDetail";
 import { SessionInbox } from "./components/SessionInbox";
@@ -57,6 +58,12 @@ import {
   type ParsedExtensionsRoute,
 } from "./lib/extensions";
 import {
+  computeFeatureBadgeCounts,
+  hashForFeatures,
+  parseFeatureRouteFromHash,
+  type ParsedFeatureRoute,
+} from "./lib/features";
+import {
   hashForPrDetail,
   hashForPrList,
   parsePrRouteFromHash,
@@ -85,6 +92,7 @@ import {
   type CodingAgentSettings,
   type EditorsSnapshot,
   type ExtensionsSummary,
+  type FeatureView,
   type GitAccountPublic,
   type PendingPermissionInfo,
   type Project,
@@ -206,6 +214,7 @@ export function App() {
   const [workflowRuns, setWorkflowRuns] = useState<WorkflowRun[]>([]);
   const [automationJobs, setAutomationJobs] = useState<AutomationJob[]>([]);
   const [automationRuns, setAutomationRuns] = useState<AutomationRun[]>([]);
+  const [features, setFeatures] = useState<FeatureView[]>([]);
   const [pendingPermissions, setPendingPermissions] = useState<
     PendingPermissionInfo[]
   >([]);
@@ -272,6 +281,9 @@ export function App() {
   );
   const [extRoute, setExtRoute] = useState<ParsedExtensionsRoute>(() =>
     parseExtensionsRouteFromHash(window.location.hash)
+  );
+  const [featureRoute, setFeatureRoute] = useState<ParsedFeatureRoute>(() =>
+    parseFeatureRouteFromHash(window.location.hash)
   );
   const activeSessionId = route.sessionId;
   const activeSubagentId = route.subagentId;
@@ -352,6 +364,7 @@ export function App() {
       setWorkflowRuns(state.workflowRuns ?? []);
       setAutomationJobs(state.automationJobs ?? []);
       setAutomationRuns(state.automationRuns ?? []);
+      setFeatures(state.features ?? []);
       setPendingPermissions(state.pendingPermissions);
       setStreamingTurns(nextTurns);
       setAvailableModels(state.availableModels);
@@ -494,6 +507,7 @@ export function App() {
       setWorkflowRoute(parseWorkflowRouteFromHash(window.location.hash));
       setPrRoute(parsePrRouteFromHash(window.location.hash));
       setExtRoute(parseExtensionsRouteFromHash(window.location.hash));
+      setFeatureRoute(parseFeatureRouteFromHash(window.location.hash));
     };
     window.addEventListener("hashchange", onHashChange);
 
@@ -508,6 +522,7 @@ export function App() {
           setWorkflowRoute(parseWorkflowRouteFromHash(parsed.hash));
           setPrRoute(parsePrRouteFromHash(parsed.hash));
           setExtRoute(parseExtensionsRouteFromHash(parsed.hash));
+          setFeatureRoute(parseFeatureRouteFromHash(parsed.hash));
         }
       } catch {
         // Ignore invalid navigation payload.
@@ -602,6 +617,9 @@ export function App() {
             navigateToHash(hashForSession(sessionId));
             setRoute({ sessionId, subagentId: null });
             setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
+            setPrRoute({ open: false, repoId: null, number: null });
+            setExtRoute({ open: false, tab: "subagents" });
+            setFeatureRoute({ isFeatures: false, featureId: null });
           }
 
           if (!navigatingFromCreate || alreadyMounted) {
@@ -1183,6 +1201,9 @@ export function App() {
     navigateToHash(hashForSession(sessionId));
     setRoute({ sessionId, subagentId: null });
     setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
+    setPrRoute({ open: false, repoId: null, number: null });
+    setExtRoute({ open: false, tab: "subagents" });
+    setFeatureRoute({ isFeatures: false, featureId: null });
   }, []);
 
   const handleSelectSubagent = useCallback(
@@ -1194,6 +1215,9 @@ export function App() {
       navigateToHash(hashForSubagent(parentSessionId, subagentId));
       setRoute({ sessionId: parentSessionId, subagentId });
       setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
+      setPrRoute({ open: false, repoId: null, number: null });
+      setExtRoute({ open: false, tab: "subagents" });
+      setFeatureRoute({ isFeatures: false, featureId: null });
     },
     []
   );
@@ -1207,6 +1231,8 @@ export function App() {
     setRoute({ sessionId: null, subagentId: null });
     setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
     setPrRoute({ open: false, repoId: null, number: null });
+    setExtRoute({ open: false, tab: "subagents" });
+    setFeatureRoute({ isFeatures: false, featureId: null });
   }, []);
 
   const handleNavigateWorkflows = useCallback(
@@ -1218,15 +1244,36 @@ export function App() {
       const nextHash = hashForWorkflows(opts);
       navigateToHash(nextHash);
       setRoute({ sessionId: null, subagentId: null });
+      setPrRoute({ open: false, repoId: null, number: null });
+      setExtRoute({ open: false, tab: "subagents" });
+      setFeatureRoute({ isFeatures: false, featureId: null });
       setWorkflowRoute(parseWorkflowRouteFromHash(nextHash));
     },
     []
   );
 
+  const handleNavigateFeatures = useCallback((featureId: string | null) => {
+    if (awaitingCreateKindRef.current === "branch") {
+      awaitingCreateKindRef.current = null;
+      setPendingCreateError(null);
+    }
+    const cleanId = featureId?.trim() || null;
+    const nextHash = hashForFeatures(cleanId);
+    navigateToHash(nextHash);
+    setRoute({ sessionId: null, subagentId: null });
+    setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
+    setPrRoute({ open: false, repoId: null, number: null });
+    setExtRoute({ open: false, tab: "subagents" });
+    setFeatureRoute({ isFeatures: true, featureId: cleanId });
+  }, []);
+
   const handleBackToParentSession = useCallback((parentSessionId: string) => {
     navigateToHash(hashForSession(parentSessionId));
     setRoute({ sessionId: parentSessionId, subagentId: null });
     setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
+    setPrRoute({ open: false, repoId: null, number: null });
+    setExtRoute({ open: false, tab: "subagents" });
+    setFeatureRoute({ isFeatures: false, featureId: null });
   }, []);
 
   const handleMetadataUpdated = useCallback(async () => {
@@ -1326,6 +1373,10 @@ export function App() {
       });
       navigateToHash("#/");
       setRoute({ sessionId: null, subagentId: null });
+      setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
+      setPrRoute({ open: false, repoId: null, number: null });
+      setExtRoute({ open: false, tab: "subagents" });
+      setFeatureRoute({ isFeatures: false, featureId: null });
       await loadState();
     },
     [loadState]
@@ -1473,6 +1524,9 @@ export function App() {
     setAuthRequired(true);
     setRoute({ sessionId: null, subagentId: null });
     setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
+    setPrRoute({ open: false, repoId: null, number: null });
+    setExtRoute({ open: false, tab: "subagents" });
+    setFeatureRoute({ isFeatures: false, featureId: null });
     navigateToHash("#/");
   };
 
@@ -1496,10 +1550,16 @@ export function App() {
   const handleOpenSubSession = useCallback((targetSession: Session) => {
     const byId = new Map(sessionsRef.current.map((s) => [s.id, s]));
     const rootParent = resolveRootSession(byId, targetSession);
+    setFeatureRoute({ isFeatures: false, featureId: null });
     setNewSessionPreset({ parentSession: rootParent });
     setPendingCreateError(null);
     setNewSessionOpen(true);
   }, []);
+
+  const {
+    activeCount: activeFeatureCount,
+    waitingConfirmCount: waitingFeatureConfirmCount,
+  } = useMemo(() => computeFeatureBadgeCounts(features), [features]);
 
   const voiceViewContext: VoiceViewContext = useMemo(
     () =>
@@ -1702,6 +1762,21 @@ export function App() {
           onEnableKeepAwake={() => void handleEnableKeepAwake()}
           onRefresh={handleMetadataUpdated}
         />
+      ) : featureRoute.isFeatures ? (
+        <FeaturesView
+          features={features}
+          selectedFeatureId={featureRoute.featureId}
+          projects={projects}
+          availableModels={availableModels}
+          defaultModelId={defaultModelId}
+          modelsCatalog={modelsCatalog}
+          codingAgentSettings={codingAgentSettings}
+          loading={loadingState}
+          onBackToInbox={handleBackToInbox}
+          onSelectFeature={(fid) => handleNavigateFeatures(fid)}
+          onOpenSession={handleSelectSession}
+          onRefresh={handleMetadataUpdated}
+        />
       ) : (
         <SessionInbox
           appName={appInfo.name}
@@ -1726,18 +1801,27 @@ export function App() {
           extensionsCount={
             extensionsSummary.subagents.length + extensionsSummary.mcpCount
           }
+          activeFeatureCount={activeFeatureCount}
+          waitingFeatureConfirmCount={waitingFeatureConfirmCount}
           onOpenProjects={() => setProjectsSheetOpen(true)}
           onOpenPullRequests={() => {
             const hash = hashForPrList();
             navigateToHash(hash);
+            setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
+            setExtRoute({ open: false, tab: "subagents" });
+            setFeatureRoute({ isFeatures: false, featureId: null });
             setPrRoute({ open: true, repoId: null, number: null });
           }}
           onOpenExtensions={() => {
             const hash = hashForExtensions("subagents");
             navigateToHash(hash);
+            setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
+            setPrRoute({ open: false, repoId: null, number: null });
+            setFeatureRoute({ isFeatures: false, featureId: null });
             setExtRoute({ open: true, tab: "subagents" });
           }}
           onOpenWorkflows={() => handleNavigateWorkflows({ tab: "runs" })}
+          onOpenFeatures={() => handleNavigateFeatures(null)}
           onOpenSettings={() => setSettingsOpen(true)}
         />
       )}
