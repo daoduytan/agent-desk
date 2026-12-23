@@ -59,6 +59,7 @@ pub fn resolve_active_voice_target(state: &WorkspaceState) -> Option<VoiceTarget
             | ChatViewMode::Workflows
             | ChatViewMode::PullRequests
             | ChatViewMode::Extensions
+            | ChatViewMode::Features
     ) {
         return None;
     }
@@ -103,7 +104,8 @@ pub fn resolve_active_voice_target(state: &WorkspaceState) -> Option<VoiceTarget
         ChatViewMode::Diff
         | ChatViewMode::Workflows
         | ChatViewMode::PullRequests
-        | ChatViewMode::Extensions => None,
+        | ChatViewMode::Extensions
+        | ChatViewMode::Features => None,
     }
 }
 
@@ -120,7 +122,10 @@ pub enum VoiceSttOrigin {
 pub fn col3_renders_voice_strip(state: &WorkspaceState) -> bool {
     let is_tool_screen = matches!(
         state.chat_view_mode,
-        ChatViewMode::Workflows | ChatViewMode::PullRequests | ChatViewMode::Extensions
+        ChatViewMode::Workflows
+            | ChatViewMode::PullRequests
+            | ChatViewMode::Extensions
+            | ChatViewMode::Features
     );
     let is_split_active = !is_tool_screen
         && state.new_session_draft.is_none()
@@ -1494,6 +1499,8 @@ mod tests {
         ws.chat_view_mode = ChatViewMode::PullRequests;
         assert!(col3_renders_voice_strip(&ws));
         ws.chat_view_mode = ChatViewMode::Extensions;
+        assert!(col3_renders_voice_strip(&ws));
+        ws.chat_view_mode = ChatViewMode::Features;
         assert!(col3_renders_voice_strip(&ws));
 
         ws.chat_view_mode = ChatViewMode::Chat;

@@ -28,6 +28,7 @@ use agent_desk_core::coding_agent_quota::CodingAgentQuota;
 use agent_desk_core::coding_agents::{
     AgentDiscoveryStatus, CodingAgentSettings, INTEGRATED_CODING_AGENTS,
 };
+use agent_desk_core::feature::{FeatureStatus, FeatureView};
 use agent_desk_core::gitdiff::{DiffFileSummary, SessionDiffSummary, SessionFileDiff};
 use agent_desk_core::metadata::{
     StateOverrides, apply_state_overrides_to_session, is_deleted_in_state_overrides,
@@ -53,6 +54,7 @@ use agent_desk_server::is_external_permission_id;
 
 use crate::attachment_state::AttachmentUiState;
 use crate::automation_state::{AutomationUiState, automation_action_summary};
+use crate::feature_state::{FeatureUiState, feature_status_label};
 use crate::quote_reply::{QuoteReplyState, QuotedSelection, quote_target_key_for_session};
 use crate::shell_layout::ShellLayout;
 use crate::shortcuts::{ShortcutOverrides, ShortcutsModalState};
@@ -139,6 +141,7 @@ pub enum ChatViewMode {
     Workflows,
     PullRequests,
     Extensions,
+    Features,
 }
 
 /// Top-nav status filter for the session list. `Running` and `RecentlyFinished`
@@ -589,6 +592,7 @@ pub enum SpotlightActionKind {
     CleanIdleProjects,
     OpenActiveProjectInEditor,
     OpenActiveProjectInFinder,
+    OpenFeatures,
     OpenPullRequests,
     OpenGitAccounts,
     RefreshPullRequests,
@@ -641,6 +645,12 @@ pub enum SpotlightItemKind {
         job_id: String,
         enabled: bool,
     },
+    Feature {
+        feature_id: String,
+        status: FeatureStatus,
+        done_tasks: usize,
+        total_tasks: usize,
+    },
 }
 
 /// Selectable entry displayed in the Spotlight result list.
@@ -668,6 +678,7 @@ impl SpotlightItem {
             }
             SpotlightItemKind::WorkflowRun { run_id, .. } => format!("workflow-run:{run_id}"),
             SpotlightItemKind::AutomationJob { job_id, .. } => format!("automation-job:{job_id}"),
+            SpotlightItemKind::Feature { feature_id, .. } => format!("feature:{feature_id}"),
         }
     }
 }
@@ -739,6 +750,7 @@ impl SpotlightTypeFilter {
                     | SpotlightItemKind::WorkflowTemplate { .. }
                     | SpotlightItemKind::WorkflowRun { .. }
                     | SpotlightItemKind::AutomationJob { .. }
+                    | SpotlightItemKind::Feature { .. }
             ),
         }
     }
@@ -1234,6 +1246,7 @@ pub struct WorkspaceState {
     pub group_form: GroupFormState,
     pub workflows: WorkflowUiState,
     pub automations: AutomationUiState,
+    pub features: FeatureUiState,
     pub remote_access: RemoteAccessModalState,
     pub project_manager: ProjectManagerState,
     pub gitforge: GitForgeUiState,
@@ -1365,6 +1378,7 @@ impl WorkspaceState {
             group_form: GroupFormState::default(),
             workflows: WorkflowUiState::default(),
             automations: AutomationUiState::default(),
+            features: FeatureUiState::default(),
             remote_access: RemoteAccessModalState::default(),
             project_manager: ProjectManagerState::default(),
             gitforge: GitForgeUiState::default(),
@@ -2408,7 +2422,10 @@ impl WorkspaceState {
         self.close_composer_pickers();
         if matches!(
             self.chat_view_mode,
-            ChatViewMode::Workflows | ChatViewMode::PullRequests | ChatViewMode::Extensions
+            ChatViewMode::Workflows
+                | ChatViewMode::PullRequests
+                | ChatViewMode::Extensions
+                | ChatViewMode::Features
         ) {
             self.chat_view_mode = ChatViewMode::Chat;
         }
@@ -2619,7 +2636,8 @@ impl WorkspaceState {
             | ChatViewMode::Diff
             | ChatViewMode::Workflows
             | ChatViewMode::PullRequests
-            | ChatViewMode::Extensions => self
+            | ChatViewMode::Extensions
+            | ChatViewMode::Features => self
                 .selected_session_id
                 .as_deref()
                 .and_then(|session_id| self.messages_by_session.get(session_id)),
@@ -3757,6 +3775,26 @@ impl WorkspaceState {
         crate::workflow_state::checkpoint_retry_targets(run)
     }
 
+    /// Switches Column 3 to the Features view and optionally focuses `feature_id`.
+    pub fn open_features(&mut self, feature_id: Option<String>) {
+        self.new_session_draft = None;
+        self.chat_view_mode = ChatViewMode::Features;
+        self.subagent_loading = None;
+        self.subagent_error = None;
+        self.active_header_popover = ActiveHeaderPopover::None;
+        self.inline_rename = None;
+        self.metadata_error = None;
+        self.close_composer_pickers();
+        if let Some(id) = feature_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            self.features.selected_feature_id = Some(id);
+            self.features.task_editor = None;
+            self.features.pending_delete_feature_id = None;
+        }
+    }
+
     /// Switches Column 3 to the Workflows view and focuses `tab` (and optional `run_id`).
     pub fn open_workflows(&mut self, tab: WorkflowTab, run_id: Option<String>) {
         self.new_session_draft = None;
@@ -3804,7 +3842,8 @@ impl WorkspaceState {
             | ChatViewMode::Diff
             | ChatViewMode::Workflows
             | ChatViewMode::PullRequests
-            | ChatViewMode::Extensions => self
+            | ChatViewMode::Extensions
+            | ChatViewMode::Features => self
                 .pending_permissions
                 .values()
                 .filter(|perm| perm.belongs_to_session(session_id))
@@ -6442,6 +6481,50 @@ pub fn build_spotlight_preview(state: &WorkspaceState, item: &SpotlightItem) -> 
             is_sub_session: false,
             summary_text: None,
         },
+        SpotlightItemKind::Feature {
+            status,
+            done_tasks,
+            total_tasks,
+            ..
+        } => {
+            let status_dot = match status {
+                FeatureStatus::Running | FeatureStatus::Planning => Some(SpotlightStatusDot::Run),
+                FeatureStatus::WaitingConfirm | FeatureStatus::Paused => {
+                    Some(SpotlightStatusDot::Warn)
+                }
+                FeatureStatus::PlanFailed => Some(SpotlightStatusDot::Error),
+                FeatureStatus::Draft | FeatureStatus::Done | FeatureStatus::Ready => {
+                    Some(SpotlightStatusDot::Idle)
+                }
+            };
+            SpotlightPreview {
+                kind_label: "Feature",
+                title: item.title.clone(),
+                subtitle: item.subtitle.clone(),
+                stats_text: format!("{done_tasks}/{total_tasks} tasks"),
+                status_dot,
+                badges: vec![SpotlightPreviewBadge {
+                    label: feature_status_label(*status).to_string(),
+                    tone: match status {
+                        FeatureStatus::Running | FeatureStatus::Done => {
+                            SpotlightBadgeTone::Positive
+                        }
+                        FeatureStatus::WaitingConfirm | FeatureStatus::Paused => {
+                            SpotlightBadgeTone::Warn
+                        }
+                        FeatureStatus::PlanFailed => SpotlightBadgeTone::Warn,
+                        FeatureStatus::Planning | FeatureStatus::Draft | FeatureStatus::Ready => {
+                            SpotlightBadgeTone::Default
+                        }
+                    },
+                }],
+                label_ids: Vec::new(),
+                lifecycle_state: None,
+                project_name_for_color: None,
+                is_sub_session: false,
+                summary_text: None,
+            }
+        }
     }
 }
 
@@ -6657,7 +6740,8 @@ pub fn build_spotlight_context_actions(
         SpotlightItemKind::Action { .. }
         | SpotlightItemKind::WorkflowTemplate { .. }
         | SpotlightItemKind::WorkflowRun { .. }
-        | SpotlightItemKind::AutomationJob { .. } => vec![SpotlightContextAction {
+        | SpotlightItemKind::AutomationJob { .. }
+        | SpotlightItemKind::Feature { .. } => vec![SpotlightContextAction {
             id: SpotlightContextActionId::RunPrimary,
             label: "Run action".to_string(),
             shortcut_hint: Some("↵"),
@@ -6723,6 +6807,25 @@ fn build_empty_spotlight_rows(
         rows.push(SpotlightRow::SectionHeader("Projects".to_string()));
         for entry in projects.into_iter().take(SPOTLIGHT_EMPTY_BUCKET_CAP) {
             rows.push(SpotlightRow::Item(make_project_spotlight_item(entry, 0)));
+        }
+    }
+
+    let mut active_features: Vec<&FeatureView> = state
+        .features
+        .features
+        .iter()
+        .filter(|view| view.progress.status.is_active())
+        .collect();
+    if !active_features.is_empty() {
+        active_features.sort_by(|a, b| {
+            b.feature
+                .updated_at_ms
+                .cmp(&a.feature.updated_at_ms)
+                .then_with(|| a.feature.id.cmp(&b.feature.id))
+        });
+        rows.push(SpotlightRow::SectionHeader("Features".to_string()));
+        for view in active_features.into_iter().take(4) {
+            rows.push(SpotlightRow::Item(make_feature_spotlight_item(view, 0)));
         }
     }
 
@@ -6956,6 +7059,33 @@ fn build_search_spotlight_rows(
         }
     }
 
+    for view in &state.features.features {
+        let title = view.feature.title.trim();
+        let display_title = if title.is_empty() {
+            view.feature.id.as_str()
+        } else {
+            title
+        };
+        let status_label = feature_status_label(view.progress.status);
+        let mut secondaries: Vec<&str> = Vec::new();
+        let proj = view.feature.project_name.trim();
+        if !proj.is_empty() {
+            secondaries.push(proj);
+        }
+        let req = view.feature.requirement.trim();
+        if !req.is_empty() {
+            secondaries.push(req);
+        }
+        secondaries.push(status_label);
+        if let Some(score) = score_spotlight_match(query, display_title, &secondaries) {
+            scored.push((
+                make_feature_spotlight_item(view, score),
+                u8::from(view.progress.status.is_active()),
+                view.feature.updated_at_ms,
+            ));
+        }
+    }
+
     for template in &state.workflows.templates {
         let title = workflow_template_display_title(template);
         let mut secondaries: Vec<&str> = Vec::new();
@@ -7152,6 +7282,36 @@ fn workflow_run_display_title(run: &WorkflowRun) -> String {
     }
 }
 
+fn make_feature_spotlight_item(view: &FeatureView, score: u32) -> SpotlightItem {
+    let status_label = feature_status_label(view.progress.status);
+    let project = view.feature.project_name.trim();
+    let progress = format!(
+        "{}/{} ({}%)",
+        view.progress.done_tasks, view.progress.total_tasks, view.progress.percent
+    );
+    let subtitle = if project.is_empty() {
+        format!("{status_label} · {progress}")
+    } else {
+        format!("{status_label} · {progress} · {project}")
+    };
+    let title = if view.feature.title.trim().is_empty() {
+        view.feature.id.clone()
+    } else {
+        view.feature.title.trim().to_string()
+    };
+    SpotlightItem {
+        kind: SpotlightItemKind::Feature {
+            feature_id: view.feature.id.clone(),
+            status: view.progress.status,
+            done_tasks: view.progress.done_tasks,
+            total_tasks: view.progress.total_tasks,
+        },
+        title,
+        subtitle,
+        score,
+    }
+}
+
 fn make_workflow_template_spotlight_item(template: &WorkflowTemplate, score: u32) -> SpotlightItem {
     SpotlightItem {
         kind: SpotlightItemKind::WorkflowTemplate {
@@ -7216,7 +7376,7 @@ fn spotlight_quick_actions(
     sidebar_collapsed: bool,
     keep_awake: bool,
     global_auto_approve: bool,
-) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 23] {
+) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 24] {
     [
         (
             SpotlightActionKind::NewSession,
@@ -7305,6 +7465,12 @@ fn spotlight_quick_actions(
             "Mở dự án hiện tại trong Finder".to_string(),
             "Hiển thị thư mục workspace của phiên đang chọn trên macOS Finder".to_string(),
             &["finder", "open folder", "mo thu muc", "reveal"],
+        ),
+        (
+            SpotlightActionKind::OpenFeatures,
+            "Open Features".to_string(),
+            "Break requirements into tasks and run multi-agent workflows".to_string(),
+            &["features", "feature", "tasks", "plan"],
         ),
         (
             SpotlightActionKind::OpenPullRequests,
@@ -13000,9 +13166,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(counts_by_section, vec![6, 6, 6, 23]);
+        assert_eq!(counts_by_section, vec![6, 6, 6, 24]);
 
-        // Ensure quick actions contain all 23 expected SpotlightActionKind variants.
+        // Ensure quick actions contain all 24 expected SpotlightActionKind variants.
         let action_kinds: Vec<SpotlightActionKind> = empty_rows
             .iter()
             .filter_map(|row| match row.as_item() {
@@ -13027,6 +13193,7 @@ mod tests {
                 SpotlightActionKind::CleanIdleProjects,
                 SpotlightActionKind::OpenActiveProjectInEditor,
                 SpotlightActionKind::OpenActiveProjectInFinder,
+                SpotlightActionKind::OpenFeatures,
                 SpotlightActionKind::OpenPullRequests,
                 SpotlightActionKind::OpenGitAccounts,
                 SpotlightActionKind::RefreshPullRequests,
@@ -16877,8 +17044,8 @@ mod tests {
         state.refresh_spotlight(false, false, "");
         assert_eq!(state.spotlight.type_counts.sessions, 2);
         assert_eq!(state.spotlight.type_counts.projects, 1);
-        assert_eq!(state.spotlight.type_counts.actions, 23);
-        assert_eq!(state.spotlight.type_counts.all, 2 + 1 + 23);
+        assert_eq!(state.spotlight.type_counts.actions, 24);
+        assert_eq!(state.spotlight.type_counts.all, 2 + 1 + 24);
 
         // Filtering to Sessions keeps unfiltered chip counts intact (like Go)
         state

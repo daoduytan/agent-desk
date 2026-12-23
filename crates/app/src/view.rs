@@ -1642,6 +1642,7 @@ fn spotlight_kind_tag(kind: &SpotlightItemKind, is_sub_session: bool) -> &'stati
             "Workflow"
         }
         SpotlightItemKind::AutomationJob { .. } => "Schedule",
+        SpotlightItemKind::Feature { .. } => "Feature",
     }
 }
 
@@ -1659,6 +1660,7 @@ fn spotlight_action_icon(action: SpotlightActionKind) -> crate::icons::IconName 
         SpotlightActionKind::CleanIdleProjects => IconName::Trash,
         SpotlightActionKind::OpenActiveProjectInEditor => IconName::ExternalLink,
         SpotlightActionKind::OpenActiveProjectInFinder => IconName::FolderOpen,
+        SpotlightActionKind::OpenFeatures => IconName::Layers,
         SpotlightActionKind::OpenPullRequests | SpotlightActionKind::RefreshPullRequests => {
             IconName::GitPullRequest
         }
@@ -2009,6 +2011,11 @@ pub struct AgentDeskView {
     pub(crate) group_name_input: Entity<ComposerView>,
     pub(crate) quote_edit_input: Entity<ComposerView>,
     pub(crate) wf_checkpoint_note_input: Entity<ComposerView>,
+    pub(crate) feat_title_input: Entity<ComposerView>,
+    pub(crate) feat_req_input: Entity<ComposerView>,
+    pub(crate) feat_task_title_input: Entity<ComposerView>,
+    pub(crate) feat_task_desc_input: Entity<ComposerView>,
+    pub(crate) feat_checkpoint_note_input: Entity<ComposerView>,
     pub(crate) wf_tpl_name_input: Entity<ComposerView>,
     pub(crate) wf_tpl_desc_input: Entity<ComposerView>,
     pub(crate) wf_run_name_input: Entity<ComposerView>,
@@ -2101,6 +2108,8 @@ pub struct AgentDeskView {
     pub(crate) wf_run_detail_scroll: ScrollHandle,
     pub(crate) wf_templates_scroll: ScrollHandle,
     pub(crate) wf_modal_scroll: ScrollHandle,
+    pub(crate) feat_list_scroll: ScrollHandle,
+    pub(crate) feat_detail_scroll: ScrollHandle,
     pub(crate) aut_schedules_scroll: ScrollHandle,
     pub(crate) remote_access_scroll: ScrollHandle,
     pub(crate) agent_model_list_scroll: ScrollHandle,
@@ -2205,6 +2214,7 @@ pub struct AgentDeskView {
     pub(crate) wf_attach_submit_in_flight: bool,
     pub(crate) workflow_refresh_generation: u64,
     pub(crate) automation_refresh_generation: u64,
+    pub(crate) feature_refresh_generation: u64,
     /// TTL cache shared with the embedded server for `@` mention file listing.
     pub(crate) workspace_file_cache: Arc<WorkspaceFileCache>,
 }
@@ -2574,6 +2584,27 @@ impl AgentDeskView {
             });
             input
         });
+        let make_feat_input =
+            |placeholder: &'static str, single_line: bool, cx: &mut Context<Self>| {
+                cx.new(|cx| {
+                    let mut input = ComposerView::new(placeholder, |_, _, _| {}, cx);
+                    input.set_single_line(single_line);
+                    input.set_allow_empty_submit(true);
+                    input.set_clear_on_submit(false);
+                    input
+                })
+            };
+        let feat_title_input = make_feat_input("Feature title (optional)...", true, cx);
+        let feat_req_input = make_feat_input(
+            "Describe the requirement (Shift+Enter for newline)...",
+            false,
+            cx,
+        );
+        let feat_task_title_input = make_feat_input("Task title...", true, cx);
+        let feat_task_desc_input =
+            make_feat_input("Task description (Shift+Enter for newline)...", false, cx);
+        let feat_checkpoint_note_input =
+            make_feat_input("Optional review note or retry instruction...", false, cx);
         let wf_tpl_name_input = make_wf_modal_input("Tên template (bắt buộc)...", true, cx);
         let wf_tpl_desc_input = make_wf_modal_input("Mô tả ngắn cho template...", true, cx);
         let wf_run_name_input = make_wf_modal_input("Tên workflow run (tùy chọn)...", true, cx);
@@ -3466,6 +3497,11 @@ impl AgentDeskView {
             group_name_input,
             quote_edit_input,
             wf_checkpoint_note_input,
+            feat_title_input,
+            feat_req_input,
+            feat_task_title_input,
+            feat_task_desc_input,
+            feat_checkpoint_note_input,
             wf_tpl_name_input,
             wf_tpl_desc_input,
             wf_run_name_input,
@@ -3558,6 +3594,8 @@ impl AgentDeskView {
             wf_run_detail_scroll: ScrollHandle::new(),
             wf_templates_scroll: ScrollHandle::new(),
             wf_modal_scroll: ScrollHandle::new(),
+            feat_list_scroll: ScrollHandle::new(),
+            feat_detail_scroll: ScrollHandle::new(),
             aut_schedules_scroll: ScrollHandle::new(),
             remote_access_scroll: ScrollHandle::new(),
             agent_model_list_scroll: ScrollHandle::new(),
@@ -3629,6 +3667,7 @@ impl AgentDeskView {
             wf_attach_submit_in_flight: false,
             workflow_refresh_generation: 0,
             automation_refresh_generation: 0,
+            feature_refresh_generation: 0,
             workspace_file_cache: Arc::new(WorkspaceFileCache::new()),
         };
         view.ensure_active_session_messages();
@@ -3645,6 +3684,7 @@ impl AgentDeskView {
         view.sync_subagent_polling(cx);
         view.refresh_workflows_from_engine(cx);
         view.refresh_automations_from_engine(cx);
+        view.refresh_features_from_manager(cx);
         view
     }
 
@@ -3652,6 +3692,7 @@ impl AgentDeskView {
     /// invalidates cached Git diffs, refreshes active session messages, rescans skills, and notifies UI.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.trigger_background_reload(true, cx);
+        self.refresh_features_from_manager(cx);
     }
 
     pub(crate) fn trigger_background_reload(&mut self, clear_errors: bool, cx: &mut Context<Self>) {
@@ -4049,6 +4090,7 @@ impl AgentDeskView {
             }
             ServerUiEvent::WorkspaceMetadataChanged => {
                 self.trigger_background_reload(false, cx);
+                self.refresh_features_from_manager(cx);
                 if let ChatViewMode::Subagent {
                     parent_session_id,
                     subagent_id,
@@ -4292,6 +4334,11 @@ impl AgentDeskView {
             self.group_name_input.read(cx).focus_handle(),
             self.quote_edit_input.read(cx).focus_handle(),
             self.wf_tpl_name_input.read(cx).focus_handle(),
+            self.feat_title_input.read(cx).focus_handle(),
+            self.feat_req_input.read(cx).focus_handle(),
+            self.feat_task_title_input.read(cx).focus_handle(),
+            self.feat_task_desc_input.read(cx).focus_handle(),
+            self.feat_checkpoint_note_input.read(cx).focus_handle(),
             self.wf_tpl_desc_input.read(cx).focus_handle(),
             self.wf_run_name_input.read(cx).focus_handle(),
             self.wf_run_session_title_input.read(cx).focus_handle(),
@@ -4354,6 +4401,7 @@ impl AgentDeskView {
                         ChatViewMode::Workflows
                             | ChatViewMode::PullRequests
                             | ChatViewMode::Extensions
+                            | ChatViewMode::Features
                     ) || !self.state.composer_eligibility().is_editable()) =>
             {
                 self.focus_handle.clone()
@@ -4396,7 +4444,7 @@ impl AgentDeskView {
         }
     }
 
-    fn refresh_spotlight_if_open(&mut self) {
+    pub(crate) fn refresh_spotlight_if_open(&mut self) {
         if self.state.active_modal == ActiveModal::Spotlight {
             let query = self.state.spotlight.query.clone();
             self.state.refresh_spotlight(
@@ -5083,6 +5131,11 @@ impl AgentDeskView {
                             self.handle_open_folder(ws, cx);
                         }
                     }
+                    SpotlightActionKind::OpenFeatures => {
+                        self.close_active_modal_without_focus(cx);
+                        self.modal_previous_focus = None;
+                        self.handle_open_features(None, window, cx);
+                    }
                     SpotlightActionKind::OpenPullRequests => {
                         self.open_pull_requests_view(true, cx);
                     }
@@ -5181,6 +5234,11 @@ impl AgentDeskView {
                 self.state.automations.focused_job_id = Some(job_id.clone());
                 self.state.automations.expanded_history_ids.insert(job_id);
                 self.handle_open_workflows(WorkflowTab::Schedules, None, window, cx);
+            }
+            SpotlightItemKind::Feature { feature_id, .. } => {
+                self.close_active_modal_without_focus(cx);
+                self.modal_previous_focus = None;
+                self.handle_open_features(Some(feature_id), window, cx);
             }
         }
     }
@@ -6261,7 +6319,7 @@ impl AgentDeskView {
         self.chat_list.reset(count);
     }
 
-    fn sync_diff_list(&mut self, force_reset: bool) {
+    pub(crate) fn sync_diff_list(&mut self, force_reset: bool) {
         let next_rows = self.state.build_diff_rows();
         if force_reset || next_rows != self.diff_rows {
             let count = next_rows.len();
@@ -6474,6 +6532,10 @@ impl AgentDeskView {
             ChatViewMode::Extensions => {
                 self.sync_extensions_summary(cx);
                 self.load_extensions_snapshot(false, cx);
+                cx.notify();
+            }
+            ChatViewMode::Features => {
+                self.refresh_features_from_manager(cx);
                 cx.notify();
             }
         }
@@ -18156,6 +18218,28 @@ impl AgentDeskView {
                                     crate::icons::icon(IconName::Clock, p.text_muted, px(15.0))
                                         .into_any_element()
                                 }
+                                SpotlightItemKind::Feature { status, .. } => match status {
+                                    agent_desk_core::feature::FeatureStatus::Running
+                                    | agent_desk_core::feature::FeatureStatus::Planning => {
+                                        ui_kit::status_dot(p.status_positive, px(8.0))
+                                            .into_any_element()
+                                    }
+                                    agent_desk_core::feature::FeatureStatus::WaitingConfirm
+                                    | agent_desk_core::feature::FeatureStatus::Paused => {
+                                        ui_kit::status_dot(p.accent_amber, px(8.0))
+                                            .into_any_element()
+                                    }
+                                    agent_desk_core::feature::FeatureStatus::PlanFailed => {
+                                        ui_kit::status_dot(p.status_negative, px(8.0))
+                                            .into_any_element()
+                                    }
+                                    _ => crate::icons::icon(
+                                        IconName::Layers,
+                                        p.text_muted,
+                                        px(15.0),
+                                    )
+                                    .into_any_element(),
+                                },
                             });
 
                         // Inline content: title + subtle inline subtitle (matches Go .spotlight-row-content)
@@ -18302,6 +18386,7 @@ impl AgentDeskView {
                 SpotlightItemKind::WorkflowTemplate { .. }
                 | SpotlightItemKind::WorkflowRun { .. } => IconName::Workflow,
                 SpotlightItemKind::AutomationJob { .. } => IconName::Clock,
+                SpotlightItemKind::Feature { .. } => IconName::Layers,
             };
 
             let (icon_box_bg, icon_tint) = if let SpotlightItemKind::Label { color, .. } =
@@ -20302,6 +20387,11 @@ impl AgentDeskView {
             &self.group_name_input,
             &self.quote_edit_input,
             &self.wf_checkpoint_note_input,
+            &self.feat_title_input,
+            &self.feat_req_input,
+            &self.feat_task_title_input,
+            &self.feat_task_desc_input,
+            &self.feat_checkpoint_note_input,
             &self.wf_tpl_name_input,
             &self.wf_tpl_desc_input,
             &self.wf_run_name_input,
@@ -20485,7 +20575,10 @@ impl Render for AgentDeskView {
 
         let is_tool_screen = matches!(
             self.state.chat_view_mode,
-            ChatViewMode::Workflows | ChatViewMode::PullRequests | ChatViewMode::Extensions
+            ChatViewMode::Workflows
+                | ChatViewMode::PullRequests
+                | ChatViewMode::Extensions
+                | ChatViewMode::Features
         );
         let is_split_active = !is_tool_screen
             && self.state.new_session_draft.is_none()
@@ -20500,6 +20593,8 @@ impl Render for AgentDeskView {
             self.render_pull_requests_view(cx).into_any_element()
         } else if self.state.chat_view_mode == ChatViewMode::Extensions {
             self.render_extensions_view(cx).into_any_element()
+        } else if self.state.chat_view_mode == ChatViewMode::Features {
+            self.render_features_view(now_ms, cx).into_any_element()
         } else if is_split_active {
             self.render_split_workspace_grid(now_ms, window, cx)
         } else {
@@ -20552,6 +20647,7 @@ impl Render for AgentDeskView {
                 .child(col3)
         };
         let mode_anim_id: &'static str = match self.state.chat_view_mode {
+            ChatViewMode::Features => "anim-col3-features",
             ChatViewMode::Workflows => "anim-col3-workflows",
             ChatViewMode::PullRequests => "anim-col3-pull-requests",
             ChatViewMode::Extensions => "anim-col3-extensions",

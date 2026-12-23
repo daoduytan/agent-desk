@@ -838,7 +838,10 @@ fn sidebar_dot_and_count(
 fn sidebar_return_to_chat(state: &mut WorkspaceState) {
     if matches!(
         state.chat_view_mode,
-        ChatViewMode::Workflows | ChatViewMode::PullRequests | ChatViewMode::Extensions
+        ChatViewMode::Workflows
+            | ChatViewMode::PullRequests
+            | ChatViewMode::Extensions
+            | ChatViewMode::Features
     ) {
         state.set_chat_view_mode(ChatViewMode::Chat);
     }
@@ -2997,6 +3000,7 @@ mod tests {
             ChatViewMode::Workflows,
             ChatViewMode::PullRequests,
             ChatViewMode::Extensions,
+            ChatViewMode::Features,
         ] {
             state.chat_view_mode = mode;
             sidebar_return_to_chat(&mut state);
