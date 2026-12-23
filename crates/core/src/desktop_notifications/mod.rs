@@ -1,7 +1,9 @@
+pub mod macos;
 pub mod settings;
 
 use std::sync::{Arc, mpsc};
 
+pub use macos::default_desktop_notification_backend;
 pub use settings::{DesktopNotificationSettings, DesktopNotificationSettingsPatch};
 
 /// Maximum Unicode character length for notification body text (including ellipsis).
