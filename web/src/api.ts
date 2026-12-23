@@ -1,9 +1,19 @@
 import {
+  MAX_FEATURE_TITLE_CHARS,
   MAX_GROUP_NAME_CHARS,
+  MAX_TASK_TITLE_CHARS,
   type AcceptedResponse,
   type AgentType,
   type CodingAgentsSettingsResponse,
+  type CreateFeatureInput,
+  type CreateTaskInput,
+  type FeatureView,
+  type FeaturesResponse,
   type RefreshModelsResponse,
+  type RunFeatureInput,
+  type RunTaskInput,
+  type UpdateFeatureInput,
+  type UpdateTaskInput,
   type AskQuestionAnswer,
   type AutoApproveResponse,
   type AutoApproveScope,
@@ -174,6 +184,23 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   invalid_project_name: "Tên thư mục dự án không hợp lệ.",
   invalid_remote_url: "Git URL không hợp lệ.",
   already_exists: "Thư mục đích đã tồn tại trên đĩa.",
+  feature_not_found: "Không tìm thấy Feature này (có thể đã bị xóa).",
+  invalid_feature_id: "ID Feature không hợp lệ.",
+  invalid_feature_title: `Tiêu đề Feature không hợp lệ (tối đa ${MAX_FEATURE_TITLE_CHARS} ký tự).`,
+  invalid_requirement: "Yêu cầu Feature không được để trống.",
+  feature_already_confirmed: "Feature đã được xác nhận kế hoạch trước đó.",
+  feature_not_confirmed: "Hãy xác nhận kế hoạch Feature trước khi thực hiện thao tác này.",
+  feature_busy: "Feature đang chạy hoặc đang phân tích — hãy chờ hoặc hủy trước.",
+  empty_tasks: "Feature chưa có task nào.",
+  no_runnable_tasks: "Không còn task nào sẵn sàng để chạy.",
+  task_not_found: "Không tìm thấy task này (có thể đã bị xóa).",
+  task_running: "Task đang chạy — hãy tạm dừng hoặc hủy trước khi chỉnh sửa.",
+  task_in_review: "Task đang chờ xác nhận — hãy duyệt hoặc mở lại trước.",
+  invalid_task_title: `Tiêu đề task không hợp lệ (tối đa ${MAX_TASK_TITLE_CHARS} ký tự).`,
+  invalid_task_status: "Trạng thái task không hợp lệ cho thao tác này.",
+  invalid_task_order: "Thứ tự task không hợp lệ.",
+  no_active_run: "Feature hiện không có lượt chạy đang hoạt động.",
+  run_feature_mismatch: "Lượt chạy workflow không thuộc Feature này.",
 };
 
 export function formatApiError(err: unknown, fallback: string): string {
@@ -1928,4 +1955,188 @@ export async function saveSessionMarkdownFile(
     throw new ApiRequestError(res.status, message, code);
   }
   return (await res.json()) as SaveSessionMarkdownResponse;
+}
+
+// --- Features & Tasks API ---
+
+export function listFeatures(project?: string): Promise<FeaturesResponse> {
+  const params = new URLSearchParams();
+  if (project && project.trim().length > 0) {
+    params.set("project", project.trim());
+  }
+  const qs = params.toString();
+  return requestJson<FeaturesResponse>(qs ? `/api/features?${qs}` : "/api/features");
+}
+
+export function createFeature(input: CreateFeatureInput): Promise<FeatureView> {
+  return requestJson<FeatureView>("/api/features", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function getFeature(id: string): Promise<FeatureView> {
+  return requestJson<FeatureView>(`/api/features/${encodeURIComponent(id)}`);
+}
+
+export function updateFeature(
+  id: string,
+  input: UpdateFeatureInput
+): Promise<FeatureView> {
+  return requestJson<FeatureView>(`/api/features/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteFeature(id: string): Promise<OkResponse> {
+  return requestJson<OkResponse>(`/api/features/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export function planFeature(
+  id: string,
+  opts?: { note?: string }
+): Promise<FeatureView> {
+  return requestJson<FeatureView>(
+    `/api/features/${encodeURIComponent(id)}/plan`,
+    {
+      method: "POST",
+      body: JSON.stringify(opts ?? {}),
+    }
+  );
+}
+
+export function confirmFeature(id: string): Promise<FeatureView> {
+  return requestJson<FeatureView>(
+    `/api/features/${encodeURIComponent(id)}/confirm`,
+    {
+      method: "POST",
+      body: JSON.stringify({}),
+    }
+  );
+}
+
+export function addFeatureTask(
+  id: string,
+  input: CreateTaskInput
+): Promise<FeatureView> {
+  return requestJson<FeatureView>(
+    `/api/features/${encodeURIComponent(id)}/tasks`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function updateFeatureTask(
+  id: string,
+  taskId: string,
+  input: UpdateTaskInput
+): Promise<FeatureView> {
+  return requestJson<FeatureView>(
+    `/api/features/${encodeURIComponent(id)}/tasks/${encodeURIComponent(taskId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function deleteFeatureTask(
+  id: string,
+  taskId: string
+): Promise<FeatureView> {
+  return requestJson<FeatureView>(
+    `/api/features/${encodeURIComponent(id)}/tasks/${encodeURIComponent(taskId)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function reorderFeatureTasks(
+  id: string,
+  taskIds: string[]
+): Promise<FeatureView> {
+  return requestJson<FeatureView>(
+    `/api/features/${encodeURIComponent(id)}/tasks/reorder`,
+    {
+      method: "POST",
+      body: JSON.stringify({ taskIds }),
+    }
+  );
+}
+
+export function runFeature(
+  id: string,
+  input?: RunFeatureInput
+): Promise<FeatureView> {
+  return requestJson<FeatureView>(
+    `/api/features/${encodeURIComponent(id)}/run`,
+    {
+      method: "POST",
+      body: JSON.stringify(input ?? {}),
+    }
+  );
+}
+
+export function runFeatureTask(
+  id: string,
+  taskId: string,
+  input?: RunTaskInput
+): Promise<FeatureView> {
+  return requestJson<FeatureView>(
+    `/api/features/${encodeURIComponent(id)}/tasks/${encodeURIComponent(taskId)}/run`,
+    {
+      method: "POST",
+      body: JSON.stringify(input ?? {}),
+    }
+  );
+}
+
+export function pauseFeature(id: string): Promise<FeatureView> {
+  return requestJson<FeatureView>(
+    `/api/features/${encodeURIComponent(id)}/pause`,
+    { method: "POST" }
+  );
+}
+
+export function resumeFeature(
+  id: string,
+  input?: ResumeWorkflowRunInput
+): Promise<FeatureView> {
+  return requestJson<FeatureView>(
+    `/api/features/${encodeURIComponent(id)}/resume`,
+    {
+      method: "POST",
+      body: JSON.stringify(input ?? {}),
+    }
+  );
+}
+
+export function cancelFeature(
+  id: string,
+  input?: CancelWorkflowRunInput
+): Promise<FeatureView> {
+  return requestJson<FeatureView>(
+    `/api/features/${encodeURIComponent(id)}/cancel`,
+    {
+      method: "POST",
+      body: JSON.stringify(input ?? {}),
+    }
+  );
+}
+
+export function decideFeatureCheckpoint(
+  id: string,
+  input: CheckpointDecisionInput
+): Promise<FeatureView> {
+  return requestJson<FeatureView>(
+    `/api/features/${encodeURIComponent(id)}/checkpoint`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
 }
