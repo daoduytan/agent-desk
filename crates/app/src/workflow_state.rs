@@ -532,8 +532,23 @@ impl WorkflowTemplateEditorDraft {
     }
 
     /// Appends a new step of `kind` and focuses `active_step_index` on it.
+    #[cfg(test)]
     pub fn add_step(&mut self, kind: WorkflowStepKind) {
-        add_step_to_list(&mut self.steps, &mut self.active_step_index, kind);
+        self.add_step_with_mode(kind, WorkflowSessionMode::Continue);
+    }
+
+    /// Appends a new step of `kind` with the specified `session_mode` and focuses it.
+    pub fn add_step_with_mode(
+        &mut self,
+        kind: WorkflowStepKind,
+        session_mode: WorkflowSessionMode,
+    ) {
+        add_step_to_list_with_mode(
+            &mut self.steps,
+            &mut self.active_step_index,
+            kind,
+            session_mode,
+        );
         self.error = None;
     }
 
@@ -637,6 +652,28 @@ impl WorkflowAttachDraft {
         draft
     }
 
+    /// Builds an attach draft from one of the built-in Go starter presets.
+    pub fn from_starter_preset(preset: &WorkflowStarterPreset) -> Self {
+        let steps: Vec<WorkflowStepDraft> = preset
+            .steps
+            .iter()
+            .map(WorkflowStepDraft::from_spec)
+            .collect();
+        let mut draft = Self {
+            source: WorkflowAttachSource::Template,
+            template_id: None,
+            template_name: Some(preset.name.to_string()),
+            combine_mode: WorkflowAttachCombineMode::Append,
+            steps,
+            active_step_index: 0,
+            error: None,
+        };
+        if draft.uses_template_variables() {
+            draft.combine_mode = WorkflowAttachCombineMode::TemplateVars;
+        }
+        draft
+    }
+
     /// Builds an empty attach draft with one `agent_prompt(Continue)` step.
     pub fn from_custom() -> Self {
         Self {
@@ -709,9 +746,53 @@ impl WorkflowAttachDraft {
         labels
     }
 
+    /// Returns `true` when the combine-mode toggle (`Append` vs `TemplateVars`) should be shown.
+    ///
+    /// Matches Go `WorkflowAttachControl`: only shown for template/preset drafts when the
+    /// composer prompt is non-empty.
+    pub fn should_show_combine_toggle(&self, prompt: &str) -> bool {
+        self.source == WorkflowAttachSource::Template && !prompt.trim().is_empty()
+    }
+
+    /// Returns the Go-style numbered execution order preview line (`1. Step A → 2. Step B`).
+    pub fn numbered_preview_line(&self, prompt: &str, has_composer_attachments: bool) -> String {
+        let mut labels = Vec::with_capacity(self.steps.len().saturating_add(1));
+        if self.combine_mode == WorkflowAttachCombineMode::Append
+            && (!prompt.trim().is_empty() || has_composer_attachments)
+        {
+            labels.push("Yêu cầu của bạn".to_string());
+        }
+        labels.extend(
+            self.steps
+                .iter()
+                .map(|step| format_single_workflow_step(&step.to_spec())),
+        );
+        labels
+            .into_iter()
+            .enumerate()
+            .map(|(idx, label)| format!("{}. {label}", idx.saturating_add(1)))
+            .collect::<Vec<_>>()
+            .join(" → ")
+    }
+
     /// Appends a step of `kind` and focuses `active_step_index` on it.
+    #[cfg(test)]
     pub fn add_step(&mut self, kind: WorkflowStepKind) -> bool {
-        add_step_to_list(&mut self.steps, &mut self.active_step_index, kind);
+        self.add_step_with_mode(kind, WorkflowSessionMode::Continue)
+    }
+
+    /// Appends a step of `kind` with the given `session_mode` and focuses `active_step_index` on it.
+    pub fn add_step_with_mode(
+        &mut self,
+        kind: WorkflowStepKind,
+        session_mode: WorkflowSessionMode,
+    ) -> bool {
+        add_step_to_list_with_mode(
+            &mut self.steps,
+            &mut self.active_step_index,
+            kind,
+            session_mode,
+        );
         self.error = None;
         true
     }
@@ -1006,8 +1087,23 @@ impl WorkflowRunStepsEditorDraft {
     }
 
     /// Appends a new step of `kind` to the editable tail and focuses `active_step_index` on it.
+    #[cfg(test)]
     pub fn add_step(&mut self, kind: WorkflowStepKind) {
-        add_step_to_list(&mut self.steps, &mut self.active_step_index, kind);
+        self.add_step_with_mode(kind, WorkflowSessionMode::Continue);
+    }
+
+    /// Appends a new step of `kind` with `session_mode` to the editable tail and focuses it.
+    pub fn add_step_with_mode(
+        &mut self,
+        kind: WorkflowStepKind,
+        session_mode: WorkflowSessionMode,
+    ) {
+        add_step_to_list_with_mode(
+            &mut self.steps,
+            &mut self.active_step_index,
+            kind,
+            session_mode,
+        );
         self.error = None;
     }
 
@@ -1386,11 +1482,22 @@ impl WorkflowRunLauncherDraft {
     }
 
     /// Appends a custom step of `kind` and focuses `active_custom_step_index` on it.
+    #[cfg(test)]
     pub fn add_custom_step(&mut self, kind: WorkflowStepKind) {
-        add_step_to_list(
+        self.add_custom_step_with_mode(kind, WorkflowSessionMode::Continue);
+    }
+
+    /// Appends a custom step of `kind` with `session_mode` and focuses `active_custom_step_index`.
+    pub fn add_custom_step_with_mode(
+        &mut self,
+        kind: WorkflowStepKind,
+        session_mode: WorkflowSessionMode,
+    ) {
+        add_step_to_list_with_mode(
             &mut self.custom_steps,
             &mut self.active_custom_step_index,
             kind,
+            session_mode,
         );
         self.error = None;
     }
@@ -1565,6 +1672,8 @@ pub struct WorkflowUiState {
     pub attach: Option<WorkflowAttachDraft>,
     pub attach_editor_backup: Option<Option<WorkflowAttachDraft>>,
     pub attach_popover_open: bool,
+    pub attach_popover_search_query: String,
+    pub step_editor_collapsed: bool,
     pub run_editor: Option<WorkflowRunStepsEditorDraft>,
     /// Transient attachment UI state for the active workflow step editor
     /// (`@` mention popup, upload progress, notices, per-scope draft upload ids).
@@ -1626,6 +1735,8 @@ impl WorkflowUiState {
         self.attach = draft;
         self.attach_editor_backup = None;
         self.attach_popover_open = false;
+        self.attach_popover_search_query.clear();
+        self.step_editor_collapsed = false;
         self.step_attachment_ui.clear_transient();
     }
 
@@ -1646,6 +1757,8 @@ impl WorkflowUiState {
         } else if self.attach.is_some() {
             self.attach_editor_backup = Some(self.attach.clone());
             self.attach_popover_open = false;
+            self.attach_popover_search_query.clear();
+            self.step_editor_collapsed = false;
             true
         } else {
             false
@@ -1677,6 +1790,7 @@ impl WorkflowUiState {
     /// Toggles the Composer workflow attach popover and clears any stale attach/action error.
     pub fn toggle_attach_popover(&mut self) {
         self.attach_popover_open = !self.attach_popover_open;
+        self.attach_popover_search_query.clear();
         if let Some(attach) = &mut self.attach {
             attach.error = None;
         }
@@ -1689,6 +1803,7 @@ impl WorkflowUiState {
             return false;
         };
         self.run_editor = Some(draft);
+        self.step_editor_collapsed = false;
         true
     }
 
@@ -2005,16 +2120,275 @@ pub fn workflow_session_mode_label(mode: WorkflowSessionMode) -> &'static str {
     }
 }
 
-fn add_step_to_list(
+/// Minimum number of project-filtered saved templates before showing the picker search box.
+pub const WORKFLOW_ATTACH_SEARCH_MIN_TEMPLATES: usize = 5;
+
+/// Built-in starter workflow preset matching Go's `WORKFLOW_STARTER_PRESETS`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowStarterPreset {
+    pub key: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub steps: Vec<WorkflowStepSpec>,
+}
+
+/// Returns the 2 built-in Go starter presets shown when no saved templates match the project.
+pub fn workflow_starter_presets() -> Vec<WorkflowStarterPreset> {
+    vec![
+        WorkflowStarterPreset {
+            key: "code-review-push",
+            name: "Code → Review (new session) → Approval → Push & Review Task",
+            description: "Implement the request, open a new session for independent review, pause for approval, then commit/push and move the Task to Review.",
+            steps: vec![
+                WorkflowStepSpec {
+                    title: "Implement".to_string(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    session_mode: Some(WorkflowSessionMode::Continue),
+                    prompt: "Implement {{title}}:\n{{description}}\n\nRun relevant tests and summarize the main changes.".to_string(),
+                    ..WorkflowStepSpec::default()
+                },
+                WorkflowStepSpec {
+                    title: "Review in new session".to_string(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    session_mode: Some(WorkflowSessionMode::New),
+                    prompt: "Independently review the current git changes for {{title}}. Check for bugs, edge cases, and code quality.\n\nPrevious step summary:\n{{prev_output}}".to_string(),
+                    ..WorkflowStepSpec::default()
+                },
+                WorkflowStepSpec {
+                    title: "Wait for approval before push".to_string(),
+                    kind: WorkflowStepKind::Checkpoint,
+                    ..WorkflowStepSpec::default()
+                },
+                WorkflowStepSpec {
+                    title: "Commit & Push".to_string(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    session_mode: Some(WorkflowSessionMode::Continue),
+                    prompt: "Address any review feedback (if applicable), re-run tests, commit, and push the current branch.".to_string(),
+                    ..WorkflowStepSpec::default()
+                },
+                WorkflowStepSpec {
+                    title: "Move Task to Review".to_string(),
+                    kind: WorkflowStepKind::UpdateTaskStatus,
+                    target_status: "review".to_string(),
+                    ..WorkflowStepSpec::default()
+                },
+            ],
+        },
+        WorkflowStarterPreset {
+            key: "plan-implement-test",
+            name: "Plan → Implement → Test → Complete",
+            description: "Draft an implementation plan first, approve the plan at the checkpoint, implement with full tests, and update the Task status.",
+            steps: vec![
+                WorkflowStepSpec {
+                    title: "Plan".to_string(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    session_mode: Some(WorkflowSessionMode::Continue),
+                    prompt: "Analyze {{title}}:\n{{description}}\n\nProvide a concise step-by-step implementation plan listing files to modify and potential risks.".to_string(),
+                    ..WorkflowStepSpec::default()
+                },
+                WorkflowStepSpec {
+                    title: "Approve plan".to_string(),
+                    kind: WorkflowStepKind::Checkpoint,
+                    ..WorkflowStepSpec::default()
+                },
+                WorkflowStepSpec {
+                    title: "Implement & Test".to_string(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    session_mode: Some(WorkflowSessionMode::Continue),
+                    prompt: "Implement according to the agreed plan and run all unit tests / build checks to verify.\n\nPlan:\n{{prev_output}}".to_string(),
+                    ..WorkflowStepSpec::default()
+                },
+                WorkflowStepSpec {
+                    title: "Move Task to Review".to_string(),
+                    kind: WorkflowStepKind::UpdateTaskStatus,
+                    target_status: "review".to_string(),
+                    ..WorkflowStepSpec::default()
+                },
+            ],
+        },
+    ]
+}
+
+fn path_basename_lower(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase()
+}
+
+/// Filters workflow templates applicable to a project context, matching Go's
+/// `filterWorkflowTemplatesForProject`:
+/// - Global templates (`default_project_name` empty) are always included.
+/// - Project-scoped templates are included ONLY when they match `project_name` (or basename of
+///   `workspace_path`) case-insensitively, and are sorted ahead of global templates.
+pub fn filter_workflow_templates_for_project(
+    templates: &[WorkflowTemplate],
+    project_name: Option<&str>,
+    workspace_path: Option<&str>,
+) -> Vec<WorkflowTemplate> {
+    let target_project = project_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .or_else(|| {
+            workspace_path
+                .map(path_basename_lower)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+
+    let mut visible: Vec<WorkflowTemplate> = templates
+        .iter()
+        .filter(|tpl| {
+            let scope = tpl.default_project_name.trim().to_lowercase();
+            if scope.is_empty() {
+                true
+            } else {
+                !target_project.is_empty() && scope == target_project
+            }
+        })
+        .cloned()
+        .collect();
+
+    if !target_project.is_empty() {
+        visible.sort_by_key(|tpl| {
+            let scope = tpl.default_project_name.trim().to_lowercase();
+            if scope == target_project { 0u8 } else { 1u8 }
+        });
+    }
+    visible
+}
+
+/// Formats a single step into a compact label (without `Bước N:` prefix) for flow summaries.
+pub fn format_single_workflow_step(step: &WorkflowStepSpec) -> String {
+    let title = step.title.trim();
+    if !title.is_empty() {
+        return title.to_string();
+    }
+    match step.kind {
+        WorkflowStepKind::Checkpoint => "Cần duyệt".to_string(),
+        WorkflowStepKind::UpdateTaskStatus => {
+            let st = step.target_status.trim();
+            if st.is_empty() {
+                "Cập nhật Task".to_string()
+            } else {
+                format!("Task → {st}")
+            }
+        }
+        WorkflowStepKind::AgentPrompt => {
+            match step.session_mode.unwrap_or(WorkflowSessionMode::Continue) {
+                WorkflowSessionMode::New => "Phiên mới".to_string(),
+                WorkflowSessionMode::NewSub => "Phiên con".to_string(),
+                WorkflowSessionMode::Existing => "Phiên chỉ định".to_string(),
+                WorkflowSessionMode::Continue => "Agent".to_string(),
+            }
+        }
+    }
+}
+
+/// Formats a workflow's steps into a compact `A → B → C` summary string.
+pub fn format_workflow_step_summary(steps: &[WorkflowStepSpec]) -> String {
+    steps
+        .iter()
+        .map(format_single_workflow_step)
+        .collect::<Vec<_>>()
+        .join(" → ")
+}
+
+/// Filters templates by case-insensitive substring match over name, project name, and step summary.
+pub fn filter_workflow_templates_by_query(
+    templates: &[WorkflowTemplate],
+    query: &str,
+) -> Vec<WorkflowTemplate> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return templates.to_vec();
+    }
+    templates
+        .iter()
+        .filter(|tpl| {
+            let hay = format!(
+                "{} {} {}",
+                tpl.name,
+                tpl.default_project_name,
+                format_workflow_step_summary(&tpl.steps)
+            )
+            .to_lowercase();
+            hay.contains(&q)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Returns `(primary, secondary, is_incomplete)` preview text for an accordion step card header.
+pub fn step_card_preview_texts(step: &WorkflowStepDraft) -> (String, Option<String>, bool) {
+    let title = step.title.trim();
+    match step.kind {
+        WorkflowStepKind::Checkpoint => {
+            let primary = if !title.is_empty() {
+                title.to_string()
+            } else {
+                "Chờ duyệt (Checkpoint)".to_string()
+            };
+            (primary, None, false)
+        }
+        WorkflowStepKind::UpdateTaskStatus => {
+            let primary = if !title.is_empty() {
+                title.to_string()
+            } else {
+                let st = step.target_status.trim();
+                if st.is_empty() {
+                    "Cập nhật trạng thái Task".to_string()
+                } else {
+                    format!("Task → {st}")
+                }
+            };
+            (primary, None, false)
+        }
+        WorkflowStepKind::AgentPrompt => {
+            let first_line = step
+                .prompt
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(|l| truncate_chars(l, 72));
+            let att_label = if !step.attachments.is_empty() {
+                Some(format!("{} tệp đính kèm", step.attachments.len()))
+            } else {
+                None
+            };
+            let content_preview = first_line.or(att_label);
+            let missing_content = step.prompt.trim().is_empty() && step.attachments.is_empty();
+            let missing_target = step.session_mode == WorkflowSessionMode::Existing
+                && step.target_session_id.trim().is_empty();
+            let incomplete = missing_content || missing_target;
+
+            if !title.is_empty() {
+                (title.to_string(), content_preview, incomplete)
+            } else if let Some(preview) = content_preview {
+                (preview, None, incomplete)
+            } else {
+                ("Chưa nhập prompt...".to_string(), None, true)
+            }
+        }
+    }
+}
+
+fn add_step_to_list_with_mode(
     steps: &mut Vec<WorkflowStepDraft>,
     active_index: &mut usize,
     kind: WorkflowStepKind,
+    session_mode: WorkflowSessionMode,
 ) {
     let new_step = match kind {
         WorkflowStepKind::Checkpoint => WorkflowStepDraft::checkpoint(),
-        WorkflowStepKind::AgentPrompt => {
-            WorkflowStepDraft::agent_prompt(WorkflowSessionMode::Continue)
-        }
+        WorkflowStepKind::AgentPrompt => WorkflowStepDraft::agent_prompt(session_mode),
         WorkflowStepKind::UpdateTaskStatus => WorkflowStepDraft {
             kind: WorkflowStepKind::UpdateTaskStatus,
             target_status: "review".to_string(),
@@ -4291,5 +4665,179 @@ mod tests {
             ),
             "/tmp/ws-a"
         );
+    }
+
+    #[test]
+    fn workflow_starter_presets_match_go_reference_and_create_valid_attach_drafts() {
+        let presets = workflow_starter_presets();
+        assert_eq!(presets.len(), 2);
+        assert_eq!(presets[0].key, "code-review-push");
+        assert_eq!(presets[0].steps.len(), 5);
+        assert_eq!(
+            presets[0].steps[0].session_mode,
+            Some(WorkflowSessionMode::Continue)
+        );
+        assert_eq!(
+            presets[0].steps[1].session_mode,
+            Some(WorkflowSessionMode::New)
+        );
+        assert_eq!(presets[0].steps[2].kind, WorkflowStepKind::Checkpoint);
+        assert_eq!(presets[0].steps[4].kind, WorkflowStepKind::UpdateTaskStatus);
+        assert_eq!(presets[1].key, "plan-implement-test");
+        assert_eq!(presets[1].steps.len(), 4);
+
+        for preset in &presets {
+            let draft = WorkflowAttachDraft::from_starter_preset(preset);
+            assert_eq!(draft.source, WorkflowAttachSource::Template);
+            assert_eq!(draft.template_id, None);
+            assert_eq!(draft.template_name.as_deref(), Some(preset.name));
+            assert_eq!(draft.combine_mode, WorkflowAttachCombineMode::TemplateVars);
+            assert!(
+                draft.validate().is_ok(),
+                "preset {} should validate",
+                preset.key
+            );
+        }
+    }
+
+    #[test]
+    fn filter_workflow_templates_for_project_matches_go_scoping_and_sorting() {
+        let make_tpl = |id: &str, name: &str, proj: &str| WorkflowTemplate {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+            default_project_name: proj.to_string(),
+            default_agent: Some(AgentType::Antigravity),
+            auto_approve: false,
+            steps: vec![WorkflowStepSpec {
+                id: String::new(),
+                title: "Review".to_string(),
+                kind: WorkflowStepKind::AgentPrompt,
+                prompt: "Review changes".to_string(),
+                attachments: Vec::new(),
+                session_mode: Some(WorkflowSessionMode::New),
+                target_session_id: String::new(),
+                agent_type: Some(AgentType::Antigravity),
+                model: String::new(),
+                hidden_context: String::new(),
+                subagent_id: String::new(),
+                target_status: String::new(),
+            }],
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+
+        let templates = vec![
+            make_tpl("t-global", "Global Flow", ""),
+            make_tpl("t-other", "Other Repo Flow", "other-repo"),
+            make_tpl("t-match", "My Repo Flow", "Agent-Desk"),
+        ];
+
+        // Case-insensitive match via project_name: matching project first, then global, other excluded.
+        let filtered = filter_workflow_templates_for_project(&templates, Some("agent-desk"), None);
+        let ids: Vec<&str> = filtered.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["t-match", "t-global"]);
+
+        // Falls back to workspace_path basename when project_name is empty.
+        let filtered_ws = filter_workflow_templates_for_project(
+            &templates,
+            Some("   "),
+            Some("/Users/dev/agent-desk/"),
+        );
+        let ws_ids: Vec<&str> = filtered_ws.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ws_ids, vec!["t-match", "t-global"]);
+
+        // Without any project context, only global templates are visible.
+        let filtered_none = filter_workflow_templates_for_project(&templates, None, None);
+        let none_ids: Vec<&str> = filtered_none.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(none_ids, vec!["t-global"]);
+    }
+
+    #[test]
+    fn filter_workflow_templates_by_query_matches_name_project_and_step_summary() {
+        let mut tpl = WorkflowTemplate {
+            id: "t1".to_string(),
+            name: "Nightly Audit".to_string(),
+            description: String::new(),
+            default_project_name: "core-api".to_string(),
+            default_agent: Some(AgentType::Antigravity),
+            auto_approve: false,
+            steps: vec![
+                WorkflowStepSpec {
+                    id: String::new(),
+                    title: "Run Clippy".to_string(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    prompt: "cargo clippy".to_string(),
+                    attachments: Vec::new(),
+                    session_mode: Some(WorkflowSessionMode::Continue),
+                    target_session_id: String::new(),
+                    agent_type: Some(AgentType::Antigravity),
+                    model: String::new(),
+                    hidden_context: String::new(),
+                    subagent_id: String::new(),
+                    target_status: String::new(),
+                },
+                WorkflowStepSpec {
+                    id: String::new(),
+                    title: String::new(),
+                    kind: WorkflowStepKind::Checkpoint,
+                    prompt: String::new(),
+                    attachments: Vec::new(),
+                    session_mode: None,
+                    target_session_id: String::new(),
+                    agent_type: None,
+                    model: String::new(),
+                    hidden_context: String::new(),
+                    subagent_id: String::new(),
+                    target_status: String::new(),
+                },
+            ],
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let list = vec![tpl.clone()];
+        assert_eq!(
+            format_workflow_step_summary(&tpl.steps),
+            "Run Clippy → Cần duyệt"
+        );
+        assert_eq!(filter_workflow_templates_by_query(&list, "").len(), 1);
+        assert_eq!(
+            filter_workflow_templates_by_query(&list, "nightly").len(),
+            1
+        );
+        assert_eq!(
+            filter_workflow_templates_by_query(&list, "CORE-API").len(),
+            1
+        );
+        assert_eq!(filter_workflow_templates_by_query(&list, "clippy").len(), 1);
+        assert_eq!(
+            filter_workflow_templates_by_query(&list, "nonexistent").len(),
+            0
+        );
+        tpl.name = "Other".to_string();
+        assert_eq!(
+            filter_workflow_templates_by_query(&[tpl], "nightly").len(),
+            0
+        );
+    }
+
+    #[test]
+    fn attach_draft_combine_toggle_numbered_preview_and_add_step_with_mode() {
+        let mut custom = WorkflowAttachDraft::from_custom();
+        assert!(!custom.should_show_combine_toggle("Fix bug"));
+        assert!(!custom.should_show_combine_toggle("   "));
+
+        custom.add_step_with_mode(WorkflowStepKind::AgentPrompt, WorkflowSessionMode::New);
+        assert_eq!(custom.steps.len(), 2);
+        assert_eq!(custom.active_step_index, 1);
+        assert_eq!(custom.steps[1].session_mode, WorkflowSessionMode::New);
+
+        let presets = workflow_starter_presets();
+        let tpl_draft = WorkflowAttachDraft::from_starter_preset(&presets[1]);
+        assert!(!tpl_draft.should_show_combine_toggle("   "));
+        assert!(tpl_draft.should_show_combine_toggle("Build login"));
+
+        let line = tpl_draft.numbered_preview_line("Build login", false);
+        assert!(line.starts_with("1. Plan → 2. Approve plan → 3. Implement & Test"));
     }
 }

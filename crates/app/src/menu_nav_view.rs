@@ -30,10 +30,14 @@ use crate::view::{
     AgentDeskView, is_session_active_for_metadata, lifecycle_api_value,
     normalize_project_path_for_compare, now_epoch_ms, session_has_queued_prompts,
 };
-use crate::workflow_state::{WorkflowAttachDraft, WorkflowRunLauncherMode, WorkflowTab};
+use crate::workflow_state::{
+    WorkflowAttachDraft, WorkflowRunLauncherMode, filter_workflow_templates_by_query,
+    filter_workflow_templates_for_project, workflow_starter_presets,
+};
 use crate::workflow_view::{
-    active_attach_workspace_filter, collect_workflow_attachable_sessions,
-    composer_attach_exclude_session_id, is_workflow_attach_disabled,
+    active_attach_project_context, active_attach_workspace_filter,
+    collect_workflow_attachable_sessions, composer_attach_exclude_session_id,
+    is_workflow_attach_disabled,
 };
 
 impl AgentDeskView {
@@ -297,7 +301,7 @@ impl AgentDeskView {
         }
     }
 
-    /// Ordered interactive actions rendered inside the Workflow Attach popover.
+    /// Ordered interactive actions rendered inside the Workflow Attach picker modal.
     pub(crate) fn workflow_attach_popover_actions(&self) -> Vec<WorkflowAttachPopoverAction> {
         let mut actions = vec![WorkflowAttachPopoverAction::Custom];
         let attachable = collect_workflow_attachable_sessions(
@@ -311,11 +315,23 @@ impl AgentDeskView {
         {
             actions.push(WorkflowAttachPopoverAction::Handoff(target_opt.id));
         }
-        if self.state.workflows.templates.is_empty() {
-            actions.push(WorkflowAttachPopoverAction::OpenWorkflows);
+        let (project_name, workspace_path) = active_attach_project_context(&self.state);
+        let project_templates = filter_workflow_templates_for_project(
+            &self.state.workflows.templates,
+            project_name,
+            workspace_path,
+        );
+        if project_templates.is_empty() {
+            for preset in workflow_starter_presets() {
+                actions.push(WorkflowAttachPopoverAction::Preset(preset.key.to_string()));
+            }
         } else {
-            for tpl in &self.state.workflows.templates {
-                actions.push(WorkflowAttachPopoverAction::Template(tpl.id.clone()));
+            let visible = filter_workflow_templates_by_query(
+                &project_templates,
+                &self.state.workflows.attach_popover_search_query,
+            );
+            for tpl in visible {
+                actions.push(WorkflowAttachPopoverAction::Template(tpl.id));
             }
         }
         actions
@@ -330,6 +346,7 @@ impl AgentDeskView {
         self.menu_nav_index = None;
         match action {
             WorkflowAttachPopoverAction::Custom => {
+                self.clear_wf_attach_search_input(cx);
                 self.open_workflow_attach_modal_with_draft(
                     Some(WorkflowAttachDraft::from_custom()),
                     window,
@@ -346,6 +363,7 @@ impl AgentDeskView {
                     .or_else(|| self.state.synthetic_sessions.get(&target_id))
                     .cloned();
                 if let Some(sess) = found {
+                    self.clear_wf_attach_search_input(cx);
                     self.open_workflow_attach_modal_with_draft(
                         Some(WorkflowAttachDraft::from_existing_session(&sess)),
                         window,
@@ -353,9 +371,20 @@ impl AgentDeskView {
                     );
                 }
             }
-            WorkflowAttachPopoverAction::OpenWorkflows => {
-                self.state.workflows.attach_popover_open = false;
-                self.handle_open_workflows(WorkflowTab::Templates, None, window, cx);
+            WorkflowAttachPopoverAction::Preset(preset_key) => {
+                if let Some(preset) = workflow_starter_presets()
+                    .into_iter()
+                    .find(|p| p.key == preset_key)
+                {
+                    self.state
+                        .workflows
+                        .set_attach(Some(WorkflowAttachDraft::from_starter_preset(&preset)));
+                    self.clear_wf_attach_search_input(cx);
+                    self.sync_composer_state(cx);
+                    let focus_handle = self.composer.read(cx).focus_handle().clone();
+                    window.focus(&focus_handle);
+                    cx.notify();
+                }
             }
             WorkflowAttachPopoverAction::Template(tpl_id) => {
                 if let Some(tpl) = self
@@ -369,7 +398,7 @@ impl AgentDeskView {
                     self.state
                         .workflows
                         .set_attach(Some(WorkflowAttachDraft::from_template(&tpl)));
-                    self.state.workflows.attach_popover_open = false;
+                    self.clear_wf_attach_search_input(cx);
                     self.sync_composer_state(cx);
                     let focus_handle = self.composer.read(cx).focus_handle().clone();
                     window.focus(&focus_handle);

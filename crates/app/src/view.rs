@@ -110,13 +110,16 @@ use crate::theme;
 use crate::ui_kit;
 use crate::voice_state::{DesktopVoiceState, VoiceTarget, resolve_active_voice_target};
 use crate::workflow_state::{
-    WorkflowAttachCombineMode, WorkflowAttachDraft, WorkflowStepEditorTarget, WorkflowTab,
-    can_send_with_attach,
+    WORKFLOW_ATTACH_SEARCH_MIN_TEMPLATES, WorkflowAttachCombineMode, WorkflowAttachDraft,
+    WorkflowStepEditorTarget, WorkflowTab, can_send_with_attach,
+    filter_workflow_templates_by_query, filter_workflow_templates_for_project,
+    format_workflow_step_summary, workflow_starter_presets,
 };
 use crate::workflow_view::{
-    BackgroundWorkflowReloadResolution, active_attach_workspace_filter,
-    apply_workflow_engine_availability, collect_workflow_attachable_sessions,
-    composer_attach_exclude_session_id, execute_start_run_blocking, format_workflow_error,
+    BackgroundWorkflowReloadResolution, active_attach_project_context,
+    active_attach_workspace_filter, apply_workflow_engine_availability,
+    collect_workflow_attachable_sessions, composer_attach_exclude_session_id,
+    execute_start_run_blocking, format_workflow_error, is_active_session_busy_for_workflow,
     is_workflow_attach_disabled, resolve_background_workflow_reload,
     session_mutation_workflow_error_code, should_refresh_workflows_on_error,
     should_retain_queued_prompt_on_workflow_guard, workflow_offline_banner_text,
@@ -783,6 +786,14 @@ fn chat_row_unchanged(
     }
 }
 
+/// Builds a bottom-anchored `ListState` shared by both the live chat stream and
+/// the optimistic new-session draft preview so submitting a prompt stays
+/// anchored at the bottom when `AcpEvent::SessionCreated` transitions from
+/// draft mode to the real session list.
+fn new_chat_stream_list(item_count: usize) -> ListState {
+    ListState::new(item_count, ListAlignment::Bottom, px(320.0))
+}
+
 /// Computes the minimal suffix `(range_in_prev, replacement_count)` to pass to
 /// `ListState::splice` when staying on the same session across a reload, or
 /// `None` when every rendered row and its backing message/subagent data are identical.
@@ -1013,6 +1024,12 @@ fn current_attachment_draft_key(state: &WorkspaceState) -> Option<String> {
 }
 
 /// Clones the composer attachment chips for the active draft key.
+pub(crate) fn composer_attachment_items_for_state(
+    state: &WorkspaceState,
+) -> Vec<ComposerAttachmentItem> {
+    composer_attachment_items(state)
+}
+
 fn composer_attachment_items(state: &WorkspaceState) -> Vec<ComposerAttachmentItem> {
     let Some(key) = current_attachment_draft_key(state) else {
         return Vec::new();
@@ -1021,7 +1038,7 @@ fn composer_attachment_items(state: &WorkspaceState) -> Vec<ComposerAttachmentIt
 }
 
 /// `PromptAttachment`s in `Ready` state, ready for submit/dispatch.
-fn ready_prompt_attachments(items: &[ComposerAttachmentItem]) -> Vec<PromptAttachment> {
+pub(crate) fn ready_prompt_attachments(items: &[ComposerAttachmentItem]) -> Vec<PromptAttachment> {
     items
         .iter()
         .filter(|item| item.status == ComposerAttachmentStatus::Ready)
@@ -2001,6 +2018,7 @@ pub struct AgentDeskView {
     pub(crate) wf_step_title_input: Entity<ComposerView>,
     pub(crate) wf_step_prompt_input: Entity<ComposerView>,
     pub(crate) wf_run_editor_workspace_input: Entity<ComposerView>,
+    pub(crate) wf_attach_search_input: Entity<ComposerView>,
     pub(crate) aut_name_input: Entity<ComposerView>,
     pub(crate) aut_once_datetime_input: Entity<ComposerView>,
     pub(crate) aut_time_of_day_input: Entity<ComposerView>,
@@ -2158,6 +2176,7 @@ pub struct AgentDeskView {
     last_text_layout_session_id: Option<String>,
     pub(crate) inbox_list: ListState,
     pub(crate) chat_list: ListState,
+    pub(crate) draft_optimistic_list: ListState,
     pub(crate) chat_load_more_in_flight: bool,
     chat_load_more_gen: u64,
     pub(crate) diff_list: ListState,
@@ -2842,7 +2861,52 @@ impl AgentDeskView {
             })
         };
 
+        let wf_attach_search_input = {
+            let submit_weak = cx.entity().downgrade();
+            let esc_weak = cx.entity().downgrade();
+            let nav_weak = cx.entity().downgrade();
+            cx.new(|cx| {
+                let mut input = ComposerView::new(
+                    "Search workflow templates...",
+                    move |_query, window, cx| {
+                        let _ = submit_weak.update(cx, |this, cx| {
+                            this.handle_submit_wf_attach_search(window, cx);
+                        });
+                    },
+                    cx,
+                );
+                input.set_single_line(true);
+                input.set_borderless(true);
+                input.set_allow_empty_submit(true);
+                input.set_clear_on_submit(false);
+                input.set_on_navigate(move |delta, _window, cx| {
+                    let _ = nav_weak.update(cx, |this, cx| {
+                        this.handle_wf_attach_picker_navigate(delta, cx);
+                    });
+                });
+                input.set_on_escape(move |window, cx| {
+                    let _ = esc_weak.update(cx, |this, cx| {
+                        this.handle_close_composer_pickers(cx);
+                        let handle = this.composer.read(cx).focus_handle().clone();
+                        window.focus(&handle);
+                    });
+                });
+                input
+            })
+        };
+
         let wf_observe_subscriptions = vec![
+            cx.observe(&wf_attach_search_input, |this, input, cx| {
+                if !this.state.workflows.attach_popover_open {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.workflows.attach_popover_search_query != text {
+                    this.state.workflows.attach_popover_search_query = text;
+                    this.menu_nav_index = None;
+                    cx.notify();
+                }
+            }),
             cx.observe(&model_search_input, |this, input, cx| {
                 if !this.state.agent_picker_open && !this.state.model_picker_open {
                     return;
@@ -3410,6 +3474,7 @@ impl AgentDeskView {
             wf_step_title_input,
             wf_step_prompt_input,
             wf_run_editor_workspace_input,
+            wf_attach_search_input,
             aut_name_input,
             aut_once_datetime_input,
             aut_time_of_day_input,
@@ -3533,7 +3598,8 @@ impl AgentDeskView {
             text_layouts: crate::text_select::TextLayoutRegistry::default(),
             last_text_layout_session_id: None,
             inbox_list: ListState::new(0, ListAlignment::Top, px(240.0)),
-            chat_list: ListState::new(0, ListAlignment::Bottom, px(320.0)),
+            chat_list: new_chat_stream_list(0),
+            draft_optimistic_list: new_chat_stream_list(1),
             chat_load_more_in_flight: false,
             chat_load_more_gen: 0,
             diff_list: ListState::new(0, ListAlignment::Top, px(240.0)),
@@ -4233,6 +4299,7 @@ impl AgentDeskView {
             self.wf_step_title_input.read(cx).focus_handle(),
             self.wf_step_prompt_input.read(cx).focus_handle(),
             self.wf_run_editor_workspace_input.read(cx).focus_handle(),
+            self.wf_attach_search_input.read(cx).focus_handle(),
             self.aut_name_input.read(cx).focus_handle(),
             self.aut_once_datetime_input.read(cx).focus_handle(),
             self.aut_time_of_day_input.read(cx).focus_handle(),
@@ -6169,6 +6236,17 @@ impl AgentDeskView {
         }
     }
 
+    fn begin_draft_submission(
+        &mut self,
+        prompt: String,
+        attachments: Vec<PromptAttachment>,
+        started_at_ms: i64,
+    ) {
+        self.state
+            .begin_draft_submission(prompt, attachments, started_at_ms);
+        self.draft_optimistic_list.reset(1);
+    }
+
     pub(crate) fn sync_chat_list_reset(&mut self) {
         if self.last_text_layout_session_id != self.state.selected_session_id {
             self.text_layouts.clear();
@@ -7193,7 +7271,12 @@ impl AgentDeskView {
         });
     }
 
-    fn submit_attach_run(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn submit_attach_run(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let prompt = prompt.trim().to_string();
         if self.wf_attach_submit_in_flight || self.state.workflows.action_pending {
             self.restore_composer_prompt_preserving_draft(&prompt, cx);
@@ -7675,8 +7758,7 @@ impl AgentDeskView {
         };
         let hub_db = self.paths.hub_db.clone();
         let workspace_path = draft.workspace_path.clone();
-        self.state
-            .begin_draft_submission(prompt.clone(), attachments.clone(), now_epoch_ms());
+        self.begin_draft_submission(prompt.clone(), attachments.clone(), now_epoch_ms());
         self.sync_composer_state(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -7786,8 +7868,7 @@ impl AgentDeskView {
                     .or(draft.parent_session_id.clone())
                     .unwrap_or_else(|| branch_source.session_id.clone());
 
-            self.state
-                .begin_draft_submission(prompt.clone(), pending_attachments, now_epoch_ms());
+            self.begin_draft_submission(prompt.clone(), pending_attachments, now_epoch_ms());
             self.sync_composer_state(cx);
             cx.notify();
 
@@ -8054,8 +8135,7 @@ impl AgentDeskView {
             (Some(wrapped), Some(failed))
         };
 
-        self.state
-            .begin_draft_submission(prompt.clone(), pending_attachments, now_epoch_ms());
+        self.begin_draft_submission(prompt.clone(), pending_attachments, now_epoch_ms());
         self.sync_composer_state(cx);
         let start_agent = draft.agent_type.clone();
         let start_model = if agent_model_locked(&start_agent) {
@@ -10262,6 +10342,53 @@ impl AgentDeskView {
         cx.notify();
     }
 
+    pub(crate) fn clear_wf_attach_search_input(&mut self, cx: &mut Context<Self>) {
+        self.state.workflows.attach_popover_search_query.clear();
+        if !self.wf_attach_search_input.read(cx).content().is_empty() {
+            self.wf_attach_search_input.update(cx, |input, cx| {
+                input.restore_text(String::new(), cx);
+            });
+        }
+    }
+
+    pub(crate) fn handle_wf_attach_picker_navigate(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if !self.state.workflows.attach_popover_open || is_workflow_attach_disabled(&self.state) {
+            return;
+        }
+        let actions = self.workflow_attach_popover_actions();
+        let mask = vec![true; actions.len()];
+        self.menu_nav_index =
+            crate::menu_nav::move_selectable_index(self.menu_nav_index, &mask, delta);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_submit_wf_attach_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.workflows.attach_popover_open || is_workflow_attach_disabled(&self.state) {
+            return;
+        }
+        let actions = self.workflow_attach_popover_actions();
+        if let Some(idx) = self.menu_nav_index
+            && let Some(action) = actions.get(idx).cloned()
+        {
+            self.execute_workflow_attach_popover_action(action, window, cx);
+            return;
+        }
+        // If user pressed Enter directly in the search field with matching templates,
+        // pick the first matching template (or first preset/action).
+        if let Some(action) = actions
+            .iter()
+            .find(|a| matches!(a, crate::menu_nav::WorkflowAttachPopoverAction::Template(_)))
+            .or_else(|| actions.first())
+            .cloned()
+        {
+            self.execute_workflow_attach_popover_action(action, window, cx);
+        }
+    }
+
     pub(crate) fn handle_close_composer_pickers(&mut self, cx: &mut Context<Self>) {
         self.composer_plus_menu_open = false;
         self.composer_thread_menu_open = false;
@@ -10270,6 +10397,7 @@ impl AgentDeskView {
         self.model_picker_nav_index = None;
         self.state.close_composer_pickers();
         self.clear_model_search_input(cx);
+        self.clear_wf_attach_search_input(cx);
         cx.notify();
     }
 
@@ -10285,9 +10413,26 @@ impl AgentDeskView {
         self.composer_thread_menu_open = false;
         self.composer_draft_project_menu_open = false;
         self.menu_nav_index = None;
+        // Go parity (`SessionChatPane.tsx` onSelectWorkflow): when a workflow is already
+        // attached, clicking "Chain steps / Workflow" jumps straight to the step editor modal.
+        if self.state.workflows.attach.is_some() {
+            self.state.workflows.attach_popover_open = false;
+            self.clear_wf_attach_search_input(cx);
+            self.open_workflow_attach_modal(window, cx);
+            return;
+        }
         self.state.toggle_workflow_attach_popover();
+        self.clear_wf_attach_search_input(cx);
         if self.state.workflows.attach_popover_open {
-            window.focus(&self.focus_handle);
+            let (proj, ws) = active_attach_project_context(&self.state);
+            let scoped =
+                filter_workflow_templates_for_project(&self.state.workflows.templates, proj, ws);
+            if scoped.len() >= WORKFLOW_ATTACH_SEARCH_MIN_TEMPLATES {
+                let handle = self.wf_attach_search_input.read(cx).focus_handle().clone();
+                window.focus(&handle);
+            } else {
+                window.focus(&self.focus_handle);
+            }
         }
         cx.notify();
     }
@@ -14040,17 +14185,37 @@ impl AgentDeskView {
             .child(card.child(list_box))
     }
 
-    fn render_composer_attach_popover(
+    fn render_composer_attach_modal(
         &self,
-        popover_width: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
-        if !self.state.workflows.attach_popover_open || is_workflow_attach_disabled(&self.state) {
+        if self.state.active_modal != ActiveModal::None
+            || !self.state.workflows.attach_popover_open
+            || is_workflow_attach_disabled(&self.state)
+        {
             return None;
         }
 
-        let templates = &self.state.workflows.templates;
+        let (proj_name, ws_path) = active_attach_project_context(&self.state);
+        let project_templates = filter_workflow_templates_for_project(
+            &self.state.workflows.templates,
+            proj_name,
+            ws_path,
+        );
+        let has_saved_templates = !project_templates.is_empty();
+        let show_search = project_templates.len() >= WORKFLOW_ATTACH_SEARCH_MIN_TEMPLATES;
+        let filtered_templates = filter_workflow_templates_by_query(
+            &project_templates,
+            &self.state.workflows.attach_popover_search_query,
+        );
+        let presets = if has_saved_templates {
+            Vec::new()
+        } else {
+            workflow_starter_presets()
+        };
+
         let attachable = collect_workflow_attachable_sessions(
             &self.state,
             active_attach_workspace_filter(&self.state),
@@ -14067,133 +14232,188 @@ impl AgentDeskView {
             .as_ref()
             .and_then(|attach| attach.template_id.as_deref());
 
-        let header = div()
-            .px(px(10.0))
-            .py(px(6.0))
-            .border_b_1()
-            .border_color(p.border_hairline)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_secondary)
-                    .child("Attach Workflow (+ Chain steps)"),
-            )
-            .child(
-                div()
-                    .id("wf-attach-popover-close-btn")
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(p.bg_raised)
-                    .hover(|style| style.bg(p.bg_hover))
-                    .cursor_pointer()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.handle_close_composer_pickers(cx);
-                    }))
-                    .child("✕"),
-            );
+        let header =
+            div()
+                .px(px(14.0))
+                .py(px(12.0))
+                .border_b_1()
+                .border_color(p.border_hairline)
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(crate::theme::status_tint_for_hex(
+                                            0x3b82f6, 0.333, p,
+                                        ))
+                                        .bg(crate::theme::status_tint_for_hex(0x2563eb, 0.149, p))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
+                                        .child("⛓"),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child("Chain next steps"),
+                                ),
+                        )
+                        .child(div().text_xs().text_color(p.text_muted).child(
+                            "Build custom follow-up steps or quickly pick a saved template.",
+                        )),
+                )
+                .child(
+                    div()
+                        .id("wf-attach-popover-close-btn")
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .bg(p.bg_raised)
+                        .hover(|style| style.bg(p.bg_hover))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.handle_close_composer_pickers(cx);
+                            let focus_handle = this.composer.read(cx).focus_handle().clone();
+                            window.focus(&focus_handle);
+                        }))
+                        .child("✕"),
+                );
 
         let highlighted_idx = self.menu_nav_index;
         let has_handoff = handoff_opt.is_some();
-        let mut quick_actions = div()
-            .p(px(6.0))
-            .border_b_1()
-            .border_color(p.border_hairline)
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(crate::ui_kit::with_menu_focus_highlight(
-                div()
-                    .id("wf-attach-custom")
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(Rgba {
-                        a: 0.0,
-                        ..p.bg_raised
-                    })
-                    .bg(p.bg_raised)
-                    .hover(|style| style.bg(p.bg_hover))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.menu_nav_index = None;
-                        this.open_workflow_attach_modal_with_draft(
-                            Some(WorkflowAttachDraft::from_custom()),
-                            window,
-                            cx,
-                        );
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_primary)
-                                    .child("Custom follow-up steps"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child("Create follow-up steps and edit them inline"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
-                            .child("Open editor →"),
-                    ),
-                highlighted_idx == Some(0),
-                p,
-            ));
+        let mut quick_actions =
+            div()
+                .p(px(10.0))
+                .border_b_1()
+                .border_color(p.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(crate::ui_kit::with_menu_focus_highlight(
+                    div()
+                        .id("wf-attach-custom")
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_raised)
+                        .hover(|style| style.bg(p.bg_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.menu_nav_index = None;
+                            this.clear_wf_attach_search_input(cx);
+                            this.open_workflow_attach_modal_with_draft(
+                                Some(WorkflowAttachDraft::from_custom()),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .w(px(26.0))
+                                        .h(px(26.0))
+                                        .rounded(px(7.0))
+                                        .bg(crate::theme::status_tint_for_hex(0x2563eb, 0.18, p))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
+                                        .child("+"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .min_w(px(0.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.text_primary)
+                                                .child("Custom follow-up steps"),
+                                        )
+                                        .child(div().text_xs().text_color(p.text_muted).child(
+                                            "Continue on this session or open a new session",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child("→"),
+                        ),
+                    highlighted_idx == Some(0),
+                    p,
+                ));
 
+        // Go parity (`WorkflowAttachControl.tsx`): only render Hand off when a selectable target exists.
         if let Some(target_opt) = handoff_opt {
             let target_id = target_opt.id.clone();
             let target_subtitle = format!(
                 "Continue in \"{}\" · {}",
-                truncate_chars(&target_opt.title, 28),
+                truncate_chars(&target_opt.title, 34),
                 target_opt.status_hint
             );
             quick_actions = quick_actions.child(crate::ui_kit::with_menu_focus_highlight(
                 div()
                     .id("wf-attach-handoff")
                     .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
                     .border_1()
-                    .border_color(Rgba {
-                        a: 0.0,
-                        ..p.bg_raised
-                    })
+                    .border_color(p.border_hairline)
                     .bg(p.bg_raised)
                     .hover(|style| style.bg(p.bg_hover))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(10.0))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.menu_nav_index = None;
+                        this.clear_wf_attach_search_input(cx);
                         let found = this
                             .state
                             .snapshot
@@ -14213,68 +14433,46 @@ impl AgentDeskView {
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(1.0))
+                            .items_center()
+                            .gap(px(10.0))
                             .flex_1()
                             .min_w(px(0.0))
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(7.0))
+                                    .bg(crate::theme::status_tint_for_hex(0x10b981, 0.18, p))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_primary)
-                                    .child("Hand off to existing session"),
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(crate::theme::status_ink_for_hex(0x6ee7b7, p))
+                                    .child("→"),
                             )
                             .child(
                                 div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child(target_subtitle),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
-                            .child("Open editor →"),
-                    ),
-                highlighted_idx == Some(1),
-                p,
-            ));
-        } else {
-            quick_actions = quick_actions.child(
-                div()
-                    .id("wf-attach-handoff")
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(p.bg_raised)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_muted)
-                                    .child("Hand off to existing session"),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child("No other Antigravity sessions available"),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child("Hand off to existing session"),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child(target_subtitle),
+                                    ),
                             ),
                     )
                     .child(
@@ -14282,203 +14480,309 @@ impl AgentDeskView {
                             .flex_shrink_0()
                             .text_xs()
                             .text_color(p.text_muted)
-                            .child("Unavailable"),
+                            .child("→"),
                     ),
+                highlighted_idx == Some(1),
+                p,
+            ));
+        }
+
+        let mut section_bar = div()
+            .px(px(12.0))
+            .pt(px(10.0))
+            .pb(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_muted)
+                    .child(if has_saved_templates {
+                        format!("Saved templates ({})", project_templates.len())
+                    } else {
+                        "Starter presets".to_string()
+                    }),
+            );
+        if show_search {
+            section_bar = section_bar.child(
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .child(self.wf_attach_search_input.clone()),
             );
         }
 
         let mut list_box = div()
             .id("wf-attach-templates-scroll")
             .w_full()
-            .max_h(px(248.0))
+            .flex_1()
+            .min_h(px(0.0))
+            .max_h(px(300.0))
             .overflow_y_scroll()
             .overflow_x_hidden()
-            .p(px(6.0))
+            .px(px(10.0))
+            .pb(px(10.0))
             .flex()
             .flex_col()
-            .gap(px(3.0));
+            .gap(px(4.0));
 
         let list_base_idx = 1usize + usize::from(has_handoff);
-        if templates.is_empty() {
-            list_box = list_box.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(8.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(div().text_xs().text_color(p.text_muted).child(
-                        "No templates yet — use Custom follow-up steps or create one in Workflows.",
-                    ))
-                    .child(
-                        div().flex().child(
-                            crate::ui_kit::with_menu_focus_highlight(
-                                header_button(
-                                    "wf-attach-open-workflows",
-                                    "Open Workflows",
-                                    false,
-                                    p,
-                                ),
-                                highlighted_idx == Some(list_base_idx),
-                                p,
-                            )
-                            .on_click(cx.listener(
-                                |this, _event, window, cx| {
-                                    this.menu_nav_index = None;
-                                    this.handle_open_workflows(
-                                        WorkflowTab::Templates,
-                                        None,
-                                        window,
-                                        cx,
-                                    );
-                                },
-                            )),
-                        ),
-                    ),
-            );
-        } else {
-            list_box = list_box.child(
-                div()
-                    .px(px(4.0))
-                    .pb(px(2.0))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text_muted)
-                    .child(format!("Saved templates ({})", templates.len())),
-            );
-            for (tpl_idx, tpl) in templates.iter().enumerate() {
-                let tpl_highlighted = highlighted_idx == Some(list_base_idx + tpl_idx);
-                let tpl_clone = tpl.clone();
-                let is_selected = active_template_id == Some(tpl.id.as_str());
-                let step_label = if tpl.steps.len() == 1 {
-                    "1 step".to_string()
-                } else {
-                    format!("{} steps", tpl.steps.len())
-                };
-                let default_proj = tpl.default_project_name.trim().to_string();
-
-                let mut left = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if is_selected {
-                                p.text_primary
-                            } else {
-                                p.text_secondary
-                            })
-                            .child(tpl.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child(format!("· {step_label}")),
-                    );
-                if !default_proj.is_empty() {
-                    left = left.child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(p.bg_hover)
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child(default_proj),
-                    );
-                }
-
-                let mut row = crate::ui_kit::with_menu_focus_highlight(
+        if has_saved_templates {
+            if filtered_templates.is_empty() {
+                list_box = list_box.child(
                     div()
-                        .id(SharedString::from(format!("wf-attach-template-{}", tpl.id)))
-                        .w_full()
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(if is_selected {
-                            crate::theme::status_tint_for_hex(0x3b82f6, 0.502, p)
-                        } else {
-                            p.border_hairline
-                        })
-                        .bg(if is_selected {
-                            crate::theme::status_tint_for_hex(0x2563eb, 0.200, p)
-                        } else {
-                            p.bg_raised
-                        })
-                        .hover(move |style| {
-                            style.bg(if is_selected {
-                                crate::theme::status_tint_for_hex(0x2563eb, 0.267, p)
-                            } else {
-                                p.bg_hover
-                            })
-                        })
-                        .cursor_pointer()
+                        .px(px(10.0))
+                        .py(px(14.0))
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child("No matching workflow templates found"),
+                );
+            } else {
+                for (tpl_idx, tpl) in filtered_templates.iter().enumerate() {
+                    let tpl_highlighted = highlighted_idx == Some(list_base_idx + tpl_idx);
+                    let tpl_clone = tpl.clone();
+                    let is_selected = active_template_id == Some(tpl.id.as_str());
+                    let step_label = if tpl.steps.len() == 1 {
+                        "1 step".to_string()
+                    } else {
+                        format!("{} steps", tpl.steps.len())
+                    };
+                    let step_summary = format_workflow_step_summary(&tpl.steps);
+                    let meta = if step_summary.is_empty() {
+                        step_label
+                    } else {
+                        format!("{step_label} · {step_summary}")
+                    };
+                    let default_proj = tpl.default_project_name.trim().to_string();
+
+                    let mut head_row = div()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                        .gap(px(6.0))
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_selected {
+                                    p.text_primary
+                                } else {
+                                    p.text_secondary
+                                })
+                                .child(tpl.name.clone()),
+                        );
+                    if !default_proj.is_empty() {
+                        head_row = head_row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(p.bg_hover)
+                                .text_size(px(10.0))
+                                .text_color(p.text_muted)
+                                .child(default_proj),
+                        );
+                    }
+
+                    let mut row = crate::ui_kit::with_menu_focus_highlight(
+                        div()
+                            .id(SharedString::from(format!("wf-attach-template-{}", tpl.id)))
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(if is_selected {
+                                crate::theme::status_tint_for_hex(0x3b82f6, 0.502, p)
+                            } else {
+                                p.border_hairline
+                            })
+                            .bg(if is_selected {
+                                crate::theme::status_tint_for_hex(0x2563eb, 0.200, p)
+                            } else {
+                                p.bg_raised
+                            })
+                            .hover(move |style| {
+                                style.bg(if is_selected {
+                                    crate::theme::status_tint_for_hex(0x2563eb, 0.267, p)
+                                } else {
+                                    p.bg_hover
+                                })
+                            })
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                this.menu_nav_index = None;
+                                this.state.workflows.set_attach(Some(
+                                    WorkflowAttachDraft::from_template(&tpl_clone),
+                                ));
+                                this.clear_wf_attach_search_input(cx);
+                                this.sync_composer_state(cx);
+                                let focus_handle = this.composer.read(cx).focus_handle().clone();
+                                window.focus(&focus_handle);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(head_row)
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.0))
+                                            .text_color(p.text_muted)
+                                            .child(meta),
+                                    ),
+                            ),
+                        tpl_highlighted,
+                        p,
+                    );
+
+                    if is_selected {
+                        row = row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
+                                .child("✓"),
+                        );
+                    }
+
+                    list_box = list_box.child(row);
+                }
+            }
+        } else {
+            for (preset_idx, preset) in presets.iter().enumerate() {
+                let preset_highlighted = highlighted_idx == Some(list_base_idx + preset_idx);
+                let preset_clone = preset.clone();
+                let step_label = if preset.steps.len() == 1 {
+                    "1 step".to_string()
+                } else {
+                    format!("{} steps", preset.steps.len())
+                };
+                let step_summary = format_workflow_step_summary(&preset.steps);
+                let meta = format!("{step_label} · {step_summary}");
+
+                let row = crate::ui_kit::with_menu_focus_highlight(
+                    div()
+                        .id(SharedString::from(format!(
+                            "wf-attach-preset-{}",
+                            preset.key
+                        )))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_raised)
+                        .hover(|style| style.bg(p.bg_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
                             this.menu_nav_index = None;
-                            this.state
-                                .workflows
-                                .set_attach(Some(WorkflowAttachDraft::from_template(&tpl_clone)));
+                            this.state.workflows.set_attach(Some(
+                                WorkflowAttachDraft::from_starter_preset(&preset_clone),
+                            ));
+                            this.clear_wf_attach_search_input(cx);
                             this.sync_composer_state(cx);
+                            let focus_handle = this.composer.read(cx).focus_handle().clone();
+                            window.focus(&focus_handle);
                             cx.notify();
                         }))
-                        .child(left),
-                    tpl_highlighted,
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child(format!("{} (Preset)", preset.name)),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(p.text_muted)
+                                .child(meta),
+                        ),
+                    preset_highlighted,
                     p,
                 );
-
-                if is_selected {
-                    row = row.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
-                            .child("✓"),
-                    );
-                }
-
                 list_box = list_box.child(row);
             }
         }
 
+        let vp = window.viewport_size();
+        let max_modal_w = (f32::from(vp.width) - 40.0).max(280.0);
+        let max_modal_h = (f32::from(vp.height) - 40.0).max(240.0);
+
+        let dialog = div()
+            .id("wf-attach-popover")
+            .w(px(500.0))
+            .max_w(px(max_modal_w))
+            .max_h(px(max_modal_h.min(580.0)))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.menu_bg)
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(|_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .child(header)
+            .child(quick_actions)
+            .child(section_bar)
+            .child(list_box);
+
+        let backdrop_bg = crate::theme::modal_backdrop_color(self.state.theme.mode, p);
         Some(
             div()
-                .id("wf-attach-popover")
+                .id("wf-attach-modal-backdrop")
                 .occlude()
                 .absolute()
-                .bottom(px(36.0))
-                .left(px(0.0))
-                .w(px(popover_width))
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(p.menu_border)
-                .bg(p.menu_bg)
-                .shadow_lg()
-                .overflow_hidden()
+                .inset_0()
+                .bg(backdrop_bg)
                 .flex()
-                .flex_col()
-                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(|_event, _window, cx| {
-                    cx.stop_propagation();
-                })
-                .child(header)
-                .child(quick_actions)
-                .child(list_box),
+                .items_center()
+                .justify_center()
+                .p(px(20.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, window, cx| {
+                        this.handle_close_composer_pickers(cx);
+                        let focus_handle = this.composer.read(cx).focus_handle().clone();
+                        window.focus(&focus_handle);
+                    }),
+                )
+                .child(crate::motion::with_modal_enter(
+                    dialog,
+                    "anim-modal-wf-attach-picker",
+                )),
         )
     }
 
@@ -14488,21 +14792,36 @@ impl AgentDeskView {
             return div();
         };
 
+        let composer_prompt = self.composer.read(cx).content().to_string();
+        let trimmed_prompt = composer_prompt.trim();
         let has_composer_attachments =
             !ready_prompt_attachments(&composer_attachment_items(&self.state)).is_empty();
-        let preview =
-            attach.preview_steps(self.composer.read(cx).content(), has_composer_attachments);
-        let preview_text = if preview.is_empty() {
-            "No steps yet".to_string()
+        let preview = attach.preview_steps(&composer_prompt, has_composer_attachments);
+        let preview_line = attach.numbered_preview_line(&composer_prompt, has_composer_attachments);
+        let preview_count = preview.len();
+        let count_label = if preview_count == 1 {
+            "1 step".to_string()
         } else {
-            format!("Run order: {}", preview.join(" → "))
+            format!("{preview_count} steps")
         };
-        let header_title = if attach.steps.len() == 1 {
-            format!("{} · 1 step", attach.title_label())
-        } else {
-            format!("{} · {} steps", attach.title_label(), attach.steps.len())
-        };
+        let chip_title = attach
+            .template_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Next steps")
+            .to_string();
+        let show_combine_toggle = attach.should_show_combine_toggle(&composer_prompt);
         let is_append = attach.combine_mode == WorkflowAttachCombineMode::Append;
+        let show_quick_queue = trimmed_prompt.is_empty();
+        let quick_queue_disabled = attach_disabled
+            || self.wf_attach_submit_in_flight
+            || self.state.workflows.action_pending;
+        let quick_queue_label = if is_active_session_busy_for_workflow(&self.state) {
+            "▶ Queue now"
+        } else {
+            "▶ Run now"
+        };
         let chip_btn = |id: &'static str, label: &'static str, active: bool| -> Stateful<Div> {
             if attach_disabled {
                 div()
@@ -14521,110 +14840,122 @@ impl AgentDeskView {
             }
         };
 
-        let top_row =
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .min_w(px(0.0))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .border_1()
-                                .border_color(crate::theme::status_tint_for_hex(0x3b82f6, 0.333, p))
-                                .bg(crate::theme::status_tint_for_hex(0x2563eb, 0.149, p))
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
-                                .child("⛓ Workflow"),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .child(header_title),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(
-                            chip_btn("composer-wf-mode-append", "Append after prompt", is_append)
-                                .when(!attach_disabled, |btn| {
-                                    btn.on_click(cx.listener(|this, _event, _window, cx| {
-                                        if let Some(draft) = &mut this.state.workflows.attach {
-                                            draft.combine_mode = WorkflowAttachCombineMode::Append;
-                                            draft.error = None;
-                                            cx.notify();
-                                        }
-                                    }))
-                                }),
-                        )
-                        .child(
-                            chip_btn("composer-wf-mode-vars", "Use prompt as vars", !is_append)
-                                .when(!attach_disabled, |btn| {
-                                    btn.on_click(cx.listener(|this, _event, _window, cx| {
-                                        if let Some(draft) = &mut this.state.workflows.attach {
-                                            draft.combine_mode =
-                                                WorkflowAttachCombineMode::TemplateVars;
-                                            draft.error = None;
-                                            cx.notify();
-                                        }
-                                    }))
-                                }),
-                        )
-                        .child(chip_btn("composer-wf-chip-edit", "Edit steps", false).when(
-                            !attach_disabled,
-                            |btn| {
-                                btn.on_click(cx.listener(|this, _event, window, cx| {
-                                    this.open_workflow_attach_modal(window, cx);
-                                }))
+        let mut actions_row = div().flex().flex_wrap().items_center().gap(px(4.0));
+
+        if show_quick_queue {
+            actions_row = actions_row.child(
+                div()
+                    .id("composer-wf-quick-queue")
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if quick_queue_disabled {
+                        p.border_hairline
+                    } else {
+                        crate::theme::status_tint_for_hex(0x3b82f6, 0.55, p)
+                    })
+                    .bg(if quick_queue_disabled {
+                        p.bg_raised
+                    } else {
+                        crate::theme::status_tint_for_hex(0x2563eb, 0.22, p)
+                    })
+                    .when(!quick_queue_disabled, |el| {
+                        el.hover(|style| {
+                            style.bg(crate::theme::status_tint_for_hex(0x2563eb, 0.34, p))
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(
+                            |this, _event, window, cx| {
+                                this.submit_attach_run(String::new(), window, cx);
                             },
                         ))
-                        .child(
-                            chip_btn("composer-wf-chip-save-template", "Save as template", false)
-                                .when(!attach_disabled, |btn| {
-                                    btn.on_click(cx.listener(|this, _event, window, cx| {
-                                        this.open_workflow_template_modal_from_attach(window, cx);
-                                    }))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("composer-wf-chip-remove")
-                                .px(px(6.0))
-                                .py(px(3.0))
-                                .rounded(px(6.0))
-                                .bg(p.bg_hover)
-                                .hover(|style| style.bg(p.status_negative_surface))
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_secondary)
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.state.workflows.set_attach(None);
-                                    this.sync_composer_state(cx);
-                                    cx.notify();
-                                }))
-                                .child("×"),
-                        ),
-                );
+                    })
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if quick_queue_disabled {
+                        p.text_muted
+                    } else {
+                        crate::theme::status_ink_for_hex(0x93c5fd, p)
+                    })
+                    .flex_shrink_0()
+                    .child(quick_queue_label),
+            );
+        }
+
+        actions_row = actions_row
+            .child(chip_btn("composer-wf-chip-edit", "Edit steps", false).when(
+                !attach_disabled,
+                |btn| {
+                    btn.on_click(cx.listener(|this, _event, window, cx| {
+                        this.open_workflow_attach_modal(window, cx);
+                    }))
+                },
+            ))
+            .child(
+                div()
+                    .id("composer-wf-chip-remove")
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .bg(p.bg_hover)
+                    .hover(|style| style.bg(p.status_negative_surface))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_secondary)
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.state.workflows.set_attach(None);
+                        this.sync_composer_state(cx);
+                        cx.notify();
+                    }))
+                    .child("×"),
+            );
+
+        let top_row = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(crate::theme::status_tint_for_hex(0x3b82f6, 0.333, p))
+                            .bg(crate::theme::status_tint_for_hex(0x2563eb, 0.149, p))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
+                            .child("⛓ Workflow"),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(chip_title),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(format!("· {count_label}")),
+                    ),
+            )
+            .child(actions_row);
 
         let mut card = div()
             .w_full()
@@ -14636,20 +14967,61 @@ impl AgentDeskView {
             .bg(crate::theme::status_tint_for_hex(0x1e3a8a, 0.102, p))
             .flex()
             .flex_col()
-            .gap(px(5.0));
+            .gap(px(5.0))
+            .child(top_row);
+
+        if !preview_line.is_empty() {
+            card = card.child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child(preview_line),
+            );
+        }
+
+        if show_combine_toggle {
+            card =
+                card.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            chip_btn("composer-wf-mode-append", "Append after request", is_append)
+                                .when(!attach_disabled, |btn| {
+                                    btn.on_click(cx.listener(|this, _event, _window, cx| {
+                                        if let Some(draft) = &mut this.state.workflows.attach {
+                                            draft.combine_mode = WorkflowAttachCombineMode::Append;
+                                            draft.error = None;
+                                            cx.notify();
+                                        }
+                                    }))
+                                }),
+                        )
+                        .child(
+                            chip_btn("composer-wf-mode-vars", "Fill into template", !is_append)
+                                .when(!attach_disabled, |btn| {
+                                    btn.on_click(cx.listener(|this, _event, _window, cx| {
+                                        if let Some(draft) = &mut this.state.workflows.attach {
+                                            draft.combine_mode =
+                                                WorkflowAttachCombineMode::TemplateVars;
+                                            draft.error = None;
+                                            cx.notify();
+                                        }
+                                    }))
+                                }),
+                        ),
+                );
+        }
 
         if let Some(err) = attach.error.as_deref() {
             card = card.child(metadata_error_banner(err, p));
         }
 
-        card.child(top_row).child(
-            div()
-                .w_full()
-                .truncate()
-                .text_xs()
-                .text_color(p.text_muted)
-                .child(preview_text),
-        )
+        card
     }
 
     fn render_skill_picker_popover(
@@ -15820,16 +16192,7 @@ impl AgentDeskView {
             .when(skill_open && !plus_open && allow_composer_popovers, |el| {
                 let w = clamp_composer_popover_width(360.0, 0.0, available_chat_width);
                 el.child(deferred(self.render_skill_picker_popover(w, cx)))
-            })
-            .when(
-                attach_open && editable && !plus_open && !skill_open && allow_composer_popovers,
-                |el| {
-                    let w = clamp_composer_popover_width(380.0, 0.0, available_chat_width);
-                    el.when_some(self.render_composer_attach_popover(w, cx), |el, popover| {
-                        el.child(deferred(popover))
-                    })
-                },
-            );
+            });
 
         // Go-style single compact `Agent · Model ▾` capsule pill.
         let is_plain_draft = self.state.new_session_draft.as_ref().is_some_and(|draft| {
@@ -19741,6 +20104,7 @@ impl AgentDeskView {
             &self.wf_step_title_input,
             &self.wf_step_prompt_input,
             &self.wf_run_editor_workspace_input,
+            &self.wf_attach_search_input,
             &self.aut_name_input,
             &self.aut_once_datetime_input,
             &self.aut_time_of_day_input,
@@ -20029,6 +20393,8 @@ impl Render for AgentDeskView {
 
         if let Some(modal) = self.render_active_modal(window, cx) {
             root = root.child(modal);
+        } else if let Some(attach_modal) = self.render_composer_attach_modal(window, cx) {
+            root = root.child(attach_modal);
         }
 
         // The image lightbox is an independent overlay rendered above any
@@ -23280,5 +23646,18 @@ mod tests {
         assert!(!should_render_composer_popovers(
             false, false, false, false, false, true,
         ));
+    }
+
+    #[test]
+    fn chat_stream_lists_share_bottom_alignment_across_draft_and_session() {
+        let session_list = new_chat_stream_list(0);
+        let draft_list = new_chat_stream_list(1);
+        assert_eq!(session_list.item_count(), 0);
+        assert_eq!(draft_list.item_count(), 1);
+        // Bottom-aligned GPUI lists anchor their initial logical scroll offset
+        // at the end (`item_ix == item_count`), whereas top-aligned lists start at 0.
+        assert_eq!(draft_list.logical_scroll_top().item_ix, 1);
+        let top_list = ListState::new(1, ListAlignment::Top, px(320.0));
+        assert_eq!(top_list.logical_scroll_top().item_ix, 0);
     }
 }

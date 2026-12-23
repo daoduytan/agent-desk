@@ -61,6 +61,220 @@ export const WORKFLOW_TEMPLATE_VARIABLES = [
   "{{checkpoint_note}}",
 ] as const;
 
+export const WORKFLOW_ATTACH_SEARCH_MIN_TEMPLATES = 5;
+
+export interface WorkflowStarterPreset {
+  key: string;
+  name: string;
+  description: string;
+  steps: WorkflowStepSpec[];
+}
+
+export const WORKFLOW_STARTER_PRESETS: readonly WorkflowStarterPreset[] = [
+  {
+    key: "code-review-push",
+    name: "Code → Review (new session) → Approval → Push & Review Task",
+    description:
+      "Implement the request, open a new session for independent review, pause for approval, then commit/push and move the Task to Review.",
+    steps: [
+      {
+        title: "Implement",
+        kind: "agent_prompt",
+        sessionMode: "continue",
+        prompt:
+          "Implement {{title}}:\n{{description}}\n\nRun relevant tests and summarize the main changes.",
+      },
+      {
+        title: "Review in new session",
+        kind: "agent_prompt",
+        sessionMode: "new",
+        prompt:
+          "Independently review the current git changes for {{title}}. Check for bugs, edge cases, and code quality.\n\nPrevious step summary:\n{{prev_output}}",
+      },
+      {
+        title: "Wait for approval before push",
+        kind: "checkpoint",
+      },
+      {
+        title: "Commit & Push",
+        kind: "agent_prompt",
+        sessionMode: "continue",
+        prompt:
+          "Address any review feedback (if applicable), re-run tests, commit, and push the current branch.",
+      },
+      {
+        title: "Move Task to Review",
+        kind: "update_task_status",
+        targetStatus: "review",
+      },
+    ],
+  },
+  {
+    key: "plan-implement-test",
+    name: "Plan → Implement → Test → Complete",
+    description:
+      "Draft an implementation plan first, approve the plan at the checkpoint, implement with full tests, and update the Task status.",
+    steps: [
+      {
+        title: "Plan",
+        kind: "agent_prompt",
+        sessionMode: "continue",
+        prompt:
+          "Analyze {{title}}:\n{{description}}\n\nProvide a concise step-by-step implementation plan listing files to modify and potential risks.",
+      },
+      {
+        title: "Approve plan",
+        kind: "checkpoint",
+      },
+      {
+        title: "Implement & Test",
+        kind: "agent_prompt",
+        sessionMode: "continue",
+        prompt:
+          "Implement according to the agreed plan and run all unit tests / build checks to verify.\n\nPlan:\n{{prev_output}}",
+      },
+      {
+        title: "Move Task to Review",
+        kind: "update_task_status",
+        targetStatus: "review",
+      },
+    ],
+  },
+] as const;
+
+function workspaceBaseName(raw?: string | null): string {
+  const cleaned = (raw ?? "").trim().replace(/[\\/]+$/, "");
+  if (!cleaned) return "";
+  const parts = cleaned.split(/[\\/]/);
+  return (parts[parts.length - 1] ?? "").trim();
+}
+
+/**
+ * Filters workflow templates applicable to a specific project context (Go parity):
+ * - Global templates (`defaultProjectName` empty) are always included.
+ * - Project-scoped templates are included ONLY when they match the target project
+ *   (case-insensitive) and are sorted ahead of global templates.
+ */
+export function filterWorkflowTemplatesForProject(
+  templates: readonly WorkflowTemplate[],
+  opts?: { projectName?: string | null; workspacePath?: string | null }
+): WorkflowTemplate[] {
+  const targetProject = (
+    (opts?.projectName ?? "").trim() ||
+    workspaceBaseName(opts?.workspacePath)
+  ).toLowerCase();
+
+  const visible = templates.filter((tpl) => {
+    const scope = (tpl.defaultProjectName ?? "").trim().toLowerCase();
+    if (!scope) return true;
+    return Boolean(targetProject) && scope === targetProject;
+  });
+
+  if (!targetProject) {
+    return visible;
+  }
+
+  return [...visible].sort((a, b) => {
+    const aMatch =
+      (a.defaultProjectName ?? "").trim().toLowerCase() === targetProject ? 0 : 1;
+    const bMatch =
+      (b.defaultProjectName ?? "").trim().toLowerCase() === targetProject ? 0 : 1;
+    return aMatch - bMatch;
+  });
+}
+
+function formatSingleWorkflowStep(step: WorkflowStepSpec): string {
+  const title = (step.title ?? "").trim();
+  if (title) return title;
+  if (step.kind === "checkpoint") return "Cần duyệt";
+  if (step.kind === "update_task_status") {
+    const st = (step.targetStatus ?? "").trim();
+    return st ? `Task → ${st}` : "Cập nhật Task";
+  }
+  if (step.sessionMode === "new") return "Phiên mới";
+  if (step.sessionMode === "new_sub") return "Phiên con";
+  if (step.sessionMode === "existing") return "Phiên chỉ định";
+  return "Agent";
+}
+
+export function formatWorkflowStepSummary(
+  stepOrSteps: WorkflowStepSpec | readonly WorkflowStepSpec[] | null | undefined
+): string {
+  if (!stepOrSteps) return "";
+  if (Array.isArray(stepOrSteps)) {
+    if (stepOrSteps.length === 0) return "";
+    return stepOrSteps.map((step) => formatSingleWorkflowStep(step)).join(" → ");
+  }
+  return formatSingleWorkflowStep(stepOrSteps as WorkflowStepSpec);
+}
+
+export function filterWorkflowTemplatesByQuery(
+  templates: readonly WorkflowTemplate[],
+  query: string
+): WorkflowTemplate[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...templates];
+  return templates.filter((tpl) => {
+    const hay = `${tpl.name} ${tpl.defaultProjectName ?? ""} ${formatWorkflowStepSummary(tpl.steps)}`.toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+export interface WorkflowStepCardPreview {
+  primary: string;
+  secondary?: string;
+  isIncomplete: boolean;
+}
+
+export function getWorkflowStepPreviewTexts(
+  step: WorkflowStepSpec
+): WorkflowStepCardPreview {
+  const title = (step.title ?? "").trim();
+  if (step.kind === "checkpoint") {
+    return {
+      primary: title || "Chờ duyệt (Checkpoint)",
+      isIncomplete: false,
+    };
+  }
+  if (step.kind === "update_task_status") {
+    const st = (step.targetStatus ?? "").trim();
+    return {
+      primary: title || (st ? `Task → ${st}` : "Cập nhật trạng thái Task"),
+      isIncomplete: false,
+    };
+  }
+  const firstLine = (step.prompt ?? "")
+    .split(/\r?\n/)
+    .map((part) => part.trim())
+    .find((part) => part.length > 0);
+  const attCount = step.attachments?.length ?? 0;
+  const contentPreview =
+    (firstLine ? truncateUnicodeChars(firstLine, 72) : "") ||
+    (attCount > 0 ? `${attCount} tệp đính kèm` : "");
+  const missingContent = !(step.prompt ?? "").trim() && attCount === 0;
+  const missingTarget =
+    step.sessionMode === "existing" && !(step.targetSessionId ?? "").trim();
+  const isIncomplete = missingContent || missingTarget;
+
+  if (title) {
+    return {
+      primary: title,
+      secondary: contentPreview || undefined,
+      isIncomplete,
+    };
+  }
+  if (contentPreview) {
+    return {
+      primary: contentPreview,
+      isIncomplete,
+    };
+  }
+  return {
+    primary: "Chưa nhập prompt...",
+    isIncomplete: true,
+  };
+}
+
 export function parseWorkflowRouteFromHash(hash: string): ParsedWorkflowRoute {
   const cleaned = hash.replace(/^#/, "");
   const qIndex = cleaned.indexOf("?");
@@ -458,7 +672,8 @@ export function usesTemplateVariables(
 }
 
 export function makeDefaultStepSpec(
-  kind: WorkflowStepKind = "agent_prompt"
+  kind: WorkflowStepKind = "agent_prompt",
+  sessionMode: WorkflowSessionMode = "continue"
 ): WorkflowStepSpec {
   if (kind === "checkpoint") {
     return {
@@ -467,11 +682,19 @@ export function makeDefaultStepSpec(
       kind: "checkpoint",
     };
   }
+  if (kind === "update_task_status") {
+    return {
+      id: "",
+      title: "",
+      kind: "update_task_status",
+      targetStatus: "review",
+    };
+  }
   return {
     id: "",
     title: "",
     kind: "agent_prompt",
-    sessionMode: "continue",
+    sessionMode,
     prompt: "",
     model: "",
   };
@@ -950,12 +1173,12 @@ function forceFirstStepSessionMode(
 }
 
 export function createAttachedDraftFromTemplate(
-  tpl: WorkflowTemplate
+  tpl: WorkflowTemplate | WorkflowStarterPreset
 ): WorkflowAttachDraft {
   const steps = (tpl.steps ?? []).map(stripStepForAttachDraft);
   return {
     source: "template",
-    templateId: tpl.id,
+    templateId: "id" in tpl && tpl.id ? tpl.id : undefined,
     templateName: tpl.name,
     combineMode: usesTemplateVariables(steps) ? "template_vars" : "append",
     steps,
@@ -1050,6 +1273,31 @@ export function resolveComposerSubmitMode({
     return hasActiveWorkflow ? "attach_conflict" : "attach";
   }
   return "prompt";
+}
+
+export function shouldShowAttachCombineToggle(
+  draft: WorkflowAttachDraft | null | undefined,
+  prompt: string
+): boolean {
+  return Boolean(draft && draft.source === "template" && prompt.trim().length > 0);
+}
+
+export function formatAttachedWorkflowNumberedPreview(
+  draft: WorkflowAttachDraft,
+  prompt: string,
+  hasComposerAttachments = false
+): string {
+  const labels: string[] = [];
+  if (
+    draft.combineMode === "append" &&
+    (prompt.trim().length > 0 || hasComposerAttachments)
+  ) {
+    labels.push("Yêu cầu của bạn");
+  }
+  for (const step of draft.steps ?? []) {
+    labels.push(formatSingleWorkflowStep(step));
+  }
+  return labels.map((label, idx) => `${idx + 1}. ${label}`).join(" → ");
 }
 
 export function formatAttachedWorkflowPreviewSteps(

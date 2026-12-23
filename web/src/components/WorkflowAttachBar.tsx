@@ -1,14 +1,22 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   collectWorkflowTargetSessions,
   createAttachedDraftFromTemplate,
   createCustomAttachedDraft,
   createExistingSessionAttachedDraft,
+  filterWorkflowTemplatesByQuery,
+  filterWorkflowTemplatesForProject,
+  formatAttachedWorkflowNumberedPreview,
   formatAttachedWorkflowPreviewSteps,
+  formatWorkflowStepSummary,
   pickHandoffTargetSession,
+  shouldShowAttachCombineToggle,
   validateAttachedWorkflowDraft,
   validateWorkflowSteps,
+  WORKFLOW_ATTACH_SEARCH_MIN_TEMPLATES,
+  WORKFLOW_STARTER_PRESETS,
   type WorkflowAttachDraft,
+  type WorkflowStarterPreset,
 } from "../lib/workflows";
 import {
   sessionDisplayTitle,
@@ -68,6 +76,10 @@ export interface WorkflowAttachBarProps {
   disabled: boolean;
   onChange: (next: WorkflowAttachDraft | null) => void;
   prompt?: string;
+  sessionStatus?: Session["status"];
+  onQuickQueueNow?: (overrideDraft?: WorkflowAttachDraft) => void;
+  quickQueueDisabled?: boolean;
+  forceOpenEditorSeq?: number;
   streamingTurns?: Readonly<Record<string, ServerStreamingTurn>>;
   availableModels?: AgentModelInfo[];
   defaultModelId?: string | null;
@@ -99,6 +111,10 @@ export function WorkflowAttachBar({
   disabled,
   onChange,
   prompt = "",
+  sessionStatus,
+  onQuickQueueNow,
+  quickQueueDisabled = false,
+  forceOpenEditorSeq = 0,
   streamingTurns,
   availableModels = [],
   defaultModelId = null,
@@ -111,6 +127,7 @@ export function WorkflowAttachBar({
   composerAttachmentCount = 0,
 }: WorkflowAttachBarProps) {
   const [internalMenuOpen, setInternalMenuOpen] = useState(false);
+  const [templateQuery, setTemplateQuery] = useState("");
   const [editorDraft, setEditorDraft] = useState<WorkflowAttachDraft | null>(
     null
   );
@@ -118,12 +135,20 @@ export function WorkflowAttachBar({
   const [editorActiveStepIdx, setEditorActiveStepIdx] = useState(0);
   const [editorError, setEditorError] = useState<string | null>(null);
   const [saveTemplateOpen, setSaveTemplateOpen] = useState(false);
+  const [saveTemplateSteps, setSaveTemplateSteps] = useState<
+    WorkflowStepSpec[] | null
+  >(null);
+  const [saveTemplateName, setSaveTemplateName] = useState("");
+  const prevForceEditorSeqRef = useRef(forceOpenEditorSeq);
 
   const isControlledMenu = menuOpen !== undefined;
   const effectiveMenuOpen =
     (isControlledMenu ? menuOpen : internalMenuOpen) && !disabled;
 
   const setMenuOpen = (next: boolean) => {
+    if (!next) {
+      setTemplateQuery("");
+    }
     if (isControlledMenu) {
       onMenuOpenChange?.(next);
     } else {
@@ -133,6 +158,7 @@ export function WorkflowAttachBar({
 
   useEffect(() => {
     if (disabled) {
+      setTemplateQuery("");
       if (isControlledMenu) {
         onMenuOpenChange?.(false);
       } else {
@@ -141,20 +167,64 @@ export function WorkflowAttachBar({
     }
   }, [disabled, isControlledMenu, onMenuOpenChange]);
 
+  // Reset picker search query when switching sessions.
   useEffect(() => {
-    if (!effectiveMenuOpen) return;
+    setTemplateQuery("");
+  }, [currentSession.id]);
+
+  useEffect(() => {
+    if (
+      forceOpenEditorSeq > 0 &&
+      forceOpenEditorSeq !== prevForceEditorSeqRef.current &&
+      draft
+    ) {
+      setMenuOpen(false);
+      setEditorDraft({
+        ...draft,
+        steps: cloneStepSpecs(draft.steps),
+      });
+      setEditorSteps(cloneStepSpecs(draft.steps));
+      setEditorActiveStepIdx(0);
+      setEditorError(null);
+    }
+    prevForceEditorSeqRef.current = forceOpenEditorSeq;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [forceOpenEditorSeq, draft]);
+
+  useEffect(() => {
+    if (!effectiveMenuOpen && !editorDraft) return;
     const handleKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (isControlledMenu) {
-          onMenuOpenChange?.(false);
-        } else {
-          setInternalMenuOpen(false);
-        }
+      if (e.key !== "Escape") return;
+      if (saveTemplateOpen) return;
+      if (effectiveMenuOpen) {
+        setMenuOpen(false);
+      } else if (editorDraft) {
+        setEditorDraft(null);
+        setEditorError(null);
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [effectiveMenuOpen, isControlledMenu, onMenuOpenChange]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveMenuOpen, editorDraft, saveTemplateOpen]);
+
+  const projectTemplates = useMemo(
+    () =>
+      filterWorkflowTemplatesForProject(templates, {
+        projectName: currentSession.projectName,
+        workspacePath: currentSession.workspacePath,
+      }),
+    [templates, currentSession.projectName, currentSession.workspacePath]
+  );
+
+  const hasSavedTemplates = projectTemplates.length > 0;
+  const showTemplateSearch =
+    projectTemplates.length >= WORKFLOW_ATTACH_SEARCH_MIN_TEMPLATES;
+
+  const filteredSavedTemplates = useMemo(
+    () => filterWorkflowTemplatesByQuery(projectTemplates, templateQuery),
+    [projectTemplates, templateQuery]
+  );
 
   const targetSessions = useMemo(
     () =>
@@ -189,12 +259,45 @@ export function WorkflowAttachBar({
     [draft, prompt, composerAttachmentCount]
   );
 
+  const numberedPreviewLine = useMemo(
+    () =>
+      draft
+        ? formatAttachedWorkflowNumberedPreview(
+            draft,
+            prompt,
+            composerAttachmentCount > 0
+          )
+        : "",
+    [draft, prompt, composerAttachmentCount]
+  );
+
+  const editorPreviewCount = useMemo(() => {
+    if (!editorDraft) return 0;
+    return formatAttachedWorkflowPreviewSteps(
+      { ...editorDraft, steps: editorSteps },
+      prompt,
+      composerAttachmentCount > 0
+    ).length;
+  }, [editorDraft, editorSteps, prompt, composerAttachmentCount]);
+
   const draftValidationError = useMemo(
     () => (draft ? validateAttachedWorkflowDraft(draft) : null),
     [draft]
   );
 
   const displayedError = error ?? draftValidationError;
+  const trimmedPrompt = prompt.trim();
+  const isSessionBusy =
+    sessionStatus === "running" || sessionStatus === "waiting_permission";
+  const showQuickQueue =
+    Boolean(draft) && trimmedPrompt === "" && Boolean(onQuickQueueNow);
+  const showEditorQuickQueue =
+    Boolean(editorDraft) && trimmedPrompt === "" && Boolean(onQuickQueueNow);
+  const showCombineToggle = shouldShowAttachCombineToggle(draft, prompt);
+  const showEditorCombineToggle = shouldShowAttachCombineToggle(
+    editorDraft,
+    prompt
+  );
 
   const openStepEditor = (sourceDraft: WorkflowAttachDraft) => {
     setMenuOpen(false);
@@ -212,23 +315,46 @@ export function WorkflowAttachBar({
     setEditorError(null);
   };
 
-  const handleSaveStepEditor = () => {
-    if (!editorDraft) return;
+  const commitStepEditor = (): WorkflowAttachDraft | null => {
+    if (!editorDraft) return null;
     const err = validateWorkflowSteps(editorSteps, false);
     if (err) {
       setEditorError(err);
-      return;
+      return null;
     }
-    onChange({
+    const committed: WorkflowAttachDraft = {
       ...editorDraft,
       steps: cloneStepSpecs(editorSteps),
-    });
+    };
+    onChange(committed);
     setEditorDraft(null);
     setEditorError(null);
+    return committed;
   };
 
-  const handlePickTemplate = (tpl: WorkflowTemplate) => {
-    onChange(createAttachedDraftFromTemplate(tpl));
+  const handleSaveStepEditor = () => {
+    commitStepEditor();
+  };
+
+  const handleQuickRunFromEditor = () => {
+    const committed = commitStepEditor();
+    if (!committed) return;
+    onQuickQueueNow?.(committed);
+  };
+
+  const handleOpenSaveTemplate = (
+    steps: readonly WorkflowStepSpec[],
+    name: string
+  ) => {
+    setSaveTemplateSteps(cloneStepSpecs(steps));
+    setSaveTemplateName(name);
+    setSaveTemplateOpen(true);
+  };
+
+  const handlePickTemplateOrPreset = (
+    source: WorkflowTemplate | WorkflowStarterPreset
+  ) => {
+    onChange(createAttachedDraftFromTemplate(source));
     setMenuOpen(false);
   };
 
@@ -241,31 +367,46 @@ export function WorkflowAttachBar({
             stepCount={draft?.steps.length ?? 0}
             open={effectiveMenuOpen}
             disabled={disabled}
-            onClick={() => setMenuOpen(!effectiveMenuOpen)}
+            onClick={() => {
+              if (draft) {
+                openStepEditor(draft);
+              } else {
+                setMenuOpen(!effectiveMenuOpen);
+              }
+            }}
           />
         </div>
       )}
 
       {effectiveMenuOpen && (
-        <>
-          <div
-            className="wf-attach-backdrop"
-            aria-hidden="true"
-            onClick={() => setMenuOpen(false)}
-          />
+        <div
+          className="wf-attach-popover-backdrop"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setMenuOpen(false);
+            }
+          }}
+        >
           <div
             className="wf-attach-popover"
             role="dialog"
-            aria-label="Gắn chuỗi Workflow"
+            aria-label="Chain next steps"
           >
             <div className="wf-attach-popover-head">
-              <span className="wf-attach-popover-title">
-                Gắn chuỗi Workflow
-              </span>
+              <div className="wf-attach-popover-copy">
+                <div className="wf-attach-popover-title">
+                  <span className="wf-attach-badge">⛓</span>
+                  <span>Chain next steps</span>
+                </div>
+                <p className="wf-attach-popover-sub">
+                  Build custom follow-up steps or quickly pick a saved template.
+                </p>
+              </div>
               <button
                 type="button"
                 className="icon-btn wf-attach-popover-close"
-                aria-label="Đóng menu chuỗi"
+                aria-label="Đóng"
                 onClick={() => setMenuOpen(false)}
               >
                 ×
@@ -278,21 +419,22 @@ export function WorkflowAttachBar({
                 className="wf-attach-menu-item"
                 onClick={() => openStepEditor(createCustomAttachedDraft())}
               >
+                <span className="wf-attach-action-icon">+</span>
                 <div className="wf-attach-menu-main">
                   <span className="wf-attach-menu-name">
                     Custom follow-up steps
                   </span>
                   <span className="wf-attach-menu-desc">
-                    Tạo nhanh các bước nối tiếp và chỉnh sửa ngay
+                    Continue on this session or open a new session
                   </span>
                 </div>
-                <span className="wf-attach-menu-arrow">Mở →</span>
+                <span className="wf-attach-menu-arrow">→</span>
               </button>
 
               {firstSelectableTarget && (
                 <button
                   type="button"
-                  className="wf-attach-menu-item"
+                  className="wf-attach-menu-item wf-attach-menu-item--handoff"
                   onClick={() =>
                     openStepEditor(
                       createExistingSessionAttachedDraft(
@@ -301,65 +443,114 @@ export function WorkflowAttachBar({
                     )
                   }
                 >
+                  <span className="wf-attach-action-icon wf-attach-action-icon--handoff">
+                    →
+                  </span>
                   <div className="wf-attach-menu-main">
                     <span className="wf-attach-menu-name">
                       Hand off to existing session
                     </span>
                     <span className="wf-attach-menu-desc">
-                      Chuyển sang “
+                      Continue in “
                       {sessionDisplayTitle(firstSelectableTarget.session)}” ·{" "}
                       {firstSelectableTarget.statusHint}
                     </span>
                   </div>
-                  <span className="wf-attach-menu-arrow">Mở →</span>
+                  <span className="wf-attach-menu-arrow">→</span>
                 </button>
               )}
             </div>
 
             <div className="wf-attach-popover-templates">
-              <div className="wf-attach-popover-label">Template đã lưu</div>
-              {templates.length === 0 ? (
-                <div className="wf-attach-empty">
-                  Chưa có Template — dùng Custom follow-up steps hoặc tạo
-                  Template trong Workflows.
+              <div className="wf-attach-popover-section-bar">
+                <div className="wf-attach-popover-label">
+                  {hasSavedTemplates
+                    ? `Saved templates (${projectTemplates.length})`
+                    : "Starter presets"}
                 </div>
-              ) : (
-                <div className="wf-attach-template-list">
-                  {templates.map((tpl) => {
-                    const isPicked =
-                      draft?.source === "template" &&
-                      draft.templateId === tpl.id;
-                    return (
-                      <button
-                        key={tpl.id}
-                        type="button"
-                        className={`wf-attach-template-item ${
-                          isPicked ? "wf-attach-template-item--active" : ""
-                        }`}
-                        onClick={() => handlePickTemplate(tpl)}
-                      >
-                        <div className="wf-attach-menu-main">
-                          <span className="wf-attach-menu-name">
-                            {tpl.name}
-                          </span>
-                          <span className="wf-attach-menu-desc">
-                            {tpl.steps.length} bước
-                            {tpl.description?.trim()
-                              ? ` · ${tpl.description.trim()}`
-                              : ""}
-                          </span>
-                        </div>
-                        <span className="wf-attach-menu-arrow">
-                          {isPicked ? "✓" : "Gắn"}
+                {hasSavedTemplates && showTemplateSearch && (
+                  <input
+                    type="search"
+                    className="wf-attach-popover-search"
+                    placeholder="Search workflow templates..."
+                    aria-label="Search workflow templates"
+                    value={templateQuery}
+                    onChange={(e) => setTemplateQuery(e.target.value)}
+                  />
+                )}
+              </div>
+
+              <div className="wf-attach-template-list">
+                {hasSavedTemplates ? (
+                  filteredSavedTemplates.length > 0 ? (
+                    filteredSavedTemplates.map((tpl) => {
+                      const isPicked =
+                        draft?.source === "template" &&
+                        draft.templateId === tpl.id;
+                      const tplProj = (tpl.defaultProjectName ?? "").trim();
+                      const stepSummary = formatWorkflowStepSummary(tpl.steps);
+                      return (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          className={`wf-attach-template-item ${
+                            isPicked ? "wf-attach-template-item--active" : ""
+                          }`}
+                          onClick={() => handlePickTemplateOrPreset(tpl)}
+                        >
+                          <div className="wf-attach-menu-main">
+                            <span className="wf-attach-template-head">
+                              <span className="wf-attach-menu-name">
+                                {tpl.name}
+                              </span>
+                              {tplProj && (
+                                <span className="wf-attach-template-proj">
+                                  {tplProj}
+                                </span>
+                              )}
+                            </span>
+                            <span className="wf-attach-menu-desc">
+                              {tpl.steps.length}{" "}
+                              {tpl.steps.length === 1 ? "step" : "steps"}
+                              {stepSummary ? ` · ${stepSummary}` : ""}
+                            </span>
+                          </div>
+                          {isPicked && (
+                            <span className="wf-attach-menu-arrow">✓</span>
+                          )}
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <div className="wf-attach-empty">
+                      No matching workflow templates found
+                    </div>
+                  )
+                ) : (
+                  WORKFLOW_STARTER_PRESETS.map((preset) => (
+                    <button
+                      key={preset.key}
+                      type="button"
+                      className="wf-attach-template-item"
+                      onClick={() => handlePickTemplateOrPreset(preset)}
+                    >
+                      <div className="wf-attach-menu-main">
+                        <span className="wf-attach-menu-name">
+                          {preset.name} (Preset)
                         </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+                        <span className="wf-attach-menu-desc">
+                          {preset.steps.length}{" "}
+                          {preset.steps.length === 1 ? "step" : "steps"} ·{" "}
+                          {formatWorkflowStepSummary(preset.steps)}
+                        </span>
+                      </div>
+                    </button>
+                  ))
+                )}
+              </div>
             </div>
           </div>
-        </>
+        </div>
       )}
 
       {draft && (
@@ -372,22 +563,98 @@ export function WorkflowAttachBar({
             <div className="wf-attach-chip-title-group">
               <span className="wf-attach-badge">⛓ Workflow</span>
               <span className="wf-attach-chip-title">
-                {draft.templateName?.trim() || "Chuỗi bước tùy chỉnh"}
+                {draft.templateName?.trim() || "Next steps"}
               </span>
               <span className="wf-attach-chip-count">
-                {draft.steps.length} bước
+                {previewSteps.length}{" "}
+                {previewSteps.length === 1 ? "step" : "steps"}
               </span>
             </div>
-            <button
-              type="button"
-              className="wf-attach-chip-remove"
-              aria-label="Gỡ chuỗi workflow"
-              disabled={disabled}
-              onClick={() => onChange(null)}
-            >
-              ×
-            </button>
+
+            <div className="wf-attach-chip-actions">
+              {showQuickQueue && (
+                <button
+                  type="button"
+                  className="btn btn--sm btn--primary"
+                  disabled={disabled || quickQueueDisabled}
+                  onClick={() => onQuickQueueNow?.()}
+                >
+                  ▶ {isSessionBusy ? "Queue now" : "Run now"}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn--sm"
+                disabled={disabled}
+                onClick={() => openStepEditor(draft)}
+              >
+                Edit steps
+              </button>
+              <button
+                type="button"
+                className="wf-attach-chip-remove"
+                aria-label="Gỡ chuỗi workflow"
+                disabled={disabled}
+                onClick={() => onChange(null)}
+              >
+                ×
+              </button>
+            </div>
           </div>
+
+          {numberedPreviewLine && (
+            <div
+              className="wf-attach-chip-preview"
+              title={numberedPreviewLine}
+            >
+              {numberedPreviewLine}
+            </div>
+          )}
+
+          {composerAttachmentCount > 0 && (
+            <div className="wf-attach-chip-att-summary">
+              {draft.combineMode === "append"
+                ? `${composerAttachmentCount} tệp từ Composer sẽ gửi ở Bước 0`
+                : `${composerAttachmentCount} tệp từ Composer sẽ gộp vào bước AI đầu tiên`}
+            </div>
+          )}
+
+          {showCombineToggle && (
+            <div
+              className="wf-attach-mode-group"
+              role="group"
+              aria-label="Cách ghép yêu cầu với template"
+            >
+              <button
+                type="button"
+                className={`wf-mode-pill ${
+                  draft.combineMode === "append" ? "wf-mode-pill--active" : ""
+                }`}
+                aria-pressed={draft.combineMode === "append"}
+                disabled={disabled}
+                onClick={() =>
+                  onChange({ ...draft, combineMode: "append" })
+                }
+              >
+                Append after request
+              </button>
+              <button
+                type="button"
+                className={`wf-mode-pill ${
+                  draft.combineMode === "template_vars"
+                    ? "wf-mode-pill--active"
+                    : ""
+                }`}
+                aria-pressed={draft.combineMode === "template_vars"}
+                disabled={disabled}
+                onClick={() =>
+                  onChange({ ...draft, combineMode: "template_vars" })
+                }
+              >
+                Fill into template
+              </button>
+            </div>
+          )}
 
           {displayedError && (
             <div className="wf-attach-chip-error" role="alert">
@@ -404,76 +671,6 @@ export function WorkflowAttachBar({
               )}
             </div>
           )}
-
-          {composerAttachmentCount > 0 && draft && (
-            <div className="wf-attach-chip-att-summary">
-              {draft.combineMode === "append"
-                ? `${composerAttachmentCount} tệp từ Composer sẽ gửi ở Bước 0`
-                : `${composerAttachmentCount} tệp từ Composer sẽ gộp vào bước AI đầu tiên`}
-            </div>
-          )}
-
-          {previewSteps.length > 0 && (
-            <div className="wf-attach-chip-preview">
-              {previewSteps.join(" → ")}
-            </div>
-          )}
-
-          <div className="wf-attach-chip-controls">
-            <div
-              className="wf-attach-mode-group"
-              role="group"
-              aria-label="Cách ghép prompt với chuỗi"
-            >
-              <button
-                type="button"
-                className={`wf-mode-pill ${
-                  draft.combineMode === "append" ? "wf-mode-pill--active" : ""
-                }`}
-                aria-pressed={draft.combineMode === "append"}
-                disabled={disabled}
-                onClick={() =>
-                  onChange({ ...draft, combineMode: "append" })
-                }
-              >
-                Nối sau prompt
-              </button>
-              <button
-                type="button"
-                className={`wf-mode-pill ${
-                  draft.combineMode === "template_vars"
-                    ? "wf-mode-pill--active"
-                    : ""
-                }`}
-                aria-pressed={draft.combineMode === "template_vars"}
-                disabled={disabled}
-                onClick={() =>
-                  onChange({ ...draft, combineMode: "template_vars" })
-                }
-              >
-                Dùng prompt làm biến
-              </button>
-            </div>
-
-            <div className="wf-attach-chip-actions">
-              <button
-                type="button"
-                className="btn btn--sm"
-                disabled={disabled}
-                onClick={() => openStepEditor(draft)}
-              >
-                Sửa bước
-              </button>
-              <button
-                type="button"
-                className="btn btn--sm"
-                disabled={disabled || draft.steps.length === 0}
-                onClick={() => setSaveTemplateOpen(true)}
-              >
-                Lưu thành template
-              </button>
-            </div>
-          </div>
         </div>
       )}
 
@@ -487,11 +684,20 @@ export function WorkflowAttachBar({
           <div
             className="sheet sheet--tall"
             role="dialog"
-            aria-label="Chỉnh sửa chuỗi bước"
+            aria-label="Edit follow-up steps"
           >
             <div className="sheet-handle" />
             <div className="sheet-header">
-              <h3 className="sheet-title">Chỉnh sửa chuỗi bước</h3>
+              <div className="wf-attach-chip-title-group">
+                <span className="wf-attach-badge">⛓</span>
+                <h3 className="sheet-title">
+                  {editorDraft.templateName?.trim() || "Chain next steps"}
+                </h3>
+                <span className="wf-attach-chip-count">
+                  {editorPreviewCount}{" "}
+                  {editorPreviewCount === 1 ? "step" : "steps"}
+                </span>
+              </div>
               <button
                 type="button"
                 className="icon-btn"
@@ -503,6 +709,49 @@ export function WorkflowAttachBar({
             </div>
 
             <div className="sheet-body">
+              {showEditorCombineToggle && (
+                <div
+                  className="wf-attach-mode-group"
+                  role="group"
+                  aria-label="Cách ghép yêu cầu với template"
+                >
+                  <button
+                    type="button"
+                    className={`wf-mode-pill ${
+                      editorDraft.combineMode === "append"
+                        ? "wf-mode-pill--active"
+                        : ""
+                    }`}
+                    aria-pressed={editorDraft.combineMode === "append"}
+                    disabled={disabled}
+                    onClick={() =>
+                      setEditorDraft((prev) =>
+                        prev ? { ...prev, combineMode: "append" } : prev
+                      )
+                    }
+                  >
+                    Append after request
+                  </button>
+                  <button
+                    type="button"
+                    className={`wf-mode-pill ${
+                      editorDraft.combineMode === "template_vars"
+                        ? "wf-mode-pill--active"
+                        : ""
+                    }`}
+                    aria-pressed={editorDraft.combineMode === "template_vars"}
+                    disabled={disabled}
+                    onClick={() =>
+                      setEditorDraft((prev) =>
+                        prev ? { ...prev, combineMode: "template_vars" } : prev
+                      )
+                    }
+                  >
+                    Fill into template
+                  </button>
+                </div>
+              )}
+
               {editorError && (
                 <div
                   className="banner banner--error"
@@ -534,22 +783,47 @@ export function WorkflowAttachBar({
                 workspacePath={currentSession.workspacePath}
               />
 
-              <div className="action-btn-row">
+              <div className="wf-attach-editor-footer">
                 <button
                   type="button"
-                  className="btn"
-                  onClick={closeStepEditor}
+                  className="btn btn--sm"
+                  disabled={disabled || editorSteps.length === 0}
+                  onClick={() =>
+                    handleOpenSaveTemplate(
+                      editorSteps,
+                      editorDraft.templateName ?? ""
+                    )
+                  }
                 >
-                  Huỷ
+                  Save template
                 </button>
-                <button
-                  type="button"
-                  className="btn btn--primary"
-                  disabled={disabled}
-                  onClick={handleSaveStepEditor}
-                >
-                  Lưu
-                </button>
+                <div className="wf-attach-editor-footer-right">
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={closeStepEditor}
+                  >
+                    Huỷ
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn ${showEditorQuickQueue ? "" : "btn--primary"}`}
+                    disabled={disabled}
+                    onClick={handleSaveStepEditor}
+                  >
+                    Done
+                  </button>
+                  {showEditorQuickQueue && (
+                    <button
+                      type="button"
+                      className="btn btn--primary"
+                      disabled={disabled || quickQueueDisabled}
+                      onClick={handleQuickRunFromEditor}
+                    >
+                      ▶ {isSessionBusy ? "Queue now" : "Run now"}
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           </div>
@@ -559,8 +833,8 @@ export function WorkflowAttachBar({
       <WorkflowTemplateSheet
         open={saveTemplateOpen}
         initialTemplate={null}
-        initialSteps={draft?.steps ?? null}
-        initialName={draft?.templateName ?? ""}
+        initialSteps={saveTemplateSteps ?? draft?.steps ?? null}
+        initialName={saveTemplateName || draft?.templateName || ""}
         projects={projects}
         sessions={sessions}
         availableModels={availableModels}

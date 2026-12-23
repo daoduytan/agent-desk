@@ -5519,6 +5519,7 @@ impl WorkspaceState {
         self.skill_picker_open = false;
         self.prompt_mention_popup.reset();
         self.workflows.attach_popover_open = false;
+        self.workflows.attach_popover_search_query.clear();
     }
 
     /// Opens a modal dialog and closes overlapping composer pickers, header popovers, and inline rename.
