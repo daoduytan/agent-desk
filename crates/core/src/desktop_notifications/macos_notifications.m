@@ -333,7 +333,12 @@ void ad_notif_request_permission(void *handle) {
                                       if (strongState == nil) {
                                           return;
                                       }
-                                      ad_notif_refresh_permission_with_center(strongState, center);
+                                      dispatch_async(strongState.queue, ^{
+                                          if (strongState.destroyed) {
+                                              return;
+                                          }
+                                          ad_notif_refresh_permission_with_center(strongState, center);
+                                      });
                                   }];
         });
     }
@@ -377,44 +382,52 @@ void ad_notif_deliver(
                 }
                 int32_t status = ad_notif_map_auth_status(settings.authorizationStatus);
                 if (status == AD_NOTIF_PERM_NOT_DETERMINED) {
-                    UNAuthorizationOptions options =
-                        UNAuthorizationOptionAlert | UNAuthorizationOptionSound | UNAuthorizationOptionBadge;
-                    [center requestAuthorizationWithOptions:options
-                                          completionHandler:^(BOOL granted, NSError *authError) {
-                                              ADNotificationState *afterState = weakState;
-                                              if (afterState == nil) {
-                                                  return;
-                                              }
-                                              ad_notif_refresh_permission_with_center(afterState, center);
-                                              if (granted) {
+                    dispatch_async(strongState.queue, ^{
+                        if (strongState.destroyed) {
+                            return;
+                        }
+                        UNAuthorizationOptions options =
+                            UNAuthorizationOptionAlert | UNAuthorizationOptionSound | UNAuthorizationOptionBadge;
+                        [center requestAuthorizationWithOptions:options
+                                              completionHandler:^(BOOL granted, NSError *authError) {
+                                                  ADNotificationState *afterState = weakState;
+                                                  if (afterState == nil) {
+                                                      return;
+                                                  }
+                                                  NSString *errMsg = nil;
+                                                  if (!granted && isTest) {
+                                                      NSString *rawErr = authError.localizedDescription;
+                                                      errMsg = (rawErr != nil && rawErr.length > 0)
+                                                          ? [rawErr copy]
+                                                          : @"Notifications are blocked in macOS System Settings. Enable Agent Desk in System Settings → Notifications.";
+                                                  }
                                                   dispatch_async(afterState.queue, ^{
                                                       if (afterState.destroyed) {
                                                           return;
                                                       }
-                                                      ad_notif_submit_request(
-                                                          afterState,
-                                                          center,
-                                                          identifier,
-                                                          title,
-                                                          subtitle,
-                                                          body,
-                                                          playSound,
-                                                          sessionId
-                                                      );
-                                                  });
-                                              } else if (isTest) {
-                                                  NSString *rawErr = authError.localizedDescription;
-                                                  NSString *msg = (rawErr != nil && rawErr.length > 0)
-                                                      ? [rawErr copy]
-                                                      : @"Notifications are blocked in macOS System Settings. Enable Agent Desk in System Settings → Notifications.";
-                                                  dispatch_async(afterState.queue, ^{
-                                                      if (afterState.destroyed) {
-                                                          return;
+                                                      ad_notif_refresh_permission_with_center(afterState, center);
+                                                      if (granted) {
+                                                          ad_notif_submit_request(
+                                                              afterState,
+                                                              center,
+                                                              identifier,
+                                                              title,
+                                                              subtitle,
+                                                              body,
+                                                              playSound,
+                                                              sessionId
+                                                          );
+                                                      } else if (isTest && errMsg != nil) {
+                                                          ad_notif_emit_locked(
+                                                              afterState,
+                                                              AD_NOTIF_EVENT_ERROR,
+                                                              0,
+                                                              errMsg
+                                                          );
                                                       }
-                                                      ad_notif_emit_locked(afterState, AD_NOTIF_EVENT_ERROR, 0, msg);
                                                   });
-                                              }
-                                          }];
+                                              }];
+                    });
                     return;
                 }
                 if (status == AD_NOTIF_PERM_AUTHORIZED || status == AD_NOTIF_PERM_PROVISIONAL) {

@@ -118,33 +118,41 @@ mod platform {
         cached_permission: AtomicI32,
     }
 
+    fn prepare_callback_dispatch(
+        ctx: *mut c_void,
+        kind: i32,
+        code: i32,
+        text: *const c_char,
+    ) -> Option<(DesktopNotificationEventSink, DesktopNotificationAction)> {
+        if ctx.is_null() {
+            return None;
+        }
+        // SAFETY: `ctx` was created with `Arc::into_raw` and remains valid for the duration
+        // of this helper. Returning owned clones ensures `&CallbackState` ends before a
+        // potentially re-entrant `sink(action)` call runs.
+        let state = unsafe { &*(ctx as *const CallbackState) };
+        if kind == NOTIF_EVENT_PERMISSION {
+            state.cached_permission.store(code, Ordering::Release);
+        }
+        let decoded_text = if text.is_null() {
+            Cow::Borrowed("")
+        } else {
+            // SAFETY: Objective-C guarantees `text` is a valid NUL-terminated UTF-8
+            // string for the duration of this callback.
+            unsafe { CStr::from_ptr(text) }.to_string_lossy()
+        };
+        let action = decode_callback_event(kind, code, &decoded_text)?;
+        let sink = state
+            .sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()?;
+        Some((sink, action))
+    }
+
     extern "C" fn notif_trampoline(ctx: *mut c_void, kind: i32, code: i32, text: *const c_char) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if ctx.is_null() {
-                return;
-            }
-            // SAFETY: `ctx` was created with `Arc::into_raw` and remains valid until
-            // `Drop` finishes synchronous `ad_notif_destroy`.
-            let state = unsafe { &*(ctx as *const CallbackState) };
-            if kind == NOTIF_EVENT_PERMISSION {
-                state.cached_permission.store(code, Ordering::Release);
-            }
-            let decoded_text = if text.is_null() {
-                Cow::Borrowed("")
-            } else {
-                // SAFETY: Objective-C guarantees `text` is a valid NUL-terminated UTF-8
-                // string for the duration of this callback.
-                unsafe { CStr::from_ptr(text) }.to_string_lossy()
-            };
-            let Some(action) = decode_callback_event(kind, code, &decoded_text) else {
-                return;
-            };
-            let sink = state
-                .sink
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            if let Some(sink) = sink {
+            if let Some((sink, action)) = prepare_callback_dispatch(ctx, kind, code, text) {
                 sink(action);
             }
         }));
@@ -378,6 +386,50 @@ mod platform {
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                 self.ctx_ptr = std::ptr::null();
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::{Arc, Weak};
+
+        #[test]
+        fn trampoline_allows_reentrant_drop_of_last_backend_arc() {
+            let backend = Arc::new(MacOsNotificationBackend::new());
+            let weak: Weak<MacOsNotificationBackend> = Arc::downgrade(&backend);
+            let ctx_ptr = backend.ctx_ptr;
+            let holder = Arc::new(Mutex::new(Some(backend)));
+            let observed = Arc::new(Mutex::new(None));
+            let dropped_reentrantly = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let observed_clone = observed.clone();
+            let holder_clone = holder.clone();
+            let weak_clone = weak.clone();
+            let dropped_clone = dropped_reentrantly.clone();
+
+            if let Some(b) = weak.upgrade() {
+                b.set_event_sink(Arc::new(move |action| {
+                    // Drop the final strong Arc<MacOsNotificationBackend> re-entrantly inside sink.
+                    drop(holder_clone.lock().unwrap().take());
+                    dropped_clone.store(weak_clone.upgrade().is_none(), Ordering::Release);
+                    *observed_clone.lock().unwrap() = Some(action);
+                }));
+            }
+
+            notif_trampoline(
+                ctx_ptr as *mut c_void,
+                NOTIF_EVENT_PERMISSION,
+                2,
+                std::ptr::null(),
+            );
+            assert!(dropped_reentrantly.load(Ordering::Acquire));
+            assert!(weak.upgrade().is_none());
+            assert_eq!(
+                *observed.lock().unwrap(),
+                Some(DesktopNotificationAction::PermissionUpdated(
+                    DesktopNotificationPermission::Denied
+                ))
+            );
         }
     }
 }
