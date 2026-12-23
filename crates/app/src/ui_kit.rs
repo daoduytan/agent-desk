@@ -469,8 +469,9 @@ pub fn section_header(
 
 /// Keyboard shortcut chip (e.g. `⌘K`): 11px `text_muted` on a `bg_raised`
 /// wash with a `border_hairline` outline, `rounded(4px)`, `px(5) py(1)`.
-pub fn kbd_chip(label: &'static str, p: &ThemeTokens) -> Div {
+pub fn kbd_chip(label: impl Into<SharedString>, p: &ThemeTokens) -> Div {
     div()
+        .flex_shrink_0()
         .px(px(5.0))
         .py(px(1.0))
         .rounded(px(4.0))
@@ -479,7 +480,7 @@ pub fn kbd_chip(label: &'static str, p: &ThemeTokens) -> Div {
         .bg(p.bg_raised)
         .text_size(px(11.0))
         .text_color(p.text_muted)
-        .child(label)
+        .child(label.into())
 }
 
 /// Toggle switch for Settings (Keep Awake, Global Auto-Approve): 36×20

@@ -42,8 +42,12 @@ pub const SHORTCUT_CATEGORY_ORDER: &[ShortcutCategory] = &[
 pub enum ShortcutActionId {
     ToggleSidebar,
     OpenSpotlight,
+    ShowAllSessions,
     ToggleRunningFilter,
+    ShowRecentlyFinished,
     OpenWorkflows,
+    OpenExtensions,
+    OpenPullRequests,
     ToggleDiffView,
     FocusPrompt,
     NewSession,
@@ -51,6 +55,8 @@ pub enum ShortcutActionId {
     SplitDown,
     FocusNextPane,
     ClosePane,
+    OpenSettings,
+    ToggleTheme,
     OpenShortcutsHelp,
 }
 
@@ -80,6 +86,13 @@ pub const SHORTCUT_DEFINITIONS: &[ShortcutDefinition] = &[
         default_binding: "Mod+K",
     },
     ShortcutDefinition {
+        id: ShortcutActionId::ShowAllSessions,
+        category: ShortcutCategory::Navigation,
+        label: "Tất cả phiên",
+        description: "Xóa bộ lọc và hiển thị toàn bộ danh sách phiên",
+        default_binding: "a",
+    },
+    ShortcutDefinition {
         id: ShortcutActionId::ToggleRunningFilter,
         category: ShortcutCategory::Navigation,
         label: "Lọc phiên đang chạy",
@@ -87,11 +100,32 @@ pub const SHORTCUT_DEFINITIONS: &[ShortcutDefinition] = &[
         default_binding: "r",
     },
     ShortcutDefinition {
+        id: ShortcutActionId::ShowRecentlyFinished,
+        category: ShortcutCategory::Navigation,
+        label: "Phiên vừa hoàn thành",
+        description: "Lọc các phiên làm việc vừa hoàn thành gần đây",
+        default_binding: "f",
+    },
+    ShortcutDefinition {
         id: ShortcutActionId::OpenWorkflows,
         category: ShortcutCategory::Navigation,
         label: "Mở Workflows",
         description: "Chuyển đổi giữa chế độ hội thoại và bảng Workflows",
         default_binding: "w",
+    },
+    ShortcutDefinition {
+        id: ShortcutActionId::OpenExtensions,
+        category: ShortcutCategory::Navigation,
+        label: "Mở Extensions",
+        description: "Chuyển đổi giữa chế độ hội thoại và bảng Extensions",
+        default_binding: "e",
+    },
+    ShortcutDefinition {
+        id: ShortcutActionId::OpenPullRequests,
+        category: ShortcutCategory::Navigation,
+        label: "Mở Merge / Pull Request",
+        description: "Chuyển đổi giữa chế độ hội thoại và bảng Merge / Pull Request",
+        default_binding: "p",
     },
     ShortcutDefinition {
         id: ShortcutActionId::ToggleDiffView,
@@ -141,6 +175,20 @@ pub const SHORTCUT_DEFINITIONS: &[ShortcutDefinition] = &[
         label: "Đóng pane hiện tại",
         description: "Đóng pane đang focus mà không xóa phiên",
         default_binding: "x",
+    },
+    ShortcutDefinition {
+        id: ShortcutActionId::OpenSettings,
+        category: ShortcutCategory::Workspace,
+        label: "Mở Cài đặt",
+        description: "Mở hoặc đóng hộp thoại Cài đặt ứng dụng",
+        default_binding: "Mod+,",
+    },
+    ShortcutDefinition {
+        id: ShortcutActionId::ToggleTheme,
+        category: ShortcutCategory::Workspace,
+        label: "Đổi giao diện sáng/tối",
+        description: "Chuyển đổi nhanh giữa chế độ Dark và Light",
+        default_binding: "t",
     },
     ShortcutDefinition {
         id: ShortcutActionId::OpenShortcutsHelp,
@@ -811,7 +859,20 @@ mod tests {
             Some("⌘⇧←")
         );
         assert_eq!(format_binding_mac(Some("?")).as_deref(), Some("?"));
+        assert_eq!(format_binding_mac(Some("Mod+,")).as_deref(), Some("⌘,"));
         assert_eq!(format_binding_mac(None), None);
+
+        // Every default binding in SHORTCUT_DEFINITIONS must be unique and canonical.
+        let mut seen = std::collections::HashSet::new();
+        for def in SHORTCUT_DEFINITIONS {
+            let canonical = canonicalize_binding(def.default_binding)
+                .unwrap_or_else(|| panic!("invalid default binding for {:?}", def.id));
+            assert!(
+                seen.insert(canonical.clone()),
+                "duplicate default binding {canonical} for {:?}",
+                def.id
+            );
+        }
 
         assert!(is_system_reserved_binding("Mod+Q"));
         assert!(is_system_reserved_binding("Mod+W"));

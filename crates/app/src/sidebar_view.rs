@@ -26,7 +26,9 @@ use crate::icons::icon;
 use crate::project_manager_state::{ProjectDeleteTarget, ProjectManagerTab};
 use crate::remote_access_state::SettingsTab;
 use crate::shell_layout::{self, ColumnResizeDrag, ResizeColumn, SidebarSection};
-use crate::shortcuts::ShortcutsModalTab;
+use crate::shortcuts::{
+    ShortcutActionId, ShortcutsModalTab, format_binding_mac, resolve_effective_bindings,
+};
 use crate::state::{ActiveModal, ChatViewMode, SessionStatusFilter, WorkspaceState};
 use crate::theme::{self, ThemeMode};
 use crate::ui_kit;
@@ -816,13 +818,22 @@ fn sidebar_count_text(count: usize, active: bool, p: &ThemeTokens) -> Div {
         .child(count.to_string())
 }
 
-fn sidebar_dot_and_count(
+fn sidebar_shortcut_label(
+    effective: &HashMap<ShortcutActionId, Option<String>>,
+    action: ShortcutActionId,
+) -> Option<String> {
+    format_binding_mac(effective.get(&action).and_then(|opt| opt.as_deref()))
+}
+
+fn sidebar_trailing_with_shortcut(
     dot: Option<Rgba>,
     count: Option<usize>,
+    text_label: Option<&str>,
+    shortcut: Option<String>,
     active: bool,
     p: &ThemeTokens,
 ) -> Option<AnyElement> {
-    if dot.is_none() && count.is_none() {
+    if dot.is_none() && count.is_none() && text_label.is_none() && shortcut.is_none() {
         return None;
     }
     let mut wrap = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
@@ -831,6 +842,22 @@ fn sidebar_dot_and_count(
     }
     if let Some(n) = count {
         wrap = wrap.child(sidebar_count_text(n, active, p));
+    } else if let Some(text) = text_label {
+        wrap = wrap.child(
+            div()
+                .flex_shrink_0()
+                .font_family("Menlo")
+                .text_size(px(11.0))
+                .text_color(if active {
+                    p.text_secondary
+                } else {
+                    p.text_muted
+                })
+                .child(text.to_string()),
+        );
+    }
+    if let Some(label) = shortcut {
+        wrap = wrap.child(ui_kit::kbd_chip(label, p));
     }
     Some(wrap.into_any_element())
 }
@@ -1164,7 +1191,11 @@ impl AgentDeskView {
     /// "Running sessions" / "Recently finished": same reset as All sessions
     /// plus the requested status filter (the Go `resetHomeFilters` +
     /// `setHomeStatusFilter` behavior).
-    fn sidebar_nav_status_filter(&mut self, filter: SessionStatusFilter, cx: &mut Context<Self>) {
+    pub(crate) fn sidebar_nav_status_filter(
+        &mut self,
+        filter: SessionStatusFilter,
+        cx: &mut Context<Self>,
+    ) {
         self.close_inbox_overlays(cx);
         self.update_selection_and_notify(cx, |state| {
             sidebar_return_to_chat(state);
@@ -1206,6 +1237,7 @@ impl AgentDeskView {
     ) -> Stateful<Div> {
         let scope_filtered = self.sidebar_scope_filters_active();
         let status_filter = self.state.status_filter();
+        let effective_shortcuts = resolve_effective_bindings(&self.state.shortcut_overrides);
 
         // --- Top nav: Search / All / Running / Recently finished ---
         let search_row = ui_kit::sidebar_row(
@@ -1217,13 +1249,17 @@ impl AgentDeskView {
             "Search",
             None,
             self.state.active_modal == ActiveModal::Spotlight,
-            Some(ui_kit::kbd_chip("⌘K", p).into_any_element()),
+            sidebar_shortcut_label(&effective_shortcuts, ShortcutActionId::OpenSpotlight)
+                .map(|label| ui_kit::kbd_chip(label, p).into_any_element()),
             p,
         )
         .on_click(cx.listener(|this, _event, window, cx| {
             this.open_spotlight_modal(window, cx);
         }));
 
+        let all_active = status_filter == SessionStatusFilter::All
+            && !scope_filtered
+            && self.state.chat_view_mode == ChatViewMode::Chat;
         let all_row = ui_kit::sidebar_row(
             "sidebar-nav-all",
             Some(ui_kit::SidebarRowLeading::Icon {
@@ -1232,9 +1268,7 @@ impl AgentDeskView {
             }),
             "All sessions",
             Some(self.state.snapshot.sessions.len()),
-            status_filter == SessionStatusFilter::All
-                && !scope_filtered
-                && self.state.chat_view_mode == ChatViewMode::Chat,
+            all_active,
             None,
             p,
         )
@@ -1263,7 +1297,14 @@ impl AgentDeskView {
         let (running_count_arg, running_trailing) = if running_count > 0 {
             (
                 None,
-                sidebar_dot_and_count(running_dot, Some(running_count), running_active, p),
+                sidebar_trailing_with_shortcut(
+                    running_dot,
+                    Some(running_count),
+                    None,
+                    None,
+                    running_active,
+                    p,
+                ),
             )
         } else {
             (Some(0), None)
@@ -1292,9 +1333,11 @@ impl AgentDeskView {
         let (finished_count_arg, finished_trailing) = if has_unread_finished {
             (
                 None,
-                sidebar_dot_and_count(
+                sidebar_trailing_with_shortcut(
                     Some(p.status_positive),
                     Some(finished_count),
+                    None,
+                    None,
                     finished_active,
                     p,
                 ),
@@ -1327,29 +1370,21 @@ impl AgentDeskView {
             .iter()
             .any(|run| run.status == WorkflowRunStatus::WaitingCheckpoint);
         let workflows_active = self.state.chat_view_mode == ChatViewMode::Workflows;
-        let (wf_count_arg, wf_trailing) = if self.state.workflows.offline_unavailable {
-            (
-                None,
-                sidebar_dot_and_count(
-                    Some(p.text_muted),
-                    sidebar_optional_count(active_wf_count),
-                    workflows_active,
-                    p,
-                ),
-            )
+        let (wf_dot, wf_count) = if self.state.workflows.offline_unavailable {
+            (Some(p.text_muted), sidebar_optional_count(active_wf_count))
         } else if has_waiting_checkpoint {
-            (
-                None,
-                sidebar_dot_and_count(
-                    Some(p.accent_amber),
-                    Some(active_wf_count),
-                    workflows_active,
-                    p,
-                ),
-            )
+            (Some(p.accent_amber), Some(active_wf_count))
         } else {
-            (sidebar_optional_count(active_wf_count), None)
+            (None, sidebar_optional_count(active_wf_count))
         };
+        let wf_trailing = sidebar_trailing_with_shortcut(
+            wf_dot,
+            wf_count,
+            None,
+            sidebar_shortcut_label(&effective_shortcuts, ShortcutActionId::OpenWorkflows),
+            workflows_active,
+            p,
+        );
         let workflows_row = ui_kit::sidebar_row(
             "sidebar-tool-workflows",
             Some(ui_kit::SidebarRowLeading::Icon {
@@ -1357,7 +1392,7 @@ impl AgentDeskView {
                 accent: None,
             }),
             "Workflows",
-            wf_count_arg,
+            None,
             workflows_active,
             wf_trailing,
             p,
@@ -1376,7 +1411,8 @@ impl AgentDeskView {
             "Extensions",
             None,
             ext_active,
-            None,
+            sidebar_shortcut_label(&effective_shortcuts, ShortcutActionId::OpenExtensions)
+                .map(|label| ui_kit::kbd_chip(label, p).into_any_element()),
             p,
         )
         .on_click(cx.listener(|this, _event, _window, cx| {
@@ -1385,15 +1421,15 @@ impl AgentDeskView {
 
         let pr_count = self.state.gitforge.open_pr_count;
         let (pr_count_arg, pr_label) = sidebar_pr_count_display(pr_count);
-        let pr_trailing = pr_label.map(|text| {
-            div()
-                .flex_shrink_0()
-                .font_family("Menlo")
-                .text_size(px(11.0))
-                .text_color(p.text_muted)
-                .child(text.to_string())
-                .into_any_element()
-        });
+        let prs_active = self.state.chat_view_mode == ChatViewMode::PullRequests;
+        let pr_trailing = sidebar_trailing_with_shortcut(
+            None,
+            pr_count_arg,
+            pr_label,
+            sidebar_shortcut_label(&effective_shortcuts, ShortcutActionId::OpenPullRequests),
+            prs_active,
+            p,
+        );
         let prs_row = ui_kit::sidebar_row(
             "sidebar-tool-prs",
             Some(ui_kit::SidebarRowLeading::Icon {
@@ -1401,8 +1437,8 @@ impl AgentDeskView {
                 accent: None,
             }),
             "Merge / Pull Request",
-            pr_count_arg,
-            self.state.chat_view_mode == ChatViewMode::PullRequests,
+            None,
+            prs_active,
             pr_trailing,
             p,
         )
