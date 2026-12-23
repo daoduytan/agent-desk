@@ -25,9 +25,9 @@ use agent_desk_core::branch::{
     build_branch_handoff_prompt, filter_messages_up_to_step, strip_nested_handoff_blocks,
 };
 use agent_desk_core::desktop_notifications::{
-    DesktopNotificationAction, DesktopNotificationEvent, DesktopNotificationPermission,
-    DesktopNotificationService, DesktopNotificationSettingsPatch,
-    default_desktop_notification_backend, plan_desktop_notification,
+    DesktopNotificationAction, DesktopNotificationEvent, DesktopNotificationService,
+    DesktopNotificationSettingsPatch, default_desktop_notification_backend,
+    plan_desktop_notification,
 };
 use agent_desk_core::gitdiff::{
     collect_session_diff_scope, compute_workspace_diff_summary, compute_workspace_file_diff,
@@ -4118,11 +4118,18 @@ impl AgentDeskView {
                 error,
                 summary,
             } => {
+                let has_unprocessed_queued_followup =
+                    self.state.streaming_turns.contains_key(&session_id)
+                        && session_has_queued_prompts(&self.state, &session_id)
+                        && !self.state.has_active_workflow_for_session(&session_id);
                 if error.is_none()
                     && self
                         .state
                         .desktop_notifications
-                        .consume_queued_done_suppression(&session_id)
+                        .consume_queued_done_suppression(
+                            &session_id,
+                            has_unprocessed_queued_followup,
+                        )
                 {
                     return;
                 }
@@ -4176,12 +4183,11 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) {
         let next = self.state.desktop_notifications.apply_patch(&patch);
-        if let Some(store) = &self.settings_store
-            && let Err(err) = store.save_desktop_notification_settings(&next)
-        {
-            self.state.desktop_notifications.last_notice = None;
-            self.state.desktop_notifications.last_error =
-                Some(format!("Failed to save notification settings: {err}"));
+        if let Some(store) = &self.settings_store {
+            match store.save_desktop_notification_settings(&next) {
+                Ok(()) => self.state.desktop_notifications.clear_save_error(),
+                Err(err) => self.state.desktop_notifications.set_save_error(err),
+            }
         }
         cx.notify();
     }
@@ -4194,17 +4200,11 @@ impl AgentDeskView {
             &self.state.desktop_notifications.settings,
             &event,
             cx.active_window().is_some(),
-        ) {
-            self.state.desktop_notifications.last_error = None;
-            self.state.desktop_notifications.last_notice = Some(
-                if self.state.desktop_notifications.permission
-                    == DesktopNotificationPermission::DevFallback
-                {
-                    "Sent via macOS dev fallback (osascript).".to_string()
-                } else {
-                    "Test notification sent.".to_string()
-                },
-            );
+        ) && self
+            .state
+            .desktop_notifications
+            .prepare_test_notification_feedback()
+        {
             self.desktop_notifications.deliver(payload);
         }
         cx.notify();
@@ -6929,7 +6929,10 @@ impl AgentDeskView {
             self.dispatch_planned_voice_speech(planned);
             if !cancelled {
                 if self.server_handle.is_some() {
-                    if err.is_none() && queued_dispatched {
+                    if err.is_none()
+                        && queued_dispatched
+                        && !self.state.has_active_workflow_for_session(&sid)
+                    {
                         self.state
                             .desktop_notifications
                             .record_queued_done_suppression(&sid);

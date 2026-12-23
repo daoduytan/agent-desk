@@ -24,6 +24,8 @@ pub enum DesktopNavDotState {
     Muted,
 }
 
+const SAVE_ERROR_PREFIX: &str = "Failed to save notification settings: ";
+
 /// Pure desktop notification state stored on `WorkspaceState`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopNotificationState {
@@ -31,7 +33,7 @@ pub struct DesktopNotificationState {
     pub permission: DesktopNotificationPermission,
     pub last_error: Option<String>,
     pub last_notice: Option<String>,
-    suppressed_queued_done: HashMap<String, usize>,
+    suppressed_queued_done: HashMap<String, i32>,
 }
 
 impl Default for DesktopNotificationState {
@@ -97,18 +99,76 @@ impl DesktopNotificationState {
         self.settings.clone()
     }
 
+    /// Records a settings persistence error and clears any prior success notice.
+    pub fn set_save_error(&mut self, err: impl std::fmt::Display) {
+        self.last_notice = None;
+        self.last_error = Some(format!("{SAVE_ERROR_PREFIX}{err}"));
+    }
+
+    /// Clears a prior settings persistence error without erasing unrelated delivery errors.
+    pub fn clear_save_error(&mut self) {
+        if self
+            .last_error
+            .as_deref()
+            .is_some_and(|msg| msg.starts_with(SAVE_ERROR_PREFIX))
+        {
+            self.last_error = None;
+        }
+    }
+
+    /// Updates notice/error feedback for a test notification based on permission status.
+    /// Returns `true` when the caller should invoke `deliver`.
+    pub fn prepare_test_notification_feedback(&mut self) -> bool {
+        match self.permission {
+            DesktopNotificationPermission::Authorized
+            | DesktopNotificationPermission::Provisional => {
+                self.last_error = None;
+                self.last_notice = Some("Test notification sent.".to_string());
+                true
+            }
+            DesktopNotificationPermission::DevFallback => {
+                self.last_error = None;
+                self.last_notice = Some("Sent via macOS dev fallback (osascript).".to_string());
+                true
+            }
+            DesktopNotificationPermission::NotDetermined => {
+                self.last_error = None;
+                self.last_notice = Some(
+                    "Permission prompt requested — allow notifications to receive the test alert."
+                        .to_string(),
+                );
+                true
+            }
+            DesktopNotificationPermission::Denied => {
+                self.last_notice = None;
+                self.clear_save_error();
+                true
+            }
+            DesktopNotificationPermission::Unavailable => {
+                self.last_notice = None;
+                self.last_error =
+                    Some("Desktop notifications are unavailable on this platform.".to_string());
+                false
+            }
+        }
+    }
+
     /// Applies a backend action and returns `Some(session_id)` when a notification was clicked.
     pub fn apply_action(&mut self, action: &DesktopNotificationAction) -> Option<String> {
         match action {
             DesktopNotificationAction::PermissionUpdated(permission) => {
                 self.permission = *permission;
-                if matches!(
-                    permission,
+                match permission {
                     DesktopNotificationPermission::Authorized
-                        | DesktopNotificationPermission::Provisional
-                        | DesktopNotificationPermission::DevFallback
-                ) {
-                    self.last_error = None;
+                    | DesktopNotificationPermission::Provisional
+                    | DesktopNotificationPermission::DevFallback => {
+                        self.last_error = None;
+                    }
+                    DesktopNotificationPermission::Denied
+                    | DesktopNotificationPermission::Unavailable => {
+                        self.last_notice = None;
+                    }
+                    DesktopNotificationPermission::NotDetermined => {}
                 }
                 None
             }
@@ -129,29 +189,46 @@ impl DesktopNotificationState {
     }
 
     /// Records a clean turn completion suppressed because a queued follow-up prompt started.
+    /// Uses a signed balance so an early suppression recorded by `server_ui_rx` (`-1`)
+    /// cancels cleanly back to `0` when `acp_rx` arrives afterward.
     pub fn record_queued_done_suppression(&mut self, session_id: &str) {
         let sid = session_id.trim();
         if sid.is_empty() {
             return;
         }
-        let entry = self
+        let next = self
             .suppressed_queued_done
-            .entry(sid.to_string())
-            .or_insert(0);
-        *entry = entry.saturating_add(1);
+            .get(sid)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        if next == 0 {
+            self.suppressed_queued_done.remove(sid);
+        } else {
+            self.suppressed_queued_done.insert(sid.to_string(), next);
+        }
     }
 
     /// Consumes one pending queued-done suppression entry for `session_id`, if present.
-    pub fn consume_queued_done_suppression(&mut self, session_id: &str) -> bool {
+    /// When `has_unprocessed_queued_followup` is `true` and the balance is non-positive,
+    /// decrements the balance (e.g., to `-1`) to suppress an `AgentTurnNotify` that raced
+    /// ahead of `acp_rx` `TurnCompleted`.
+    pub fn consume_queued_done_suppression(
+        &mut self,
+        session_id: &str,
+        has_unprocessed_queued_followup: bool,
+    ) -> bool {
         let sid = session_id.trim();
         if sid.is_empty() {
             return false;
         }
-        if let Some(count) = self.suppressed_queued_done.get_mut(sid) {
-            if *count > 1 {
-                *count = count.saturating_sub(1);
-            } else {
+        let balance = self.suppressed_queued_done.get(sid).copied().unwrap_or(0);
+        if balance > 0 || has_unprocessed_queued_followup {
+            let next = balance.saturating_sub(1);
+            if next == 0 {
                 self.suppressed_queued_done.remove(sid);
+            } else {
+                self.suppressed_queued_done.insert(sid.to_string(), next);
             }
             true
         } else {
@@ -255,19 +332,124 @@ mod tests {
     }
 
     #[test]
-    fn queued_done_suppression_consumes_clean_done_only_and_never_swallows_error() {
+    fn queued_done_suppression_handles_both_channel_orderings_and_never_swallows_error() {
+        // Order A: acp_rx records before server_ui_rx consumes.
         let mut st = DesktopNotificationState::new(
             DesktopNotificationSettings::default(),
             DesktopNotificationPermission::Authorized,
         );
         st.record_queued_done_suppression("s-1");
-        assert!(st.consume_queued_done_suppression("s-1"));
-        assert!(!st.consume_queued_done_suppression("s-1"));
+        assert!(st.consume_queued_done_suppression("s-1", false));
+        assert!(!st.consume_queued_done_suppression("s-1", false));
+        assert!(st.suppressed_queued_done.is_empty());
+
+        // Order B: server_ui_rx arrives before acp_rx TurnCompleted, sees queued follow-up,
+        // records -1, then acp_rx record cancels -1 back to 0 so the next clean turn notifies.
+        assert!(st.consume_queued_done_suppression("s-1", true));
+        assert_eq!(st.suppressed_queued_done.get("s-1"), Some(&-1));
+        st.record_queued_done_suppression("s-1");
+        assert!(st.suppressed_queued_done.is_empty());
+        assert!(!st.consume_queued_done_suppression("s-1", false));
 
         // Plan for an error event is never gated by queued-done suppression.
         let err_event = build_turn_notification_event("s-1", "Task", "repo", Some("failed"), None);
         let payload = plan_desktop_notification(&st.settings, &err_event, false).unwrap();
         assert_eq!(payload.identifier, "err-s-1");
+    }
+
+    #[test]
+    fn prepare_test_notification_feedback_covers_all_permission_variants() {
+        let cases = [
+            (
+                DesktopNotificationPermission::Authorized,
+                true,
+                Some("Test notification sent."),
+                None,
+            ),
+            (
+                DesktopNotificationPermission::Provisional,
+                true,
+                Some("Test notification sent."),
+                None,
+            ),
+            (
+                DesktopNotificationPermission::DevFallback,
+                true,
+                Some("Sent via macOS dev fallback (osascript)."),
+                None,
+            ),
+            (
+                DesktopNotificationPermission::NotDetermined,
+                true,
+                Some(
+                    "Permission prompt requested — allow notifications to receive the test alert.",
+                ),
+                None,
+            ),
+            (DesktopNotificationPermission::Denied, true, None, None),
+            (
+                DesktopNotificationPermission::Unavailable,
+                false,
+                None,
+                Some("Desktop notifications are unavailable on this platform."),
+            ),
+        ];
+
+        for (perm, expected_deliver, expected_notice, expected_error) in cases {
+            let mut st =
+                DesktopNotificationState::new(DesktopNotificationSettings::default(), perm);
+            st.last_notice = Some("stale notice".into());
+            st.set_save_error("disk full");
+
+            assert_eq!(
+                st.prepare_test_notification_feedback(),
+                expected_deliver,
+                "deliver flag mismatch for {perm:?}"
+            );
+            assert_eq!(
+                st.last_notice.as_deref(),
+                expected_notice,
+                "notice mismatch for {perm:?}"
+            );
+            assert_eq!(
+                st.last_error.as_deref(),
+                expected_error,
+                "error mismatch for {perm:?}"
+            );
+        }
+
+        // Denied preserves an unrelated delivery error while still clearing stale notice.
+        let mut denied = DesktopNotificationState::new(
+            DesktopNotificationSettings::default(),
+            DesktopNotificationPermission::Denied,
+        );
+        denied.last_notice = Some("stale".into());
+        denied.last_error = Some("Blocked by system".into());
+        assert!(denied.prepare_test_notification_feedback());
+        assert_eq!(denied.last_notice, None);
+        assert_eq!(denied.last_error.as_deref(), Some("Blocked by system"));
+    }
+
+    #[test]
+    fn clear_save_error_only_clears_settings_save_failures() {
+        let mut st = DesktopNotificationState::new(
+            DesktopNotificationSettings::default(),
+            DesktopNotificationPermission::Authorized,
+        );
+        st.last_notice = Some("Saved earlier".into());
+        st.set_save_error("sqlite busy");
+        assert_eq!(st.last_notice, None);
+        assert_eq!(
+            st.last_error.as_deref(),
+            Some("Failed to save notification settings: sqlite busy")
+        );
+
+        st.clear_save_error();
+        assert_eq!(st.last_error, None);
+
+        st.last_error = Some("osascript failed: denied".into());
+        st.clear_save_error();
+        assert_eq!(st.last_error.as_deref(), Some("osascript failed: denied"));
     }
 
     #[test]
@@ -327,6 +509,26 @@ mod tests {
         );
         assert_eq!(st.permission, DesktopNotificationPermission::Authorized);
         assert_eq!(st.last_error, None);
+
+        st.last_notice = Some("Test notification sent.".into());
+        assert_eq!(
+            st.apply_action(&DesktopNotificationAction::PermissionUpdated(
+                DesktopNotificationPermission::Denied,
+            )),
+            None
+        );
+        assert_eq!(st.permission, DesktopNotificationPermission::Denied);
+        assert_eq!(st.last_notice, None);
+
+        st.last_notice = Some("Test notification sent.".into());
+        assert_eq!(
+            st.apply_action(&DesktopNotificationAction::PermissionUpdated(
+                DesktopNotificationPermission::Unavailable,
+            )),
+            None
+        );
+        assert_eq!(st.permission, DesktopNotificationPermission::Unavailable);
+        assert_eq!(st.last_notice, None);
 
         assert_eq!(
             st.apply_action(&DesktopNotificationAction::Clicked {

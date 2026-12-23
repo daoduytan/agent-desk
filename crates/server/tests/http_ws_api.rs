@@ -3239,6 +3239,38 @@ where
     }
 }
 
+fn recv_ui_until<F>(ui_rx: &mpsc::Receiver<ServerUiEvent>, mut pred: F) -> ServerUiEvent
+where
+    F: FnMut(&ServerUiEvent) -> bool,
+{
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut last_seen: Option<ServerUiEvent> = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for expected ServerUiEvent (last seen: {last_seen:?})"
+        );
+        match ui_rx.recv_timeout(remaining) {
+            Ok(ev) => {
+                if pred(&ev) {
+                    return ev;
+                }
+                if matches!(ev, ServerUiEvent::AgentTurnNotify { .. }) {
+                    last_seen = Some(ev);
+                    continue;
+                }
+                panic!("unexpected ServerUiEvent while waiting for match: {ev:?}");
+            }
+            Err(err) => {
+                panic!(
+                    "timed out waiting for expected ServerUiEvent ({err}; last seen: {last_seen:?})"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn labels_crud_api_seeds_defaults_enforces_validation_and_cascades_delete() {
     let temp = TempDir::new("labels-crud-api");
@@ -4066,7 +4098,10 @@ async fn session_move_project_and_delete_enforce_active_and_queue_blockers_and_c
         .as_str()
         .unwrap()
         .to_string();
-    let _ = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    recv_ui_until(
+        &ui_rx,
+        |ev| matches!(ev, ServerUiEvent::HookPermissionRequested(info) if info.id == hook_perm_id),
+    );
 
     let hook_active_move = send_http(
         addr,
@@ -4110,7 +4145,12 @@ async fn session_move_project_and_delete_enforce_active_and_queue_blockers_and_c
         v["type"] == "acpEvent" && v["event"]["kind"] == "permissionResolved"
     })
     .await;
-    let _ = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    recv_ui_until(&ui_rx, |ev| {
+        matches!(
+            ev,
+            ServerUiEvent::HookPermissionResolved { perm_id, .. } if perm_id == &hook_perm_id
+        )
+    });
 
     // 3. Queue blocker via handle.set_queued_sessions -> 409 session_has_queue on move project
     handle.set_queued_sessions(HashSet::from(["s-ctrl-1".to_string()]));
@@ -4138,10 +4178,9 @@ async fn session_move_project_and_delete_enforce_active_and_queue_blockers_and_c
     assert_eq!(move_ok.status, 200);
     assert_eq!(move_ok.json()["projectName"], "ProjB");
     let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
-    assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
-        ServerUiEvent::WorkspaceMetadataChanged
-    );
+    recv_ui_until(&ui_rx, |ev| {
+        matches!(ev, ServerUiEvent::WorkspaceMetadataChanged)
+    });
     assert!(harness.closed_sessions().contains(&"s-ctrl-1".to_string()));
 
     // 4. Enable session auto-approve on s-ctrl-1, then DELETE /api/sessions/s-ctrl-1
@@ -4849,10 +4888,9 @@ async fn groups_and_parent_routes_enforce_auth_503_validation_and_emit_resync() 
     assert_eq!(grp_json["projectId"], "p-a");
     assert_eq!(grp_json["name"], "Sprint 1");
     let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
-    assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
-        ServerUiEvent::WorkspaceMetadataChanged
-    );
+    recv_ui_until(&ui_rx, |ev| {
+        matches!(ev, ServerUiEvent::WorkspaceMetadataChanged)
+    });
 
     let after_create_state = send_http(addr, "GET", "/api/state", &[auth_header], None)
         .await
@@ -5519,10 +5557,9 @@ async fn create_session_supports_subconversation_group_and_branching_with_state_
             _ => {}
         }
     }
-    assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
-        ServerUiEvent::WorkspaceMetadataChanged
-    );
+    recv_ui_until(&ui_rx, |ev| {
+        matches!(ev, ServerUiEvent::WorkspaceMetadataChanged)
+    });
 
     // Fake ACP subprocess received handoff context in dispatched_prompt.
     {
@@ -5600,10 +5637,9 @@ async fn create_session_supports_subconversation_group_and_branching_with_state_
             && v["event"]["data"]["sessionId"] == "s-br-2"
     })
     .await;
-    assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
-        ServerUiEvent::WorkspaceMetadataChanged
-    );
+    recv_ui_until(&ui_rx, |ev| {
+        matches!(ev, ServerUiEvent::WorkspaceMetadataChanged)
+    });
 
     // 4. POST /api/sessions with groupId attaches new session to `grp-a`.
     let grp_sess_resp = send_http(
@@ -5629,10 +5665,9 @@ async fn create_session_supports_subconversation_group_and_branching_with_state_
             && v["event"]["data"]["sessionId"] == "s-br-3"
     })
     .await;
-    assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
-        ServerUiEvent::WorkspaceMetadataChanged
-    );
+    recv_ui_until(&ui_rx, |ev| {
+        matches!(ev, ServerUiEvent::WorkspaceMetadataChanged)
+    });
 
     let final_state = send_http(addr, "GET", "/api/state", &[auth_header], None)
         .await
@@ -5672,10 +5707,9 @@ async fn create_session_supports_subconversation_group_and_branching_with_state_
             && v["event"]["data"]["sessionId"] == "s-br-4"
     })
     .await;
-    assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
-        ServerUiEvent::WorkspaceMetadataChanged
-    );
+    recv_ui_until(&ui_rx, |ev| {
+        matches!(ev, ServerUiEvent::WorkspaceMetadataChanged)
+    });
 
     let rebranch_state = send_http(addr, "GET", "/api/state", &[auth_header], None)
         .await

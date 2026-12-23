@@ -819,6 +819,8 @@ impl AgentDeskView {
         if let Some(err) = ra.error.as_ref() {
             content = content.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .px(px(12.0))
                     .py(px(9.0))
                     .rounded(px(9.0))
@@ -833,6 +835,8 @@ impl AgentDeskView {
         if let Some(notice) = ra.notice.as_ref() {
             content = content.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .px(px(12.0))
                     .py(px(9.0))
                     .rounded(px(9.0))
@@ -1041,7 +1045,7 @@ impl AgentDeskView {
         if let Some(el) = trailing {
             head = head.child(el);
         } else if let Some(m) = meta {
-            head = head.child(div().text_xs().text_color(p.text_muted).child(m));
+            head = head.child(div().min_w_0().text_xs().text_color(p.text_muted).child(m));
         }
 
         div()
