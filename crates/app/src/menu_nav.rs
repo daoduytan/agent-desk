@@ -246,13 +246,13 @@ pub enum ComposerThreadAction {
     AttachParent,
 }
 
-/// Action rows inside the Workflow Attach popover.
+/// Action rows inside the Workflow Attach picker modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkflowAttachPopoverAction {
     Custom,
     Handoff(String),
-    OpenWorkflows,
     Template(String),
+    Preset(String),
 }
 
 /// Action rows inside the Chat Header `SessionMenu` popover.

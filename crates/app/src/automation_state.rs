@@ -527,13 +527,23 @@ impl AutomationJobEditorState {
     }
 
     /// Appends a custom follow-up step (`AgentPrompt` or `Checkpoint`), max 10.
+    #[cfg(test)]
     pub fn add_follow_up_step(&mut self, kind: WorkflowStepKind) -> bool {
+        self.add_follow_up_step_with_mode(kind, WorkflowSessionMode::Continue)
+    }
+
+    /// Appends a custom follow-up step with a specific `WorkflowSessionMode`, max 10.
+    pub fn add_follow_up_step_with_mode(
+        &mut self,
+        kind: WorkflowStepKind,
+        session_mode: WorkflowSessionMode,
+    ) -> bool {
         if self.follow_up_steps.len() >= MAX_AUTOMATION_FOLLOW_UP_STEPS {
             return false;
         }
         let step = match kind {
             WorkflowStepKind::Checkpoint => WorkflowStepDraft::checkpoint(),
-            _ => WorkflowStepDraft::agent_prompt(WorkflowSessionMode::Continue),
+            _ => WorkflowStepDraft::agent_prompt(session_mode),
         };
         self.follow_up_steps.push(step);
         self.active_follow_up_step_index = self.follow_up_steps.len().saturating_sub(1);

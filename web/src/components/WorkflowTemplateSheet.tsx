@@ -17,6 +17,7 @@ import {
   appendVariableToken,
   buildWorkflowTemplateInput,
   collectWorkflowProjectOptions,
+  getWorkflowStepPreviewTexts,
   makeDefaultStepSpec,
   stripUploadAttachmentsFromSteps,
   WORKFLOW_TEMPLATE_VARIABLES,
@@ -70,6 +71,8 @@ export interface WorkflowStepEditorProps {
   minSteps?: number;
   maxSteps?: number;
   emptyHint?: string;
+  /** Shows the "+ Update Task" button when task-status steps are applicable (Go parity). */
+  showTaskStatusOption?: boolean;
   /** Stage 2E-2: attachment capability for agent_prompt steps. */
   attachmentMode?: WorkflowStepAttachmentMode;
   /** Fallback workspace used for `@` mention lookup and upload previews. */
@@ -110,9 +113,11 @@ export function WorkflowStepEditor({
   minSteps: minStepsProp,
   maxSteps,
   emptyHint,
+  showTaskStatusOption = false,
   attachmentMode = "none",
   workspacePath = "",
 }: WorkflowStepEditorProps) {
+  const [collapsed, setCollapsed] = useState(false);
   const lockedCount = lockedSteps.length;
   const minSteps = minStepsProp ?? (lockedCount > 0 ? 0 : 1);
   const addDisabled =
@@ -231,9 +236,22 @@ export function WorkflowStepEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [attItems, canAttachStep, safeActiveIdx, activeStep?.attachments, attachmentMode]);
 
-  const addStep = (kind: WorkflowStepKind) => {
-    const next = [...steps, makeDefaultStepSpec(kind)];
+  const addStep = (
+    kind: WorkflowStepKind,
+    sessionMode: WorkflowSessionMode = "continue"
+  ) => {
+    const next = [...steps, makeDefaultStepSpec(kind, sessionMode)];
+    setCollapsed(false);
     onChangeSteps(next, next.length - 1);
+  };
+
+  const handleToggleStep = (idx: number) => {
+    if (idx === safeActiveIdx && !collapsed) {
+      setCollapsed(true);
+    } else {
+      setCollapsed(false);
+      onSelectStep(idx);
+    }
   };
 
   const removeStep = (idx: number) => {
@@ -432,397 +450,514 @@ export function WorkflowStepEditor({
               ? `Danh sách bước (${steps.length}/${maxSteps})`
               : `Danh sách bước (${steps.length})`}
         </span>
-        <div className="wf-step-add-row">
-          <button
-            type="button"
-            className="btn btn--sm"
-            disabled={addDisabled}
-            onClick={() => addStep("agent_prompt")}
-          >
-            + Bước Agent
-          </button>
-          <button
-            type="button"
-            className="btn btn--sm wf-btn-warn"
-            disabled={addDisabled}
-            onClick={() => addStep("checkpoint")}
-          >
-            + Checkpoint
-          </button>
-        </div>
       </div>
 
       {steps.length === 0 ? (
         <div className="wf-step-empty">
           {emptyHint ??
-            "Chưa có bước đuôi nào. Thêm bước ở trên hoặc lưu để chỉ cập nhật dự án."}
+            "Chưa có bước phía sau — chọn nút thêm bước ở bên dưới để tạo bước mới."}
         </div>
       ) : (
         <div className="wf-step-list" role="list">
           {steps.map((step, idx) => {
-            const isSelected = idx === safeActiveIdx;
+            const isExpanded = !collapsed && idx === safeActiveIdx;
             const displayIdx = lockedCount + idx;
+            const stepNum = displayIdx + 1;
+            const preview = getWorkflowStepPreviewTexts(step);
+            const modelBadge =
+              step.kind === "agent_prompt" &&
+              step.sessionMode !== "existing" &&
+              step.model?.trim()
+                ? step.model.trim()
+                : "";
             return (
               <div
                 key={`${idPrefix}-step-${idx}-${step.id ?? "draft"}`}
-                className={`wf-step-row ${isSelected ? "wf-step-row--active" : ""}`}
+                className="wf-flow-node"
                 role="listitem"
               >
-                <button
-                  type="button"
-                  className="wf-step-row-select"
-                  onClick={() => onSelectStep(idx)}
+                <div
+                  className={`wf-step-card-item ${
+                    isExpanded ? "wf-step-card-item--expanded" : ""
+                  } ${preview.isIncomplete ? "wf-step-card-item--incomplete" : ""}`}
                 >
-                  <span className="wf-step-row-title">
-                    {workflowStepDisplayTitle(step, displayIdx)}
-                  </span>
-                  <span className="wf-step-kind-chip">
-                    {workflowStepKindLabel(step)}
-                  </span>
-                </button>
+                  <div className="wf-step-card-head">
+                    <button
+                      type="button"
+                      className="wf-step-summary-btn"
+                      aria-expanded={isExpanded}
+                      onClick={() => handleToggleStep(idx)}
+                    >
+                      <span
+                        className={`wf-step-num-badge ${
+                          isExpanded ? "wf-step-num-badge--active" : ""
+                        }`}
+                      >
+                        {stepNum}
+                      </span>
+                      <div className="wf-step-summary-main">
+                        <div className="wf-step-summary-top">
+                          <span className="wf-step-kind-pill">
+                            {workflowStepKindLabel(step)}
+                          </span>
+                          {modelBadge && (
+                            <span className="wf-step-model-pill">
+                              {modelBadge}
+                            </span>
+                          )}
+                        </div>
+                        <span
+                          className={`wf-step-summary-title ${
+                            preview.isIncomplete ? "is-placeholder" : ""
+                          }`}
+                        >
+                          {preview.primary}
+                        </span>
+                        {!isExpanded && preview.secondary && (
+                          <span className="wf-step-summary-sub">
+                            {preview.secondary}
+                          </span>
+                        )}
+                      </div>
+                      <span
+                        className="wf-step-expand-chevron"
+                        aria-hidden="true"
+                      >
+                        {isExpanded ? "▾" : "▸"}
+                      </span>
+                    </button>
 
-                <div className="wf-step-row-controls">
-                  <button
-                    type="button"
-                    className="wf-step-mini-btn"
-                    aria-label={`Di chuyển bước ${displayIdx + 1} lên`}
-                    disabled={disabled || idx === 0}
-                    onClick={() => moveStep(idx, -1)}
-                  >
-                    ↑
-                  </button>
-                  <button
-                    type="button"
-                    className="wf-step-mini-btn"
-                    aria-label={`Di chuyển bước ${displayIdx + 1} xuống`}
-                    disabled={disabled || idx >= steps.length - 1}
-                    onClick={() => moveStep(idx, 1)}
-                  >
-                    ↓
-                  </button>
-                  <button
-                    type="button"
-                    className="wf-step-mini-btn wf-step-mini-btn--danger"
-                    aria-label={`Xóa bước ${displayIdx + 1}`}
-                    disabled={disabled || steps.length <= minSteps}
-                    onClick={() => removeStep(idx)}
-                  >
-                    ✕
-                  </button>
+                    <div className="wf-step-row-controls">
+                      <button
+                        type="button"
+                        className="wf-step-mini-btn"
+                        aria-label={`Di chuyển bước ${stepNum} lên`}
+                        disabled={disabled || idx === 0}
+                        onClick={() => moveStep(idx, -1)}
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        className="wf-step-mini-btn"
+                        aria-label={`Di chuyển bước ${stepNum} xuống`}
+                        disabled={disabled || idx >= steps.length - 1}
+                        onClick={() => moveStep(idx, 1)}
+                      >
+                        ↓
+                      </button>
+                      <button
+                        type="button"
+                        className="wf-step-mini-btn wf-step-mini-btn--danger"
+                        aria-label={`Xóa bước ${stepNum}`}
+                        disabled={disabled || steps.length <= minSteps}
+                        onClick={() => removeStep(idx)}
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  </div>
+
+                  {isExpanded && activeStep && (
+                    <div
+                      className="wf-step-inspector"
+                      onDragOver={handleStepDragOver}
+                      onDrop={handleStepDrop}
+                    >
+                      <div className="field-group">
+                        <label
+                          className="field-label"
+                          htmlFor={`${idPrefix}-step-title`}
+                        >
+                          Tiêu đề bước (tùy chọn)
+                        </label>
+                        <input
+                          id={`${idPrefix}-step-title`}
+                          type="text"
+                          className="text-input"
+                          placeholder={
+                            activeStep.kind === "checkpoint"
+                              ? "Ví dụ: Duyệt kế hoạch trước khi code"
+                              : "Ví dụ: Triển khai & chạy test"
+                          }
+                          value={activeStep.title ?? ""}
+                          disabled={disabled}
+                          onKeyDown={guardImeEnterKeyDown}
+                          onChange={(e) =>
+                            patchActiveStep({ title: e.target.value })
+                          }
+                        />
+                      </div>
+
+                      {activeStep.kind === "agent_prompt" ? (
+                        <>
+                          <div className="field-group">
+                            <span className="field-label">Chế độ phiên</span>
+                            <div
+                              className="wf-mode-segmented"
+                              role="group"
+                              aria-label="Chế độ phiên"
+                            >
+                              {(allowExistingSession
+                                ? EXISTING_SESSION_MODES
+                                : EDITABLE_SESSION_MODES
+                              ).map((mode) => {
+                                const selected =
+                                  (activeStep.sessionMode ?? "continue") ===
+                                  mode;
+                                return (
+                                  <button
+                                    key={mode}
+                                    type="button"
+                                    className={`wf-mode-btn ${
+                                      selected ? "wf-mode-btn--active" : ""
+                                    }`}
+                                    aria-pressed={selected}
+                                    disabled={disabled}
+                                    onClick={() =>
+                                      patchActiveStep({ sessionMode: mode })
+                                    }
+                                  >
+                                    {workflowSessionModeLabel(mode)}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          {allowExistingSession &&
+                            (activeStep.sessionMode ?? "continue") ===
+                              "existing" && (
+                              <div className="field-group">
+                                <label
+                                  className="field-label"
+                                  htmlFor={`${idPrefix}-step-target-session`}
+                                >
+                                  Phiên đích *
+                                </label>
+                                <select
+                                  id={`${idPrefix}-step-target-session`}
+                                  className="select-input"
+                                  value={activeStep.targetSessionId ?? ""}
+                                  disabled={disabled}
+                                  onChange={(e) =>
+                                    patchActiveStep({
+                                      targetSessionId: e.target.value,
+                                    })
+                                  }
+                                >
+                                  <option value="">-- Chọn phiên đích --</option>
+                                  {targetSessions.map((item) => {
+                                    const label = sessionDisplayTitle(
+                                      item.session
+                                    );
+                                    const hint = item.disabledReason
+                                      ? ` (${item.disabledReason})`
+                                      : ` (${item.statusHint})`;
+                                    return (
+                                      <option
+                                        key={item.session.id}
+                                        value={item.session.id}
+                                        disabled={Boolean(item.disabledReason)}
+                                      >
+                                        {label}
+                                        {hint}
+                                      </option>
+                                    );
+                                  })}
+                                  {Boolean(activeStep.targetSessionId?.trim()) &&
+                                    !targetSessions.some(
+                                      (item) =>
+                                        item.session.id ===
+                                        activeStep.targetSessionId?.trim()
+                                    ) && (
+                                      <option
+                                        value={activeStep.targetSessionId?.trim()}
+                                      >
+                                        {activeStep.targetSessionId?.trim()}{" "}
+                                        (Không rõ trạng thái)
+                                      </option>
+                                    )}
+                                </select>
+                                {targetSessions.length === 0 && (
+                                  <p className="setting-hint">
+                                    Chưa có phiên Antigravity hợp lệ để chuyển
+                                    tiếp.
+                                  </p>
+                                )}
+                              </div>
+                            )}
+
+                          {(!allowExistingSession ||
+                            (activeStep.sessionMode ?? "continue") !==
+                              "existing") &&
+                            (availableModels.length > 0 || hasUnknownModel) && (
+                              <div className="field-group">
+                                <label
+                                  className="field-label"
+                                  htmlFor={`${idPrefix}-step-model`}
+                                >
+                                  Model (tùy chọn)
+                                </label>
+                                <select
+                                  id={`${idPrefix}-step-model`}
+                                  className="select-input"
+                                  value={activeStep.model ?? ""}
+                                  disabled={disabled}
+                                  onChange={(e) =>
+                                    patchActiveStep({ model: e.target.value })
+                                  }
+                                >
+                                  <option value="">
+                                    Mặc định
+                                    {defaultModelId
+                                      ? ` (${defaultModelId})`
+                                      : ""}
+                                  </option>
+                                  {availableModels.map((m) => (
+                                    <option key={m.id} value={m.id}>
+                                      {m.name}
+                                    </option>
+                                  ))}
+                                  {hasUnknownModel && (
+                                    <option value={customModel}>
+                                      {customModel}
+                                    </option>
+                                  )}
+                                </select>
+                              </div>
+                            )}
+
+                          <div className="field-group">
+                            <span className="field-label">Chèn nhanh biến</span>
+                            <div className="chip-row">
+                              {WORKFLOW_TEMPLATE_VARIABLES.map((token) => (
+                                <button
+                                  key={token}
+                                  type="button"
+                                  className="chip wf-var-chip mono"
+                                  disabled={disabled}
+                                  onClick={() => insertVariable(token)}
+                                >
+                                  {token}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="field-group">
+                            <label
+                              className="field-label"
+                              htmlFor={`${idPrefix}-step-prompt`}
+                            >
+                              {canAttachStep
+                                ? "Prompt cho Agent (hoặc chỉ đính kèm tệp)"
+                                : "Prompt cho Agent *"}
+                            </label>
+                            <textarea
+                              ref={promptRef}
+                              id={`${idPrefix}-step-prompt`}
+                              className="text-area"
+                              rows={4}
+                              placeholder="Nhập prompt... có thể dùng {{title}}, {{description}}, {{prev_output}}, {{checkpoint_note}}"
+                              value={activeStep.prompt ?? ""}
+                              disabled={disabled}
+                              onChange={(e) => {
+                                const next = e.target.value;
+                                patchActiveStep({ prompt: next });
+                                stepMention.syncCursor(
+                                  next,
+                                  e.target.selectionStart ?? next.length
+                                );
+                              }}
+                              onSelect={syncStepMention}
+                              onKeyUp={syncStepMention}
+                              onClick={syncStepMention}
+                              onKeyDown={handleStepPromptKeyDown}
+                              onPaste={handleStepPromptPaste}
+                            />
+                          </div>
+
+                          {canAttachStep && (
+                            <div className="field-group wf-step-attachments">
+                              <span className="field-label">Tệp đính kèm</span>
+                              <div className="chip-row">
+                                {attachmentMode === "full" && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="chip"
+                                      disabled={disabled}
+                                      onClick={() =>
+                                        stepFileInputRef.current?.click()
+                                      }
+                                    >
+                                      + Tệp
+                                    </button>
+                                    <input
+                                      ref={stepFileInputRef}
+                                      type="file"
+                                      accept={COMPOSER_FILE_ACCEPT}
+                                      multiple
+                                      hidden
+                                      onChange={(e) => {
+                                        const files = e.target.files;
+                                        e.target.value = "";
+                                        handleStepFilesPicked(files);
+                                      }}
+                                    />
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  className="chip"
+                                  disabled={disabled || !effectiveWorkspacePath}
+                                  title={
+                                    effectiveWorkspacePath
+                                      ? "Chèn tham chiếu tệp workspace (@)"
+                                      : "Chọn dự án để gợi ý @ tệp"
+                                  }
+                                  onClick={insertStepMentionTrigger}
+                                >
+                                  @ Tệp
+                                </button>
+                              </div>
+                              {!effectiveWorkspacePath && (
+                                <p className="setting-hint">
+                                  Chọn dự án để gợi ý @ tệp workspace.
+                                </p>
+                              )}
+                              <AttachmentStrip
+                                items={attItems}
+                                workspacePath={effectiveWorkspacePath}
+                                disabled={disabled}
+                                onRemove={stepAtt.removeAttachment}
+                                onRetry={(clientId) =>
+                                  void stepAtt.retryAttachment(clientId)
+                                }
+                                onPreviewImage={(image) =>
+                                  setLightboxImage(image)
+                                }
+                              />
+                              {stepMention.isOpen && (
+                                <FileMentionPicker
+                                  files={stepMention.files}
+                                  loading={stepMention.loading}
+                                  error={stepMention.error}
+                                  truncated={stepMention.truncated}
+                                  selectedIndex={stepMention.selectedIndex}
+                                  query={stepMention.query?.query}
+                                  onSelect={() => {
+                                    const current = activeStep.prompt ?? "";
+                                    const selection =
+                                      stepMention.confirmSelection(current);
+                                    stepMention.dismiss();
+                                    if (selection) {
+                                      stepAtt.addWorkspaceFile(selection.entry);
+                                      patchActiveStep({
+                                        prompt: selection.text,
+                                      });
+                                      window.requestAnimationFrame(() => {
+                                        const el = promptRef.current;
+                                        if (el) {
+                                          el.focus();
+                                          el.setSelectionRange(
+                                            selection.cursor,
+                                            selection.cursor
+                                          );
+                                        }
+                                      });
+                                    }
+                                  }}
+                                />
+                              )}
+                              {attError && (
+                                <div
+                                  className="banner banner--error"
+                                  role="alert"
+                                >
+                                  <span>{attError}</span>
+                                </div>
+                              )}
+                              {attNotice && (
+                                <div
+                                  className="banner banner--info"
+                                  role="status"
+                                >
+                                  <span>{attNotice}</span>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </>
+                      ) : activeStep.kind === "update_task_status" ? (
+                        <p className="setting-hint">
+                          Bước này sẽ chuyển Task liên kết sang trạng thái “
+                          {activeStep.targetStatus?.trim() || "review"}” (tự bỏ
+                          qua nếu không có Task liên kết).
+                        </p>
+                      ) : (
+                        <p className="setting-hint">
+                          Bước Checkpoint sẽ tạm dừng workflow tại đây để bạn
+                          duyệt kết quả, nhập ghi chú hoặc chọn chạy lại bước
+                          trước.
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
+
+                {idx < steps.length - 1 && (
+                  <div className="wf-flow-connector" aria-hidden="true">
+                    ↓
+                  </div>
+                )}
               </div>
             );
           })}
         </div>
       )}
 
-      {activeStep && (
-        <div
-          className="wf-step-inspector"
-          onDragOver={handleStepDragOver}
-          onDrop={handleStepDrop}
+      <div
+        className="wf-step-add-bar"
+        role="group"
+        aria-label="Thêm bước mới"
+      >
+        <button
+          type="button"
+          className="btn btn--sm wf-step-add-btn"
+          disabled={addDisabled}
+          onClick={() => addStep("agent_prompt", "continue")}
         >
-          <div className="wf-step-inspector-title">
-            Chi tiết Bước {lockedCount + safeActiveIdx + 1}
-          </div>
-
-          <div className="field-group">
-            <label
-              className="field-label"
-              htmlFor={`${idPrefix}-step-title`}
-            >
-              Tiêu đề bước (tùy chọn)
-            </label>
-            <input
-              id={`${idPrefix}-step-title`}
-              type="text"
-              className="text-input"
-              placeholder={
-                activeStep.kind === "checkpoint"
-                  ? "Ví dụ: Duyệt kế hoạch trước khi code"
-                  : "Ví dụ: Triển khai & chạy test"
-              }
-              value={activeStep.title ?? ""}
-              disabled={disabled}
-              onKeyDown={guardImeEnterKeyDown}
-              onChange={(e) => patchActiveStep({ title: e.target.value })}
-            />
-          </div>
-
-          {activeStep.kind === "agent_prompt" ? (
-            <>
-              <div className="field-group">
-                <span className="field-label">Chế độ phiên</span>
-                <div className="wf-mode-segmented" role="group" aria-label="Chế độ phiên">
-                  {(allowExistingSession
-                    ? EXISTING_SESSION_MODES
-                    : EDITABLE_SESSION_MODES
-                  ).map((mode) => {
-                    const selected =
-                      (activeStep.sessionMode ?? "continue") === mode;
-                    return (
-                      <button
-                        key={mode}
-                        type="button"
-                        className={`wf-mode-btn ${
-                          selected ? "wf-mode-btn--active" : ""
-                        }`}
-                        aria-pressed={selected}
-                        disabled={disabled}
-                        onClick={() => patchActiveStep({ sessionMode: mode })}
-                      >
-                        {workflowSessionModeLabel(mode)}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {allowExistingSession &&
-                (activeStep.sessionMode ?? "continue") === "existing" && (
-                  <div className="field-group">
-                    <label
-                      className="field-label"
-                      htmlFor={`${idPrefix}-step-target-session`}
-                    >
-                      Phiên đích *
-                    </label>
-                    <select
-                      id={`${idPrefix}-step-target-session`}
-                      className="select-input"
-                      value={activeStep.targetSessionId ?? ""}
-                      disabled={disabled}
-                      onChange={(e) =>
-                        patchActiveStep({ targetSessionId: e.target.value })
-                      }
-                    >
-                      <option value="">-- Chọn phiên đích --</option>
-                      {targetSessions.map((item) => {
-                        const label = sessionDisplayTitle(item.session);
-                        const hint = item.disabledReason
-                          ? ` (${item.disabledReason})`
-                          : ` (${item.statusHint})`;
-                        return (
-                          <option
-                            key={item.session.id}
-                            value={item.session.id}
-                            disabled={Boolean(item.disabledReason)}
-                          >
-                            {label}
-                            {hint}
-                          </option>
-                        );
-                      })}
-                      {Boolean(activeStep.targetSessionId?.trim()) &&
-                        !targetSessions.some(
-                          (item) =>
-                            item.session.id ===
-                            activeStep.targetSessionId?.trim()
-                        ) && (
-                          <option value={activeStep.targetSessionId?.trim()}>
-                            {activeStep.targetSessionId?.trim()} (Không rõ
-                            trạng thái)
-                          </option>
-                        )}
-                    </select>
-                    {targetSessions.length === 0 && (
-                      <p className="setting-hint">
-                        Chưa có phiên Antigravity hợp lệ để chuyển tiếp.
-                      </p>
-                    )}
-                  </div>
-                )}
-
-              {(!allowExistingSession ||
-                (activeStep.sessionMode ?? "continue") !== "existing") &&
-                (availableModels.length > 0 || hasUnknownModel) && (
-                <div className="field-group">
-                  <label
-                    className="field-label"
-                    htmlFor={`${idPrefix}-step-model`}
-                  >
-                    Model (tùy chọn)
-                  </label>
-                  <select
-                    id={`${idPrefix}-step-model`}
-                    className="select-input"
-                    value={activeStep.model ?? ""}
-                    disabled={disabled}
-                    onChange={(e) => patchActiveStep({ model: e.target.value })}
-                  >
-                    <option value="">
-                      Mặc định{defaultModelId ? ` (${defaultModelId})` : ""}
-                    </option>
-                    {availableModels.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name}
-                      </option>
-                    ))}
-                    {hasUnknownModel && (
-                      <option value={customModel}>{customModel}</option>
-                    )}
-                  </select>
-                </div>
-              )}
-
-              <div className="field-group">
-                <span className="field-label">Chèn nhanh biến</span>
-                <div className="chip-row">
-                  {WORKFLOW_TEMPLATE_VARIABLES.map((token) => (
-                    <button
-                      key={token}
-                      type="button"
-                      className="chip wf-var-chip mono"
-                      disabled={disabled}
-                      onClick={() => insertVariable(token)}
-                    >
-                      {token}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="field-group">
-                <label
-                  className="field-label"
-                  htmlFor={`${idPrefix}-step-prompt`}
-                >
-                  {canAttachStep
-                    ? "Prompt cho Agent (hoặc chỉ đính kèm tệp)"
-                    : "Prompt cho Agent *"}
-                </label>
-                <textarea
-                  ref={promptRef}
-                  id={`${idPrefix}-step-prompt`}
-                  className="text-area"
-                  rows={4}
-                  placeholder="Nhập prompt... có thể dùng {{title}}, {{description}}, {{prev_output}}, {{checkpoint_note}}"
-                  value={activeStep.prompt ?? ""}
-                  disabled={disabled}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    patchActiveStep({ prompt: next });
-                    stepMention.syncCursor(
-                      next,
-                      e.target.selectionStart ?? next.length
-                    );
-                  }}
-                  onSelect={syncStepMention}
-                  onKeyUp={syncStepMention}
-                  onClick={syncStepMention}
-                  onKeyDown={handleStepPromptKeyDown}
-                  onPaste={handleStepPromptPaste}
-                />
-              </div>
-
-              {canAttachStep && (
-                <div className="field-group wf-step-attachments">
-                  <span className="field-label">Tệp đính kèm</span>
-                  <div className="chip-row">
-                    {attachmentMode === "full" && (
-                      <>
-                        <button
-                          type="button"
-                          className="chip"
-                          disabled={disabled}
-                          onClick={() => stepFileInputRef.current?.click()}
-                        >
-                          + Tệp
-                        </button>
-                        <input
-                          ref={stepFileInputRef}
-                          type="file"
-                          accept={COMPOSER_FILE_ACCEPT}
-                          multiple
-                          hidden
-                          onChange={(e) => {
-                            const files = e.target.files;
-                            e.target.value = "";
-                            handleStepFilesPicked(files);
-                          }}
-                        />
-                      </>
-                    )}
-                    <button
-                      type="button"
-                      className="chip"
-                      disabled={disabled || !effectiveWorkspacePath}
-                      title={
-                        effectiveWorkspacePath
-                          ? "Chèn tham chiếu tệp workspace (@)"
-                          : "Chọn dự án để gợi ý @ tệp"
-                      }
-                      onClick={insertStepMentionTrigger}
-                    >
-                      @ Tệp
-                    </button>
-                  </div>
-                  {!effectiveWorkspacePath && (
-                    <p className="setting-hint">
-                      Chọn dự án để gợi ý @ tệp workspace.
-                    </p>
-                  )}
-                  <AttachmentStrip
-                    items={attItems}
-                    workspacePath={effectiveWorkspacePath}
-                    disabled={disabled}
-                    onRemove={stepAtt.removeAttachment}
-                    onRetry={(clientId) =>
-                      void stepAtt.retryAttachment(clientId)
-                    }
-                    onPreviewImage={(image) => setLightboxImage(image)}
-                  />
-                  {stepMention.isOpen && (
-                    <FileMentionPicker
-                      files={stepMention.files}
-                      loading={stepMention.loading}
-                      error={stepMention.error}
-                      truncated={stepMention.truncated}
-                      selectedIndex={stepMention.selectedIndex}
-                      query={stepMention.query?.query}
-                      onSelect={() => {
-                        const current = activeStep.prompt ?? "";
-                        const selection =
-                          stepMention.confirmSelection(current);
-                        stepMention.dismiss();
-                        if (selection) {
-                          stepAtt.addWorkspaceFile(selection.entry);
-                          patchActiveStep({ prompt: selection.text });
-                          window.requestAnimationFrame(() => {
-                            const el = promptRef.current;
-                            if (el) {
-                              el.focus();
-                              el.setSelectionRange(
-                                selection.cursor,
-                                selection.cursor
-                              );
-                            }
-                          });
-                        }
-                      }}
-                    />
-                  )}
-                  {attError && (
-                    <div className="banner banner--error" role="alert">
-                      <span>{attError}</span>
-                    </div>
-                  )}
-                  {attNotice && (
-                    <div className="banner banner--info" role="status">
-                      <span>{attNotice}</span>
-                    </div>
-                  )}
-                </div>
-              )}
-            </>
-          ) : (
-            <p className="setting-hint">
-              Bước Checkpoint sẽ tạm dừng workflow tại đây để bạn duyệt kết quả,
-              nhập ghi chú hoặc chọn chạy lại bước trước.
-            </p>
-          )}
-        </div>
-      )}
+          + Continue session
+        </button>
+        <button
+          type="button"
+          className="btn btn--sm wf-step-add-btn"
+          disabled={addDisabled}
+          onClick={() => addStep("agent_prompt", "new")}
+        >
+          + Open new session
+        </button>
+        <button
+          type="button"
+          className="btn btn--sm wf-btn-warn wf-step-add-btn"
+          disabled={addDisabled}
+          onClick={() => addStep("checkpoint")}
+        >
+          + Checkpoint
+        </button>
+        {showTaskStatusOption && (
+          <button
+            type="button"
+            className="btn btn--sm wf-step-add-btn"
+            disabled={addDisabled}
+            onClick={() => addStep("update_task_status")}
+          >
+            + Update Task
+          </button>
+        )}
+      </div>
 
       <ImageLightboxModal
         image={lightboxImage}
@@ -1140,6 +1275,7 @@ export function WorkflowTemplateSheet({
             defaultModelId={defaultModelId}
             disabled={submitting}
             idPrefix="wf-tpl"
+            showTaskStatusOption
             attachmentMode="workspace_only"
             workspacePath={templateWorkspacePath}
           />

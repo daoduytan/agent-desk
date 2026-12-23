@@ -863,28 +863,38 @@ impl AgentDeskView {
         let is_chat_visible = self.state.chat_view_mode == ChatViewMode::Chat || is_diff_split;
 
         let body: AnyElement = if let Some(draft) = draft {
-            if let Some(optimistic_turn) = draft.optimistic_streaming_turn() {
+            if draft.optimistic_streaming_turn().is_some() {
                 let view_entity = cx.entity().clone();
-                div()
-                    .id("draft-optimistic-turn-scroll")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .size_full()
-                    .overflow_y_scroll()
-                    .bg(p.bg_session_detail)
-                    .py(px(16.0))
-                    .child(centered_chat_row(
-                        18.0,
-                        self.render_streaming_turn(
-                            &optimistic_turn,
-                            &[],
-                            Some(draft.workspace_path.as_str()),
-                            now_ms,
-                            p,
-                            &view_entity,
-                        ),
-                    ))
-                    .into_any_element()
+                list(
+                    self.draft_optimistic_list.clone(),
+                    move |_ix, _window, cx| {
+                        let view = view_entity.read(cx);
+                        let Some(draft) = view.state.new_session_draft.as_ref() else {
+                            return div().into_any_element();
+                        };
+                        let Some(optimistic_turn) = draft.optimistic_streaming_turn() else {
+                            return div().into_any_element();
+                        };
+                        centered_chat_row(
+                            18.0,
+                            view.render_streaming_turn(
+                                &optimistic_turn,
+                                &[],
+                                Some(draft.workspace_path.as_str()),
+                                now_ms,
+                                p,
+                                &view_entity,
+                            ),
+                        )
+                        .into_any_element()
+                    },
+                )
+                .flex_1()
+                .min_h(px(0.0))
+                .size_full()
+                .bg(p.bg_session_detail)
+                .py(px(16.0))
+                .into_any_element()
             } else {
                 self.render_draft_empty_state(draft)
                     .flex_1()

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { ApiRequestError, formatApiError } from "../src/api.ts";
 import { parseRouteFromHash } from "../src/lib/subagents.ts";
 import {
+  WORKFLOW_STARTER_PRESETS,
   appendVariableToken,
   buildAttachedWorkflowRunInput,
   buildCheckpointDecisionPayload,
@@ -16,7 +17,11 @@ import {
   createCustomAttachedDraft,
   createExistingSessionAttachedDraft,
   filterWorkflowRuns,
+  filterWorkflowTemplatesByQuery,
+  filterWorkflowTemplatesForProject,
+  formatAttachedWorkflowNumberedPreview,
   formatAttachedWorkflowPreviewSteps,
+  formatWorkflowStepSummary,
   getActiveWorkflowForSession,
   getCheckpointRetryTargets,
   getEditableStepStartIndex,
@@ -25,12 +30,14 @@ import {
   hashForWorkflows,
   isActiveWorkflowRun,
   isSessionLockedByWorkflow,
+  makeDefaultStepSpec,
   normalizeWorkspaceForCompare,
   parseWorkflowRouteFromHash,
   pickHandoffTargetSession,
   reconcileEditingRunTransition,
   resolveComposerSubmitMode,
   saveWorkflowRunEdit,
+  shouldShowAttachCombineToggle,
   shouldShowComposerSendButton,
   syncEditingRunState,
   toWorkflowStepSpec,
@@ -2195,4 +2202,75 @@ test("formatAttachedWorkflowPreviewSteps shows step 0 for attachment-only append
   assert.deepEqual(formatAttachedWorkflowPreviewSteps(varsDraft, "", true), [
     "Bước 1: Implement",
   ]);
+});
+
+test("WORKFLOW_STARTER_PRESETS match Go reference and build valid template attach drafts", () => {
+  assert.equal(WORKFLOW_STARTER_PRESETS.length, 2);
+  assert.equal(WORKFLOW_STARTER_PRESETS[0].key, "code-review-push");
+  assert.equal(WORKFLOW_STARTER_PRESETS[0].steps.length, 5);
+  assert.equal(WORKFLOW_STARTER_PRESETS[0].steps[1].sessionMode, "new");
+  assert.equal(WORKFLOW_STARTER_PRESETS[1].key, "plan-implement-test");
+  assert.equal(WORKFLOW_STARTER_PRESETS[1].steps.length, 4);
+
+  for (const preset of WORKFLOW_STARTER_PRESETS) {
+    const draft = createAttachedDraftFromTemplate(preset);
+    assert.equal(draft.source, "template");
+    assert.equal(draft.templateId, undefined);
+    assert.equal(draft.templateName, preset.name);
+    assert.equal(draft.combineMode, "template_vars");
+    assert.equal(validateAttachedWorkflowDraft(draft), null);
+  }
+});
+
+test("filterWorkflowTemplatesForProject and filterWorkflowTemplatesByQuery match Go scoping", () => {
+  const globalTpl = makeTemplate({ id: "t-global", name: "Global Flow", defaultProjectName: "" });
+  const otherTpl = makeTemplate({ id: "t-other", name: "Other Flow", defaultProjectName: "other-repo" });
+  const matchTpl = makeTemplate({
+    id: "t-match",
+    name: "Repo Flow",
+    defaultProjectName: "Agent-Desk",
+    steps: [
+      { title: "Run Lint", kind: "agent_prompt", prompt: "lint" },
+      { title: "", kind: "checkpoint" },
+    ],
+  });
+
+  const scoped = filterWorkflowTemplatesForProject(
+    [globalTpl, otherTpl, matchTpl],
+    { projectName: "agent-desk" }
+  );
+  assert.deepEqual(scoped.map((t) => t.id), ["t-match", "t-global"]);
+
+  const scopedFromWs = filterWorkflowTemplatesForProject(
+    [globalTpl, otherTpl, matchTpl],
+    { workspacePath: "/Users/dev/agent-desk/" }
+  );
+  assert.deepEqual(scopedFromWs.map((t) => t.id), ["t-match", "t-global"]);
+
+  assert.equal(formatWorkflowStepSummary(matchTpl.steps), "Run Lint → Cần duyệt");
+  assert.equal(filterWorkflowTemplatesByQuery(scoped, "lint").length, 1);
+  assert.equal(filterWorkflowTemplatesByQuery(scoped, "AGENT-DESK").length, 1);
+  assert.equal(filterWorkflowTemplatesByQuery(scoped, "missing").length, 0);
+});
+
+test("makeDefaultStepSpec, combine toggle visibility, and numbered preview match Go", () => {
+  const newSessionStep = makeDefaultStepSpec("agent_prompt", "new");
+  assert.equal(newSessionStep.kind, "agent_prompt");
+  assert.equal(newSessionStep.sessionMode, "new");
+
+  const taskStep = makeDefaultStepSpec("update_task_status");
+  assert.equal(taskStep.kind, "update_task_status");
+  assert.equal(taskStep.targetStatus, "review");
+
+  const custom = createCustomAttachedDraft();
+  assert.equal(shouldShowAttachCombineToggle(custom, "Fix bug"), false);
+
+  const presetDraft = createAttachedDraftFromTemplate(WORKFLOW_STARTER_PRESETS[1]);
+  assert.equal(shouldShowAttachCombineToggle(presetDraft, "   "), false);
+  assert.equal(shouldShowAttachCombineToggle(presetDraft, "Build login"), true);
+
+  assert.match(
+    formatAttachedWorkflowNumberedPreview(presetDraft, "Build login", false),
+    /^1\. Plan → 2\. Approve plan → 3\. Implement & Test/
+  );
 });

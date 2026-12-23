@@ -699,6 +699,7 @@ export function SessionDetail({
     null
   );
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [attachEditorSeq, setAttachEditorSeq] = useState(0);
   const [composerAttItems, setComposerAttItems] = useState<
     ComposerAttachmentItem[]
   >([]);
@@ -1806,12 +1807,17 @@ export function SessionDetail({
     []
   );
 
-  const handleSend = async (overridePrompt?: string) => {
+  const handleSend = async (
+    overridePrompt?: string,
+    overrideAttachDraft?: WorkflowAttachDraft
+  ) => {
     const effectiveDraft = overridePrompt !== undefined ? overridePrompt : draft;
+    const effectiveAttach =
+      overrideAttachDraft !== undefined ? overrideAttachDraft : attachDraft;
     if (
       !canSubmitComposer({
         prompt: effectiveDraft,
-        attachDraft,
+        attachDraft: effectiveAttach,
         sending,
         attachments: composerAttItems,
       }) ||
@@ -1822,7 +1828,7 @@ export function SessionDetail({
     }
 
     const submitMode = resolveComposerSubmitMode({
-      attachDraft,
+      attachDraft: effectiveAttach,
       hasActiveWorkflow,
     });
     if (submitMode === "attach_conflict") {
@@ -1832,9 +1838,9 @@ export function SessionDetail({
       return;
     }
 
-    if (submitMode === "attach" && attachDraft) {
+    if (submitMode === "attach" && effectiveAttach) {
       const built = buildAttachedWorkflowRunInput({
-        draft: attachDraft,
+        draft: effectiveAttach,
         prompt: effectiveDraft,
         workspacePath: session.workspacePath,
         projectName: session.projectName,
@@ -3076,7 +3082,13 @@ export function SessionDetail({
                       session.isMultiAgent ||
                       targetAgent !== "antigravity"
                     }
-                    onClick={() => setAttachMenuOpen((prev) => !prev)}
+                    onClick={() => {
+                      if (attachDraft !== null) {
+                        setAttachEditorSeq((seq) => seq + 1);
+                      } else {
+                        setAttachMenuOpen((prev) => !prev);
+                      }
+                    }}
                   />
                   <button
                     type="button"
@@ -3120,6 +3132,17 @@ export function SessionDetail({
                   sessions={sessions}
                   runs={workflowRuns}
                   currentSession={session}
+                  sessionStatus={session.status}
+                  onQuickQueueNow={(nextDraft) =>
+                    void handleSend("", nextDraft)
+                  }
+                  quickQueueDisabled={
+                    sending ||
+                    workflowLocked ||
+                    !canSendPrompt ||
+                    hasActiveWorkflow
+                  }
+                  forceOpenEditorSeq={attachEditorSeq}
                   streamingTurns={streamingTurns}
                   disabled={
                     sending ||

@@ -8,7 +8,9 @@ use agent_desk_core::attachments::{
     save_uploaded_attachment,
 };
 use agent_desk_core::automation::MAX_AUTOMATION_FOLLOW_UP_STEPS;
-use agent_desk_core::models::{AgentType, PromptAttachment, Session, WorkspaceSnapshot};
+use agent_desk_core::models::{
+    AgentType, PromptAttachment, Session, SessionStatus, WorkspaceSnapshot,
+};
 use agent_desk_core::workflow::{
     CancelRunInput, CheckpointDecisionAction, CheckpointDecisionInput,
     MAX_FINISHED_WORKFLOW_RUNS_IN_STATE, ResumeRunAction, ResumeRunInput, StartRunInput,
@@ -40,8 +42,9 @@ use crate::workflow_state::{
     WorkflowRunFilter, WorkflowRunLauncherDraft, WorkflowRunLauncherMode,
     WorkflowRunStepsEditorDraft, WorkflowStepAttachmentMode, WorkflowStepDraft,
     WorkflowStepEditorTarget, WorkflowTab, WorkflowTemplateEditorDraft, WorkflowUiState,
-    resolve_step_effective_workspace, run_editor_save_plan, step_display_title,
-    workflow_run_status_label, workflow_session_mode_label, workflow_step_status_label,
+    resolve_step_effective_workspace, run_editor_save_plan, step_card_preview_texts,
+    step_display_title, workflow_run_status_label, workflow_session_mode_label,
+    workflow_step_status_label,
 };
 
 /// Offline notice shown when the embedded local server / `WorkflowEngine` failed to start.
@@ -551,6 +554,44 @@ pub(crate) fn active_attach_workspace_filter(state: &WorkspaceState) -> Option<&
             .map(|sess| sess.workspace_path.trim())
             .filter(|ws| !ws.is_empty())
     }
+}
+
+/// Returns `(project_name, workspace_path)` for scoping saved workflow templates to the active
+/// composer target (existing session or new-session draft), matching Go `WorkflowAttachControl`.
+pub(crate) fn active_attach_project_context(
+    state: &WorkspaceState,
+) -> (Option<&str>, Option<&str>) {
+    if let Some(draft) = state.new_session_draft.as_ref() {
+        let proj = draft.project_name.trim();
+        let ws = draft.workspace_path.trim();
+        (
+            (!proj.is_empty()).then_some(proj),
+            (!ws.is_empty()).then_some(ws),
+        )
+    } else if let Some(sess) = state.active_session() {
+        let proj = sess.project_name.trim();
+        let ws = sess.workspace_path.trim();
+        (
+            (!proj.is_empty()).then_some(proj),
+            (!ws.is_empty()).then_some(ws),
+        )
+    } else {
+        (state.selected_project.as_deref(), None)
+    }
+}
+
+/// Returns `true` when the active session is currently busy (`Running` or `WaitingPermission`),
+/// used to label quick-attach execution `"Queue now"` instead of `"Run now"` like Go.
+pub(crate) fn is_active_session_busy_for_workflow(state: &WorkspaceState) -> bool {
+    if state.new_session_draft.is_some() {
+        return false;
+    }
+    state.active_session().is_some_and(|sess| {
+        matches!(
+            sess.status,
+            SessionStatus::Running | SessionStatus::WaitingPermission
+        )
+    })
 }
 
 pub(crate) fn workflow_badge(
@@ -2196,6 +2237,7 @@ impl AgentDeskView {
         }
         self.capture_previous_focus(window, cx);
         self.state.workflows.template_editor = draft;
+        self.state.workflows.step_editor_collapsed = false;
         self.state
             .open_modal(ActiveModal::WorkflowTemplateEditor { template_id });
         self.sync_workflow_template_inputs_from_draft(cx);
@@ -2226,6 +2268,11 @@ impl AgentDeskView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.state.active_modal == ActiveModal::WorkflowAttachEditor {
+            self.flush_workflow_modal_inputs_to_draft(cx);
+            // Keep edited attach draft intact when transitioning to Save Template modal.
+            self.state.workflows.attach_editor_backup = None;
+        }
         let Some(attach) = self.state.workflows.attach.as_ref() else {
             return;
         };
@@ -2281,6 +2328,22 @@ impl AgentDeskView {
         self.close_active_modal(window, cx);
     }
 
+    fn quick_run_workflow_attach_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.wf_attach_submit_in_flight
+            || self.state.workflows.action_pending
+            || is_workflow_attach_disabled(&self.state)
+        {
+            return;
+        }
+        self.flush_workflow_modal_inputs_to_draft(cx);
+        if self.state.workflows.commit_attach_editor().is_err() {
+            cx.notify();
+            return;
+        }
+        self.close_active_modal_without_focus(cx);
+        self.submit_attach_run(String::new(), window, cx);
+    }
+
     pub(crate) fn open_workflow_run_modal(
         &mut self,
         template_id: Option<String>,
@@ -2303,6 +2366,7 @@ impl AgentDeskView {
             self.state.selected_project.as_deref(),
         );
         self.state.workflows.run_launcher = draft;
+        self.state.workflows.step_editor_collapsed = false;
         self.state.open_modal(ActiveModal::WorkflowRunLauncher {
             template_id,
             attach_session_id,
@@ -2733,6 +2797,12 @@ impl AgentDeskView {
             return;
         }
         self.flush_workflow_modal_inputs_to_draft(cx);
+        let current_active = self.wf_step_editor_steps(target).1;
+        if current_active == idx && !self.state.workflows.step_editor_collapsed {
+            self.state.workflows.step_editor_collapsed = true;
+            cx.notify();
+            return;
+        }
         match target {
             WorkflowStepEditorTarget::Template => {
                 if idx < self.state.workflows.template_editor.steps.len() {
@@ -2764,6 +2834,7 @@ impl AgentDeskView {
                 }
             }
         }
+        self.state.workflows.step_editor_collapsed = false;
         self.sync_workflow_step_inputs_to_active_step(cx);
         cx.notify();
     }
@@ -2772,6 +2843,7 @@ impl AgentDeskView {
         &mut self,
         target: WorkflowStepEditorTarget,
         kind: WorkflowStepKind,
+        session_mode: WorkflowSessionMode,
         cx: &mut Context<Self>,
     ) {
         if target == WorkflowStepEditorTarget::RunEditor
@@ -2787,27 +2859,34 @@ impl AgentDeskView {
         self.flush_workflow_modal_inputs_to_draft(cx);
         match target {
             WorkflowStepEditorTarget::Template => {
-                self.state.workflows.template_editor.add_step(kind);
+                self.state
+                    .workflows
+                    .template_editor
+                    .add_step_with_mode(kind, session_mode);
             }
             WorkflowStepEditorTarget::CustomRun => {
-                self.state.workflows.run_launcher.add_custom_step(kind);
+                self.state
+                    .workflows
+                    .run_launcher
+                    .add_custom_step_with_mode(kind, session_mode);
             }
             WorkflowStepEditorTarget::Attach => {
                 if let Some(attach) = &mut self.state.workflows.attach {
-                    attach.add_step(kind);
+                    attach.add_step_with_mode(kind, session_mode);
                 }
             }
             WorkflowStepEditorTarget::RunEditor => {
                 if let Some(ed) = &mut self.state.workflows.run_editor {
-                    ed.add_step(kind);
+                    ed.add_step_with_mode(kind, session_mode);
                 }
             }
             WorkflowStepEditorTarget::AutomationFollowUp => {
                 if let Some(ed) = &mut self.state.automations.editor {
-                    ed.add_follow_up_step(kind);
+                    ed.add_follow_up_step_with_mode(kind, session_mode);
                 }
             }
         }
+        self.state.workflows.step_editor_collapsed = false;
         self.sync_workflow_step_inputs_to_active_step(cx);
         cx.notify();
     }
@@ -6050,26 +6129,42 @@ impl AgentDeskView {
     /// Renders the `WorkflowAttachEditor` modal dialog for editing chained Composer steps.
     pub(crate) fn render_workflow_attach_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
-        let title_label = self
-            .state
-            .workflows
-            .attach
-            .as_ref()
-            .map(|attach| attach.title_label())
-            .unwrap_or_else(|| "Chuỗi bước".to_string());
-        let combine_hint =
-            self.state
-                .workflows
-                .attach
-                .as_ref()
-                .map(|attach| match attach.combine_mode {
-                    WorkflowAttachCombineMode::Append => {
-                        "Chế độ ghép: Nối sau prompt (yêu cầu trong Composer sẽ chạy ở Bước 1)"
-                    }
-                    WorkflowAttachCombineMode::TemplateVars => {
-                        "Chế độ ghép: Dùng prompt làm biến ({{title}} / {{description}})"
-                    }
-                });
+        let composer_prompt = self.composer.read(cx).content().to_string();
+        let trimmed_prompt = composer_prompt.trim();
+        let has_composer_attachments = !crate::view::ready_prompt_attachments(
+            &crate::view::composer_attachment_items_for_state(&self.state),
+        )
+        .is_empty();
+        let attach = self.state.workflows.attach.as_ref();
+        let title_label = attach
+            .and_then(|a| a.template_name.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Chain next steps")
+            .to_string();
+        let preview_count = attach
+            .map(|a| {
+                a.preview_steps(&composer_prompt, has_composer_attachments)
+                    .len()
+            })
+            .unwrap_or(0);
+        let step_count_label = if preview_count == 1 {
+            "1 step".to_string()
+        } else {
+            format!("{preview_count} steps")
+        };
+        let show_combine_toggle =
+            attach.is_some_and(|a| a.should_show_combine_toggle(&composer_prompt));
+        let is_append = attach.is_none_or(|a| a.combine_mode == WorkflowAttachCombineMode::Append);
+        let show_quick_queue = attach.is_some() && trimmed_prompt.is_empty();
+        let quick_queue_disabled = self.wf_attach_submit_in_flight
+            || self.state.workflows.action_pending
+            || is_workflow_attach_disabled(&self.state);
+        let quick_queue_label = if is_active_session_busy_for_workflow(&self.state) {
+            "▶ Queue now"
+        } else {
+            "▶ Run now"
+        };
 
         let header = div()
             .px(px(14.0))
@@ -6084,11 +6179,32 @@ impl AgentDeskView {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .truncate()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_primary)
-                    .child(format!("Chỉnh sửa chuỗi bước — {title_label}")),
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(crate::theme::status_tint_for_hex(0x3b82f6, 0.333, p))
+                            .bg(crate::theme::status_tint_for_hex(0x2563eb, 0.149, p))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
+                            .child("⛓"),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(title_label),
+                    )
+                    .child(workflow_badge(step_count_label, 0x64748b, p)),
             )
             .child(
                 div()
@@ -6114,30 +6230,54 @@ impl AgentDeskView {
             .flex_col()
             .gap(px(12.0));
 
-        if let Some(err) = self
-            .state
-            .workflows
-            .attach
-            .as_ref()
-            .and_then(|attach| attach.error.as_deref())
-        {
-            body = body.child(metadata_error_banner(err, p));
-        }
-        if let Some(hint) = combine_hint {
+        if show_combine_toggle {
             body = body.child(
                 div()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(p.border_hairline)
-                    .bg(p.bg_card)
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child(hint),
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        header_button(
+                            "wf-attach-modal-mode-append",
+                            "Append after request",
+                            is_append,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                if let Some(draft) = &mut this.state.workflows.attach {
+                                    draft.combine_mode = WorkflowAttachCombineMode::Append;
+                                    draft.error = None;
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                    )
+                    .child(
+                        header_button(
+                            "wf-attach-modal-mode-vars",
+                            "Fill into template",
+                            !is_append,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                if let Some(draft) = &mut this.state.workflows.attach {
+                                    draft.combine_mode = WorkflowAttachCombineMode::TemplateVars;
+                                    draft.error = None;
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                    ),
             );
         }
-        if self.state.workflows.attach.is_some() {
+
+        if let Some(err) = attach.and_then(|a| a.error.as_deref()) {
+            body = body.child(metadata_error_banner(err, p));
+        }
+        if attach.is_some() {
             body = body.child(self.render_workflow_step_editor_section(
                 WorkflowStepEditorTarget::Attach,
                 false,
@@ -6145,16 +6285,9 @@ impl AgentDeskView {
             ));
         }
 
-        let footer = div()
-            .px(px(14.0))
-            .py(px(10.0))
-            .border_t_1()
-            .border_color(p.border_hairline)
-            .rounded_b(px(11.0))
-            .bg(p.bg_card)
+        let mut footer_right = div()
             .flex()
             .items_center()
-            .justify_end()
             .gap(px(8.0))
             .child(
                 workflow_action_button(
@@ -6173,10 +6306,10 @@ impl AgentDeskView {
             .child(
                 workflow_action_button(
                     "wf-attach-editor-save",
-                    "Lưu",
-                    0x2563eb,
-                    0x1d4ed8,
-                    0xffffff,
+                    "Done",
+                    if show_quick_queue { 0x27272a } else { 0x2563eb },
+                    if show_quick_queue { 0x3f3f46 } else { 0x1d4ed8 },
+                    if show_quick_queue { 0xe4e4e7 } else { 0xffffff },
                     false,
                     p,
                 )
@@ -6184,6 +6317,54 @@ impl AgentDeskView {
                     this.save_workflow_attach_editor(window, cx);
                 })),
             );
+
+        if show_quick_queue {
+            footer_right = footer_right.child(
+                workflow_action_button(
+                    "wf-attach-editor-quick-run",
+                    quick_queue_label,
+                    0x2563eb,
+                    0x1d4ed8,
+                    0xffffff,
+                    quick_queue_disabled,
+                    p,
+                )
+                .when(!quick_queue_disabled, |btn| {
+                    btn.on_click(cx.listener(|this, _event, window, cx| {
+                        this.quick_run_workflow_attach_editor(window, cx);
+                    }))
+                }),
+            );
+        }
+
+        let footer = div()
+            .px(px(14.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(p.border_hairline)
+            .rounded_b(px(11.0))
+            .bg(p.bg_card)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                workflow_action_button(
+                    "wf-attach-editor-save-template",
+                    "Save template",
+                    0x27272a,
+                    0x3f3f46,
+                    0xe4e4e7,
+                    attach.is_none(),
+                    p,
+                )
+                .when(attach.is_some(), |btn| {
+                    btn.on_click(cx.listener(|this, _event, window, cx| {
+                        this.open_workflow_template_modal_from_attach(window, cx);
+                    }))
+                }),
+            )
+            .child(footer_right);
 
         div()
             .id("workflow-attach-editor-modal")
@@ -6459,6 +6640,11 @@ impl AgentDeskView {
     ) -> Div {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let (steps, active_idx, step_number_offset) = self.wf_step_editor_steps(target);
+        let expanded_idx = if self.state.workflows.step_editor_collapsed {
+            None
+        } else {
+            (active_idx < steps.len()).then_some(active_idx)
+        };
         let can_remove = steps.len() > 1
             || (target == WorkflowStepEditorTarget::RunEditor
                 && step_number_offset > 0
@@ -6467,240 +6653,20 @@ impl AgentDeskView {
         let add_disabled = submitting
             || (target == WorkflowStepEditorTarget::AutomationFollowUp
                 && steps.len() >= MAX_AUTOMATION_FOLLOW_UP_STEPS);
+        let show_task_status_option = target == WorkflowStepEditorTarget::Template;
 
-        let mut step_list = div().flex().flex_col().gap(px(6.0));
-        if steps.is_empty() {
-            step_list = step_list.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(p.border_hairline)
-                    .bg(p.bg_raised)
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child(
-                        "Chưa có bước phía sau — nhấn \"+ Bước Agent\" hoặc \"+ Checkpoint\" để thêm bước mới.",
-                    ),
-            );
-        }
-        for (idx, step) in steps.iter().enumerate() {
-            let is_active = idx == active_idx;
-            let title = step_display_title(&step.to_spec(), step_number_offset.saturating_add(idx));
-            let kind_badge = match step.kind {
-                WorkflowStepKind::AgentPrompt => workflow_session_mode_label(step.session_mode),
-                WorkflowStepKind::Checkpoint => "Checkpoint",
-                WorkflowStepKind::UpdateTaskStatus => "Task",
-            };
-
-            let move_up_disabled = submitting || idx == 0;
-            let move_down_disabled = submitting || idx.saturating_add(1) >= steps.len();
-            let remove_disabled = submitting || !can_remove;
-
-            let row_controls = div()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .flex_shrink_0()
-                .child(
-                    workflow_action_button(
-                        ("wf-step-up", idx),
-                        "↑",
-                        0x27272a,
-                        0x3f3f46,
-                        0xe4e4e7,
-                        move_up_disabled,
-                        p,
-                    )
-                    .when(!move_up_disabled, |btn| {
-                        btn.on_click(cx.listener(move |this, _event, _window, cx| {
-                            cx.stop_propagation();
-                            this.handle_wf_step_move(target, idx, true, cx);
-                        }))
-                    }),
-                )
-                .child(
-                    workflow_action_button(
-                        ("wf-step-down", idx),
-                        "↓",
-                        0x27272a,
-                        0x3f3f46,
-                        0xe4e4e7,
-                        move_down_disabled,
-                        p,
-                    )
-                    .when(!move_down_disabled, |btn| {
-                        btn.on_click(cx.listener(move |this, _event, _window, cx| {
-                            cx.stop_propagation();
-                            this.handle_wf_step_move(target, idx, false, cx);
-                        }))
-                    }),
-                )
-                .child(
-                    workflow_action_button(
-                        ("wf-step-remove", idx),
-                        "✕",
-                        0x2a1215,
-                        0x7f1d1d,
-                        0xfca5a5,
-                        remove_disabled,
-                        p,
-                    )
-                    .when(!remove_disabled, |btn| {
-                        btn.on_click(cx.listener(move |this, _event, _window, cx| {
-                            cx.stop_propagation();
-                            this.handle_wf_step_remove(target, idx, cx);
-                        }))
-                    }),
-                );
-
-            step_list = step_list.child(
-                div()
-                    .id(("wf-step-item", idx))
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(if is_active {
-                        p.focus_ring
-                    } else {
-                        p.border_hairline
-                    })
-                    .bg(if is_active {
-                        crate::theme::status_tint_for_hex(0x2563eb, 0.110, p)
-                    } else {
-                        p.bg_raised
-                    })
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.handle_wf_step_select(target, idx, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_primary)
-                                    .child(title),
-                            )
-                            .child(workflow_badge(kind_badge, 0x64748b, p)),
-                    )
-                    .child(row_controls),
-            );
-        }
-
-        let mut section = div()
-            .p(px(12.0))
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(p.border_hairline)
-            .bg(p.bg_card)
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_secondary)
-                            .child(if target == WorkflowStepEditorTarget::AutomationFollowUp {
-                                format!(
-                                    "Bước tùy chỉnh tiếp nối ({}/{})",
-                                    steps.len(),
-                                    MAX_AUTOMATION_FOLLOW_UP_STEPS
-                                )
-                            } else {
-                                format!("Danh sách bước ({})", steps.len())
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                workflow_action_button(
-                                    "wf-step-add-agent",
-                                    "+ Bước Agent",
-                                    0x1e3a8a,
-                                    0x1d4ed8,
-                                    0xdbeafe,
-                                    add_disabled,
-                                    p,
-                                )
-                                .when(!add_disabled, |btn| {
-                                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
-                                        this.handle_wf_step_add(
-                                            target,
-                                            WorkflowStepKind::AgentPrompt,
-                                            cx,
-                                        );
-                                    }))
-                                }),
-                            )
-                            .child(
-                                workflow_action_button(
-                                    "wf-step-add-cp",
-                                    "+ Checkpoint",
-                                    0x78350f,
-                                    0x92400e,
-                                    0xfef3c7,
-                                    add_disabled,
-                                    p,
-                                )
-                                .when(!add_disabled, |btn| {
-                                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
-                                        this.handle_wf_step_add(
-                                            target,
-                                            WorkflowStepKind::Checkpoint,
-                                            cx,
-                                        );
-                                    }))
-                                }),
-                            ),
-                    ),
-            )
-            .child(step_list);
-
-        if let Some(active_step) = steps.get(active_idx) {
+        let mut active_inspector: Option<Div> = None;
+        if let Some(exp_idx) = expanded_idx
+            && let Some(active_step) = steps.get(exp_idx)
+        {
             let mut inspector = div()
-                .pt(px(8.0))
+                .pt(px(10.0))
+                .mt(px(8.0))
                 .border_t_1()
                 .border_color(p.border_hairline)
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
-                        .child(format!(
-                            "Chi tiết Bước {}",
-                            step_number_offset
-                                .saturating_add(active_idx)
-                                .saturating_add(1)
-                        )),
-                )
                 .child(
                     div()
                         .flex()
@@ -7110,6 +7076,20 @@ impl AgentDeskView {
                         self.render_wf_step_attachment_section(target, cx),
                         |el, section| el.child(section),
                     );
+            } else if active_step.kind == WorkflowStepKind::UpdateTaskStatus {
+                let target_status = if active_step.target_status.trim().is_empty() {
+                    "review"
+                } else {
+                    active_step.target_status.trim()
+                };
+                inspector = inspector.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(format!(
+                            "Bước này sẽ chuyển Task liên kết sang trạng thái \"{target_status}\" (tự bỏ qua nếu không có Task liên kết)."
+                        )),
+                );
             } else {
                 inspector = inspector.child(
                     div()
@@ -7119,10 +7099,371 @@ impl AgentDeskView {
                 );
             }
 
-            section = section.child(inspector);
+            active_inspector = Some(inspector);
         }
 
-        section
+        let mut step_list = div().flex().flex_col().gap(px(4.0));
+        if steps.is_empty() {
+            step_list = step_list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child(
+                        "Chưa có bước phía sau — chọn nút thêm bước ở bên dưới để tạo bước mới.",
+                    ),
+            );
+        }
+
+        for (idx, step) in steps.iter().enumerate() {
+            let is_expanded = expanded_idx == Some(idx);
+            let step_num = step_number_offset.saturating_add(idx).saturating_add(1);
+            let (primary_preview, secondary_preview, is_incomplete) = step_card_preview_texts(step);
+            let (kind_badge, kind_color) = match step.kind {
+                WorkflowStepKind::AgentPrompt => match step.session_mode {
+                    WorkflowSessionMode::Continue => ("Tiếp tục phiên", 0x3b82f6),
+                    WorkflowSessionMode::New => ("Phiên mới", 0x8b5cf6),
+                    WorkflowSessionMode::NewSub => ("Phiên con", 0x06b6d4),
+                    WorkflowSessionMode::Existing => ("Phiên chỉ định", 0x10b981),
+                },
+                WorkflowStepKind::Checkpoint => ("Checkpoint", 0xf59e0b),
+                WorkflowStepKind::UpdateTaskStatus => ("Task", 0x64748b),
+            };
+            let model_badge = if step.kind == WorkflowStepKind::AgentPrompt
+                && step.session_mode != WorkflowSessionMode::Existing
+                && !step.model.trim().is_empty()
+            {
+                Some(truncate_chars(step.model.trim(), 24))
+            } else {
+                None
+            };
+
+            let move_up_disabled = submitting || idx == 0;
+            let move_down_disabled = submitting || idx.saturating_add(1) >= steps.len();
+            let remove_disabled = submitting || !can_remove;
+
+            let row_controls = div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .flex_shrink_0()
+                .child(
+                    workflow_action_button(
+                        ("wf-step-up", idx),
+                        "↑",
+                        0x27272a,
+                        0x3f3f46,
+                        0xe4e4e7,
+                        move_up_disabled,
+                        p,
+                    )
+                    .when(!move_up_disabled, |btn| {
+                        btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.handle_wf_step_move(target, idx, true, cx);
+                        }))
+                    }),
+                )
+                .child(
+                    workflow_action_button(
+                        ("wf-step-down", idx),
+                        "↓",
+                        0x27272a,
+                        0x3f3f46,
+                        0xe4e4e7,
+                        move_down_disabled,
+                        p,
+                    )
+                    .when(!move_down_disabled, |btn| {
+                        btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.handle_wf_step_move(target, idx, false, cx);
+                        }))
+                    }),
+                )
+                .child(
+                    workflow_action_button(
+                        ("wf-step-remove", idx),
+                        "✕",
+                        0x2a1215,
+                        0x7f1d1d,
+                        0xfca5a5,
+                        remove_disabled,
+                        p,
+                    )
+                    .when(!remove_disabled, |btn| {
+                        btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.handle_wf_step_remove(target, idx, cx);
+                        }))
+                    }),
+                );
+
+            let mut badge_row = div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(workflow_badge(kind_badge, kind_color, p));
+            if let Some(model_label) = model_badge {
+                badge_row = badge_row.child(workflow_badge(model_label, 0x64748b, p));
+            }
+
+            let mut summary_col = div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(badge_row)
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_incomplete {
+                            p.text_muted
+                        } else {
+                            p.text_primary
+                        })
+                        .child(primary_preview),
+                );
+            if !is_expanded && let Some(sub) = secondary_preview {
+                summary_col = summary_col.child(
+                    div()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(p.text_muted)
+                        .child(sub),
+                );
+            }
+
+            let card_header = div()
+                .id(("wf-step-item", idx))
+                .w_full()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.handle_wf_step_select(target, idx, cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(999.0))
+                                .border_1()
+                                .border_color(if is_expanded {
+                                    p.focus_ring
+                                } else {
+                                    p.border_hairline
+                                })
+                                .bg(if is_expanded {
+                                    crate::theme::status_tint_for_hex(0x2563eb, 0.20, p)
+                                } else {
+                                    p.bg_card
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if is_expanded {
+                                    crate::theme::status_ink_for_hex(0x93c5fd, p)
+                                } else {
+                                    p.text_secondary
+                                })
+                                .child(format!("{step_num}")),
+                        )
+                        .child(summary_col)
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(if is_expanded { "▾" } else { "▸" }),
+                        ),
+                )
+                .child(row_controls);
+
+            let mut card = div()
+                .w_full()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(if is_expanded {
+                    p.focus_ring
+                } else if is_incomplete {
+                    crate::theme::status_tint_for_hex(0xf59e0b, 0.40, p)
+                } else {
+                    p.border_hairline
+                })
+                .bg(if is_expanded {
+                    crate::theme::status_tint_for_hex(0x2563eb, 0.06, p)
+                } else {
+                    p.bg_raised
+                })
+                .flex()
+                .flex_col()
+                .child(card_header);
+
+            if is_expanded && let Some(inspector) = active_inspector.take() {
+                card = card.child(inspector);
+            }
+
+            step_list = step_list.child(card);
+
+            if idx.saturating_add(1) < steps.len() {
+                step_list = step_list.child(
+                    div()
+                        .w_full()
+                        .py(px(1.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child("↓"),
+                );
+            }
+        }
+
+        let mut add_bar = div()
+            .pt(px(4.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                workflow_action_button(
+                    "wf-step-add-continue",
+                    "+ Continue session",
+                    0x1e3a8a,
+                    0x1d4ed8,
+                    0xdbeafe,
+                    add_disabled,
+                    p,
+                )
+                .when(!add_disabled, |btn| {
+                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_wf_step_add(
+                            target,
+                            WorkflowStepKind::AgentPrompt,
+                            WorkflowSessionMode::Continue,
+                            cx,
+                        );
+                    }))
+                }),
+            )
+            .child(
+                workflow_action_button(
+                    "wf-step-add-new-session",
+                    "+ Open new session",
+                    0x3b1d6e,
+                    0x6d28d9,
+                    0xede9fe,
+                    add_disabled,
+                    p,
+                )
+                .when(!add_disabled, |btn| {
+                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_wf_step_add(
+                            target,
+                            WorkflowStepKind::AgentPrompt,
+                            WorkflowSessionMode::New,
+                            cx,
+                        );
+                    }))
+                }),
+            )
+            .child(
+                workflow_action_button(
+                    "wf-step-add-cp",
+                    "+ Checkpoint",
+                    0x78350f,
+                    0x92400e,
+                    0xfef3c7,
+                    add_disabled,
+                    p,
+                )
+                .when(!add_disabled, |btn| {
+                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_wf_step_add(
+                            target,
+                            WorkflowStepKind::Checkpoint,
+                            WorkflowSessionMode::Continue,
+                            cx,
+                        );
+                    }))
+                }),
+            );
+
+        if show_task_status_option {
+            add_bar = add_bar.child(
+                workflow_action_button(
+                    "wf-step-add-task",
+                    "+ Update Task",
+                    0x27272a,
+                    0x3f3f46,
+                    0xe4e4e7,
+                    add_disabled,
+                    p,
+                )
+                .when(!add_disabled, |btn| {
+                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_wf_step_add(
+                            target,
+                            WorkflowStepKind::UpdateTaskStatus,
+                            WorkflowSessionMode::Continue,
+                            cx,
+                        );
+                    }))
+                }),
+            );
+        }
+
+        div()
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_secondary)
+                    .child(if target == WorkflowStepEditorTarget::AutomationFollowUp {
+                        format!(
+                            "Bước tùy chỉnh tiếp nối ({}/{})",
+                            steps.len(),
+                            MAX_AUTOMATION_FOLLOW_UP_STEPS
+                        )
+                    } else {
+                        format!("Danh sách bước ({})", steps.len())
+                    }),
+            )
+            .child(step_list)
+            .child(add_bar)
     }
 
     /// `@` mention popup for the shared step prompt input — mirrors the main
