@@ -19,6 +19,7 @@ mod markdown_panel_view;
 mod menu_nav;
 mod menu_nav_view;
 mod motion;
+mod notifications;
 mod project_manager_state;
 mod project_manager_view;
 mod prompt_mention_bars;

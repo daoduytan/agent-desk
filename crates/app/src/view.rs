@@ -24,6 +24,11 @@ use agent_desk_core::auto_approve::{AutoApproveManager, AutoApproveScope, normal
 use agent_desk_core::branch::{
     build_branch_handoff_prompt, filter_messages_up_to_step, strip_nested_handoff_blocks,
 };
+use agent_desk_core::desktop_notifications::{
+    DesktopNotificationAction, DesktopNotificationEvent, DesktopNotificationPermission,
+    DesktopNotificationService, DesktopNotificationSettingsPatch,
+    default_desktop_notification_backend, plan_desktop_notification,
+};
 use agent_desk_core::gitdiff::{
     collect_session_diff_scope, compute_workspace_diff_summary, compute_workspace_file_diff,
 };
@@ -70,11 +75,11 @@ use agent_desk_server::{
     StopSubagentOutcome, is_external_permission_id, is_ls_permission_id,
 };
 use gpui::{
-    AnimationExt as _, AnyElement, App, BoxShadow, ClipboardItem, Context, Div, ElementId, Entity,
-    FocusHandle, FontWeight, Image, ImageFormat, IntoElement, KeyDownEvent, ListAlignment,
-    ListState, MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions, Pixels, Point, Render,
-    Rgba, ScrollHandle, SharedString, Stateful, Subscription, Task, Window, deferred, div, img,
-    point, prelude::*, px, rgb, rgba,
+    AnimationExt as _, AnyElement, AnyWindowHandle, App, BoxShadow, ClipboardItem, Context, Div,
+    ElementId, Entity, FocusHandle, FontWeight, Image, ImageFormat, IntoElement, KeyDownEvent,
+    ListAlignment, ListState, MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions, Pixels,
+    Point, Render, Rgba, ScrollHandle, SharedString, Stateful, Subscription, Task, Window,
+    deferred, div, img, point, prelude::*, px, rgb, rgba,
 };
 
 use crate::attachment_state::{
@@ -92,6 +97,9 @@ use crate::desktop_ux_view::{
     ActiveSplitDrag, composer_allows_empty_submit, resolve_shortcut_dispatch,
 };
 use crate::inbox_state::{OverlayEscapeTarget, SessionContextMenuState, resolve_overlay_escape};
+use crate::notifications::{
+    DesktopNotificationState, build_permission_notification_event, build_turn_notification_event,
+};
 use crate::project_manager_state::ProjectManagerTab;
 use crate::quote_reply::{compose_prompt_with_quote, detect_leading_skill_token};
 use crate::shell_layout::{self, ColumnResizeDrag, DiffSplitDrag, ResizeColumn};
@@ -2074,9 +2082,13 @@ pub struct AgentDeskView {
     _acp_pump_task: Task<()>,
     _server_ui_pump_task: Option<Task<()>>,
     _voice_event_pump_task: Task<()>,
+    _notif_event_pump_task: Task<()>,
+    _window_activation_sub: Subscription,
     _update_event_pump_task: Task<()>,
     _update_auto_check_task: Option<Task<()>>,
     pub(crate) voice_runtime: Arc<DesktopVoiceRuntime>,
+    desktop_notifications: Arc<DesktopNotificationService>,
+    main_window_handle: AnyWindowHandle,
     pub(crate) voice_req_seq: u64,
     pub(crate) voice_stt_starting: bool,
     pub(crate) voice_stt_cancel_pending: bool,
@@ -3375,6 +3387,40 @@ impl AgentDeskView {
                 }
             }
         });
+        let main_window_handle = window.window_handle();
+        let initial_notif_settings = settings_store
+            .as_ref()
+            .and_then(|s| s.load_desktop_notification_settings().ok())
+            .unwrap_or_default();
+        let (notif_service, mut notif_rx) =
+            DesktopNotificationService::new(default_desktop_notification_backend());
+        let initial_notif_permission = notif_service.permission_status();
+        let desktop_notifications = Arc::new(notif_service);
+        let notif_event_pump_task = cx.spawn(async move |this, cx| {
+            loop {
+                let (action, rx_back) = cx
+                    .background_executor()
+                    .spawn(async move { (notif_rx.recv().ok(), notif_rx) })
+                    .await;
+                notif_rx = rx_back;
+                let Some(action) = action else {
+                    break;
+                };
+                if this
+                    .update(cx, |view, cx| {
+                        view.handle_desktop_notification_action(action, cx)
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let window_activation_sub = cx.observe_window_activation(window, |this, window, _cx| {
+            if window.is_window_active() {
+                this.desktop_notifications.refresh_permission();
+            }
+        });
         let update_event_pump_task = cx.spawn(async move |this, cx| {
             loop {
                 let (ev, rx_back) = cx
@@ -3441,6 +3487,8 @@ impl AgentDeskView {
         state
             .voice
             .seed_from_snapshot(&state.snapshot.sessions, &[]);
+        state.desktop_notifications =
+            DesktopNotificationState::new(initial_notif_settings, initial_notif_permission);
         let last_voice_target = resolve_active_voice_target(&state);
 
         let mut view = Self {
@@ -3531,9 +3579,13 @@ impl AgentDeskView {
             _acp_pump_task: acp_pump_task,
             _server_ui_pump_task: server_ui_pump_task,
             _voice_event_pump_task: voice_event_pump_task,
+            _notif_event_pump_task: notif_event_pump_task,
+            _window_activation_sub: window_activation_sub,
             _update_event_pump_task: update_event_pump_task,
             _update_auto_check_task: update_auto_check_task,
             voice_runtime,
+            desktop_notifications,
+            main_window_handle,
             voice_req_seq: 0,
             voice_stt_starting: false,
             voice_stt_cancel_pending: false,
@@ -3993,6 +4045,10 @@ impl AgentDeskView {
                         .voice
                         .plan_permission_speech(&perm_copy, &project_name, is_active);
                 self.dispatch_planned_voice_speech(planned);
+                let (notif_title, notif_project) = self.state.session_title_and_project(&root_id);
+                let notif_event =
+                    build_permission_notification_event(&perm_copy, &notif_title, &notif_project);
+                self.maybe_deliver_desktop_notification(&notif_event, cx);
                 self.sync_inbox_list(false);
                 self.sync_wizard_input_to_active_step(cx);
                 self.sync_subagent_polling(cx);
@@ -4057,7 +4113,132 @@ impl AgentDeskView {
                     self.request_subagent_messages_load(parent_session_id, subagent_id, false, cx);
                 }
             }
+            ServerUiEvent::AgentTurnNotify {
+                session_id,
+                error,
+                summary,
+            } => {
+                if error.is_none()
+                    && self
+                        .state
+                        .desktop_notifications
+                        .consume_queued_done_suppression(&session_id)
+                {
+                    return;
+                }
+                let (session_title, project_name) =
+                    self.state.session_title_and_project(&session_id);
+                let notif_event = build_turn_notification_event(
+                    &session_id,
+                    &session_title,
+                    &project_name,
+                    error.as_deref(),
+                    summary.as_deref(),
+                );
+                self.maybe_deliver_desktop_notification(&notif_event, cx);
+            }
         }
+    }
+
+    fn maybe_deliver_desktop_notification(&self, event: &DesktopNotificationEvent, cx: &App) {
+        let app_focused = cx.active_window().is_some();
+        if let Some(payload) = plan_desktop_notification(
+            &self.state.desktop_notifications.settings,
+            event,
+            app_focused,
+        ) {
+            self.desktop_notifications.deliver(payload);
+        }
+    }
+
+    fn handle_desktop_notification_action(
+        &mut self,
+        action: DesktopNotificationAction,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session_id) = self.state.desktop_notifications.apply_action(&action) {
+            cx.activate(true);
+            let _ = self
+                .main_window_handle
+                .update(cx, |_, window, _| window.activate_window());
+            self.close_active_modal_without_focus(cx);
+            self.update_selection_and_notify(cx, move |state| {
+                state.select_session_from_spotlight(&session_id);
+            });
+        } else {
+            cx.notify();
+        }
+    }
+
+    // Wired in Settings → Notifications UI (Task 5)
+    #[allow(dead_code)]
+    pub(crate) fn handle_update_desktop_notification_settings(
+        &mut self,
+        patch: DesktopNotificationSettingsPatch,
+        cx: &mut Context<Self>,
+    ) {
+        let next = self.state.desktop_notifications.apply_patch(&patch);
+        if let Some(store) = &self.settings_store
+            && let Err(err) = store.save_desktop_notification_settings(&next)
+        {
+            self.state.desktop_notifications.last_notice = None;
+            self.state.desktop_notifications.last_error =
+                Some(format!("Failed to save notification settings: {err}"));
+        }
+        cx.notify();
+    }
+
+    // Wired in Settings → Notifications UI (Task 5)
+    #[allow(dead_code)]
+    pub(crate) fn handle_send_test_desktop_notification(&mut self, cx: &mut Context<Self>) {
+        let event = DesktopNotificationEvent::Test {
+            timestamp_ms: now_epoch_ms(),
+        };
+        if let Some(payload) = plan_desktop_notification(
+            &self.state.desktop_notifications.settings,
+            &event,
+            cx.active_window().is_some(),
+        ) {
+            self.state.desktop_notifications.last_error = None;
+            self.state.desktop_notifications.last_notice = Some(
+                if self.state.desktop_notifications.permission
+                    == DesktopNotificationPermission::DevFallback
+                {
+                    "Sent via macOS dev fallback (osascript).".to_string()
+                } else {
+                    "Test notification sent.".to_string()
+                },
+            );
+            self.desktop_notifications.deliver(payload);
+        }
+        cx.notify();
+    }
+
+    // Wired in Settings → Notifications UI (Task 5)
+    #[allow(dead_code)]
+    pub(crate) fn handle_request_desktop_notification_permission(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.desktop_notifications.last_error = None;
+        self.state.desktop_notifications.last_notice = None;
+        self.desktop_notifications.request_permission();
+        cx.notify();
+    }
+
+    // Wired in Settings → Notifications UI (Task 5)
+    #[allow(dead_code)]
+    pub(crate) fn handle_open_macos_notification_settings(&mut self, cx: &mut Context<Self>) {
+        match self.desktop_notifications.open_system_settings() {
+            Ok(()) => {
+                self.state.desktop_notifications.last_error = None;
+            }
+            Err(err) => {
+                self.state.desktop_notifications.last_notice = None;
+                self.state.desktop_notifications.last_error = Some(err);
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn copy_access_url(&mut self, url: String, cx: &mut Context<Self>) {
@@ -6735,6 +6916,7 @@ impl AgentDeskView {
             .as_ref()
             .and_then(|_| current_attachment_draft_key(&self.state));
         let effect = self.state.apply_acp_event(event, now_ms);
+        let queued_dispatched = effect.dispatch_next_queued.is_some();
         if let Some((sid, cancelled, err, assistant_text)) = captured_voice_turn {
             let sess = self
                 .state
@@ -6753,6 +6935,25 @@ impl AgentDeskView {
                 active_target.as_ref(),
             );
             self.dispatch_planned_voice_speech(planned);
+            if !cancelled {
+                if self.server_handle.is_some() {
+                    if err.is_none() && queued_dispatched {
+                        self.state
+                            .desktop_notifications
+                            .record_queued_done_suppression(&sid);
+                    }
+                } else if err.is_some() || !queued_dispatched {
+                    let (notif_title, notif_project) = self.state.session_title_and_project(&sid);
+                    let notif_event = build_turn_notification_event(
+                        &sid,
+                        &notif_title,
+                        &notif_project,
+                        err.as_deref(),
+                        assistant_text.as_deref(),
+                    );
+                    self.maybe_deliver_desktop_notification(&notif_event, cx);
+                }
+            }
         }
         if let Some(perm) = captured_voice_perm {
             let root_id = perm.effective_session_id().to_string();
@@ -6776,6 +6977,10 @@ impl AgentDeskView {
                 .voice
                 .plan_permission_speech(&perm, &project_name, is_active);
             self.dispatch_planned_voice_speech(planned);
+            let (notif_title, notif_project) = self.state.session_title_and_project(&root_id);
+            let notif_event =
+                build_permission_notification_event(&perm, &notif_title, &notif_project);
+            self.maybe_deliver_desktop_notification(&notif_event, cx);
         }
         if let Some(key) = draft_key_before_create {
             self.state.attachments.clear_key(&key);
