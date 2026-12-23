@@ -2104,7 +2104,19 @@ impl AgentDeskView {
             let agent_for_refresh = agent.clone();
             let agent_for_toggle = agent.clone();
             let agent_for_picker = agent.clone();
+            let agent_for_install_toggle = agent.clone();
             let toggle_blocked = disable_guard.is_some();
+            let install_state = self.state.install_state_for(agent).cloned();
+            let is_installing = install_state
+                .as_ref()
+                .is_some_and(agent_desk_core::coding_agent_install::InstallState::is_installing);
+            let has_install_feedback = install_state.as_ref().is_some_and(|s| {
+                s.phase != agent_desk_core::coding_agent_install::InstallPhase::Idle
+            });
+            let install_panel_open = self.state.remote_access.expanded_install_agent.as_ref()
+                == Some(agent)
+                || is_installing
+                || (!installed && has_install_feedback);
 
             let header_row =
                 div()
@@ -2211,6 +2223,42 @@ impl AgentDeskView {
                             .items_center()
                             .gap(px(8.0))
                             .flex_shrink_0()
+                            .when(!installed || install_panel_open, |el| {
+                                el.child(
+                                    self.settings_button(
+                                        SharedString::from(format!(
+                                            "settings-agent-install-toggle-{}",
+                                            agent.as_str()
+                                        )),
+                                        if is_installing {
+                                            "Installing..."
+                                        } else if install_panel_open {
+                                            "Hide Install"
+                                        } else {
+                                            "Install CLI"
+                                        },
+                                        Some(IconName::Download),
+                                        !installed && !is_installing,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _event, _window, cx| {
+                                            let cur = this
+                                                .state
+                                                .remote_access
+                                                .expanded_install_agent
+                                                .as_ref();
+                                            this.state.remote_access.expanded_install_agent =
+                                                if cur == Some(&agent_for_install_toggle) {
+                                                    None
+                                                } else {
+                                                    Some(agent_for_install_toggle.clone())
+                                                };
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            })
                             .when(!is_default && is_enabled, |el| {
                                 el.child(
                                     self.settings_button(
@@ -2316,6 +2364,234 @@ impl AgentDeskView {
                         .text_color(p.status_negative)
                         .child(format!("Discovery error: {err}")),
                 );
+            }
+
+            if install_panel_open || has_install_feedback {
+                use agent_desk_core::coding_agent_install::{
+                    InstallKind, InstallPhase, install_methods_for_agent, post_install_notes,
+                };
+                let methods = install_methods_for_agent(
+                    agent,
+                    std::env::consts::OS,
+                    &self.state.available_install_tools,
+                );
+                let mut install_box = div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0));
+
+                if install_panel_open && !installed {
+                    install_box = install_box.child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child(format!("Install {} CLI", agent.display_name())),
+                    );
+
+                    for method in methods {
+                        let cmd_text = method.command.clone().unwrap_or_default();
+                        let method_row_id =
+                            format!("settings-agent-install-{}-{}", agent.as_str(), method.id);
+                        let mut method_el = div()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_card)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0));
+
+                        let mut top_row = div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .child(method.label.clone()),
+                                    )
+                                    .when(method.recommended, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(999.0))
+                                                .bg(token_alpha(p.accent_primary, 0.12))
+                                                .text_size(px(10.0))
+                                                .text_color(p.accent_primary)
+                                                .child("Recommended"),
+                                        )
+                                    }),
+                            );
+
+                        let mut actions = div().flex().flex_row().items_center().gap(px(6.0));
+
+                        if !cmd_text.is_empty() {
+                            let copy_cmd = cmd_text.clone();
+                            actions = actions.child(
+                                self.settings_button(
+                                    SharedString::from(format!("{method_row_id}-copy")),
+                                    "Copy",
+                                    Some(IconName::Copy),
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |_this, _event, _window, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            copy_cmd.clone(),
+                                        ));
+                                    },
+                                )),
+                            );
+                        }
+
+                        if method.kind == InstallKind::Command {
+                            let can_run = method.available && !is_installing;
+                            let run_agent = agent.clone();
+                            let run_method_id = method.id.clone();
+                            let run_btn = self
+                                .settings_button(
+                                    SharedString::from(format!("{method_row_id}-run")),
+                                    if is_installing {
+                                        "Installing..."
+                                    } else {
+                                        "Install"
+                                    },
+                                    Some(IconName::Download),
+                                    can_run,
+                                    p,
+                                )
+                                .when(!can_run, |el| el.opacity(0.5))
+                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                                    if !can_run {
+                                        return;
+                                    }
+                                    this.handle_install_agent_cli(
+                                        run_agent.clone(),
+                                        run_method_id.clone(),
+                                        cx,
+                                    );
+                                }));
+                            actions = actions.child(run_btn);
+                        }
+
+                        top_row = top_row.child(actions);
+                        method_el = method_el.child(top_row);
+
+                        if !cmd_text.is_empty() {
+                            method_el = method_el.child(
+                                div()
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .bg(p.bg_raised)
+                                    .font_family("Menlo")
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_primary)
+                                    .child(cmd_text),
+                            );
+                        }
+
+                        if let Some(notes) = method.notes {
+                            method_el = method_el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_muted)
+                                    .child(notes),
+                            );
+                        }
+
+                        if let Some(reason) = method.unavailable_reason {
+                            method_el = method_el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_muted)
+                                    .child(reason),
+                            );
+                        }
+
+                        install_box = install_box.child(method_el);
+                    }
+                }
+
+                if let Some(st) = install_state
+                    .as_ref()
+                    .filter(|s| s.phase != InstallPhase::Idle)
+                {
+                    let phase_color = match st.phase {
+                        InstallPhase::Installing => p.accent_primary,
+                        InstallPhase::Success => p.status_positive,
+                        InstallPhase::Error => p.status_negative,
+                        InstallPhase::Idle => p.text_muted,
+                    };
+                    if let Some(msg) = st.message.as_ref() {
+                        install_box = install_box.child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(phase_color)
+                                .child(msg.clone()),
+                        );
+                    }
+                    if !st.log.trim().is_empty() {
+                        install_box = install_box.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "settings-agent-install-log-{}",
+                                    agent.as_str()
+                                )))
+                                .w_full()
+                                .max_h(px(160.0))
+                                .overflow_y_scroll()
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(p.border_hairline)
+                                .bg(p.bg_card)
+                                .font_family("Menlo")
+                                .text_size(px(11.0))
+                                .text_color(p.text_muted)
+                                .child(st.log.clone()),
+                        );
+                    }
+                }
+
+                if let Some(notes) = post_install_notes(agent) {
+                    install_box = install_box.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(p.text_muted)
+                            .child(notes),
+                    );
+                }
+
+                block = block.child(install_box);
             }
 
             let model_row = div()
@@ -2793,31 +3069,6 @@ impl AgentDeskView {
             list_card.into_any_element(),
             p,
         ));
-
-        body = body.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .px(px(14.0))
-                .py(px(11.0))
-                .rounded(px(9.0))
-                .border_1()
-                .border_color(p.border_hairline)
-                .bg(p.bg_card)
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap(px(10.0))
-                .child(icon(IconName::AlertTriangle, p.text_muted, px(15.0)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .child("Local CLI auto-installation from the Go server is not yet ported to Agent Desk. Use Refresh All to re-scan installed agent models and Refresh Quotas to update quota statistics."),
-                ),
-        );
 
         body
     }

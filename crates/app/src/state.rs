@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,6 +21,9 @@ use agent_desk_core::attachments::{
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveScope};
 use agent_desk_core::automation::AutomationJob;
 use agent_desk_core::branch::strip_nested_handoff_blocks;
+use agent_desk_core::coding_agent_install::{
+    InstallState as AgentInstallState, detect_available_tools,
+};
 use agent_desk_core::coding_agent_quota::CodingAgentQuota;
 use agent_desk_core::coding_agents::{
     AgentDiscoveryStatus, CodingAgentSettings, INTEGRATED_CODING_AGENTS,
@@ -1203,6 +1206,8 @@ pub struct WorkspaceState {
     pub coding_agent_settings: CodingAgentSettings,
     pub agent_discovery_statuses: Vec<AgentDiscoveryStatus>,
     pub coding_agent_quotas: BTreeMap<String, CodingAgentQuota>,
+    pub available_install_tools: BTreeSet<String>,
+    pub agent_install_states: BTreeMap<String, AgentInstallState>,
     pub quotas_refreshing: bool,
     pub refreshing_quota_agent: Option<AgentType>,
     pub refreshing_agent: Option<AgentType>,
@@ -1334,6 +1339,8 @@ impl WorkspaceState {
             coding_agent_settings: CodingAgentSettings::default(),
             agent_discovery_statuses: Vec::new(),
             coding_agent_quotas: BTreeMap::new(),
+            available_install_tools: BTreeSet::new(),
+            agent_install_states: BTreeMap::new(),
             quotas_refreshing: false,
             refreshing_quota_agent: None,
             refreshing_agent: None,
@@ -5278,6 +5285,33 @@ impl WorkspaceState {
     /// Returns the latest quota/usage snapshot for `agent`, if available.
     pub fn quota_for(&self, agent: &AgentType) -> Option<&CodingAgentQuota> {
         self.coding_agent_quotas.get(agent.as_str())
+    }
+
+    /// Replaces the detected host package-manager/installer tool set.
+    pub fn apply_available_install_tools(&mut self, tools: BTreeSet<String>) {
+        self.available_install_tools = tools;
+    }
+
+    /// Detects host install tools synchronously from the current environment.
+    pub fn refresh_available_install_tools_sync(&mut self) {
+        self.available_install_tools = detect_available_tools();
+    }
+
+    /// Returns the current CLI installation state for `agent`, if any.
+    pub fn install_state_for(&self, agent: &AgentType) -> Option<&AgentInstallState> {
+        self.agent_install_states.get(agent.as_str())
+    }
+
+    /// Returns `true` when `agent` currently has a CLI install job in progress.
+    pub fn is_agent_installing(&self, agent: &AgentType) -> bool {
+        self.install_state_for(agent)
+            .is_some_and(AgentInstallState::is_installing)
+    }
+
+    /// Stores the updated CLI installation state for `agent`.
+    pub fn apply_install_state(&mut self, agent: &AgentType, state: AgentInstallState) {
+        self.agent_install_states
+            .insert(agent.as_str().to_string(), state);
     }
 
     fn recompute_legacy_default_model_id(&mut self) {
@@ -18946,5 +18980,49 @@ mod tests {
             !state.active_skills().iter().any(|s| s.name == "tad-cook"),
             "tad-cook must not leak into other-proj after project switch"
         );
+    }
+
+    #[test]
+    fn install_state_helpers_track_tools_and_phase() {
+        use agent_desk_core::coding_agent_install::InstallPhase;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        assert!(!state.is_agent_installing(&AgentType::OpenCode));
+        assert!(state.install_state_for(&AgentType::OpenCode).is_none());
+
+        state.apply_available_install_tools(BTreeSet::from(["brew".to_string()]));
+        assert!(state.available_install_tools.contains("brew"));
+
+        state.apply_install_state(
+            &AgentType::OpenCode,
+            AgentInstallState {
+                phase: InstallPhase::Installing,
+                method_id: Some("brew".to_string()),
+                message: Some("Installing...".to_string()),
+                log: "downloading".to_string(),
+                started_at_ms: Some(1),
+                finished_at_ms: None,
+            },
+        );
+        assert!(state.is_agent_installing(&AgentType::OpenCode));
+        assert_eq!(
+            state
+                .install_state_for(&AgentType::OpenCode)
+                .and_then(|s| s.method_id.as_deref()),
+            Some("brew")
+        );
+
+        state.apply_install_state(
+            &AgentType::OpenCode,
+            AgentInstallState {
+                phase: InstallPhase::Success,
+                method_id: Some("brew".to_string()),
+                message: Some("Done".to_string()),
+                log: "ok".to_string(),
+                started_at_ms: Some(1),
+                finished_at_ms: Some(2),
+            },
+        );
+        assert!(!state.is_agent_installing(&AgentType::OpenCode));
     }
 }
