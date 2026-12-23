@@ -2104,6 +2104,8 @@ pub struct AgentDeskView {
     pub(crate) last_voice_target: Option<VoiceTarget>,
     pub(crate) voice_settings_modal_scroll: ScrollHandle,
     pub(crate) focus_handle: FocusHandle,
+    pub(crate) focused_column: Option<crate::shell_layout::FocusedColumn>,
+    pub(crate) sidebar_nav_item: Option<crate::sidebar_view::SidebarNavItem>,
     modal_previous_focus: Option<FocusHandle>,
     pub(crate) sidebar_scroll: ScrollHandle,
     spotlight_scroll: ScrollHandle,
@@ -3630,6 +3632,8 @@ impl AgentDeskView {
             last_voice_target,
             voice_settings_modal_scroll: ScrollHandle::new(),
             focus_handle,
+            focused_column: None,
+            sidebar_nav_item: None,
             modal_previous_focus: None,
             sidebar_scroll: ScrollHandle::new(),
             spotlight_scroll: ScrollHandle::new(),
@@ -6412,6 +6416,11 @@ impl AgentDeskView {
                     {
                         self.handle_wf_run_editor_cancel(window, cx);
                         cx.stop_propagation();
+                    } else if self.focused_column.take().is_some()
+                        || self.sidebar_nav_item.take().is_some()
+                    {
+                        cx.notify();
+                        cx.stop_propagation();
                     }
                 }
                 RootEscapeAction::CloseModal => {
@@ -6455,6 +6464,15 @@ impl AgentDeskView {
             focused_composing,
         ) {
             self.execute_shortcut_action(action, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if !focused_composing
+            && self.state.active_modal == ActiveModal::None
+            && !text_input_focused
+            && self.handle_focused_column_key_down(&event.keystroke, window, cx)
+        {
             cx.stop_propagation();
         }
     }
@@ -20826,8 +20844,10 @@ impl Render for AgentDeskView {
         let voice_strip = show_voice_strip
             .then(|| self.render_voice_status_strip(true, cx))
             .flatten();
+        let col3_focused = self.focused_column == Some(crate::shell_layout::FocusedColumn::Chat);
         let col3_wrapped = if let Some(strip) = voice_strip {
             div()
+                .relative()
                 .flex_1()
                 .min_w(px(0.0))
                 .h_full()
@@ -20835,16 +20855,39 @@ impl Render for AgentDeskView {
                 .flex_col()
                 .bg(surfaces.col3_bg)
                 .text_color(p.text_primary)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| {
+                        if this.focused_column.take().is_some()
+                            || this.sidebar_nav_item.take().is_some()
+                        {
+                            cx.notify();
+                        }
+                    }),
+                )
                 .child(strip)
                 .child(col3)
+                .when(col3_focused, |el| el.child(ui_kit::column_focus_bar(p)))
         } else {
             div()
+                .relative()
                 .flex_1()
                 .min_w(px(0.0))
                 .h_full()
                 .bg(surfaces.col3_bg)
                 .text_color(p.text_primary)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| {
+                        if this.focused_column.take().is_some()
+                            || this.sidebar_nav_item.take().is_some()
+                        {
+                            cx.notify();
+                        }
+                    }),
+                )
                 .child(col3)
+                .when(col3_focused, |el| el.child(ui_kit::column_focus_bar(p)))
         };
         let mode_anim_id: &'static str = match self.state.chat_view_mode {
             ChatViewMode::Features => "anim-col3-features",

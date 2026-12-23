@@ -41,6 +41,9 @@ pub const SHORTCUT_CATEGORY_ORDER: &[ShortcutCategory] = &[
 #[serde(rename_all = "camelCase")]
 pub enum ShortcutActionId {
     ToggleSidebar,
+    FocusSidebar,
+    FocusInbox,
+    FocusChat,
     OpenSpotlight,
     ShowAllSessions,
     ToggleRunningFilter,
@@ -77,6 +80,27 @@ pub const SHORTCUT_DEFINITIONS: &[ShortcutDefinition] = &[
         label: "Ẩn/hiện thanh bên",
         description: "Thu gọn hoặc mở rộng cột dự án bên trái",
         default_binding: "[",
+    },
+    ShortcutDefinition {
+        id: ShortcutActionId::FocusSidebar,
+        category: ShortcutCategory::Navigation,
+        label: "Focus cột 1 (Sidebar)",
+        description: "Chuyển focus sang thanh bên dự án (tự mở nếu đang thu gọn)",
+        default_binding: "Mod+1",
+    },
+    ShortcutDefinition {
+        id: ShortcutActionId::FocusInbox,
+        category: ShortcutCategory::Navigation,
+        label: "Focus cột 2 (Inbox)",
+        description: "Chuyển focus sang danh sách phiên làm việc",
+        default_binding: "Mod+2",
+    },
+    ShortcutDefinition {
+        id: ShortcutActionId::FocusChat,
+        category: ShortcutCategory::Navigation,
+        label: "Focus cột 3 (Chat)",
+        description: "Chuyển focus sang khu vực hội thoại và ô nhập prompt",
+        default_binding: "Mod+3",
     },
     ShortcutDefinition {
         id: ShortcutActionId::OpenSpotlight,
@@ -860,6 +884,9 @@ mod tests {
         );
         assert_eq!(format_binding_mac(Some("?")).as_deref(), Some("?"));
         assert_eq!(format_binding_mac(Some("Mod+,")).as_deref(), Some("⌘,"));
+        assert_eq!(format_binding_mac(Some("Mod+1")).as_deref(), Some("⌘1"));
+        assert_eq!(format_binding_mac(Some("Mod+2")).as_deref(), Some("⌘2"));
+        assert_eq!(format_binding_mac(Some("Mod+3")).as_deref(), Some("⌘3"));
         assert_eq!(format_binding_mac(None), None);
 
         // Every default binding in SHORTCUT_DEFINITIONS must be unique and canonical.

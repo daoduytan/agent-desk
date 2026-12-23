@@ -483,6 +483,17 @@ pub fn kbd_chip(label: impl Into<SharedString>, p: &ThemeTokens) -> Div {
         .child(label.into())
 }
 
+/// Subtle 2px top accent bar shown inside a column when focused via `⌘1`/`⌘2`/`⌘3`.
+pub fn column_focus_bar(p: &ThemeTokens) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(px(2.0))
+        .bg(p.accent_primary)
+}
+
 /// Toggle switch for Settings (Keep Awake, Global Auto-Approve): 36×20
 /// `rounded_full` track — `status_positive` when on, `bg_hover` when off —
 /// with a 16px knob (`btn_primary_ink` on, `text_muted` off) inset 2px,
