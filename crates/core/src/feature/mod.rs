@@ -1,9 +1,14 @@
 pub mod models;
+pub mod planner;
 pub mod store;
 
 use std::fmt;
 
 pub use models::*;
+pub use planner::{
+    MAX_PLANNED_TASKS, PlannedFeatureDraft, PlannedTaskDraft, build_planning_prompt,
+    parse_planned_tasks,
+};
 pub use store::*;
 
 use crate::models::CoreError;
