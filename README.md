@@ -1,6 +1,6 @@
 # Agent Desk (Rust + GPUI)
 
-Ứng dụng desktop native viết bằng **Rust + GPUI** trên macOS, viết lại toàn bộ [agent-manager](../agent-manager) (Go + React PWA) để quản lý, theo dõi và điều phối các coding agent (**Antigravity**, **Cline**, **Grok Build**, **Devin**, **OpenCode** và **Codex**) — thay thế hoàn toàn server Go, bao gồm cả truy cập từ điện thoại.
+Ứng dụng desktop native viết bằng **Rust + GPUI** trên macOS, viết lại toàn bộ `agent-manager` (Go + React PWA) để quản lý, theo dõi và điều phối các coding agent (**Antigravity**, **Cline**, **Grok Build**, **Devin**, **OpenCode** và **Codex**) — thay thế hoàn toàn server Go, bao gồm cả truy cập từ điện thoại.
 
 > Dự án được phát triển theo nhịp **vừa làm vừa học**, chia nhỏ thành 6 chặng nối tiếp nhau.
 
