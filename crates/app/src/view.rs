@@ -4170,8 +4170,6 @@ impl AgentDeskView {
         }
     }
 
-    // Wired in Settings → Notifications UI (Task 5)
-    #[allow(dead_code)]
     pub(crate) fn handle_update_desktop_notification_settings(
         &mut self,
         patch: DesktopNotificationSettingsPatch,
@@ -4188,8 +4186,6 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    // Wired in Settings → Notifications UI (Task 5)
-    #[allow(dead_code)]
     pub(crate) fn handle_send_test_desktop_notification(&mut self, cx: &mut Context<Self>) {
         let event = DesktopNotificationEvent::Test {
             timestamp_ms: now_epoch_ms(),
@@ -4214,8 +4210,6 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    // Wired in Settings → Notifications UI (Task 5)
-    #[allow(dead_code)]
     pub(crate) fn handle_request_desktop_notification_permission(
         &mut self,
         cx: &mut Context<Self>,
@@ -4226,8 +4220,6 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    // Wired in Settings → Notifications UI (Task 5)
-    #[allow(dead_code)]
     pub(crate) fn handle_open_macos_notification_settings(&mut self, cx: &mut Context<Self>) {
         match self.desktop_notifications.open_system_settings() {
             Ok(()) => {

@@ -7,8 +7,6 @@ use agent_desk_core::desktop_notifications::{
 };
 
 /// Display badge state for the Settings → Notifications desktop status pill.
-// Wired in Settings → Notifications UI (Task 5)
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesktopNotificationBadge {
     Active,
@@ -19,8 +17,6 @@ pub enum DesktopNotificationBadge {
 }
 
 /// Settings sidebar dot indicator state for the Notifications tab.
-// Wired in Settings → Notifications UI (Task 5)
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesktopNavDotState {
     Positive,
@@ -63,8 +59,6 @@ impl DesktopNotificationState {
     }
 
     /// Computes the status pill badge for the Desktop (macOS) section.
-    // Wired in Settings → Notifications UI (Task 5)
-    #[allow(dead_code)]
     pub fn badge(&self) -> DesktopNotificationBadge {
         if !self.settings.enabled {
             return DesktopNotificationBadge::Off;
@@ -82,8 +76,6 @@ impl DesktopNotificationState {
     }
 
     /// Computes the Settings sidebar status dot combining desktop and mobile readiness.
-    // Wired in Settings → Notifications UI (Task 5)
-    #[allow(dead_code)]
     pub fn nav_dot(&self, server_online: bool) -> DesktopNavDotState {
         if self.settings.enabled && self.permission == DesktopNotificationPermission::Denied {
             return DesktopNavDotState::Warning;
@@ -97,8 +89,6 @@ impl DesktopNotificationState {
     }
 
     /// Merges a partial settings patch into `self.settings` and returns the updated copy.
-    // Wired in Settings → Notifications UI (Task 5)
-    #[allow(dead_code)]
     pub fn apply_patch(
         &mut self,
         patch: &DesktopNotificationSettingsPatch,
