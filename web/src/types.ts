@@ -44,6 +44,8 @@ export const MAX_LABELS_PER_SESSION = 10;
 export const MAX_GROUP_NAME_CHARS = 48;
 export const MAX_WORKFLOW_NAME_CHARS = 120;
 export const MAX_WORKFLOW_STEP_TITLE_CHARS = 120;
+export const MAX_FEATURE_TITLE_CHARS = 160;
+export const MAX_TASK_TITLE_CHARS = 160;
 
 export interface SessionLabel {
   id: string;
@@ -874,6 +876,7 @@ export interface StateResponse {
   accessUrls: AccessEndpoint[];
   workflowTemplates: WorkflowTemplate[];
   workflowRuns: WorkflowRun[];
+  features?: FeatureView[];
   automationJobs?: AutomationJob[];
   automationRuns?: AutomationRun[];
   defaultWorkspaceDir?: string;
@@ -1195,6 +1198,135 @@ export interface UpdateWorkflowRunProjectInput {
   workspacePath: string;
   projectName?: string;
   nodeId?: string;
+}
+
+export type FeatureAdvanceMode = "auto" | "confirm";
+
+export type FeatureTaskStatus =
+  | "draft"
+  | "todo"
+  | "reopen"
+  | "doing"
+  | "review"
+  | "done"
+  | "failed";
+
+export type FeatureStatus =
+  | "planning"
+  | "plan_failed"
+  | "draft"
+  | "waiting_confirm"
+  | "running"
+  | "paused"
+  | "done"
+  | "ready";
+
+export interface FeatureTask {
+  id: string;
+  title: string;
+  description?: string;
+  acceptanceCriteria?: string[];
+  status: FeatureTaskStatus;
+  order: number;
+  agentType?: AgentType | null;
+  model?: string;
+  sessionIds?: string[];
+  latestSessionId?: string;
+  outputSummary?: string;
+  lastError?: string;
+  createdAt: number;
+  updatedAt: number;
+  startedAt?: number | null;
+  finishedAt?: number | null;
+}
+
+export interface FeatureProgress {
+  status: FeatureStatus;
+  totalTasks: number;
+  doneTasks: number;
+  doingTasks: number;
+  reviewTasks: number;
+  failedTasks: number;
+  percent: number;
+  currentTaskId?: string | null;
+  currentTaskTitle?: string | null;
+  activeRunStatus?: WorkflowRunStatus | null;
+}
+
+/** Flat wire format matching Rust `FeatureView` (`#[serde(flatten)] feature` + `progress`). */
+export interface FeatureView {
+  id: string;
+  projectName: string;
+  workspacePath: string;
+  title: string;
+  requirement: string;
+  confirmed: boolean;
+  advanceMode: FeatureAdvanceMode;
+  defaultAgent: AgentType;
+  defaultModel?: string;
+  autoApprove: boolean;
+  planningRunId?: string;
+  planningSessionId?: string;
+  planError?: string;
+  activeRunId?: string;
+  groupId?: string;
+  tasks: FeatureTask[];
+  createdAt: number;
+  updatedAt: number;
+  finishedAt?: number | null;
+  progress: FeatureProgress;
+}
+
+export interface FeaturesResponse {
+  features: FeatureView[];
+}
+
+export interface CreateFeatureInput {
+  workspacePath: string;
+  projectName?: string;
+  title?: string;
+  requirement: string;
+  defaultAgent?: AgentType;
+  defaultModel?: string;
+  advanceMode?: FeatureAdvanceMode;
+  autoApprove?: boolean;
+  autoPlan?: boolean;
+}
+
+export interface UpdateFeatureInput {
+  title?: string;
+  requirement?: string;
+  advanceMode?: FeatureAdvanceMode;
+  defaultAgent?: AgentType;
+  defaultModel?: string;
+  autoApprove?: boolean;
+}
+
+export interface CreateTaskInput {
+  title: string;
+  description?: string;
+  acceptanceCriteria?: string[];
+  agentType?: AgentType;
+  model?: string;
+}
+
+export interface UpdateTaskInput {
+  title?: string;
+  description?: string;
+  acceptanceCriteria?: string[];
+  /** Pass `null` to clear the task agent override; omit to leave unchanged. */
+  agentType?: AgentType | null;
+  model?: string;
+  status?: FeatureTaskStatus;
+}
+
+export interface RunFeatureInput {
+  advanceMode?: FeatureAdvanceMode;
+  startFromTaskId?: string;
+}
+
+export interface RunTaskInput {
+  advanceMode?: FeatureAdvanceMode;
 }
 
 export type AutomationTriggerKind = "schedule";

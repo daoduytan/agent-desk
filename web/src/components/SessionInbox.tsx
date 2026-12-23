@@ -67,10 +67,13 @@ interface SessionInboxProps {
   activeCloneCount: number;
   openPrCount: number;
   extensionsCount: number;
+  activeFeatureCount?: number;
+  waitingFeatureConfirmCount?: number;
   onOpenProjects: () => void;
   onOpenPullRequests: () => void;
   onOpenExtensions: () => void;
   onOpenWorkflows: () => void;
+  onOpenFeatures?: () => void;
   onOpenSettings: () => void;
 }
 
@@ -171,10 +174,13 @@ export function SessionInbox({
   activeCloneCount,
   openPrCount,
   extensionsCount,
+  activeFeatureCount = 0,
+  waitingFeatureConfirmCount = 0,
   onOpenProjects,
   onOpenPullRequests,
   onOpenExtensions,
   onOpenWorkflows,
+  onOpenFeatures,
   onOpenSettings,
 }: SessionInboxProps) {
   const [search, setSearch] = useState("");
@@ -868,6 +874,24 @@ export function SessionInbox({
             <span className="wf-header-label">Workflows</span>
             {activeWorkflowCount > 0 && (
               <span className="wf-header-badge">{activeWorkflowCount}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            className={`wf-header-btn ${
+              waitingFeatureConfirmCount > 0
+                ? "wf-header-btn--warn"
+                : activeFeatureCount > 0
+                  ? "wf-header-btn--active"
+                  : ""
+            }`}
+            aria-label="Mở Features"
+            title="Features"
+            onClick={onOpenFeatures}
+          >
+            <span className="wf-header-label">Features</span>
+            {activeFeatureCount > 0 && (
+              <span className="wf-header-badge">{activeFeatureCount}</span>
             )}
           </button>
         </nav>
