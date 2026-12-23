@@ -160,6 +160,11 @@ pub enum ServerUiEvent {
         skills_changed: bool,
     },
     WorkspaceMetadataChanged,
+    AgentTurnNotify {
+        session_id: String,
+        error: Option<String>,
+        summary: Option<String>,
+    },
 }
 
 /// Shared state passed to every Axum HTTP and WebSocket route handler.

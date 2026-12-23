@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::extensions_state::{ExtensionsTab, ExtensionsUiState, SkillModelHintState};
 use crate::gitforge_state::GitForgeUiState;
 use crate::inbox_state::DEFAULT_VISIBLE_RECENT_THREADS;
+use crate::notifications::DesktopNotificationState;
 use crate::project_manager_state::ProjectManagerState;
 use crate::remote_access_state::RemoteAccessModalState;
 use crate::voice_state::DesktopVoiceState;
@@ -1239,6 +1240,7 @@ pub struct WorkspaceState {
     pub gitforge: GitForgeUiState,
     pub extensions: ExtensionsUiState,
     pub voice: DesktopVoiceState,
+    pub desktop_notifications: DesktopNotificationState,
     pub skill_model_hint: Option<SkillModelHintState>,
     pub dismissed_subagent_mention_prompt: Option<String>,
     pub editors: EditorsSnapshot,
@@ -1370,6 +1372,7 @@ impl WorkspaceState {
             gitforge: GitForgeUiState::default(),
             extensions: ExtensionsUiState::default(),
             voice: DesktopVoiceState::default(),
+            desktop_notifications: DesktopNotificationState::default(),
             skill_model_hint: None,
             dismissed_subagent_mention_prompt: None,
             editors: EditorsSnapshot::default(),
@@ -1608,6 +1611,18 @@ impl WorkspaceState {
                 now_ms,
             );
         }
+    }
+
+    /// Returns `(title, project_name)` for `session_id`, checking `snapshot.sessions`
+    /// then `synthetic_sessions`. Returns empty strings when the session is unknown.
+    pub fn session_title_and_project(&self, session_id: &str) -> (String, String) {
+        self.snapshot
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .or_else(|| self.synthetic_sessions.get(session_id))
+            .map(|session| (session.title.clone(), session.project_name.clone()))
+            .unwrap_or_default()
     }
 
     fn has_cached_session_state(&self, session_id: &str) -> bool {

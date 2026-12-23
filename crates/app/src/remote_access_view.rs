@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
 use agent_desk_core::auto_approve::{AutoApproveScope, normalize_project_key};
+use agent_desk_core::desktop_notifications::{
+    DesktopNotificationPermission, DesktopNotificationSettingsPatch,
+};
 use agent_desk_core::gitforge::GitProvider;
 use agent_desk_core::hooks::{
     default_antigravity_hooks_path, inspect_antigravity_hooks, install_antigravity_hooks,
@@ -21,6 +24,7 @@ use gpui::{
 };
 
 use crate::icons::{IconName, agent_logo, icon};
+use crate::notifications::{DesktopNavDotState, DesktopNotificationBadge};
 use crate::remote_access_state::{
     AGENT_MODEL_LIST_MAX_HEIGHT_PX, SettingsNavGroup, SettingsTab,
     agent_model_list_scrollbar_thumb, agent_model_list_should_occlude_scroll,
@@ -806,6 +810,7 @@ impl AgentDeskView {
             .w_full()
             .max_w(px(720.0))
             .min_w_0()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(22.0))
@@ -814,6 +819,8 @@ impl AgentDeskView {
         if let Some(err) = ra.error.as_ref() {
             content = content.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .px(px(12.0))
                     .py(px(9.0))
                     .rounded(px(9.0))
@@ -828,6 +835,8 @@ impl AgentDeskView {
         if let Some(notice) = ra.notice.as_ref() {
             content = content.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .px(px(12.0))
                     .py(px(9.0))
                     .rounded(px(9.0))
@@ -843,6 +852,7 @@ impl AgentDeskView {
         let mut tab_body = div()
             .id("settings-tab-body")
             .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(20.0));
@@ -875,6 +885,8 @@ impl AgentDeskView {
             .bg(p.bg_page)
             .px(px(28.0))
             .py(px(24.0))
+            .flex()
+            .flex_col()
             .child(content);
 
         div()
@@ -940,18 +952,14 @@ impl AgentDeskView {
             }
             SettingsTab::Agents => Some(count_pill(6)),
             SettingsTab::Notifications => {
-                let on = matches!(self.server_status, ServerRuntimeStatus::Running { .. });
-                Some(
-                    ui_kit::status_dot(
-                        if on {
-                            p.status_positive
-                        } else {
-                            p.border_strong
-                        },
-                        px(6.0),
-                    )
-                    .into_any_element(),
-                )
+                let server_online =
+                    matches!(self.server_status, ServerRuntimeStatus::Running { .. });
+                let dot_color = match self.state.desktop_notifications.nav_dot(server_online) {
+                    DesktopNavDotState::Positive => p.status_positive,
+                    DesktopNavDotState::Warning => p.accent_amber,
+                    DesktopNavDotState::Muted => p.border_strong,
+                };
+                Some(ui_kit::status_dot(dot_color, px(6.0)).into_any_element())
             }
             SettingsTab::Voice => Some(
                 ui_kit::status_dot(
@@ -1018,6 +1026,7 @@ impl AgentDeskView {
     ) -> Div {
         let mut head = div()
             .w_full()
+            .min_w_0()
             .px(px(2.0))
             .flex()
             .flex_row()
@@ -1036,11 +1045,12 @@ impl AgentDeskView {
         if let Some(el) = trailing {
             head = head.child(el);
         } else if let Some(m) = meta {
-            head = head.child(div().text_xs().text_color(p.text_muted).child(m));
+            head = head.child(div().min_w_0().text_xs().text_color(p.text_muted).child(m));
         }
 
         div()
             .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -1073,6 +1083,7 @@ impl AgentDeskView {
     ) -> Div {
         let mut row = div()
             .w_full()
+            .min_w_0()
             .px(px(18.0))
             .py(px(14.0))
             .flex()
@@ -1087,7 +1098,7 @@ impl AgentDeskView {
         row.child(
             div()
                 .flex_1()
-                .min_w(px(180.0))
+                .min_w(px(160.0))
                 .max_w_full()
                 .flex()
                 .flex_col()
@@ -1112,6 +1123,7 @@ impl AgentDeskView {
         )
         .child(
             div()
+                .min_w_0()
                 .max_w_full()
                 .flex()
                 .flex_wrap()
@@ -3073,56 +3085,384 @@ impl AgentDeskView {
         body
     }
 
-    /// **Notifications** tab mirroring Go `PushPanel`.
+    /// **Notifications** tab combining native macOS desktop alerts and Mobile Web Push readiness.
     fn append_notifications_tab(
         &self,
         mut body: Stateful<Div>,
         p: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let dn = &self.state.desktop_notifications;
+        let s = &dn.settings;
+        let permission = dn.permission;
         let server_online = matches!(self.server_status, ServerRuntimeStatus::Running { .. });
         let tunnel_running = matches!(self.tunnel_state, TunnelState::Running { .. });
 
-        let pill = div()
-            .h(px(22.0))
-            .px(px(9.0))
-            .rounded(px(999.0))
-            .border_1()
-            .border_color(if server_online {
-                p.status_positive_border
-            } else {
-                p.border_hairline
-            })
-            .bg(if server_online {
-                p.status_positive_surface
-            } else {
-                p.bg_raised
-            })
+        let status_pill = |label: &'static str, border: Rgba, bg: Rgba, dot: Rgba, ink: Rgba| {
+            div()
+                .flex_shrink_0()
+                .h(px(22.0))
+                .px(px(9.0))
+                .rounded(px(999.0))
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(ui_kit::status_dot(dot, px(6.0)))
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ink)
+                        .child(label),
+                )
+        };
+
+        let banner =
+            |border: Rgba, bg: Rgba, ink: Rgba, icon_name: IconName, text: SharedString| {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(border)
+                    .bg(bg)
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(10.0))
+                    .child(icon(icon_name, ink, px(15.0)).flex_shrink_0())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(ink)
+                            .child(text),
+                    )
+            };
+
+        let (desktop_label, desktop_border, desktop_bg, desktop_dot, desktop_ink) = match dn.badge()
+        {
+            DesktopNotificationBadge::Active => (
+                "Active",
+                p.status_positive_border,
+                p.status_positive_surface,
+                p.status_positive,
+                p.status_positive_ink,
+            ),
+            DesktopNotificationBadge::PermissionNeeded => (
+                "Permission needed",
+                p.accent_amber_border,
+                p.accent_amber_surface,
+                p.accent_amber,
+                p.accent_amber_ink,
+            ),
+            DesktopNotificationBadge::Blocked => (
+                "Blocked in macOS",
+                p.status_negative_border,
+                p.status_negative_surface,
+                p.status_negative,
+                p.status_negative_ink,
+            ),
+            DesktopNotificationBadge::DevMode => (
+                "Dev mode",
+                p.accent_amber_border,
+                p.accent_amber_surface,
+                p.accent_amber,
+                p.accent_amber_ink,
+            ),
+            DesktopNotificationBadge::Off => (
+                "Off",
+                p.border_hairline,
+                p.bg_raised,
+                p.border_strong,
+                p.text_secondary,
+            ),
+        };
+        let desktop_pill = status_pill(
+            desktop_label,
+            desktop_border,
+            desktop_bg,
+            desktop_dot,
+            desktop_ink,
+        );
+
+        let sub_enabled = s.enabled;
+        let sub_toggle_row =
+            |row_id: &'static str,
+             switch_id: &'static str,
+             title: &'static str,
+             desc: &'static str,
+             checked: bool,
+             on_toggle: fn(&mut Self, &mut Context<Self>)| {
+                let sw = self
+                    .settings_switch(switch_id, checked, false, p)
+                    .when(!sub_enabled, |el| el.cursor_default());
+                div()
+                    .id(row_id)
+                    .w_full()
+                    .min_w_0()
+                    .when(!sub_enabled, |el| el.opacity(0.5))
+                    .when(sub_enabled, |el| {
+                        el.cursor_pointer()
+                            .on_click(cx.listener(move |this, _e, _w, cx| {
+                                on_toggle(this, cx);
+                            }))
+                    })
+                    .child(self.settings_row(title, desc, sw.into_any_element(), true, p))
+            };
+
+        let mut action_controls = div()
+            .min_w_0()
+            .max_w_full()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
-            .gap(px(6.0))
-            .child(ui_kit::status_dot(
-                if server_online {
-                    p.status_positive
-                } else {
-                    p.border_strong
-                },
-                px(6.0),
-            ))
+            .gap(px(8.0))
             .child(
-                div()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if server_online {
-                        p.status_positive_ink
-                    } else {
-                        p.text_secondary
-                    })
-                    .child(if server_online { "Ready" } else { "Offline" }),
+                self.settings_button(
+                    "s-notif-test-btn",
+                    "Send test",
+                    Some(IconName::Bell),
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.handle_send_test_desktop_notification(cx);
+                })),
             );
 
-        let card = self
+        if permission == DesktopNotificationPermission::NotDetermined {
+            action_controls = action_controls.child(
+                self.settings_button(
+                    "s-notif-allow-btn",
+                    "Allow notifications",
+                    Some(IconName::Bell),
+                    true,
+                    p,
+                )
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.handle_request_desktop_notification_permission(cx);
+                })),
+            );
+        } else if permission == DesktopNotificationPermission::Denied {
+            action_controls = action_controls.child(
+                self.settings_button(
+                    "s-notif-open-settings-btn",
+                    "Open System Settings",
+                    Some(IconName::ExternalLink),
+                    true,
+                    p,
+                )
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.handle_open_macos_notification_settings(cx);
+                })),
+            );
+        }
+
+        let mut desktop_card = self
+            .settings_card(p)
+            .child(
+                div()
+                    .id("s-notif-enabled-row")
+                    .w_full()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        let next = !this.state.desktop_notifications.settings.enabled;
+                        this.handle_update_desktop_notification_settings(
+                            DesktopNotificationSettingsPatch {
+                                enabled: Some(next),
+                                ..DesktopNotificationSettingsPatch::default()
+                            },
+                            cx,
+                        );
+                    }))
+                    .child(
+                        self.settings_row(
+                            "Desktop notifications",
+                            if s.enabled {
+                                "On: Native macOS banners appear when Agent Desk is unfocused."
+                            } else {
+                                "Off: Desktop notifications are muted on this Mac."
+                            },
+                            self.settings_switch("s-notif-enabled-sw", s.enabled, false, p)
+                                .into_any_element(),
+                            false,
+                            p,
+                        ),
+                    ),
+            )
+            .child(sub_toggle_row(
+                "s-notif-sound-row",
+                "s-notif-sound-sw",
+                "Notification sound",
+                "Play the default macOS alert sound for desktop notifications.",
+                s.sound,
+                |this, cx| {
+                    let next = !this.state.desktop_notifications.settings.sound;
+                    this.handle_update_desktop_notification_settings(
+                        DesktopNotificationSettingsPatch {
+                            sound: Some(next),
+                            ..DesktopNotificationSettingsPatch::default()
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(sub_toggle_row(
+                "s-notif-done-row",
+                "s-notif-done-sw",
+                "Agent completes a task",
+                "Notify when an agent finishes a turn without errors.",
+                s.notify_done,
+                |this, cx| {
+                    let next = !this.state.desktop_notifications.settings.notify_done;
+                    this.handle_update_desktop_notification_settings(
+                        DesktopNotificationSettingsPatch {
+                            notify_done: Some(next),
+                            ..DesktopNotificationSettingsPatch::default()
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(sub_toggle_row(
+                "s-notif-error-row",
+                "s-notif-error-sw",
+                "Agent encounters an error",
+                "Notify when a running turn stops with an error.",
+                s.notify_error,
+                |this, cx| {
+                    let next = !this.state.desktop_notifications.settings.notify_error;
+                    this.handle_update_desktop_notification_settings(
+                        DesktopNotificationSettingsPatch {
+                            notify_error: Some(next),
+                            ..DesktopNotificationSettingsPatch::default()
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(sub_toggle_row(
+                "s-notif-permission-row",
+                "s-notif-permission-sw",
+                "Approval needed",
+                "Notify when an agent asks for tool or command approval.",
+                s.notify_permission,
+                |this, cx| {
+                    let next = !this.state.desktop_notifications.settings.notify_permission;
+                    this.handle_update_desktop_notification_settings(
+                        DesktopNotificationSettingsPatch {
+                            notify_permission: Some(next),
+                            ..DesktopNotificationSettingsPatch::default()
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(self.settings_row(
+                "Test & permissions",
+                "Send a sample macOS alert or manage Notification Center access.",
+                action_controls.into_any_element(),
+                true,
+                p,
+            ));
+
+        let mut desktop_banners: Vec<Div> = Vec::new();
+        if permission == DesktopNotificationPermission::Denied {
+            desktop_banners.push(banner(
+                p.status_negative_border,
+                p.status_negative_surface,
+                p.status_negative_ink,
+                IconName::AlertTriangle,
+                SharedString::from(
+                    "Notifications are blocked for Agent Desk in macOS System Settings. Re-enable them under System Settings → Notifications → Agent Desk.",
+                ),
+            ));
+        }
+        if permission == DesktopNotificationPermission::DevFallback {
+            desktop_banners.push(banner(
+                p.accent_amber_border,
+                p.accent_amber_surface,
+                p.accent_amber_ink,
+                IconName::AlertTriangle,
+                SharedString::from(
+                    "Running in dev mode (unbundled binary): alerts use osascript fallback without interactive click-to-open. Use a bundled .app for full Notification Center support.",
+                ),
+            ));
+        }
+        if let Some(err) = dn.last_error.as_ref() {
+            desktop_banners.push(banner(
+                p.status_negative_border,
+                p.status_negative_surface,
+                p.status_negative_ink,
+                IconName::AlertTriangle,
+                SharedString::from(err.clone()),
+            ));
+        }
+        if let Some(notice) = dn.last_notice.as_ref() {
+            desktop_banners.push(banner(
+                p.status_positive_border,
+                p.status_positive_surface,
+                p.status_positive_ink,
+                IconName::CheckCircle,
+                SharedString::from(notice.clone()),
+            ));
+        }
+        if !desktop_banners.is_empty() {
+            let mut footer = div()
+                .w_full()
+                .min_w_0()
+                .px(px(18.0))
+                .py(px(12.0))
+                .border_t_1()
+                .border_color(p.border_hairline)
+                .bg(token_alpha(p.bg_deep, 0.35))
+                .flex()
+                .flex_col()
+                .gap(px(8.0));
+            for item in desktop_banners {
+                footer = footer.child(item);
+            }
+            desktop_card = desktop_card.child(footer);
+        }
+
+        body = body.child(self.settings_section(
+            "Desktop (macOS)",
+            None,
+            Some(desktop_pill.into_any_element()),
+            desktop_card.into_any_element(),
+            p,
+        ));
+
+        let mobile_pill = if server_online {
+            status_pill(
+                "Ready",
+                p.status_positive_border,
+                p.status_positive_surface,
+                p.status_positive,
+                p.status_positive_ink,
+            )
+        } else {
+            status_pill(
+                "Offline",
+                p.border_hairline,
+                p.bg_raised,
+                p.border_strong,
+                p.text_secondary,
+            )
+        };
+
+        let mobile_card = self
             .settings_card(p)
             .child(self.settings_row(
                 "Push notifications (Web Push)",
@@ -3145,68 +3485,46 @@ impl AgentDeskView {
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .px(px(18.0))
                     .py(px(12.0))
                     .border_t_1()
                     .border_color(p.border_hairline)
                     .bg(token_alpha(p.bg_deep, 0.35))
-                    .child(
-                        div()
-                            .px(px(12.0))
-                            .py(px(10.0))
-                            .rounded(px(9.0))
-                            .border_1()
-                            .border_color(if tunnel_running {
-                                p.status_positive_border
-                            } else {
-                                p.accent_amber_border
-                            })
-                            .bg(if tunnel_running {
-                                p.status_positive_surface
-                            } else {
-                                p.accent_amber_surface
-                            })
-                            .flex()
-                            .flex_row()
-                            .items_start()
-                            .gap(px(10.0))
-                            .child(icon(
-                                if tunnel_running {
-                                    IconName::CheckCircle
-                                } else {
-                                    IconName::Smartphone
-                                },
-                                if tunnel_running {
-                                    p.status_positive_ink
-                                } else {
-                                    p.accent_amber_ink
-                                },
-                                px(15.0),
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(if tunnel_running {
-                                        p.status_positive_ink
-                                    } else {
-                                        p.accent_amber_ink
-                                    })
-                                    .child(if tunnel_running {
-                                        "HTTPS tunnel is active. Scan the QR code on iPhone or Android, install the PWA to your Home Screen, and enable Web Push in mobile Settings."
-                                    } else {
-                                        "Browsers require HTTPS to deliver lock-screen Web Push notifications. Start the ngrok HTTPS tunnel (or open via Tailscale HTTPS) in Remote Access & QR."
-                                    }),
-                            ),
-                    ),
+                    .child(banner(
+                        if tunnel_running {
+                            p.status_positive_border
+                        } else {
+                            p.accent_amber_border
+                        },
+                        if tunnel_running {
+                            p.status_positive_surface
+                        } else {
+                            p.accent_amber_surface
+                        },
+                        if tunnel_running {
+                            p.status_positive_ink
+                        } else {
+                            p.accent_amber_ink
+                        },
+                        if tunnel_running {
+                            IconName::CheckCircle
+                        } else {
+                            IconName::Smartphone
+                        },
+                        SharedString::from(if tunnel_running {
+                            "HTTPS tunnel is active. Scan the QR code on iPhone or Android, install the PWA to your Home Screen, and enable Web Push in mobile Settings."
+                        } else {
+                            "Browsers require HTTPS to deliver lock-screen Web Push notifications. Start the ngrok HTTPS tunnel (or open via Tailscale HTTPS) in Remote Access & QR."
+                        }),
+                    )),
             );
 
         body = body.child(self.settings_section(
-            "This device",
+            "Mobile (Web Push)",
             None,
-            Some(pill.into_any_element()),
-            card.into_any_element(),
+            Some(mobile_pill.into_any_element()),
+            mobile_card.into_any_element(),
             p,
         ));
         body

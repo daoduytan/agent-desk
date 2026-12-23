@@ -4,6 +4,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=src/voice/macos_stt.m");
+    println!("cargo:rerun-if-changed=src/desktop_notifications/macos_notifications.m");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
@@ -12,12 +13,12 @@ fn main() {
         return;
     }
 
-    if let Err(err) = build_macos_stt() {
-        panic!("failed to build macOS STT bridge: {err}");
+    if let Err(err) = build_macos_bridges() {
+        panic!("failed to build macOS native bridges: {err}");
     }
 }
 
-fn build_macos_stt() -> Result<(), String> {
+fn build_macos_bridges() -> Result<(), String> {
     let manifest_dir = PathBuf::from(
         env::var("CARGO_MANIFEST_DIR").map_err(|e| format!("CARGO_MANIFEST_DIR: {e}"))?,
     );
@@ -33,11 +34,49 @@ fn build_macos_stt() -> Result<(), String> {
     let clang = resolve_clang()?;
     let sdk_path = command_stdout("xcrun", &["--show-sdk-path"])?;
 
-    let src_path = manifest_dir.join("src/voice/macos_stt.m");
-    let obj_path = out_dir.join("macos_stt.o");
-    let lib_path = out_dir.join("libagent_desk_macos_stt.a");
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    compile_objc_static_lib(
+        &manifest_dir,
+        &out_dir,
+        &clang,
+        &sdk_path,
+        clang_arch,
+        "src/voice/macos_stt.m",
+        "macos_stt.o",
+        "agent_desk_macos_stt",
+        &["Speech", "AVFoundation", "Foundation"],
+    )?;
+    compile_objc_static_lib(
+        &manifest_dir,
+        &out_dir,
+        &clang,
+        &sdk_path,
+        clang_arch,
+        "src/desktop_notifications/macos_notifications.m",
+        "macos_notifications.o",
+        "agent_desk_macos_notifications",
+        &["UserNotifications", "Foundation"],
+    )?;
+    Ok(())
+}
 
-    let status = Command::new(&clang)
+#[allow(clippy::too_many_arguments)]
+fn compile_objc_static_lib(
+    manifest_dir: &std::path::Path,
+    out_dir: &std::path::Path,
+    clang: &str,
+    sdk_path: &str,
+    clang_arch: &str,
+    src_rel: &str,
+    obj_name: &str,
+    lib_name: &str,
+    frameworks: &[&str],
+) -> Result<(), String> {
+    let src_path = manifest_dir.join(src_rel);
+    let obj_path = out_dir.join(obj_name);
+    let lib_path = out_dir.join(format!("lib{lib_name}.a"));
+
+    let status = Command::new(clang)
         .args([
             "-c",
             "-fobjc-arc",
@@ -49,7 +88,7 @@ fn build_macos_stt() -> Result<(), String> {
             "-arch",
             clang_arch,
             "-isysroot",
-            &sdk_path,
+            sdk_path,
             "-o",
         ])
         .arg(&obj_path)
@@ -70,11 +109,10 @@ fn build_macos_stt() -> Result<(), String> {
         return Err(format!("ar exited with status {ar_status}"));
     }
 
-    println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=agent_desk_macos_stt");
-    println!("cargo:rustc-link-lib=framework=Speech");
-    println!("cargo:rustc-link-lib=framework=AVFoundation");
-    println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=static={lib_name}");
+    for framework in frameworks {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
     Ok(())
 }
 

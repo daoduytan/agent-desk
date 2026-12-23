@@ -98,7 +98,7 @@ impl SettingsTab {
                 "Integrated coding agents, embedded logos, and discovered model catalogs."
             }
             Self::Notifications => {
-                "Lock-screen Web Push readiness for approvals, completions, and errors."
+                "macOS desktop alerts when Agent Desk is unfocused, plus Mobile Web Push readiness."
             }
             Self::Voice => {
                 "Spoken responses (macOS say), voice selection, and saved speech input preferences."
@@ -585,5 +585,12 @@ mod tests {
             agent_model_list_scrollbar_thumb(240.0, 4000.0, -9999.0).expect("thumb expected");
         assert!(height_clamped >= 24.0);
         assert!((top_clamped + height_clamped - 240.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn notifications_tab_description_covers_desktop_and_mobile_alerts() {
+        let desc = SettingsTab::Notifications.description();
+        assert!(desc.contains("macOS"));
+        assert!(desc.contains("Web Push"));
     }
 }
