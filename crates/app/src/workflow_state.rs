@@ -280,6 +280,7 @@ impl WorkflowStepDraft {
                     },
                     hidden_context: self.hidden_context.trim().to_string(),
                     target_status: String::new(),
+                    ..Default::default()
                 }
             }
             WorkflowStepKind::Checkpoint => WorkflowStepSpec {
@@ -1004,6 +1005,7 @@ impl WorkflowAttachDraft {
             input_title,
             input_description,
             steps,
+            ..Default::default()
         })
     }
 }
@@ -1651,6 +1653,7 @@ impl WorkflowRunLauncherDraft {
             input_title: self.input_title.trim().to_string(),
             input_description: self.input_description.trim().to_string(),
             steps,
+            ..Default::default()
         })
     }
 }
@@ -4722,6 +4725,7 @@ mod tests {
                 hidden_context: String::new(),
                 subagent_id: String::new(),
                 target_status: String::new(),
+                ..Default::default()
             }],
             created_at_ms: 0,
             updated_at_ms: 0,
@@ -4776,6 +4780,7 @@ mod tests {
                     hidden_context: String::new(),
                     subagent_id: String::new(),
                     target_status: String::new(),
+                    ..Default::default()
                 },
                 WorkflowStepSpec {
                     id: String::new(),
@@ -4790,6 +4795,7 @@ mod tests {
                     hidden_context: String::new(),
                     subagent_id: String::new(),
                     target_status: String::new(),
+                    ..Default::default()
                 },
             ],
             created_at_ms: 0,

@@ -24,14 +24,18 @@ pub const MAX_STEP_TITLE_CHARS: usize = 120;
 /// Maximum Unicode scalar characters retained from `{{prev_output}}` tail.
 pub const MAX_PREV_OUTPUT_CHARS: usize = 4000;
 
+/// Maximum Unicode scalar characters retained for raw AI planning output parsing.
+pub const MAX_PLANNING_OUTPUT_CHARS: usize = 256 * 1024;
+
 /// Maximum Unicode scalar characters allowed in an auto-created workflow session title.
 pub const MAX_WORKFLOW_SESSION_TITLE_CHARS: usize = 200;
 
 /// Maximum number of terminal workflow runs included in state snapshots.
 pub const MAX_FINISHED_WORKFLOW_RUNS_IN_STATE: usize = 30;
 
-/// Allowed target task statuses for legacy `update_task_status` steps.
-pub const VALID_WORKFLOW_TASK_STATUSES: [&str; 5] = ["todo", "reopen", "doing", "review", "done"];
+/// Allowed target task statuses for `update_task_status` steps.
+pub const VALID_WORKFLOW_TASK_STATUSES: [&str; 6] =
+    ["todo", "reopen", "doing", "review", "done", "failed"];
 
 static WORKFLOW_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -224,6 +228,12 @@ pub struct WorkflowStepSpec {
         deserialize_with = "deserialize_null_default"
     )]
     pub target_status: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub task_id: String,
 }
 
 /// Reusable multi-step workflow definition persisted in `state.db` or read from `hub.db`.
@@ -380,6 +390,14 @@ pub struct WorkflowRun {
         skip_serializing_if = "String::is_empty",
         deserialize_with = "deserialize_null_default"
     )]
+    pub feature_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub is_feature_planning: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub attached_session_id: String,
     #[serde(
         default,
@@ -526,11 +544,14 @@ pub fn tail_chars(text: &str, max_chars: usize) -> String {
 }
 
 /// Validates and normalizes workflow step specifications for templates or runs.
+///
+/// `_reject_non_antigravity` is retained for signature compatibility; multi-agent workflows are
+/// now accepted unconditionally.
 pub fn validate_workflow_step_specs(
     steps: &[WorkflowStepSpec],
     allow_empty: bool,
     is_template: bool,
-    reject_non_antigravity: bool,
+    _reject_non_antigravity: bool,
 ) -> Result<Vec<WorkflowStepSpec>, WorkflowError> {
     if steps.is_empty() {
         if allow_empty {
@@ -554,6 +575,7 @@ pub fn validate_workflow_step_specs(
             || sp.hidden_context.contains('\0')
             || sp.subagent_id.contains('\0')
             || sp.target_status.contains('\0')
+            || sp.task_id.contains('\0')
         {
             return Err(WorkflowError::InvalidInput {
                 code: "invalid_step",
@@ -581,6 +603,7 @@ pub fn validate_workflow_step_specs(
             id,
             title: clean_title.to_string(),
             kind: sp.kind,
+            task_id: sp.task_id.trim().to_string(),
             ..Default::default()
         };
 
@@ -742,19 +765,6 @@ pub fn validate_workflow_step_specs(
                     out.agent_type = None;
                     out.model.clear();
                 } else {
-                    if reject_non_antigravity
-                        && let Some(ref agent) = sp.agent_type
-                        && *agent != AgentType::Antigravity
-                    {
-                        return Err(WorkflowError::InvalidInput {
-                            code: "unsupported_agent",
-                            message: format!(
-                                "Chặng 4C-1 hiện chỉ hỗ trợ agent Antigravity (bước {} chọn {})",
-                                idx.saturating_add(1),
-                                agent.display_name()
-                            ),
-                        });
-                    }
                     out.agent_type = sp.agent_type.clone();
                     out.model = sp.model.trim().to_string();
                 }
@@ -1184,7 +1194,7 @@ mod tests {
             Some(WorkflowSessionMode::Continue)
         );
 
-        // Non-Antigravity agent is rejected when reject_non_antigravity == true.
+        // Non-Antigravity agents are accepted regardless of the legacy flag.
         let codex_step = WorkflowStepSpec {
             kind: WorkflowStepKind::AgentPrompt,
             prompt: "Run codex".to_string(),
@@ -1192,10 +1202,10 @@ mod tests {
             agent_type: Some(AgentType::Codex),
             ..Default::default()
         };
-        assert!(matches!(
-            validate_workflow_step_specs(std::slice::from_ref(&codex_step), false, false, true),
-            Err(WorkflowError::InvalidInput { .. })
-        ));
+        assert!(
+            validate_workflow_step_specs(std::slice::from_ref(&codex_step), false, false, true)
+                .is_ok()
+        );
         assert!(validate_workflow_step_specs(&[codex_step], false, false, false).is_ok());
 
         // NUL bytes in secondary step fields are rejected.
@@ -1250,5 +1260,52 @@ mod tests {
         assert_eq!(tail_chars(viet, 0), "");
         assert_eq!(tail_chars(viet, 7), "ăâêôơưđ");
         assert_eq!(tail_chars(viet, 100), viet);
+    }
+
+    #[test]
+    fn workflow_feature_fields_and_failed_task_status_roundtrip() {
+        assert_eq!(
+            VALID_WORKFLOW_TASK_STATUSES,
+            ["todo", "reopen", "doing", "review", "done", "failed"]
+        );
+
+        let step = WorkflowStepSpec {
+            id: "s-task".to_string(),
+            title: "Fail task".to_string(),
+            kind: WorkflowStepKind::UpdateTaskStatus,
+            target_status: "FAILED".to_string(),
+            task_id: "  task-123  ".to_string(),
+            ..Default::default()
+        };
+        let normalized = validate_workflow_step_specs(&[step], false, false, true).unwrap();
+        assert_eq!(normalized[0].target_status, "failed");
+        assert_eq!(normalized[0].task_id, "task-123");
+
+        let nul_task = WorkflowStepSpec {
+            kind: WorkflowStepKind::AgentPrompt,
+            prompt: "Do work".to_string(),
+            task_id: "task\0bad".to_string(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_workflow_step_specs(&[nul_task], false, false, true),
+            Err(WorkflowError::InvalidInput {
+                code: "invalid_step",
+                ..
+            })
+        ));
+
+        let run = WorkflowRun {
+            id: "wfr-feat-1".to_string(),
+            feature_id: "feat-42".to_string(),
+            is_feature_planning: true,
+            ..Default::default()
+        };
+        let val = serde_json::to_value(&run).unwrap();
+        assert_eq!(val["featureId"], "feat-42");
+        assert_eq!(val["isFeaturePlanning"], true);
+        let decoded: WorkflowRun = serde_json::from_value(val).unwrap();
+        assert_eq!(decoded.feature_id, "feat-42");
+        assert!(decoded.is_feature_planning);
     }
 }

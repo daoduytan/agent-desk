@@ -8,6 +8,8 @@ mod desktop_ux_view;
 mod diff_view;
 mod extensions_state;
 mod extensions_view;
+mod feature_state;
+mod feature_view;
 mod gitforge_state;
 mod gitforge_view;
 mod icons;

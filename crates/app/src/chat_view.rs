@@ -941,9 +941,8 @@ impl AgentDeskView {
                 | ChatViewMode::Diff
                 | ChatViewMode::Workflows
                 | ChatViewMode::PullRequests
-                | ChatViewMode::Extensions => {
-                    chat_empty_state_text(self.state.load_error.as_deref())
-                }
+                | ChatViewMode::Extensions
+                | ChatViewMode::Features => chat_empty_state_text(self.state.load_error.as_deref()),
             };
             div()
                 .flex_1()
@@ -1034,7 +1033,8 @@ impl AgentDeskView {
                             | ChatViewMode::Diff
                             | ChatViewMode::Workflows
                             | ChatViewMode::PullRequests
-                            | ChatViewMode::Extensions => view
+                            | ChatViewMode::Extensions
+                            | ChatViewMode::Features => view
                                 .state
                                 .selected_session_id
                                 .as_deref()
@@ -1111,7 +1111,8 @@ impl AgentDeskView {
                             | ChatViewMode::Diff
                             | ChatViewMode::Workflows
                             | ChatViewMode::PullRequests
-                            | ChatViewMode::Extensions => view
+                            | ChatViewMode::Extensions
+                            | ChatViewMode::Features => view
                                 .state
                                 .selected_session_id
                                 .as_deref()
@@ -1680,7 +1681,8 @@ impl AgentDeskView {
             | ChatViewMode::Diff
             | ChatViewMode::Workflows
             | ChatViewMode::PullRequests
-            | ChatViewMode::Extensions => self
+            | ChatViewMode::Extensions
+            | ChatViewMode::Features => self
                 .state
                 .selected_session_id
                 .as_deref()

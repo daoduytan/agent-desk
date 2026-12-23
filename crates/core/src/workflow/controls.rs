@@ -8,10 +8,11 @@ use crate::models::{CoreError, SessionStatus, deserialize_null_default};
 
 use super::WorkflowError;
 use super::engine::{
-    AdvanceEffects, AdvanceOutcome, BusyCheckOutcome, ERR_MSG_SESSION_ERROR, RunnerSessionCache,
-    WorkflowEngine, append_effects, append_unique_string, collect_missing_with_ancestors,
-    collect_run_session_ids, collect_spec_target_session_ids, current_epoch_ms,
-    extract_output_from_cache, fail_step_and_run_locked, same_workspace_path, valid_step_index,
+    AdvanceEffects, BusyCheckOutcome, ERR_MSG_SESSION_ERROR, PendingAdvance, RunnerSessionCache,
+    TaskHookEvent, TaskStatusCache, WorkflowEngine, append_unique_string,
+    collect_missing_with_ancestors, collect_run_session_ids, collect_spec_target_session_ids,
+    current_epoch_ms, extract_output_from_cache, fail_step_and_run_locked, run_terminal_hook_event,
+    same_workspace_path, split_advance_outcome, valid_step_index,
     validate_existing_step_guards_from_cache,
 };
 use super::models::{
@@ -350,17 +351,20 @@ impl WorkflowEngine {
         let note = input.note.trim().to_string();
 
         let mut cache = self.new_session_cache();
+        let mut task_cache = TaskStatusCache::default();
 
         enum ResumeStep {
             NeedFetch {
                 ids: Vec<String>,
                 need_output: bool,
+                need_raw_output: bool,
             },
             Done {
                 run: Box<WorkflowRun>,
                 eff: Option<AdvanceEffects>,
-                need_advance: Option<Vec<String>>,
+                pending_advance: Option<PendingAdvance>,
                 pushes: Vec<super::engine::WorkflowPushAlert>,
+                hook_events: Vec<TaskHookEvent>,
             },
         }
 
@@ -400,31 +404,43 @@ impl WorkflowEngine {
                 } else if run.waiting_current_turn
                     && !cache.has_entry(&run.current_session_id, true)
                 {
-                    Some((vec![run.current_session_id.clone()], true))
+                    Some((vec![run.current_session_id.clone()], true, false))
                 } else if !run.waiting_target_session_id.trim().is_empty()
                     && action != ResumeRunAction::Skip
                     && !cache.has_entry(&run.waiting_target_session_id, false)
                 {
-                    Some((vec![run.waiting_target_session_id.clone()], false))
+                    Some((vec![run.waiting_target_session_id.clone()], false, false))
                 } else if action != ResumeRunAction::Skip
                     && !guard.in_flight_dispatch.contains_key(&run.id)
                     && let Some(idx) = valid_step_index(&run)
                     && run.steps[idx].status == WorkflowStepStatus::Running
                     && !run.steps[idx].session_id.trim().is_empty()
-                    && !cache.has_entry(&run.steps[idx].session_id, true)
+                    && !cache.has_entry_with_raw(
+                        &run.steps[idx].session_id,
+                        true,
+                        run.is_feature_planning,
+                    )
                 {
-                    Some((vec![run.steps[idx].session_id.clone()], true))
+                    Some((
+                        vec![run.steps[idx].session_id.clone()],
+                        true,
+                        run.is_feature_planning,
+                    ))
                 } else {
                     let missing = collect_missing_with_ancestors(
                         &cache,
                         &collect_run_session_ids(&run),
                         false,
                     );
-                    (!missing.is_empty()).then_some((missing, false))
+                    (!missing.is_empty()).then_some((missing, false, false))
                 };
 
-                if let Some((ids, need_output)) = needed_fetch {
-                    ResumeStep::NeedFetch { ids, need_output }
+                if let Some((ids, need_output, need_raw_output)) = needed_fetch {
+                    ResumeStep::NeedFetch {
+                        ids,
+                        need_output,
+                        need_raw_output,
+                    }
                 } else if run.waiting_current_turn {
                     let sess_opt = cache.get_session(&run.current_session_id);
                     if cache.is_session_busy(&run.current_session_id) {
@@ -437,8 +453,9 @@ impl WorkflowEngine {
                         ResumeStep::Done {
                             run: Box::new(run),
                             eff: None,
-                            need_advance: None,
+                            pending_advance: None,
                             pushes: Vec::new(),
+                            hook_events: Vec::new(),
                         }
                     } else {
                         let fallback = sess_opt.as_ref().map(|s| s.summary.as_str()).unwrap_or("");
@@ -451,27 +468,22 @@ impl WorkflowEngine {
                         run.error_message.clear();
                         run.updated_at_ms = now_ms;
                         upsert_workflow_run(store, &run)?;
-                        match self.advance_run_locked_with_cache(
-                            &mut guard, store, &cache, &mut run, now_ms,
-                        )? {
-                            AdvanceOutcome::Ready(eff) => {
-                                self.rebuild_auto_approve_sessions_locked(store);
-                                ResumeStep::Done {
-                                    run: Box::new(run),
-                                    eff: Some(eff),
-                                    need_advance: None,
-                                    pushes: Vec::new(),
-                                }
-                            }
-                            AdvanceOutcome::NeedSessionInfo(missing) => {
-                                self.rebuild_auto_approve_sessions_locked(store);
-                                ResumeStep::Done {
-                                    run: Box::new(run),
-                                    eff: None,
-                                    need_advance: Some(missing),
-                                    pushes: Vec::new(),
-                                }
-                            }
+                        let outcome = self.advance_run_locked_with_cache(
+                            &mut guard,
+                            store,
+                            &cache,
+                            &mut task_cache,
+                            &mut run,
+                            now_ms,
+                        )?;
+                        let (eff, pending_advance) = split_advance_outcome(&run.id, outcome);
+                        self.rebuild_auto_approve_sessions_locked(store);
+                        ResumeStep::Done {
+                            run: Box::new(run),
+                            eff,
+                            pending_advance,
+                            pushes: Vec::new(),
+                            hook_events: Vec::new(),
                         }
                     }
                 } else if !run.waiting_target_session_id.trim().is_empty() {
@@ -492,27 +504,22 @@ impl WorkflowEngine {
                         run.error_message.clear();
                         run.updated_at_ms = now_ms;
                         upsert_workflow_run(store, &run)?;
-                        match self.advance_run_locked_with_cache(
-                            &mut guard, store, &cache, &mut run, now_ms,
-                        )? {
-                            AdvanceOutcome::Ready(eff) => {
-                                self.rebuild_auto_approve_sessions_locked(store);
-                                ResumeStep::Done {
-                                    run: Box::new(run),
-                                    eff: Some(eff),
-                                    need_advance: None,
-                                    pushes: Vec::new(),
-                                }
-                            }
-                            AdvanceOutcome::NeedSessionInfo(missing) => {
-                                self.rebuild_auto_approve_sessions_locked(store);
-                                ResumeStep::Done {
-                                    run: Box::new(run),
-                                    eff: None,
-                                    need_advance: Some(missing),
-                                    pushes: Vec::new(),
-                                }
-                            }
+                        let outcome = self.advance_run_locked_with_cache(
+                            &mut guard,
+                            store,
+                            &cache,
+                            &mut task_cache,
+                            &mut run,
+                            now_ms,
+                        )?;
+                        let (eff, pending_advance) = split_advance_outcome(&run.id, outcome);
+                        self.rebuild_auto_approve_sessions_locked(store);
+                        ResumeStep::Done {
+                            run: Box::new(run),
+                            eff,
+                            pending_advance,
+                            pushes: Vec::new(),
+                            hook_events: Vec::new(),
                         }
                     } else {
                         let target_exists = cache.session_exists(&wait_target);
@@ -540,8 +547,9 @@ impl WorkflowEngine {
                             ResumeStep::Done {
                                 run: Box::new(run),
                                 eff: None,
-                                need_advance: None,
+                                pending_advance: None,
                                 pushes: Vec::new(),
+                                hook_events: Vec::new(),
                             }
                         } else {
                             run.waiting_target_session_id.clear();
@@ -556,27 +564,22 @@ impl WorkflowEngine {
                             run.error_message.clear();
                             run.updated_at_ms = now_ms;
                             upsert_workflow_run(store, &run)?;
-                            match self.advance_run_locked_with_cache(
-                                &mut guard, store, &cache, &mut run, now_ms,
-                            )? {
-                                AdvanceOutcome::Ready(eff) => {
-                                    self.rebuild_auto_approve_sessions_locked(store);
-                                    ResumeStep::Done {
-                                        run: Box::new(run),
-                                        eff: Some(eff),
-                                        need_advance: None,
-                                        pushes: Vec::new(),
-                                    }
-                                }
-                                AdvanceOutcome::NeedSessionInfo(missing) => {
-                                    self.rebuild_auto_approve_sessions_locked(store);
-                                    ResumeStep::Done {
-                                        run: Box::new(run),
-                                        eff: None,
-                                        need_advance: Some(missing),
-                                        pushes: Vec::new(),
-                                    }
-                                }
+                            let outcome = self.advance_run_locked_with_cache(
+                                &mut guard,
+                                store,
+                                &cache,
+                                &mut task_cache,
+                                &mut run,
+                                now_ms,
+                            )?;
+                            let (eff, pending_advance) = split_advance_outcome(&run.id, outcome);
+                            self.rebuild_auto_approve_sessions_locked(store);
+                            ResumeStep::Done {
+                                run: Box::new(run),
+                                eff,
+                                pending_advance,
+                                pushes: Vec::new(),
+                                hook_events: Vec::new(),
                             }
                         }
                     }
@@ -586,27 +589,22 @@ impl WorkflowEngine {
                     run.error_message.clear();
                     run.updated_at_ms = now_ms;
                     upsert_workflow_run(store, &run)?;
-                    match self.advance_run_locked_with_cache(
-                        &mut guard, store, &cache, &mut run, now_ms,
-                    )? {
-                        AdvanceOutcome::Ready(eff) => {
-                            self.rebuild_auto_approve_sessions_locked(store);
-                            ResumeStep::Done {
-                                run: Box::new(run),
-                                eff: Some(eff),
-                                need_advance: None,
-                                pushes: Vec::new(),
-                            }
-                        }
-                        AdvanceOutcome::NeedSessionInfo(missing) => {
-                            self.rebuild_auto_approve_sessions_locked(store);
-                            ResumeStep::Done {
-                                run: Box::new(run),
-                                eff: None,
-                                need_advance: Some(missing),
-                                pushes: Vec::new(),
-                            }
-                        }
+                    let outcome = self.advance_run_locked_with_cache(
+                        &mut guard,
+                        store,
+                        &cache,
+                        &mut task_cache,
+                        &mut run,
+                        now_ms,
+                    )?;
+                    let (eff, pending_advance) = split_advance_outcome(&run.id, outcome);
+                    self.rebuild_auto_approve_sessions_locked(store);
+                    ResumeStep::Done {
+                        run: Box::new(run),
+                        eff,
+                        pending_advance,
+                        pushes: Vec::new(),
+                        hook_events: Vec::new(),
                     }
                 } else if run.current_step_index < 0 {
                     return Err(WorkflowError::InvalidTransition {
@@ -647,27 +645,22 @@ impl WorkflowEngine {
                         run.error_message.clear();
                         run.updated_at_ms = now_ms;
                         upsert_workflow_run(store, &run)?;
-                        match self.advance_run_locked_with_cache(
-                            &mut guard, store, &cache, &mut run, now_ms,
-                        )? {
-                            AdvanceOutcome::Ready(eff) => {
-                                self.rebuild_auto_approve_sessions_locked(store);
-                                ResumeStep::Done {
-                                    run: Box::new(run),
-                                    eff: Some(eff),
-                                    need_advance: None,
-                                    pushes: Vec::new(),
-                                }
-                            }
-                            AdvanceOutcome::NeedSessionInfo(missing) => {
-                                self.rebuild_auto_approve_sessions_locked(store);
-                                ResumeStep::Done {
-                                    run: Box::new(run),
-                                    eff: None,
-                                    need_advance: Some(missing),
-                                    pushes: Vec::new(),
-                                }
-                            }
+                        let outcome = self.advance_run_locked_with_cache(
+                            &mut guard,
+                            store,
+                            &cache,
+                            &mut task_cache,
+                            &mut run,
+                            now_ms,
+                        )?;
+                        let (eff, pending_advance) = split_advance_outcome(&run.id, outcome);
+                        self.rebuild_auto_approve_sessions_locked(store);
+                        ResumeStep::Done {
+                            run: Box::new(run),
+                            eff,
+                            pending_advance,
+                            pushes: Vec::new(),
+                            hook_events: Vec::new(),
                         }
                     } else {
                         match step_status {
@@ -689,27 +682,23 @@ impl WorkflowEngine {
                                 run.error_message.clear();
                                 run.updated_at_ms = now_ms;
                                 upsert_workflow_run(store, &run)?;
-                                match self.advance_run_locked_with_cache(
-                                    &mut guard, store, &cache, &mut run, now_ms,
-                                )? {
-                                    AdvanceOutcome::Ready(eff) => {
-                                        self.rebuild_auto_approve_sessions_locked(store);
-                                        ResumeStep::Done {
-                                            run: Box::new(run),
-                                            eff: Some(eff),
-                                            need_advance: None,
-                                            pushes: Vec::new(),
-                                        }
-                                    }
-                                    AdvanceOutcome::NeedSessionInfo(missing) => {
-                                        self.rebuild_auto_approve_sessions_locked(store);
-                                        ResumeStep::Done {
-                                            run: Box::new(run),
-                                            eff: None,
-                                            need_advance: Some(missing),
-                                            pushes: Vec::new(),
-                                        }
-                                    }
+                                let outcome = self.advance_run_locked_with_cache(
+                                    &mut guard,
+                                    store,
+                                    &cache,
+                                    &mut task_cache,
+                                    &mut run,
+                                    now_ms,
+                                )?;
+                                let (eff, pending_advance) =
+                                    split_advance_outcome(&run.id, outcome);
+                                self.rebuild_auto_approve_sessions_locked(store);
+                                ResumeStep::Done {
+                                    run: Box::new(run),
+                                    eff,
+                                    pending_advance,
+                                    pushes: Vec::new(),
+                                    hook_events: Vec::new(),
                                 }
                             }
                             WorkflowStepStatus::Running => {
@@ -723,8 +712,9 @@ impl WorkflowEngine {
                                     ResumeStep::Done {
                                         run: Box::new(run),
                                         eff: None,
-                                        need_advance: None,
+                                        pending_advance: None,
                                         pushes: Vec::new(),
+                                        hook_events: Vec::new(),
                                     }
                                 } else {
                                     let sid = run.steps[idx].session_id.trim().to_string();
@@ -740,42 +730,56 @@ impl WorkflowEngine {
                                         ResumeStep::Done {
                                             run: Box::new(run),
                                             eff: None,
-                                            need_advance: None,
+                                            pending_advance: None,
                                             pushes: Vec::new(),
+                                            hook_events: Vec::new(),
                                         }
                                     } else if let Some(ref sess) = sess_opt
                                         && sess.status == SessionStatus::Idle
                                     {
-                                        let output =
-                                            extract_output_from_cache(&cache, &sid, &sess.summary);
+                                        let (output, hook_output) =
+                                            super::engine::extract_step_outputs_from_cache(
+                                                &cache,
+                                                &run,
+                                                &sid,
+                                                &sess.summary,
+                                            );
                                         run.status = WorkflowRunStatus::Running;
                                         run.pause_reason.clear();
                                         run.error_message.clear();
-                                        super::engine::complete_step_locked(
-                                            &mut run, idx, output, now_ms,
-                                        );
+                                        let completed_ev =
+                                            super::engine::complete_step_with_hook_output_locked(
+                                                &mut run,
+                                                idx,
+                                                output,
+                                                hook_output,
+                                                now_ms,
+                                            );
                                         upsert_workflow_run(store, &run)?;
-                                        match self.advance_run_locked_with_cache(
-                                            &mut guard, store, &cache, &mut run, now_ms,
-                                        )? {
-                                            AdvanceOutcome::Ready(eff) => {
-                                                self.rebuild_auto_approve_sessions_locked(store);
-                                                ResumeStep::Done {
-                                                    run: Box::new(run),
-                                                    eff: Some(eff),
-                                                    need_advance: None,
-                                                    pushes: Vec::new(),
-                                                }
-                                            }
-                                            AdvanceOutcome::NeedSessionInfo(missing) => {
-                                                self.rebuild_auto_approve_sessions_locked(store);
-                                                ResumeStep::Done {
-                                                    run: Box::new(run),
-                                                    eff: None,
-                                                    need_advance: Some(missing),
-                                                    pushes: Vec::new(),
-                                                }
-                                            }
+                                        let outcome = self.advance_run_locked_with_cache(
+                                            &mut guard,
+                                            store,
+                                            &cache,
+                                            &mut task_cache,
+                                            &mut run,
+                                            now_ms,
+                                        )?;
+                                        let (eff, pending_advance) =
+                                            split_advance_outcome(&run.id, outcome);
+                                        let mut combined = AdvanceEffects {
+                                            hook_events: vec![completed_ev],
+                                            ..AdvanceEffects::default()
+                                        };
+                                        if let Some(e) = eff {
+                                            super::engine::append_effects(&mut combined, e);
+                                        }
+                                        self.rebuild_auto_approve_sessions_locked(store);
+                                        ResumeStep::Done {
+                                            run: Box::new(run),
+                                            eff: Some(combined),
+                                            pending_advance,
+                                            pushes: Vec::new(),
+                                            hook_events: Vec::new(),
                                         }
                                     } else if let Some(ref sess) = sess_opt
                                         && sess.status == SessionStatus::Error
@@ -785,15 +789,16 @@ impl WorkflowEngine {
                                         } else {
                                             sess.summary.trim()
                                         };
-                                        let alert =
+                                        let (alert, events) =
                                             fail_step_and_run_locked(&mut run, idx, msg, now_ms);
                                         upsert_workflow_run(store, &run)?;
                                         self.rebuild_auto_approve_sessions_locked(store);
                                         ResumeStep::Done {
                                             run: Box::new(run),
                                             eff: None,
-                                            need_advance: None,
+                                            pending_advance: None,
                                             pushes: vec![alert],
+                                            hook_events: events.to_vec(),
                                         }
                                     } else {
                                         {
@@ -814,27 +819,23 @@ impl WorkflowEngine {
                                         run.error_message.clear();
                                         run.updated_at_ms = now_ms;
                                         upsert_workflow_run(store, &run)?;
-                                        match self.advance_run_locked_with_cache(
-                                            &mut guard, store, &cache, &mut run, now_ms,
-                                        )? {
-                                            AdvanceOutcome::Ready(eff) => {
-                                                self.rebuild_auto_approve_sessions_locked(store);
-                                                ResumeStep::Done {
-                                                    run: Box::new(run),
-                                                    eff: Some(eff),
-                                                    need_advance: None,
-                                                    pushes: Vec::new(),
-                                                }
-                                            }
-                                            AdvanceOutcome::NeedSessionInfo(missing) => {
-                                                self.rebuild_auto_approve_sessions_locked(store);
-                                                ResumeStep::Done {
-                                                    run: Box::new(run),
-                                                    eff: None,
-                                                    need_advance: Some(missing),
-                                                    pushes: Vec::new(),
-                                                }
-                                            }
+                                        let outcome = self.advance_run_locked_with_cache(
+                                            &mut guard,
+                                            store,
+                                            &cache,
+                                            &mut task_cache,
+                                            &mut run,
+                                            now_ms,
+                                        )?;
+                                        let (eff, pending_advance) =
+                                            split_advance_outcome(&run.id, outcome);
+                                        self.rebuild_auto_approve_sessions_locked(store);
+                                        ResumeStep::Done {
+                                            run: Box::new(run),
+                                            eff,
+                                            pending_advance,
+                                            pushes: Vec::new(),
+                                            hook_events: Vec::new(),
                                         }
                                     }
                                 }
@@ -845,27 +846,23 @@ impl WorkflowEngine {
                                 run.error_message.clear();
                                 run.updated_at_ms = now_ms;
                                 upsert_workflow_run(store, &run)?;
-                                match self.advance_run_locked_with_cache(
-                                    &mut guard, store, &cache, &mut run, now_ms,
-                                )? {
-                                    AdvanceOutcome::Ready(eff) => {
-                                        self.rebuild_auto_approve_sessions_locked(store);
-                                        ResumeStep::Done {
-                                            run: Box::new(run),
-                                            eff: Some(eff),
-                                            need_advance: None,
-                                            pushes: Vec::new(),
-                                        }
-                                    }
-                                    AdvanceOutcome::NeedSessionInfo(missing) => {
-                                        self.rebuild_auto_approve_sessions_locked(store);
-                                        ResumeStep::Done {
-                                            run: Box::new(run),
-                                            eff: None,
-                                            need_advance: Some(missing),
-                                            pushes: Vec::new(),
-                                        }
-                                    }
+                                let outcome = self.advance_run_locked_with_cache(
+                                    &mut guard,
+                                    store,
+                                    &cache,
+                                    &mut task_cache,
+                                    &mut run,
+                                    now_ms,
+                                )?;
+                                let (eff, pending_advance) =
+                                    split_advance_outcome(&run.id, outcome);
+                                self.rebuild_auto_approve_sessions_locked(store);
+                                ResumeStep::Done {
+                                    run: Box::new(run),
+                                    eff,
+                                    pending_advance,
+                                    pushes: Vec::new(),
+                                    hook_events: Vec::new(),
                                 }
                             }
                             WorkflowStepStatus::Waiting => {
@@ -880,40 +877,46 @@ impl WorkflowEngine {
             };
 
             match step {
-                ResumeStep::NeedFetch { ids, need_output } => {
-                    self.populate_cache(&mut cache, &ids, need_output);
+                ResumeStep::NeedFetch {
+                    ids,
+                    need_output,
+                    need_raw_output,
+                } => {
+                    self.populate_cache_with_raw(&mut cache, &ids, need_output, need_raw_output);
                 }
                 ResumeStep::Done {
                     run,
                     eff,
-                    need_advance,
+                    pending_advance,
                     pushes,
+                    hook_events,
                 } => {
-                    step_result = Some((*run, eff, need_advance, pushes));
+                    step_result = Some((*run, eff, pending_advance, pushes, hook_events));
                     break;
                 }
             }
         }
 
-        let (mut run_out, mut eff_opt, need_advance, pushes) = step_result.ok_or_else(|| {
-            WorkflowError::RunnerUnavailable(
-                "Workflow session resolution retry limit reached".into(),
-            )
-        })?;
+        let (mut run_out, mut eff_opt, pending_advance, pushes, hook_events) = step_result
+            .ok_or_else(|| {
+                WorkflowError::RunnerUnavailable(
+                    "Workflow session resolution retry limit reached".into(),
+                )
+            })?;
 
-        if let Some(missing) = need_advance {
-            self.populate_cache(&mut cache, &missing, false);
-            if let Some((advanced_run, extra_eff)) =
-                self.advance_persisted_run_loop(&run_out.id, now_ms, &mut cache)
-            {
-                run_out = advanced_run;
-                let mut combined = eff_opt.unwrap_or_default();
-                append_effects(&mut combined, extra_eff);
-                eff_opt = Some(combined);
-            }
+        if let Some(pending) = pending_advance {
+            self.finish_pending_advance(
+                pending,
+                now_ms,
+                &mut cache,
+                &mut task_cache,
+                &mut run_out,
+                &mut eff_opt,
+            );
         }
 
         self.notify_state_changed();
+        self.emit_hook_events(hook_events);
         for alert in pushes {
             self.send_push(alert);
         }
@@ -950,13 +953,14 @@ impl WorkflowEngine {
             .unwrap_or(WorkflowRetrySessionMode::Reuse);
 
         let mut cache = self.new_session_cache();
+        let mut task_cache = TaskStatusCache::default();
 
         enum CheckpointStep {
             NeedFetch(Vec<String>),
             Done {
                 run: Box<WorkflowRun>,
                 eff: Option<AdvanceEffects>,
-                need_advance: Option<Vec<String>>,
+                pending_advance: Option<PendingAdvance>,
             },
         }
 
@@ -1028,25 +1032,21 @@ impl WorkflowEngine {
                                 run.error_message.clear();
                                 run.updated_at_ms = now_ms;
                                 upsert_workflow_run(store, &run)?;
-                                match self.advance_run_locked_with_cache(
-                                    &mut guard, store, &cache, &mut run, now_ms,
-                                )? {
-                                    AdvanceOutcome::Ready(eff) => {
-                                        self.rebuild_auto_approve_sessions_locked(store);
-                                        CheckpointStep::Done {
-                                            run: Box::new(run),
-                                            eff: Some(eff),
-                                            need_advance: None,
-                                        }
-                                    }
-                                    AdvanceOutcome::NeedSessionInfo(missing) => {
-                                        self.rebuild_auto_approve_sessions_locked(store);
-                                        CheckpointStep::Done {
-                                            run: Box::new(run),
-                                            eff: None,
-                                            need_advance: Some(missing),
-                                        }
-                                    }
+                                let outcome = self.advance_run_locked_with_cache(
+                                    &mut guard,
+                                    store,
+                                    &cache,
+                                    &mut task_cache,
+                                    &mut run,
+                                    now_ms,
+                                )?;
+                                let (eff, pending_advance) =
+                                    split_advance_outcome(&run.id, outcome);
+                                self.rebuild_auto_approve_sessions_locked(store);
+                                CheckpointStep::Done {
+                                    run: Box::new(run),
+                                    eff,
+                                    pending_advance,
                                 }
                             }
                             CheckpointDecisionAction::Retry => {
@@ -1120,25 +1120,21 @@ impl WorkflowEngine {
                                 run.error_message.clear();
                                 run.updated_at_ms = now_ms;
                                 upsert_workflow_run(store, &run)?;
-                                match self.advance_run_locked_with_cache(
-                                    &mut guard, store, &cache, &mut run, now_ms,
-                                )? {
-                                    AdvanceOutcome::Ready(eff) => {
-                                        self.rebuild_auto_approve_sessions_locked(store);
-                                        CheckpointStep::Done {
-                                            run: Box::new(run),
-                                            eff: Some(eff),
-                                            need_advance: None,
-                                        }
-                                    }
-                                    AdvanceOutcome::NeedSessionInfo(missing) => {
-                                        self.rebuild_auto_approve_sessions_locked(store);
-                                        CheckpointStep::Done {
-                                            run: Box::new(run),
-                                            eff: None,
-                                            need_advance: Some(missing),
-                                        }
-                                    }
+                                let outcome = self.advance_run_locked_with_cache(
+                                    &mut guard,
+                                    store,
+                                    &cache,
+                                    &mut task_cache,
+                                    &mut run,
+                                    now_ms,
+                                )?;
+                                let (eff, pending_advance) =
+                                    split_advance_outcome(&run.id, outcome);
+                                self.rebuild_auto_approve_sessions_locked(store);
+                                CheckpointStep::Done {
+                                    run: Box::new(run),
+                                    eff,
+                                    pending_advance,
                                 }
                             }
                         }
@@ -1152,13 +1148,15 @@ impl WorkflowEngine {
                     guard.in_flight_dispatch.remove(&run.id);
                     self.rebuild_auto_approve_sessions_locked(store);
                     let cleanup_rid = run.id.clone();
+                    let terminal_ev = run_terminal_hook_event(&run, now_ms);
                     CheckpointStep::Done {
                         run: Box::new(run),
                         eff: Some(AdvanceEffects {
+                            hook_events: vec![terminal_ev],
                             cleanup_run_ids: vec![cleanup_rid],
                             ..AdvanceEffects::default()
                         }),
-                        need_advance: None,
+                        pending_advance: None,
                     }
                 }
             };
@@ -1170,30 +1168,29 @@ impl WorkflowEngine {
                 CheckpointStep::Done {
                     run,
                     eff,
-                    need_advance,
+                    pending_advance,
                 } => {
-                    step_result = Some((*run, eff, need_advance));
+                    step_result = Some((*run, eff, pending_advance));
                     break;
                 }
             }
         }
 
-        let (mut run_out, mut eff_opt, need_advance) = step_result.ok_or_else(|| {
+        let (mut run_out, mut eff_opt, pending_advance) = step_result.ok_or_else(|| {
             WorkflowError::RunnerUnavailable(
                 "Workflow session resolution retry limit reached".into(),
             )
         })?;
 
-        if let Some(missing) = need_advance {
-            self.populate_cache(&mut cache, &missing, false);
-            if let Some((advanced_run, extra_eff)) =
-                self.advance_persisted_run_loop(&run_out.id, now_ms, &mut cache)
-            {
-                run_out = advanced_run;
-                let mut combined = eff_opt.unwrap_or_default();
-                append_effects(&mut combined, extra_eff);
-                eff_opt = Some(combined);
-            }
+        if let Some(pending) = pending_advance {
+            self.finish_pending_advance(
+                pending,
+                now_ms,
+                &mut cache,
+                &mut task_cache,
+                &mut run_out,
+                &mut eff_opt,
+            );
         }
 
         self.notify_state_changed();
@@ -1220,7 +1217,7 @@ impl WorkflowEngine {
             });
         }
 
-        let (run_out, session_to_stop, wake_sid) = {
+        let (run_out, session_to_stop, wake_sid, terminal_ev) = {
             let mut guard = self.lock_mu();
             let mut run = get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| {
                 WorkflowError::NotFound {
@@ -1251,7 +1248,8 @@ impl WorkflowEngine {
             upsert_workflow_run(store, &run)?;
             guard.in_flight_dispatch.remove(&run.id);
             self.rebuild_auto_approve_sessions_locked(store);
-            (run, session_to_stop, wake_sid)
+            let terminal_ev = run_terminal_hook_event(&run, now_ms);
+            (run, session_to_stop, wake_sid, terminal_ev)
         };
 
         // Run is now `Cancelled`: drop workflow uploads not referenced by live sessions.
@@ -1262,6 +1260,7 @@ impl WorkflowEngine {
         {
             let _ = runner.stop_session(sid);
         }
+        self.emit_hook_events(vec![terminal_ev]);
         let wake_eff = if let Some(ref sid) = wake_sid {
             let mut cache = self.new_session_cache();
             let (woke, eff) = self.wake_waiting_target_loop(sid, now_ms, &mut cache);
@@ -1316,7 +1315,7 @@ impl WorkflowEngine {
 
         // Phase 2 — structural validation + runner attachment resolution OUTSIDE `mu`
         // (runner may touch SQLite/filesystem; `mu` must never be held across it).
-        let mut norm_specs = validate_workflow_step_specs(&steps, allow_empty, false, true)?;
+        let mut norm_specs = validate_workflow_step_specs(&steps, allow_empty, false, false)?;
 
         let mut cache = self.new_session_cache();
         let mut warm_ids = collect_spec_target_session_ids(&norm_specs);
@@ -1357,12 +1356,13 @@ impl WorkflowEngine {
             }
         }
 
+        let mut task_cache = TaskStatusCache::default();
         enum UpdateStepsPhase {
             NeedFetch(Vec<String>),
             Done {
                 run: Box<WorkflowRun>,
                 eff: Option<AdvanceEffects>,
-                need_advance: Option<Vec<String>>,
+                pending_advance: Option<PendingAdvance>,
                 keep_ids: HashSet<String>,
             },
         }
@@ -1471,13 +1471,16 @@ impl WorkflowEngine {
                         return Err(WorkflowError::Storage(core_err));
                     }
 
-                    let (eff, need_advance) = if should_advance {
-                        match self.advance_after_event_locked_with_cache(
-                            &mut guard, store, &cache, &mut run, now_ms,
-                        ) {
-                            AdvanceOutcome::Ready(e) => (Some(e), None),
-                            AdvanceOutcome::NeedSessionInfo(m) => (None, Some(m)),
-                        }
+                    let (eff, pending_advance) = if should_advance {
+                        let outcome = self.advance_after_event_locked_with_cache(
+                            &mut guard,
+                            store,
+                            &cache,
+                            &mut task_cache,
+                            &mut run,
+                            now_ms,
+                        );
+                        split_advance_outcome(&run.id, outcome)
                     } else {
                         (None, None)
                     };
@@ -1485,7 +1488,7 @@ impl WorkflowEngine {
                     UpdateStepsPhase::Done {
                         run: Box::new(run),
                         eff,
-                        need_advance,
+                        pending_advance,
                         keep_ids,
                     }
                 }
@@ -1498,35 +1501,35 @@ impl WorkflowEngine {
                 UpdateStepsPhase::Done {
                     run,
                     eff,
-                    need_advance,
+                    pending_advance,
                     keep_ids,
                 } => {
-                    step_result = Some((*run, eff, need_advance, keep_ids));
+                    step_result = Some((*run, eff, pending_advance, keep_ids));
                     break;
                 }
             }
         }
 
-        let (mut run_out, mut eff_opt, need_advance, keep_ids) = step_result.ok_or_else(|| {
-            WorkflowError::RunnerUnavailable(
-                "Workflow session resolution retry limit reached".into(),
-            )
-        })?;
+        let (mut run_out, mut eff_opt, pending_advance, keep_ids) =
+            step_result.ok_or_else(|| {
+                WorkflowError::RunnerUnavailable(
+                    "Workflow session resolution retry limit reached".into(),
+                )
+            })?;
 
         // Delete workflow uploads dropped from the editable tail (outside `mu`).
         // Records still referenced by live sessions or bound sessions are kept.
         let _ = crate::attachments::delete_unbound_workflow_attachments(store, rid, &keep_ids);
 
-        if let Some(missing) = need_advance {
-            self.populate_cache(&mut cache, &missing, false);
-            if let Some((advanced_run, extra_eff)) =
-                self.advance_persisted_run_loop(&run_out.id, now_ms, &mut cache)
-            {
-                run_out = advanced_run;
-                let mut combined = eff_opt.unwrap_or_default();
-                append_effects(&mut combined, extra_eff);
-                eff_opt = Some(combined);
-            }
+        if let Some(pending) = pending_advance {
+            self.finish_pending_advance(
+                pending,
+                now_ms,
+                &mut cache,
+                &mut task_cache,
+                &mut run_out,
+                &mut eff_opt,
+            );
         }
 
         self.notify_state_changed();
@@ -1579,13 +1582,14 @@ impl WorkflowEngine {
         let node_id = input.node_id.trim().to_string();
 
         let mut cache = self.new_session_cache();
+        let mut task_cache = TaskStatusCache::default();
 
         enum UpdateProjectPhase {
             NeedFetch(Vec<String>),
             Done {
                 run: Box<WorkflowRun>,
                 eff: Option<AdvanceEffects>,
-                need_advance: Option<Vec<String>>,
+                pending_advance: Option<PendingAdvance>,
             },
         }
 
@@ -1654,13 +1658,16 @@ impl WorkflowEngine {
                         && valid_step_index(&run).is_some_and(|idx| {
                             run.steps[idx].status == WorkflowStepStatus::Pending
                         });
-                    let (eff, need_advance) = if should_advance {
-                        match self.advance_after_event_locked_with_cache(
-                            &mut guard, store, &cache, &mut run, now_ms,
-                        ) {
-                            AdvanceOutcome::Ready(e) => (Some(e), None),
-                            AdvanceOutcome::NeedSessionInfo(m) => (None, Some(m)),
-                        }
+                    let (eff, pending_advance) = if should_advance {
+                        let outcome = self.advance_after_event_locked_with_cache(
+                            &mut guard,
+                            store,
+                            &cache,
+                            &mut task_cache,
+                            &mut run,
+                            now_ms,
+                        );
+                        split_advance_outcome(&run.id, outcome)
                     } else {
                         (None, None)
                     };
@@ -1668,7 +1675,7 @@ impl WorkflowEngine {
                     UpdateProjectPhase::Done {
                         run: Box::new(run),
                         eff,
-                        need_advance,
+                        pending_advance,
                     }
                 }
             };
@@ -1680,30 +1687,29 @@ impl WorkflowEngine {
                 UpdateProjectPhase::Done {
                     run,
                     eff,
-                    need_advance,
+                    pending_advance,
                 } => {
-                    step_result = Some((*run, eff, need_advance));
+                    step_result = Some((*run, eff, pending_advance));
                     break;
                 }
             }
         }
 
-        let (mut run_out, mut eff_opt, need_advance) = step_result.ok_or_else(|| {
+        let (mut run_out, mut eff_opt, pending_advance) = step_result.ok_or_else(|| {
             WorkflowError::RunnerUnavailable(
                 "Workflow session resolution retry limit reached".into(),
             )
         })?;
 
-        if let Some(missing) = need_advance {
-            self.populate_cache(&mut cache, &missing, false);
-            if let Some((advanced_run, extra_eff)) =
-                self.advance_persisted_run_loop(&run_out.id, now_ms, &mut cache)
-            {
-                run_out = advanced_run;
-                let mut combined = eff_opt.unwrap_or_default();
-                append_effects(&mut combined, extra_eff);
-                eff_opt = Some(combined);
-            }
+        if let Some(pending) = pending_advance {
+            self.finish_pending_advance(
+                pending,
+                now_ms,
+                &mut cache,
+                &mut task_cache,
+                &mut run_out,
+                &mut eff_opt,
+            );
         }
 
         self.notify_state_changed();

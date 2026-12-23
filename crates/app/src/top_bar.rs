@@ -15,9 +15,10 @@ use crate::ui_kit;
 use crate::view::AgentDeskView;
 use crate::workflow_state::WorkflowTab;
 
-/// Identifiers for the three tools exposed in the top-bar dropdown.
+/// Identifiers for the four tools exposed in the top-bar dropdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolMenuId {
+    Features,
     Workflows,
     PullRequests,
     Extensions,
@@ -26,6 +27,7 @@ pub enum ToolMenuId {
 impl ToolMenuId {
     pub fn view_mode(self) -> ChatViewMode {
         match self {
+            Self::Features => ChatViewMode::Features,
             Self::Workflows => ChatViewMode::Workflows,
             Self::PullRequests => ChatViewMode::PullRequests,
             Self::Extensions => ChatViewMode::Extensions,
@@ -57,6 +59,10 @@ pub struct ToolMenuItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopBarToolsInput {
     pub chat_view_mode: ChatViewMode,
+    pub features_offline: bool,
+    pub active_feature_count: usize,
+    pub has_waiting_feature_confirm: bool,
+    pub has_running_feature: bool,
     pub workflows_offline: bool,
     pub active_workflow_runs: usize,
     pub has_waiting_checkpoint: bool,
@@ -68,7 +74,7 @@ pub struct TopBarToolsInput {
 pub struct TopBarToolsModel {
     pub trigger_label: &'static str,
     pub trigger_active: bool,
-    pub items: [ToolMenuItem; 3],
+    pub items: [ToolMenuItem; 4],
 }
 
 /// Formats open PR/MR count for compact badges; hides `0` and caps above `99`.
@@ -84,6 +90,16 @@ pub fn format_pr_badge(count: usize) -> Option<String> {
 
 /// Builds the top-bar Tools dropdown model from current workspace flags.
 pub fn build_top_bar_tools_model(input: TopBarToolsInput) -> TopBarToolsModel {
+    let feat_dot = if input.has_waiting_feature_confirm {
+        ToolDotKind::Amber
+    } else if input.features_offline {
+        ToolDotKind::Muted
+    } else if input.has_running_feature {
+        ToolDotKind::Positive
+    } else {
+        ToolDotKind::None
+    };
+
     let wf_dot = if input.has_waiting_checkpoint {
         ToolDotKind::Amber
     } else if input.workflows_offline {
@@ -94,15 +110,25 @@ pub fn build_top_bar_tools_model(input: TopBarToolsInput) -> TopBarToolsModel {
         ToolDotKind::None
     };
 
+    let feat_active = input.chat_view_mode == ChatViewMode::Features;
     let wf_active = input.chat_view_mode == ChatViewMode::Workflows;
     let pr_active = input.chat_view_mode == ChatViewMode::PullRequests;
     let ext_active = input.chat_view_mode == ChatViewMode::Extensions;
-    let trigger_active = wf_active || pr_active || ext_active;
+    let trigger_active = feat_active || wf_active || pr_active || ext_active;
 
     TopBarToolsModel {
         trigger_label: "…",
         trigger_active,
         items: [
+            ToolMenuItem {
+                id: ToolMenuId::Features,
+                label: "Features",
+                icon: IconName::Layers,
+                active: feat_active,
+                dot: feat_dot,
+                count_label: (input.active_feature_count > 0)
+                    .then(|| input.active_feature_count.to_string()),
+            },
             ToolMenuItem {
                 id: ToolMenuId::Workflows,
                 label: "Workflows",
@@ -187,8 +213,14 @@ impl AgentDeskView {
             .runs
             .iter()
             .any(|run| run.status == WorkflowRunStatus::WaitingCheckpoint);
+        let feat_summary =
+            crate::feature_state::top_bar_feature_indicators(&self.state.features.features);
         build_top_bar_tools_model(TopBarToolsInput {
             chat_view_mode: self.state.chat_view_mode.clone(),
+            features_offline: self.state.features.offline_unavailable,
+            active_feature_count: feat_summary.active_count,
+            has_waiting_feature_confirm: feat_summary.has_waiting_confirm,
+            has_running_feature: feat_summary.has_running,
             workflows_offline: self.state.workflows.offline_unavailable,
             active_workflow_runs: self.state.active_workflow_runs_count(),
             has_waiting_checkpoint,
@@ -209,6 +241,9 @@ impl AgentDeskView {
             self.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
         } else {
             match tool_id {
+                ToolMenuId::Features => {
+                    self.handle_open_features(None, window, cx);
+                }
                 ToolMenuId::Workflows => {
                     self.handle_open_workflows(WorkflowTab::Runs, None, window, cx);
                 }
@@ -456,9 +491,13 @@ mod tests {
     }
 
     #[test]
-    fn build_model_uses_ellipsis_trigger_and_three_items() {
+    fn build_model_uses_ellipsis_trigger_and_four_items() {
         let model = build_top_bar_tools_model(TopBarToolsInput {
             chat_view_mode: ChatViewMode::Chat,
+            features_offline: false,
+            active_feature_count: 0,
+            has_waiting_feature_confirm: false,
+            has_running_feature: false,
             workflows_offline: false,
             active_workflow_runs: 0,
             has_waiting_checkpoint: false,
@@ -466,18 +505,72 @@ mod tests {
         });
         assert_eq!(model.trigger_label, "…");
         assert!(!model.trigger_active);
-        assert_eq!(model.items.len(), 3);
-        assert_eq!(model.items[0].id, ToolMenuId::Workflows);
-        assert_eq!(model.items[1].id, ToolMenuId::PullRequests);
-        assert_eq!(model.items[2].id, ToolMenuId::Extensions);
+        assert_eq!(model.items.len(), 4);
+        assert_eq!(model.items[0].id, ToolMenuId::Features);
+        assert_eq!(model.items[1].id, ToolMenuId::Workflows);
+        assert_eq!(model.items[2].id, ToolMenuId::PullRequests);
+        assert_eq!(model.items[3].id, ToolMenuId::Extensions);
         assert!(model.items.iter().all(|item| !item.active));
         assert!(model.items.iter().all(|item| item.count_label.is_none()));
+    }
+
+    #[test]
+    fn top_bar_includes_features_tool_with_active_count_and_amber_dot() {
+        let waiting = build_top_bar_tools_model(TopBarToolsInput {
+            chat_view_mode: ChatViewMode::Features,
+            features_offline: true,
+            active_feature_count: 2,
+            has_waiting_feature_confirm: true,
+            has_running_feature: true,
+            workflows_offline: false,
+            active_workflow_runs: 0,
+            has_waiting_checkpoint: false,
+            open_pr_count: 0,
+        });
+        assert_eq!(waiting.items.len(), 4);
+        assert!(waiting.trigger_active);
+        assert_eq!(waiting.items[0].id, ToolMenuId::Features);
+        assert!(waiting.items[0].active);
+        assert_eq!(waiting.items[0].dot, ToolDotKind::Amber);
+        assert_eq!(waiting.items[0].count_label.as_deref(), Some("2"));
+
+        let running = build_top_bar_tools_model(TopBarToolsInput {
+            chat_view_mode: ChatViewMode::Chat,
+            features_offline: false,
+            active_feature_count: 1,
+            has_waiting_feature_confirm: false,
+            has_running_feature: true,
+            workflows_offline: false,
+            active_workflow_runs: 0,
+            has_waiting_checkpoint: false,
+            open_pr_count: 0,
+        });
+        assert_eq!(running.items[0].dot, ToolDotKind::Positive);
+        assert_eq!(running.items[0].count_label.as_deref(), Some("1"));
+
+        let offline = build_top_bar_tools_model(TopBarToolsInput {
+            chat_view_mode: ChatViewMode::Chat,
+            features_offline: true,
+            active_feature_count: 0,
+            has_waiting_feature_confirm: false,
+            has_running_feature: false,
+            workflows_offline: false,
+            active_workflow_runs: 0,
+            has_waiting_checkpoint: false,
+            open_pr_count: 0,
+        });
+        assert_eq!(offline.items[0].dot, ToolDotKind::Muted);
+        assert_eq!(offline.items[0].count_label, None);
     }
 
     #[test]
     fn build_model_prioritizes_waiting_checkpoint_over_offline_and_active() {
         let waiting = build_top_bar_tools_model(TopBarToolsInput {
             chat_view_mode: ChatViewMode::Workflows,
+            features_offline: false,
+            active_feature_count: 0,
+            has_waiting_feature_confirm: false,
+            has_running_feature: false,
             workflows_offline: true,
             active_workflow_runs: 2,
             has_waiting_checkpoint: true,
@@ -485,22 +578,30 @@ mod tests {
         });
         assert_eq!(waiting.trigger_label, "…");
         assert!(waiting.trigger_active);
-        assert_eq!(waiting.items[0].dot, ToolDotKind::Amber);
-        assert_eq!(waiting.items[0].count_label.as_deref(), Some("2"));
-        assert!(waiting.items[0].active);
-        assert_eq!(waiting.items[1].count_label.as_deref(), Some("99+"));
+        assert_eq!(waiting.items[1].dot, ToolDotKind::Amber);
+        assert_eq!(waiting.items[1].count_label.as_deref(), Some("2"));
+        assert!(waiting.items[1].active);
+        assert_eq!(waiting.items[2].count_label.as_deref(), Some("99+"));
 
         let offline = build_top_bar_tools_model(TopBarToolsInput {
             chat_view_mode: ChatViewMode::Chat,
+            features_offline: false,
+            active_feature_count: 0,
+            has_waiting_feature_confirm: false,
+            has_running_feature: false,
             workflows_offline: true,
             active_workflow_runs: 0,
             has_waiting_checkpoint: false,
             open_pr_count: 0,
         });
-        assert_eq!(offline.items[0].dot, ToolDotKind::Muted);
+        assert_eq!(offline.items[1].dot, ToolDotKind::Muted);
 
         let running = build_top_bar_tools_model(TopBarToolsInput {
             chat_view_mode: ChatViewMode::PullRequests,
+            features_offline: false,
+            active_feature_count: 0,
+            has_waiting_feature_confirm: false,
+            has_running_feature: false,
             workflows_offline: false,
             active_workflow_runs: 3,
             has_waiting_checkpoint: false,
@@ -508,13 +609,21 @@ mod tests {
         });
         assert_eq!(running.trigger_label, "…");
         assert!(running.trigger_active);
-        assert_eq!(running.items[0].dot, ToolDotKind::Positive);
-        assert_eq!(running.items[1].count_label.as_deref(), Some("4"));
-        assert!(running.items[1].active);
+        assert_eq!(running.items[1].dot, ToolDotKind::Positive);
+        assert_eq!(running.items[2].count_label.as_deref(), Some("4"));
+        assert!(running.items[2].active);
     }
 
     #[test]
     fn resolve_tool_click_toggles_active_tool_back_to_chat() {
+        assert_eq!(
+            resolve_tool_click(ChatViewMode::Chat, ToolMenuId::Features),
+            ChatViewMode::Features
+        );
+        assert_eq!(
+            resolve_tool_click(ChatViewMode::Features, ToolMenuId::Features),
+            ChatViewMode::Chat
+        );
         assert_eq!(
             resolve_tool_click(ChatViewMode::Chat, ToolMenuId::Workflows),
             ChatViewMode::Workflows

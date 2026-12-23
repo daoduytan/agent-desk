@@ -14,6 +14,7 @@ pub mod coding_agents;
 pub mod desktop_notifications;
 pub mod editors;
 pub mod extensions;
+pub mod feature;
 pub mod gitdiff;
 pub mod gitforge;
 pub mod handoff;
