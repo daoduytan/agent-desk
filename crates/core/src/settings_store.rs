@@ -21,6 +21,7 @@ const KEEP_AWAKE_KEY: &str = "keep_awake";
 const REMOTE_INTERCEPT_KEY: &str = "remote_intercept";
 const REMOTE_SERVER_SETTINGS_KEY: &str = "remote_server_settings";
 const VOICE_SETTINGS_KEY: &str = "voice_settings_v1";
+const DESKTOP_NOTIFICATION_SETTINGS_KEY: &str = "desktop_notification_settings_v1";
 const DEFAULT_WORKSPACE_DIR_KEY: &str = "default_workspace_dir";
 const DEFAULT_EDITOR_KEY: &str = "default_editor";
 const CODING_AGENT_SETTINGS_KEY: &str = "coding_agent_settings_v1";
@@ -349,6 +350,35 @@ impl SettingsStore {
             CoreError::Parse(format!("failed to serialize voice_settings: {err}"))
         })?;
         self.set_kv(SETTING_BUCKET, VOICE_SETTINGS_KEY, &payload)
+    }
+
+    /// Reads persisted Desktop notification settings, returning defaults when missing or corrupt.
+    pub fn load_desktop_notification_settings(
+        &self,
+    ) -> Result<crate::desktop_notifications::settings::DesktopNotificationSettings, CoreError>
+    {
+        let Some(raw) = self.get_kv(SETTING_BUCKET, DESKTOP_NOTIFICATION_SETTINGS_KEY)? else {
+            return Ok(
+                crate::desktop_notifications::settings::DesktopNotificationSettings::default(),
+            );
+        };
+        Ok(serde_json::from_str::<
+            crate::desktop_notifications::settings::DesktopNotificationSettings,
+        >(raw.trim())
+        .unwrap_or_default())
+    }
+
+    /// Persists Desktop notification settings under `setting/desktop_notification_settings_v1`.
+    pub fn save_desktop_notification_settings(
+        &self,
+        settings: &crate::desktop_notifications::settings::DesktopNotificationSettings,
+    ) -> Result<(), CoreError> {
+        let payload = serde_json::to_string(settings).map_err(|err| {
+            CoreError::Parse(format!(
+                "failed to serialize desktop_notification_settings: {err}"
+            ))
+        })?;
+        self.set_kv(SETTING_BUCKET, DESKTOP_NOTIFICATION_SETTINGS_KEY, &payload)
     }
 
     /// Reads persisted remote server settings (`None` when not yet saved).
@@ -1084,6 +1114,39 @@ mod tests {
         assert_eq!(
             store.get_update_settings().unwrap(),
             UpdateSettings::default()
+        );
+    }
+
+    #[test]
+    fn settings_store_roundtrips_and_recovers_from_corrupt_desktop_notification_settings() {
+        use crate::desktop_notifications::settings::DesktopNotificationSettings;
+
+        let dir = TempDir::new("desktop-notif-settings");
+        let store = SettingsStore::open(dir.path().join("state.db")).unwrap();
+        assert_eq!(
+            store.load_desktop_notification_settings().unwrap(),
+            DesktopNotificationSettings::default()
+        );
+        let custom = DesktopNotificationSettings {
+            enabled: true,
+            sound: false,
+            notify_done: true,
+            notify_error: false,
+            notify_permission: true,
+        };
+        store.save_desktop_notification_settings(&custom).unwrap();
+        assert_eq!(store.load_desktop_notification_settings().unwrap(), custom);
+
+        store
+            .set_kv(
+                SETTING_BUCKET,
+                DESKTOP_NOTIFICATION_SETTINGS_KEY,
+                "{bad json",
+            )
+            .unwrap();
+        assert_eq!(
+            store.load_desktop_notification_settings().unwrap(),
+            DesktopNotificationSettings::default()
         );
     }
 }
