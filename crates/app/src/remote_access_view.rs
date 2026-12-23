@@ -810,6 +810,7 @@ impl AgentDeskView {
             .w_full()
             .max_w(px(720.0))
             .min_w_0()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(22.0))
