@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "agent-desk-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-desk-core",
  "agent-desk-server",
@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "agent-desk-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "agent-desk-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes-gcm",
  "agent-desk-core",
