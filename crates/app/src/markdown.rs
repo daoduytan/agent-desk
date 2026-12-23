@@ -1361,9 +1361,12 @@ fn wrap_selectable_text_sized(
             StyledText::new(text).with_highlights(highlights)
         };
         return div()
-            .when(full_width, |d| d.w_full())
-            .when(!full_width, |d| d.max_w_full())
-            .min_w(px(0.0))
+            .when(full_width, |d| d.w_full().min_w(px(0.0)))
+            // Inline segments sit inside a `flex().flex_wrap()` row alongside
+            // `flex_shrink_0()` chips/pills. Keeping `min_w(0)` with default
+            // `flex_shrink: 1` lets Taffy collapse `StyledText` to 1-char-wide
+            // vertical columns and miscalculate wrapped height.
+            .when(!full_width, |d| d.max_w_full().flex_shrink_0())
             .text_color(base_color)
             .child(el)
             .into_any_element();
@@ -1398,9 +1401,8 @@ fn wrap_selectable_text_sized(
 
     div()
         .id(SharedString::from(format!("sel-block-{block_id}")))
-        .when(full_width, |d| d.w_full())
-        .when(!full_width, |d| d.max_w_full())
-        .min_w(px(0.0))
+        .when(full_width, |d| d.w_full().min_w(px(0.0)))
+        .when(!full_width, |d| d.max_w_full().flex_shrink_0())
         .cursor(CursorStyle::IBeam)
         .text_color(base_color)
         .on_mouse_down(
