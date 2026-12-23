@@ -1,9 +1,15 @@
+pub mod compiler;
+pub mod manager;
 pub mod models;
 pub mod planner;
 pub mod store;
 
 use std::fmt;
 
+pub use compiler::{build_task_prompt, compile_feature_run, compile_single_task_run};
+pub use manager::{
+    CreateFeatureInput, CreateTaskInput, FeatureManager, UpdateFeatureInput, UpdateTaskInput,
+};
 pub use models::*;
 pub use planner::{
     MAX_PLANNED_TASKS, PlannedFeatureDraft, PlannedTaskDraft, build_planning_prompt,

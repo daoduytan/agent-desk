@@ -363,9 +363,11 @@ impl Feature {
             || (review_tasks > 0 && doing_tasks == 0)
         {
             FeatureStatus::WaitingConfirm
+        } else if active_run_status == Some(WorkflowRunStatus::Paused) {
+            FeatureStatus::Paused
         } else if active_run_status == Some(WorkflowRunStatus::Running) || doing_tasks > 0 {
             FeatureStatus::Running
-        } else if active_run_status == Some(WorkflowRunStatus::Paused) || failed_tasks > 0 {
+        } else if failed_tasks > 0 {
             FeatureStatus::Paused
         } else if total_tasks > 0 && done_tasks == total_tasks {
             FeatureStatus::Done
@@ -585,6 +587,25 @@ mod tests {
         assert_eq!(ready.progress(None).status, FeatureStatus::Ready);
         let ready_empty = make_feature("f-ready-empty", true, vec![]);
         assert_eq!(ready_empty.progress(None).status, FeatureStatus::Ready);
+    }
+
+    #[test]
+    fn progress_paused_run_overrides_doing_task() {
+        let feature = make_feature(
+            "f-paused-doing",
+            true,
+            vec![
+                make_task("t1", "Done Task", FeatureTaskStatus::Done, 0),
+                make_task("t2", "Active Task", FeatureTaskStatus::Doing, 1),
+                make_task("t3", "Next Task", FeatureTaskStatus::Todo, 2),
+            ],
+        );
+        let prog = feature.progress(Some(WorkflowRunStatus::Paused));
+        assert_eq!(prog.status, FeatureStatus::Paused);
+        assert_eq!(prog.doing_tasks, 1);
+        assert_eq!(prog.current_task_id.as_deref(), Some("t2"));
+        assert_eq!(prog.current_task_title.as_deref(), Some("Active Task"));
+        assert_eq!(prog.active_run_status, Some(WorkflowRunStatus::Paused));
     }
 
     #[test]
