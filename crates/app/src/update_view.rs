@@ -450,7 +450,8 @@ impl AgentDeskView {
                 .gap(px(10.0))
                 .child(
                     div()
-                        .min_w_0()
+                        .flex_1()
+                        .min_w(px(160.0))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -693,17 +694,24 @@ impl AgentDeskView {
                     block = block.child(
                         div()
                             .w_full()
-                            .max_h(px(140.0))
-                            .px(px(12.0))
-                            .py(px(10.0))
                             .rounded(px(8.0))
                             .border_1()
                             .border_color(p.border_hairline)
                             .bg(p.bg_raised)
                             .overflow_hidden()
-                            .text_xs()
-                            .text_color(p.text_secondary)
-                            .child(release.notes.trim().to_string()),
+                            .child(
+                                div()
+                                    .id("updates-release-notes-scroll")
+                                    .w_full()
+                                    .max_h(px(180.0))
+                                    .px(px(12.0))
+                                    .py(px(10.0))
+                                    .overflow_y_scroll()
+                                    .overflow_x_hidden()
+                                    .text_xs()
+                                    .text_color(p.text_secondary)
+                                    .child(release.notes.trim().to_string()),
+                            ),
                     );
                 }
 

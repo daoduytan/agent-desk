@@ -1030,13 +1030,16 @@ impl AgentDeskView {
             .px(px(2.0))
             .flex()
             .flex_row()
-            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(10.0))
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
                     .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_primary)
@@ -1045,7 +1048,14 @@ impl AgentDeskView {
         if let Some(el) = trailing {
             head = head.child(el);
         } else if let Some(m) = meta {
-            head = head.child(div().min_w_0().text_xs().text_color(p.text_muted).child(m));
+            head = head.child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child(m),
+            );
         }
 
         div()
@@ -5323,7 +5333,8 @@ impl AgentDeskView {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .min_w_0()
+                            .flex_1()
+                            .min_w(px(160.0))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
@@ -5672,7 +5683,8 @@ impl AgentDeskView {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .min_w_0()
+                            .flex_1()
+                            .min_w(px(180.0))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
