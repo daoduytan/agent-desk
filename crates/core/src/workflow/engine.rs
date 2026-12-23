@@ -3391,14 +3391,16 @@ impl WorkflowEngine {
                     let _ = upsert_workflow_run(store, &run);
                     self.rebuild_auto_approve_sessions_locked(store);
                     bound_new_sid = true;
-                    linked_ev = Some(TaskHookEvent::StepSessionLinked {
-                        feature_id: run.feature_id.clone(),
-                        task_id: effective_step_task_id(&run, job.step_index),
-                        run_id: run.id.clone(),
-                        is_planning: run.is_feature_planning,
-                        session_id: new_sid,
-                        now_ms,
-                    });
+                    if run.status != WorkflowRunStatus::Cancelled {
+                        linked_ev = Some(TaskHookEvent::StepSessionLinked {
+                            feature_id: run.feature_id.clone(),
+                            task_id: effective_step_task_id(&run, job.step_index),
+                            run_id: run.id.clone(),
+                            is_planning: run.is_feature_planning,
+                            session_id: new_sid,
+                            now_ms,
+                        });
+                    }
                 }
             }
 
@@ -8875,5 +8877,149 @@ mod tests {
         assert_eq!(build_completed_push_alert(&run).url, expected_run_url);
         assert_eq!(build_error_push_alert(&run, "boom").url, expected_run_url);
         assert_eq!(build_pause_push_alert(&run).url, expected_run_url);
+    }
+
+    #[test]
+    fn finish_new_session_dispatch_skips_session_linked_hook_when_run_cancelled_in_flight() {
+        // Case 1: `cancel_run` called while `start_new_session` is in flight removes `in_flight_dispatch`.
+        let env = TestEnv::new("cancel-in-flight-new-session");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier);
+        let hook = Arc::new(FakeTaskHook::new(false));
+        hook.set_engine(engine.clone());
+        engine.set_task_hook(hook.clone());
+
+        let (rid_tx, rid_rx) = std::sync::mpsc::channel::<String>();
+        let rid_rx = Mutex::new(rid_rx);
+        let (sid_tx, sid_rx) = std::sync::mpsc::channel::<String>();
+        runner.set_on_start_hook(Box::new(move |sid, eng| {
+            let rid = rid_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .expect("run id sent");
+            eng.cancel_run(&rid, CancelRunInput::default(), BASE_TS + 2_000)
+                .expect("cancel while start_new_session is in flight");
+            sid_tx.send(sid.to_string()).expect("send sid");
+        }));
+
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Cancel In-Flight".into(),
+                    workspace_path: "/ws/demo".into(),
+                    feature_id: "feat-cancel-race".into(),
+                    is_feature_planning: true,
+                    steps: vec![WorkflowStepSpec {
+                        id: "s0".into(),
+                        kind: WorkflowStepKind::AgentPrompt,
+                        session_mode: Some(WorkflowSessionMode::New),
+                        task_id: "task-race".into(),
+                        prompt: "Plan feature".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        rid_tx.send(run.id.clone()).unwrap();
+
+        let _sid = sid_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("on_start_hook completed");
+        engine.wait_dispatches_for_test();
+
+        let current = engine.get_run(&run.id).unwrap();
+        assert_eq!(current.status, WorkflowRunStatus::Cancelled);
+        assert!(current.current_session_id.is_empty());
+        assert_eq!(
+            hook.calls(),
+            vec![
+                HookCall::StepStarted {
+                    feature_id: "feat-cancel-race".into(),
+                    task_id: "task-race".into(),
+                    run_id: run.id.clone(),
+                    now_ms: BASE_TS + 1_000,
+                },
+                HookCall::RunTerminal {
+                    feature_id: "feat-cancel-race".into(),
+                    run_id: run.id,
+                    is_planning: true,
+                    status: WorkflowRunStatus::Cancelled,
+                    now_ms: BASE_TS + 2_000,
+                },
+            ]
+        );
+        engine.shutdown();
+
+        // Case 2: Run persisted as `Cancelled` while `in_flight_dispatch` is still present
+        // (hits the `run.status != Running` branch inside `finish_new_session_dispatch`).
+        let env2 = TestEnv::new("cancel-persisted-new-session");
+        let runner2 = Arc::new(FakeRunner::new());
+        let notifier2 = Arc::new(FakeNotifier::new());
+        let engine2 = make_engine(&env2, runner2.clone(), notifier2);
+        let hook2 = Arc::new(FakeTaskHook::new(false));
+        hook2.set_engine(engine2.clone());
+        engine2.set_task_hook(hook2.clone());
+
+        let store_for_hook = env2.store.clone();
+        let (rid2_tx, rid2_rx) = std::sync::mpsc::channel::<String>();
+        let rid2_rx = Mutex::new(rid2_rx);
+        let (sid2_tx, sid2_rx) = std::sync::mpsc::channel::<String>();
+        runner2.set_on_start_hook(Box::new(move |sid, eng| {
+            let rid = rid2_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .expect("run id sent");
+            let mut r = eng.get_run(&rid).expect("load run");
+            r.status = WorkflowRunStatus::Cancelled;
+            r.finished_at_ms = Some(BASE_TS + 2_000);
+            upsert_workflow_run(&store_for_hook, &r).expect("persist cancelled");
+            sid2_tx.send(sid.to_string()).expect("send sid");
+        }));
+
+        let run2 = engine2
+            .start_run(
+                StartRunInput {
+                    name: "Cancel Persisted".into(),
+                    workspace_path: "/ws/demo".into(),
+                    feature_id: "feat-cancel-persisted".into(),
+                    is_feature_planning: true,
+                    steps: vec![WorkflowStepSpec {
+                        id: "s0".into(),
+                        kind: WorkflowStepKind::AgentPrompt,
+                        session_mode: Some(WorkflowSessionMode::New),
+                        task_id: "task-persisted".into(),
+                        prompt: "Plan feature".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        rid2_tx.send(run2.id.clone()).unwrap();
+
+        let sid2 = sid2_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("on_start_hook completed");
+        engine2.wait_dispatches_for_test();
+
+        let current2 = engine2.get_run(&run2.id).unwrap();
+        assert_eq!(current2.status, WorkflowRunStatus::Cancelled);
+        assert_eq!(current2.current_session_id, sid2);
+        assert_eq!(
+            hook2.calls(),
+            vec![HookCall::StepStarted {
+                feature_id: "feat-cancel-persisted".into(),
+                task_id: "task-persisted".into(),
+                run_id: run2.id,
+                now_ms: BASE_TS + 1_000,
+            }]
+        );
+        engine2.shutdown();
     }
 }
