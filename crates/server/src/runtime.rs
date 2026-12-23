@@ -1946,13 +1946,20 @@ fn handle_acp_bridge_event(
         &event,
         AcpEvent::ModelsDiscovered { models, .. } if !models.is_empty()
     );
-    let (subagent_perm_cleared, catalog_to_save) = {
+    let (subagent_perm_cleared, catalog_to_save, completed_summary) = {
         let mut guard = write_unpoisoned(live);
+        let completed_summary = match completed_info.as_ref() {
+            Some((sid, false, None)) => guard.streaming_turns.get(sid).and_then(|turn| {
+                let trimmed = turn.assistant_text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }),
+            _ => None,
+        };
         let cleared = acp_event_clears_subagent_permission(&guard, &event);
         guard.apply_acp_event(&event, now_ms);
         let _ = ws_tx.send(WsServerMessage::AcpEvent { event });
         let catalog = has_new_models.then(|| guard.models_catalog.clone());
-        (cleared, catalog)
+        (cleared, catalog, completed_summary)
     };
     if let (Some(store), Some(catalog)) = (settings_store, catalog_to_save)
         && let Err(err) = save_cached_model_catalog(store, &catalog)
@@ -2010,24 +2017,35 @@ fn handle_acp_bridge_event(
         engine.handle_session_turn_finished(sid);
     }
 
-    let workflow_consumed =
-        if let (Some(engine), Some((sid, cancelled, error))) = (workflow_engine, completed_info) {
-            let pending_new_workflow_turn =
-                bridge_sync.is_some_and(|sync| sync.clear_pending_workflow_session(&sid));
-            let handled = if cancelled {
-                engine.handle_session_stopped(&sid, now_ms)
-            } else if let Some(err) = error {
-                engine.handle_session_error(&sid, &err, now_ms)
-            } else {
-                engine.handle_session_completed(&sid, now_ms)
-            };
-            handled || pending_new_workflow_turn
+    let workflow_consumed = if let (Some(engine), Some((sid, cancelled, error))) =
+        (workflow_engine, completed_info.as_ref())
+    {
+        let pending_new_workflow_turn =
+            bridge_sync.is_some_and(|sync| sync.clear_pending_workflow_session(sid));
+        let handled = if *cancelled {
+            engine.handle_session_stopped(sid, now_ms)
+        } else if let Some(err) = error {
+            engine.handle_session_error(sid, err, now_ms)
         } else {
-            false
+            engine.handle_session_completed(sid, now_ms)
         };
+        handled || pending_new_workflow_turn
+    } else {
+        false
+    };
 
     if !workflow_consumed && let (Some(tx), Some(payload)) = (push_tx, maybe_push) {
         let _ = tx.send(payload);
+    }
+    if !workflow_consumed && let Some((session_id, false, error)) = completed_info {
+        emit_ui_event_to(
+            ui_event_tx,
+            ServerUiEvent::AgentTurnNotify {
+                session_id,
+                error,
+                summary: completed_summary,
+            },
+        );
     }
 }
 
@@ -2416,6 +2434,14 @@ mod tests {
             })
         ));
         assert!(ws_rx.try_recv().is_err());
+        assert_eq!(
+            ui_rx.try_recv(),
+            Ok(ServerUiEvent::AgentTurnNotify {
+                session_id: "parent-hook-only".to_string(),
+                error: None,
+                summary: None,
+            })
+        );
         assert!(ui_rx.try_recv().is_err());
 
         handle_acp_bridge_event(
@@ -2468,6 +2494,15 @@ mod tests {
             ui_rx.try_recv(),
             Ok(ServerUiEvent::WorkspaceMetadataChanged)
         );
+        assert_eq!(
+            ui_rx.try_recv(),
+            Ok(ServerUiEvent::AgentTurnNotify {
+                session_id: "parent-2".to_string(),
+                error: None,
+                summary: None,
+            })
+        );
+        assert!(ui_rx.try_recv().is_err());
         assert!(
             read_unpoisoned(&live)
                 .pending_permissions
@@ -2748,6 +2783,250 @@ mod tests {
             .try_recv()
             .expect("subsequent manual turn emits push");
         assert_eq!(manual_push.tag, "done-s-early-new");
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn acp_bridge_emits_agent_turn_notify_for_regular_turns_and_suppresses_cancelled_and_workflow_turns()
+     {
+        use agent_desk_core::models::{AgentType, SessionStatus};
+        use agent_desk_core::workflow::{
+            StartRunInput, WorkflowEngine, WorkflowEngineConfig, WorkflowError, WorkflowNotifier,
+            WorkflowPushAlert, WorkflowSendPromptParams, WorkflowSessionMode, WorkflowSessionRef,
+            WorkflowSessionRunner, WorkflowStartSessionParams, WorkflowStepKind, WorkflowStepSpec,
+        };
+
+        struct NotifyTestRunner;
+
+        impl WorkflowSessionRunner for NotifyTestRunner {
+            fn validate_workspace_path(
+                &self,
+                raw_path: &str,
+            ) -> Result<(String, String), WorkflowError> {
+                Ok((raw_path.to_string(), "ProjNotify".to_string()))
+            }
+
+            fn get_session(&self, session_id: &str) -> Option<WorkflowSessionRef> {
+                Some(WorkflowSessionRef {
+                    id: session_id.to_string(),
+                    workspace_path: "/tmp/proj-notify".to_string(),
+                    project_name: "ProjNotify".to_string(),
+                    agent_type: AgentType::Antigravity,
+                    status: SessionStatus::Running,
+                    is_local_busy: true,
+                    ..WorkflowSessionRef::default()
+                })
+            }
+
+            fn is_session_busy(&self, _session_id: &str) -> bool {
+                false
+            }
+
+            fn extract_session_output(&self, _session_id: &str) -> String {
+                String::new()
+            }
+
+            fn start_new_session(
+                &self,
+                _params: WorkflowStartSessionParams,
+            ) -> Result<String, WorkflowError> {
+                Ok("s-wf".to_string())
+            }
+
+            fn send_prompt(&self, _params: WorkflowSendPromptParams) -> Result<(), WorkflowError> {
+                Ok(())
+            }
+
+            fn stop_session(&self, _session_id: &str) -> bool {
+                true
+            }
+        }
+
+        struct NotifyTestNotifier;
+        impl WorkflowNotifier for NotifyTestNotifier {
+            fn on_state_changed(&self) {}
+            fn on_push(&self, _alert: WorkflowPushAlert) {}
+            fn sweep_auto_approve_for_run(&self) {}
+        }
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-runtime-turn-notify-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let paths = WorkspacePaths::from_home(&temp_dir);
+        let store =
+            Arc::new(SettingsStore::open(temp_dir.join(".agent-desk").join("state.db")).unwrap());
+        let engine = WorkflowEngine::new(WorkflowEngineConfig {
+            paths,
+            settings_store: Some(store),
+            runner: Some(Arc::new(NotifyTestRunner)),
+            notifier: Some(Arc::new(NotifyTestNotifier)),
+            node_id: "mac-mini-local".to_string(),
+        });
+
+        let now_ms = 1_700_000_000_000;
+        engine
+            .start_run(
+                StartRunInput {
+                    name: "Notify Suppression Test".to_string(),
+                    workspace_path: "/tmp/proj-notify".to_string(),
+                    steps: vec![WorkflowStepSpec {
+                        title: "Step 0".to_string(),
+                        kind: WorkflowStepKind::AgentPrompt,
+                        session_mode: Some(WorkflowSessionMode::New),
+                        prompt: "Run workflow".to_string(),
+                        ..WorkflowStepSpec::default()
+                    }],
+                    ..StartRunInput::default()
+                },
+                now_ms,
+            )
+            .unwrap();
+        engine.wait_dispatches_for_test();
+
+        let live = RwLock::new(ServerLiveState::default());
+        let (ws_tx, _ws_rx) = broadcast::channel::<WsServerMessage>(32);
+        let (ui_tx, ui_rx) = mpsc::channel::<ServerUiEvent>();
+        let ui_event_tx = Mutex::new(vec![ui_tx]);
+
+        for (sid, text) in [
+            ("s-normal", "Final answer"),
+            ("s-err", "Partial answer"),
+            ("s-cancel", "Cancelled partial"),
+            ("s-wf", "Workflow step output"),
+        ] {
+            handle_acp_bridge_event(
+                &live,
+                &ws_tx,
+                &ui_event_tx,
+                None,
+                Some(&engine),
+                None,
+                None,
+                None,
+                AcpEvent::TurnStarted {
+                    session_id: sid.to_string(),
+                    prompt: "hello".to_string(),
+                    attachments: Vec::new(),
+                },
+                now_ms + 1,
+            );
+            handle_acp_bridge_event(
+                &live,
+                &ws_tx,
+                &ui_event_tx,
+                None,
+                Some(&engine),
+                None,
+                None,
+                None,
+                AcpEvent::Update {
+                    session_id: sid.to_string(),
+                    kind: agent_desk_core::acp::AcpUpdateKind::AgentMessageChunk,
+                    text: text.to_string(),
+                    tool: None,
+                },
+                now_ms + 2,
+            );
+        }
+        assert!(ui_rx.try_recv().is_err());
+
+        // 1. Clean TurnCompleted on "s-normal" -> emits AgentTurnNotify with summary.
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            None,
+            Some(&engine),
+            None,
+            None,
+            None,
+            AcpEvent::TurnCompleted {
+                session_id: "s-normal".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            now_ms + 10,
+        );
+        assert_eq!(
+            ui_rx.try_recv().expect("clean turn should emit notify"),
+            ServerUiEvent::AgentTurnNotify {
+                session_id: "s-normal".to_string(),
+                error: None,
+                summary: Some("Final answer".to_string()),
+            }
+        );
+
+        // 2. Error TurnCompleted on "s-err" -> emits AgentTurnNotify with error and summary: None.
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            None,
+            Some(&engine),
+            None,
+            None,
+            None,
+            AcpEvent::TurnCompleted {
+                session_id: "s-err".to_string(),
+                cancelled: false,
+                error: Some("boom".to_string()),
+            },
+            now_ms + 20,
+        );
+        assert_eq!(
+            ui_rx.try_recv().expect("error turn should emit notify"),
+            ServerUiEvent::AgentTurnNotify {
+                session_id: "s-err".to_string(),
+                error: Some("boom".to_string()),
+                summary: None,
+            }
+        );
+
+        // 3. Cancelled TurnCompleted on "s-cancel" -> emits NO AgentTurnNotify.
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            None,
+            Some(&engine),
+            None,
+            None,
+            None,
+            AcpEvent::TurnCompleted {
+                session_id: "s-cancel".to_string(),
+                cancelled: true,
+                error: None,
+            },
+            now_ms + 30,
+        );
+        assert!(ui_rx.try_recv().is_err());
+
+        // 4. Workflow-consumed TurnCompleted on "s-wf" -> emits NO AgentTurnNotify.
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            None,
+            Some(&engine),
+            None,
+            None,
+            None,
+            AcpEvent::TurnCompleted {
+                session_id: "s-wf".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            now_ms + 40,
+        );
+        engine.wait_dispatches_for_test();
+        assert!(ui_rx.try_recv().is_err());
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&temp_dir);
