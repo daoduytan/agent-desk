@@ -3,6 +3,7 @@ pub mod auth;
 mod automation_bridge;
 pub mod extensions_bridge;
 mod extensions_routes;
+mod feature_routes;
 pub mod gitforge_bridge;
 mod gitforge_routes;
 pub mod hook_bridge;

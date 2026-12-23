@@ -23,6 +23,7 @@ use agent_desk_core::editors::{
 use agent_desk_core::extensions::{
     ExtensionsManager, ExtensionsStore, McpHttpTransport, UnavailableMcpHttpTransport,
 };
+use agent_desk_core::feature::FeatureManager;
 use agent_desk_core::gitforge::{
     DEFAULT_POLL_INTERVAL as GITFORGE_POLL_INTERVAL, GitForgeHttpTransport, GitForgeManager,
     GitForgeStore, UnavailableGitForgeTransport, detect_local_git_remotes,
@@ -136,6 +137,7 @@ pub struct EmbeddedServerHandle {
     settings_store: Option<Arc<SettingsStore>>,
     workflow_engine: Arc<WorkflowEngine>,
     automation_engine: Arc<AutomationEngine>,
+    feature_manager: Option<Arc<FeatureManager>>,
     bridge_sync: Arc<AcpBridgeSync>,
     protected_attachment_ids: Arc<RwLock<HashSet<String>>>,
     composer_protected_attachment_ids: Arc<RwLock<HashSet<String>>>,
@@ -438,6 +440,11 @@ impl EmbeddedServerHandle {
     /// Returns the shared [`AutomationEngine`] owned by this embedded server instance.
     pub fn automation_engine(&self) -> Arc<AutomationEngine> {
         Arc::clone(&self.automation_engine)
+    }
+
+    /// Returns the shared [`FeatureManager`] when `state.db` is available.
+    pub fn feature_manager(&self) -> Option<Arc<FeatureManager>> {
+        self.feature_manager.clone()
     }
 
     /// Resolves a pending hook permission from the desktop UI with optional reason and answers.
@@ -1212,6 +1219,20 @@ fn start_inner(
         notifier: Some(wf_notifier),
         node_id: initial_node_id.clone(),
     }));
+    // `FeatureManager::new` registers itself as `workflow_engine`'s `WorkflowTaskHook`.
+    let feature_manager: Option<Arc<FeatureManager>> = settings_store.as_ref().map(|store| {
+        let on_change_ws_tx = ws_tx.clone();
+        let on_change_ui_tx = Arc::clone(&ui_event_tx);
+        let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            emit_metadata_resync_parts(&on_change_ws_tx, &on_change_ui_tx);
+        });
+        FeatureManager::new(
+            Arc::clone(store),
+            Arc::clone(&workflow_engine),
+            Some(on_change),
+        )
+    });
+    let handle_feature_manager = feature_manager.clone();
     let mut automation_cfg = AutomationEngineConfig::new(paths.clone());
     automation_cfg.node_id = initial_node_id;
     automation_cfg.settings_store = settings_store.clone();
@@ -1227,6 +1248,9 @@ fn start_inner(
         sessions
     }));
     workflow_engine.reconcile_on_startup();
+    if let Some(ref fm) = feature_manager {
+        fm.reconcile_on_startup(now_epoch_ms());
+    }
     automation_engine.reconcile_on_startup();
     automation_engine.start();
 
@@ -1414,6 +1438,7 @@ fn start_inner(
         queued_sessions: Arc::clone(&queued_sessions),
         workflow_engine: Some(Arc::clone(&workflow_engine)),
         automation_engine: Some(Arc::clone(&automation_engine)),
+        feature_manager,
         workspace_file_cache,
         protected_attachment_ids: Arc::clone(&protected_attachment_ids),
         ls_permissions: Arc::clone(&ls_permissions),
@@ -1818,6 +1843,7 @@ fn start_inner(
                 settings_store: handle_settings_store,
                 workflow_engine,
                 automation_engine,
+                feature_manager: handle_feature_manager,
                 bridge_sync,
                 protected_attachment_ids,
                 composer_protected_attachment_ids,

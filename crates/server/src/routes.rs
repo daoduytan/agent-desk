@@ -38,6 +38,7 @@ use agent_desk_core::coding_agents::{
 };
 use agent_desk_core::editors::{EditorError, EditorManager};
 use agent_desk_core::extensions::{ExtensionsManager, ExtensionsSummary};
+use agent_desk_core::feature::{FeatureManager, FeatureView};
 use agent_desk_core::gitdiff::{
     collect_session_diff_scope, compute_workspace_diff_summary, compute_workspace_file_diff,
 };
@@ -129,7 +130,7 @@ use crate::{LiveServerSettings, ServerConfig, ServerRuntimeStatus};
 const DEFAULT_MESSAGES_LIMIT: usize = 30;
 const MIN_MESSAGES_LIMIT: usize = 1;
 const MAX_MESSAGES_LIMIT: usize = 200;
-const MAX_WORKFLOW_BODY_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_WORKFLOW_BODY_BYTES: usize = 1024 * 1024;
 /// Multipart upload body ceiling: 10 MiB image limit plus multipart overhead.
 const MAX_ATTACHMENT_UPLOAD_BODY_BYTES: usize = MAX_IMAGE_ATTACHMENT_BYTES + 256 * 1024;
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
@@ -183,6 +184,7 @@ pub struct AppServerState {
     pub queued_sessions: Arc<RwLock<HashSet<String>>>,
     pub workflow_engine: Option<Arc<WorkflowEngine>>,
     pub automation_engine: Option<Arc<AutomationEngine>>,
+    pub feature_manager: Option<Arc<FeatureManager>>,
     /// Process-local TTL cache of workspace file candidates for `@`-mention pickers.
     pub workspace_file_cache: Arc<WorkspaceFileCache>,
     /// Upload attachment IDs currently claimed by in-flight session creations so
@@ -413,6 +415,7 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
             get(get_workspace_file_content_handler),
         )
         .merge(workflow_routes)
+        .merge(crate::feature_routes::build_feature_router())
         .merge(crate::gitforge_routes::build_gitforge_router())
         .merge(crate::extensions_routes::build_extensions_router())
         .route("/ws", get(ws_upgrade))
@@ -1017,6 +1020,7 @@ struct StateResponse {
     workflow_runs: Vec<WorkflowRun>,
     automation_jobs: Vec<AutomationJob>,
     automation_runs: Vec<AutomationRun>,
+    features: Vec<FeatureView>,
     default_workspace_dir: String,
     project_clone_jobs: Vec<ProjectCloneJob>,
     editors: EditorsSnapshot,
@@ -1153,6 +1157,17 @@ async fn get_state(
             (Vec::new(), Vec::new())
         };
 
+    let features = if let (Some(fm), Some(_store)) = (&state.feature_manager, &state.settings_store)
+    {
+        let fm = Arc::clone(fm);
+        tokio::task::spawn_blocking(move || fm.list_views(None))
+            .await
+            .map_err(|err| ApiError::internal(format!("features state task failed: {err}")))?
+            .map_err(crate::feature_routes::map_feature_error)?
+    } else {
+        Vec::new()
+    };
+
     let allowed_roots = state.live_allowed_roots();
     let home_dir = state.project_fs.home_dir().to_path_buf();
     let settings_store_for_proj = state.settings_store.clone();
@@ -1234,6 +1249,7 @@ async fn get_state(
         workflow_runs,
         automation_jobs,
         automation_runs,
+        features,
         default_workspace_dir,
         project_clone_jobs,
         editors,
@@ -4751,7 +4767,9 @@ async fn send_ws_json(socket: &mut WebSocket, msg: &WsServerMessage) -> Result<(
         .map_err(|_| ())
 }
 
-fn require_settings_store(state: &AppServerState) -> Result<Arc<SettingsStore>, ApiError> {
+pub(crate) fn require_settings_store(
+    state: &AppServerState,
+) -> Result<Arc<SettingsStore>, ApiError> {
     state
         .settings_store
         .as_ref()
@@ -5523,7 +5541,9 @@ pub(crate) fn collect_session_projects_for_auto_approve(
     session_projects
 }
 
-fn require_workflow_engine(state: &AppServerState) -> Result<Arc<WorkflowEngine>, ApiError> {
+pub(crate) fn require_workflow_engine(
+    state: &AppServerState,
+) -> Result<Arc<WorkflowEngine>, ApiError> {
     let _ = require_settings_store(state)?;
     state
         .workflow_engine
@@ -5532,7 +5552,7 @@ fn require_workflow_engine(state: &AppServerState) -> Result<Arc<WorkflowEngine>
         .ok_or_else(|| ApiError::service_unavailable("workflow engine is unavailable"))
 }
 
-fn map_workflow_error(err: WorkflowError) -> ApiError {
+pub(crate) fn map_workflow_error(err: WorkflowError) -> ApiError {
     match err {
         WorkflowError::NotFound { code, message } => {
             ApiError::with_code(StatusCode::NOT_FOUND, code, message)
@@ -5577,7 +5597,7 @@ fn check_workflow_bytes(body: Result<Bytes, BytesRejection>) -> Result<Bytes, Ap
     Ok(bytes)
 }
 
-fn parse_workflow_json<T: serde::de::DeserializeOwned>(
+pub(crate) fn parse_workflow_json<T: serde::de::DeserializeOwned>(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<T, ApiError> {
     let bytes = check_workflow_bytes(body)?;
@@ -5585,7 +5605,7 @@ fn parse_workflow_json<T: serde::de::DeserializeOwned>(
         .map_err(|err| ApiError::bad_request(format!("invalid JSON body: {err}")))
 }
 
-fn parse_optional_workflow_json<T: Default + serde::de::DeserializeOwned>(
+pub(crate) fn parse_optional_workflow_json<T: Default + serde::de::DeserializeOwned>(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<T, ApiError> {
     let bytes = check_workflow_bytes(body)?;

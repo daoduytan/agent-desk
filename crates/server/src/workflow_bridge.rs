@@ -7,6 +7,7 @@ use agent_desk_core::acp::AgentRuntime;
 use agent_desk_core::acp::manager::{
     SendPromptOptions, SessionCreateFailedCallback, SessionCreatedCallback, StartSessionOptions,
 };
+use agent_desk_core::agent_store::{agent_type_from_session_id, record_agent_session_created};
 use agent_desk_core::attachments::{
     attach_workflow_uploads_to_session, collect_upload_attachment_ids,
     record_message_attachment_binding, remove_message_attachment_binding,
@@ -261,6 +262,37 @@ impl ServerWorkflowRunner {
     fn current_allowed_roots(&self) -> Option<Vec<PathBuf>> {
         read_unpoisoned(&self.allowed_roots).clone()
     }
+
+    fn validate_agent_for_dispatch(
+        &self,
+        agent_type: &AgentType,
+    ) -> Result<Option<String>, WorkflowError> {
+        let settings_default_model = {
+            let live = read_unpoisoned(&self.live);
+            if !live.coding_agent_settings.is_enabled(agent_type) {
+                return Err(WorkflowError::InvalidInput {
+                    code: "agent_disabled",
+                    message: format!(
+                        "Coding agent is disabled in Settings ({})",
+                        agent_type.display_name()
+                    ),
+                });
+            }
+            live.coding_agent_settings
+                .default_model_for(agent_type)
+                .map(str::to_string)
+        };
+        if !self.acp.has_agent(agent_type) {
+            return Err(WorkflowError::InvalidInput {
+                code: "agent_unavailable",
+                message: format!(
+                    "Coding agent is unavailable ({})",
+                    agent_type.display_name()
+                ),
+            });
+        }
+        Ok(settings_default_model)
+    }
 }
 
 impl WorkflowSessionRunner for ServerWorkflowRunner {
@@ -415,7 +447,7 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
         .and_then(|(meta, _)| meta.snapshot.sessions.into_iter().find(|s| s.id == sid))
         .unwrap_or_else(|| Session {
             id: sid.to_string(),
-            agent_type: AgentType::Antigravity,
+            agent_type: agent_type_from_session_id(sid).unwrap_or(AgentType::Antigravity),
             summary: synth_summary,
             ..Session::default()
         });
@@ -464,33 +496,7 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
             parent_session_id,
             group_id,
         } = params;
-        if agent_type != AgentType::Antigravity {
-            return Err(WorkflowError::InvalidInput {
-                code: "unsupported_agent",
-                message: format!(
-                    "Chặng 4C-1 hiện chỉ hỗ trợ agent Antigravity (chọn {})",
-                    agent_type.display_name()
-                ),
-            });
-        }
-        let settings_default_model = {
-            let live = self
-                .live
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !live
-                .coding_agent_settings
-                .is_enabled(&AgentType::Antigravity)
-            {
-                return Err(WorkflowError::InvalidInput {
-                    code: "agent_disabled",
-                    message: "Coding agent is disabled in Settings (Antigravity)".to_string(),
-                });
-            }
-            live.coding_agent_settings
-                .default_model_for(&AgentType::Antigravity)
-                .map(str::to_string)
-        };
+        let settings_default_model = self.validate_agent_for_dispatch(&agent_type)?;
         if prompt.trim().is_empty() && attachments.is_empty() {
             return Err(WorkflowError::InvalidInput {
                 code: "invalid_prompt",
@@ -558,6 +564,10 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
             .map(|r| r.attachment.clone())
             .collect::<Vec<_>>();
         let upload_ids_for_cb = upload_ids.clone();
+        let record_agent = agent_type.clone();
+        let ws_for_cb = clean_ws.clone();
+        let project_for_cb =
+            extract_project_name_from_path(&clean_ws).unwrap_or_else(|| "workspace".to_string());
         let _paths_for_cb = self.paths.clone();
         let live_for_cb = Arc::clone(&self.live);
 
@@ -565,6 +575,31 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
             let mut updated_metadata = false;
             if let Some(ref store) = store_opt {
                 let now_ms = now_epoch_ms();
+                if matches!(
+                    record_agent,
+                    AgentType::Cline
+                        | AgentType::Cursor
+                        | AgentType::Devin
+                        | AgentType::OpenCode
+                        | AgentType::Codex
+                ) {
+                    if let Err(err) = record_agent_session_created(
+                        store,
+                        &record_agent,
+                        new_sid,
+                        &ws_for_cb,
+                        &project_for_cb,
+                        &prompt_for_cb,
+                        now_ms,
+                    ) {
+                        eprintln!(
+                            "[agent-desk-server] warning: failed to save workflow {} session {new_sid}: {err}",
+                            record_agent.display_name()
+                        );
+                    } else {
+                        updated_metadata = true;
+                    }
+                }
                 if let Some(ref parent_id) = clean_parent {
                     if let Err(err) = link_new_session_parent_raw(store, new_sid, parent_id, now_ms)
                     {
@@ -636,7 +671,8 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
         });
 
         self.acp
-            .start_session_with_options(
+            .start_session_for_agent(
+                agent_type,
                 clean_ws,
                 prompt,
                 StartSessionOptions {
@@ -717,24 +753,12 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
                 message: err.message,
             })?;
         let clean_ws = canonical_ws.to_string_lossy().into_owned();
-        let settings_default_model = {
-            let live = self
-                .live
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !live
-                .coding_agent_settings
-                .is_enabled(&AgentType::Antigravity)
-            {
-                return Err(WorkflowError::InvalidInput {
-                    code: "agent_disabled",
-                    message: "Coding agent is disabled in Settings (Antigravity)".to_string(),
-                });
-            }
-            live.coding_agent_settings
-                .default_model_for(&AgentType::Antigravity)
-                .map(str::to_string)
-        };
+        let session_agent_type = self
+            .get_session(sid)
+            .map(|s| s.agent_type)
+            .or_else(|| agent_type_from_session_id(sid))
+            .unwrap_or(AgentType::Antigravity);
+        let settings_default_model = self.validate_agent_for_dispatch(&session_agent_type)?;
         let normalized_model = model
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty())
@@ -811,7 +835,8 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
         }
 
         let seq_before = self.bridge_sync.turn_started_seq(sid);
-        let send_res = self.acp.send_prompt_with_options(
+        let send_res = self.acp.send_prompt_for_agent(
+            session_agent_type,
             sid.to_string(),
             clean_ws,
             prompt,
@@ -1107,6 +1132,518 @@ mod tests {
         assert!(runner.is_session_busy("s-ext"));
 
         runner.acp.shutdown();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn workflow_push_url_targets_feature_when_linked() {
+        use agent_desk_core::workflow::{
+            StartRunInput, WorkflowEngine, WorkflowEngineConfig, WorkflowRunStatus,
+            WorkflowSessionMode, WorkflowSessionRunner, WorkflowStepKind, WorkflowStepSpec,
+        };
+
+        struct StubRunner(String);
+        impl WorkflowSessionRunner for StubRunner {
+            fn validate_workspace_path(
+                &self,
+                raw_path: &str,
+            ) -> Result<(String, String), WorkflowError> {
+                Ok((raw_path.to_string(), "proj".to_string()))
+            }
+            fn get_session(&self, session_id: &str) -> Option<WorkflowSessionRef> {
+                Some(WorkflowSessionRef {
+                    id: session_id.to_string(),
+                    workspace_path: self.0.clone(),
+                    status: SessionStatus::Running,
+                    is_local_busy: true,
+                    ..WorkflowSessionRef::default()
+                })
+            }
+            fn is_session_busy(&self, _session_id: &str) -> bool {
+                true
+            }
+            fn extract_session_output(&self, _session_id: &str) -> String {
+                "done".to_string()
+            }
+            fn start_new_session(
+                &self,
+                _params: WorkflowStartSessionParams,
+            ) -> Result<String, WorkflowError> {
+                Ok("s-feat-push-1".to_string())
+            }
+            fn send_prompt(&self, _params: WorkflowSendPromptParams) -> Result<(), WorkflowError> {
+                Ok(())
+            }
+            fn stop_session(&self, _session_id: &str) -> bool {
+                true
+            }
+        }
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-wf-bridge-push-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let ws = temp_dir.join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let (runner, store) = make_test_runner(&temp_dir);
+        let (push_tx, mut push_rx) = tokio_mpsc::unbounded_channel::<PushPayload>();
+        let notifier = Arc::new(ServerWorkflowNotifier {
+            paths: runner.paths.clone(),
+            settings_store: Some(Arc::clone(&store)),
+            acp: Arc::clone(&runner.acp),
+            auto_approve: Arc::new(AutoApproveManager::new(
+                agent_desk_core::auto_approve::AutoApproveConfig::default(),
+            )),
+            hook_bridge: Arc::clone(&runner.hook_bridge),
+            live: Arc::clone(&runner.live),
+            ws_tx: runner.ws_tx.clone(),
+            ui_event_tx: Arc::clone(&runner.ui_event_tx),
+            push_tx: Some(push_tx),
+        });
+        let engine = WorkflowEngine::new(WorkflowEngineConfig {
+            paths: runner.paths.clone(),
+            settings_store: Some(store),
+            runner: Some(Arc::new(StubRunner(ws.to_string_lossy().into_owned()))),
+            notifier: Some(notifier),
+            node_id: "test".to_string(),
+        });
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Feature Push".to_string(),
+                    project_name: "proj".to_string(),
+                    workspace_path: ws.to_string_lossy().into_owned(),
+                    feature_id: "feat-1".to_string(),
+                    steps: vec![
+                        WorkflowStepSpec {
+                            title: "Run task".to_string(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            session_mode: Some(WorkflowSessionMode::New),
+                            prompt: "do it".to_string(),
+                            ..WorkflowStepSpec::default()
+                        },
+                        WorkflowStepSpec {
+                            title: "Confirm".to_string(),
+                            kind: WorkflowStepKind::Checkpoint,
+                            ..WorkflowStepSpec::default()
+                        },
+                    ],
+                    ..StartRunInput::default()
+                },
+                now_epoch_ms(),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(cur) = engine.get_run(&run.id)
+                && !cur.current_session_id.is_empty()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out starting run");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        engine.handle_session_completed("s-feat-push-1", now_epoch_ms());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(cur) = engine.get_run(&run.id)
+                && cur.status == WorkflowRunStatus::WaitingCheckpoint
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting checkpoint");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let payload = push_rx.try_recv().expect("expected workflow push alert");
+        assert_eq!(payload.url, "/#/features?feature=feat-1");
+
+        engine.shutdown();
+        runner.acp.shutdown();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn server_workflow_runner_rejects_disabled_agent_and_routes_enabled_agent() {
+        use agent_desk_core::acp::{AcpStarter, AcpTransport};
+        use agent_desk_core::agent_store::{load_agent_messages, load_agent_sessions};
+        use agent_desk_core::coding_agents::CodingAgentSettings;
+        use agent_desk_core::models::CoreError;
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        #[derive(Clone)]
+        struct PipeEnd(Arc<(Mutex<PipeState>, Condvar)>);
+        #[derive(Default)]
+        struct PipeState {
+            buf: std::collections::VecDeque<u8>,
+            closed: bool,
+        }
+        impl PipeEnd {
+            fn pair() -> (Self, Self) {
+                let s = Arc::new((Mutex::new(PipeState::default()), Condvar::new()));
+                (Self(Arc::clone(&s)), Self(s))
+            }
+        }
+        impl Read for PipeEnd {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let (m, cv) = &*self.0;
+                let mut st = m.lock().unwrap();
+                while st.buf.is_empty() && !st.closed {
+                    st = cv.wait(st).unwrap();
+                }
+                let n = out.len().min(st.buf.len());
+                for slot in out.iter_mut().take(n) {
+                    *slot = st.buf.pop_front().unwrap();
+                }
+                Ok(n)
+            }
+        }
+        impl Write for PipeEnd {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                let (m, cv) = &*self.0;
+                let mut st = m.lock().unwrap();
+                if st.closed {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "closed",
+                    ));
+                }
+                st.buf.extend(data);
+                cv.notify_all();
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for PipeEnd {
+            fn drop(&mut self) {
+                let (m, cv) = &*self.0;
+                m.lock().unwrap().closed = true;
+                cv.notify_all();
+            }
+        }
+
+        struct ScriptedOpenCodeStarter {
+            seen_models: Arc<Mutex<Vec<Option<String>>>>,
+            seen_prompts: Arc<Mutex<Vec<String>>>,
+        }
+        impl AcpStarter for ScriptedOpenCodeStarter {
+            fn start(&self, _binary: &str, _args: &[String]) -> Result<AcpTransport, CoreError> {
+                let (c2s_r, c2s_w) = PipeEnd::pair();
+                let (s2c_r, mut s2c_w) = PipeEnd::pair();
+                let c2s_ctrl = c2s_w.0.clone();
+                let s2c_ctrl = s2c_w.0.clone();
+                let seen_models = Arc::clone(&self.seen_models);
+                let seen_prompts = Arc::clone(&self.seen_prompts);
+                let handle = std::thread::spawn(move || {
+                    let mut reader = BufReader::new(c2s_r);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+                            line.clear();
+                            continue;
+                        };
+                        line.clear();
+                        let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        let Some(id) = val.get("id").cloned() else {
+                            continue;
+                        };
+                        let send_json = |w: &mut PipeEnd, v: &serde_json::Value| {
+                            let mut raw = serde_json::to_vec(v).unwrap();
+                            raw.push(b'\n');
+                            let _ = w.write_all(&raw);
+                        };
+                        match method {
+                            "initialize" => send_json(
+                                &mut s2c_w,
+                                &serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "protocolVersion": 1 }
+                                }),
+                            ),
+                            "session/new" => send_json(
+                                &mut s2c_w,
+                                &serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "sessionId": "oc-raw-1" }
+                                }),
+                            ),
+                            "session/set_config_option" => {
+                                if val.pointer("/params/configId").and_then(|v| v.as_str())
+                                    == Some("model")
+                                {
+                                    let m = val
+                                        .pointer("/params/value")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string);
+                                    seen_models.lock().unwrap().push(m);
+                                }
+                                send_json(
+                                    &mut s2c_w,
+                                    &serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {}
+                                    }),
+                                );
+                            }
+                            "session/set_model" => {
+                                let m = val
+                                    .pointer("/params/modelId")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string);
+                                seen_models.lock().unwrap().push(m);
+                                send_json(
+                                    &mut s2c_w,
+                                    &serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {}
+                                    }),
+                                );
+                            }
+                            "session/prompt" => {
+                                let text = val
+                                    .pointer("/params/prompt/0/text")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                seen_prompts.lock().unwrap().push(text);
+                                send_json(
+                                    &mut s2c_w,
+                                    &serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": "oc-raw-1",
+                                            "update": {
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": "OpenCode reply" }
+                                            }
+                                        }
+                                    }),
+                                );
+                                send_json(
+                                    &mut s2c_w,
+                                    &serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "stopReason": "end_turn" }
+                                    }),
+                                );
+                            }
+                            _ => send_json(
+                                &mut s2c_w,
+                                &serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {}
+                                }),
+                            ),
+                        }
+                    }
+                });
+                Ok(AcpTransport {
+                    stdin: Box::new(c2s_w),
+                    stdout: Box::new(s2c_r),
+                    stderr: None,
+                    shutdown: Box::new(move || {
+                        for ctrl in [c2s_ctrl, s2c_ctrl] {
+                            let (m, cv) = &*ctrl;
+                            m.lock().unwrap().closed = true;
+                            cv.notify_all();
+                        }
+                        let _ = handle.join();
+                    }),
+                })
+            }
+        }
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-wf-bridge-multi-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let ws = temp_dir.join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_str = ws.to_string_lossy().into_owned();
+
+        let paths = WorkspacePaths::from_home(&temp_dir);
+        let store =
+            Arc::new(SettingsStore::open(temp_dir.join(".agent-desk").join("state.db")).unwrap());
+        let seen_models = Arc::new(Mutex::new(Vec::new()));
+        let seen_prompts = Arc::new(Mutex::new(Vec::new()));
+        let oc_cfg = AcpConfig {
+            binary_path: Some(PathBuf::from("fake-opencode")),
+            starter: Arc::new(ScriptedOpenCodeStarter {
+                seen_models: Arc::clone(&seen_models),
+                seen_prompts: Arc::clone(&seen_prompts),
+            }),
+            ..AcpConfig::default_opencode(Some(&temp_dir))
+        };
+        let (acp, acp_rx) = AgentRuntime::from_all_configs(
+            AcpConfig::default_antigravity(Some(&temp_dir)),
+            None,
+            None,
+            None,
+            Some(oc_cfg),
+            None,
+            None,
+        );
+        acp.attach_settings_store(Arc::clone(&store));
+        let acp = Arc::new(acp);
+        let live = Arc::new(RwLock::new(ServerLiveState::default()));
+        let bridge_sync = Arc::new(AcpBridgeSync::new());
+        let live_for_ev = Arc::clone(&live);
+        let sync_for_ev = Arc::clone(&bridge_sync);
+        let ev_thread = std::thread::spawn(move || {
+            while let Ok(ev) = acp_rx.recv() {
+                if let AcpEvent::SessionCreated { ref session_id, .. } = ev {
+                    sync_for_ev.record_session_created(session_id);
+                }
+                if let AcpEvent::TurnStarted { ref session_id, .. } = ev {
+                    sync_for_ev.record_turn_started(session_id);
+                }
+                live_for_ev
+                    .write()
+                    .unwrap()
+                    .apply_acp_event(&ev, now_epoch_ms());
+            }
+        });
+
+        let mut settings = CodingAgentSettings {
+            disabled_agents: vec![AgentType::Codex],
+            ..CodingAgentSettings::default()
+        };
+        settings
+            .default_models
+            .insert("opencode".to_string(), "oc-fast".to_string());
+        live.write().unwrap().apply_coding_agent_settings(settings);
+
+        let (ws_tx, _) = broadcast::channel(16);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let runner = ServerWorkflowRunner {
+            paths,
+            allowed_roots: Arc::new(RwLock::new(None)),
+            home_dir: None,
+            settings_store: Some(Arc::clone(&store)),
+            acp: Arc::clone(&acp),
+            hook_bridge: Arc::new(HookBridge::new(false)),
+            live: Arc::clone(&live),
+            queued_sessions: Arc::new(RwLock::new(HashSet::new())),
+            ws_tx,
+            ui_event_tx: Arc::new(Mutex::new(Vec::new())),
+            shutdown_rx,
+            bridge_sync,
+        };
+
+        // 1. Disabled agent rejected with agent_disabled.
+        let disabled_err = runner
+            .start_new_session(WorkflowStartSessionParams {
+                agent_type: AgentType::Codex,
+                workspace_path: ws_str.clone(),
+                prompt: "hi".to_string(),
+                ..WorkflowStartSessionParams::default()
+            })
+            .unwrap_err();
+        assert_eq!(disabled_err.code(), Some("agent_disabled"));
+
+        // 2. Enabled but unavailable agent rejected with agent_unavailable.
+        let unavail_err = runner
+            .start_new_session(WorkflowStartSessionParams {
+                agent_type: AgentType::Cursor,
+                workspace_path: ws_str.clone(),
+                prompt: "hi".to_string(),
+                ..WorkflowStartSessionParams::default()
+            })
+            .unwrap_err();
+        assert_eq!(unavail_err.code(), Some("agent_unavailable"));
+
+        // 3. Enabled & available OpenCode routes start, persists session, uses default model.
+        let sid = runner
+            .start_new_session(WorkflowStartSessionParams {
+                agent_type: AgentType::OpenCode,
+                workspace_path: ws_str.clone(),
+                prompt: "first prompt".to_string(),
+                ..WorkflowStartSessionParams::default()
+            })
+            .expect("opencode session should start");
+        assert!(sid.starts_with("opencode-"), "got {sid}");
+
+        let persisted = load_agent_sessions(&store);
+        assert!(
+            persisted
+                .iter()
+                .any(|s| s.id == sid && s.agent_type == AgentType::OpenCode),
+            "opencode session must be persisted in state.db"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while runner.is_session_busy(&sid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // 4. send_prompt routes follow-up to OpenCode and persists user message.
+        runner
+            .send_prompt(WorkflowSendPromptParams {
+                session_id: sid.clone(),
+                workspace_path: ws_str,
+                prompt: "follow-up prompt".to_string(),
+                ..WorkflowSendPromptParams::default()
+            })
+            .expect("follow-up prompt should route to opencode");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if seen_prompts.lock().unwrap().len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            seen_prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("follow-up prompt"))
+        );
+        assert!(
+            seen_models
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.as_deref() == Some("oc-fast")),
+            "expected default model oc-fast, got {:?}",
+            *seen_models.lock().unwrap()
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let msgs = load_agent_messages(&store, &sid);
+            if msgs
+                .iter()
+                .any(|m| m.role == "user" && m.content == "follow-up prompt")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let msgs = load_agent_messages(&store, &sid);
+        assert!(
+            msgs.iter()
+                .any(|m| m.role == "user" && m.content == "follow-up prompt"),
+            "follow-up user message should be persisted: {msgs:?}"
+        );
+
+        acp.shutdown();
+        let _ = ev_thread.join();
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
