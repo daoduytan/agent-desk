@@ -1,0 +1,212 @@
+name: Release macOS (arm64)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: "Optional release notes override (defaults to auto-generated notes)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-macos-arm64:
+    name: Build & Publish macOS arm64
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify Apple Silicon runner and Metal toolchain
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          echo "Runner architecture: $ARCH"
+          if [[ "$ARCH" != "arm64" ]]; then
+            echo "error: expected arm64 macOS runner, got $ARCH" >&2
+            exit 1
+          fi
+          xcode-select -p
+          xcrun --find metal
+
+      - name: Read version and validate release tag
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(/usr/bin/python3 - Cargo.toml <<'PY'
+          import re
+          import sys
+
+          in_section = False
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              for raw in f:
+                  line = raw.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  if line.startswith("["):
+                      in_section = (line == "[workspace.package]")
+                      continue
+                  if in_section:
+                      m = re.match(r'^version\s*=\s*"([^"]+)"\s*(?:#.*)?$', line)
+                      if m:
+                          print(m.group(1))
+                          sys.exit(0)
+
+          sys.stderr.write("error: failed to read [workspace.package] version from Cargo.toml\n")
+          sys.exit(1)
+          PY
+          )"
+          EXPECTED_TAG="v${VERSION}"
+
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            ACTUAL_TAG="${{ github.ref_name }}"
+            if [[ "$ACTUAL_TAG" != "$EXPECTED_TAG" ]]; then
+              echo "error: pushed tag '$ACTUAL_TAG' does not match Cargo.toml version '$VERSION' (expected '$EXPECTED_TAG')." >&2
+              exit 1
+            fi
+          fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$EXPECTED_TAG" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: version=$VERSION tag=$EXPECTED_TAG"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Prepare release notes
+        shell: bash
+        env:
+          INPUT_NOTES: ${{ github.event.inputs.notes || '' }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          if [[ -n "$INPUT_NOTES" ]]; then
+            printf '%s\n' "$INPUT_NOTES" > "$NOTES_FILE"
+          else
+            PREV_TAG="$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "$RELEASE_TAG" | head -n 1 || true)"
+            if [[ -n "$PREV_TAG" ]]; then
+              COMMITS="$(git log --no-merges --pretty=format:'- %s' "${PREV_TAG}..HEAD" | head -n 40 || true)"
+            else
+              COMMITS="$(git log --no-merges --pretty=format:'- %s' -n 20 || true)"
+            fi
+            {
+              echo "Agent Desk ${RELEASE_TAG} for macOS Apple Silicon (arm64)."
+              if [[ -n "$COMMITS" ]]; then
+                echo ""
+                echo "$COMMITS"
+              fi
+            } > "$NOTES_FILE"
+          fi
+          cat "$NOTES_FILE"
+
+      - name: Build and package macOS release artifacts
+        shell: bash
+        env:
+          AGENT_DESK_UPDATE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ./scripts/package-macos.sh \
+            --repo "${{ github.repository }}" \
+            --notes-file "${RUNNER_TEMP}/release-notes.md"
+
+      - name: Verify packaged artifacts and latest.json
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          EXPECTED_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ZIP_PATH="dist/Agent-Desk-${RELEASE_VERSION}-arm64.zip"
+          DMG_PATH="dist/Agent-Desk-${RELEASE_VERSION}-arm64.dmg"
+          MANIFEST_PATH="dist/latest.json"
+
+          test -f "$ZIP_PATH"
+          test -f "$DMG_PATH"
+          test -f "$MANIFEST_PATH"
+
+          /usr/bin/python3 - "$MANIFEST_PATH" "$ZIP_PATH" "$RELEASE_VERSION" "$RELEASE_TAG" "$EXPECTED_REPO" <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+
+          manifest_path, zip_path, version, tag, repo = sys.argv[1:6]
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          actual_sha = hashlib.sha256(open(zip_path, "rb").read()).hexdigest()
+          actual_size = os.path.getsize(zip_path)
+
+          assert data["schema"] == 1, data
+          assert data["version"] == version, data
+          assert data["tag"] == tag, data
+          assert data["arch"] == "arm64", data
+          assert data["sha256"] == actual_sha, (data["sha256"], actual_sha)
+          assert data["sizeBytes"] == actual_size, (data["sizeBytes"], actual_size)
+          assert data["downloadUrl"].startswith(f"https://github.com/{repo}/releases/download/{tag}/"), data
+          assert data["dmgUrl"].startswith(f"https://github.com/{repo}/releases/download/{tag}/"), data
+          print("Verified latest.json successfully:")
+          print(json.dumps(data, indent=2, ensure_ascii=False))
+          PY
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ZIP_PATH="dist/Agent-Desk-${RELEASE_VERSION}-arm64.zip"
+          DMG_PATH="dist/Agent-Desk-${RELEASE_VERSION}-arm64.dmg"
+          MANIFEST_PATH="dist/latest.json"
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+
+          if gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "==> Updating existing release $RELEASE_TAG..."
+            gh release upload "$RELEASE_TAG" \
+              "$DMG_PATH" "$ZIP_PATH" "$MANIFEST_PATH" \
+              --repo "${{ github.repository }}" \
+              --clobber
+            gh release edit "$RELEASE_TAG" \
+              --repo "${{ github.repository }}" \
+              --title "Agent Desk ${RELEASE_TAG}" \
+              --notes-file "$NOTES_FILE" \
+              --latest
+          else
+            echo "==> Creating new release $RELEASE_TAG..."
+            gh release create "$RELEASE_TAG" \
+              "$DMG_PATH" "$ZIP_PATH" "$MANIFEST_PATH" \
+              --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --title "Agent Desk ${RELEASE_TAG}" \
+              --notes-file "$NOTES_FILE" \
+              --latest
+          fi
