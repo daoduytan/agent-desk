@@ -198,9 +198,7 @@ export function FeaturesView({
 
   // Clear stale checkpoint note whenever active checkpoint task changes.
   useEffect(() => {
-    if (!checkpointTaskId) {
-      setCheckpointNote("");
-    }
+    setCheckpointNote("");
   }, [checkpointTaskId]);
 
   // Escape dismissal for task editor and confirmation modal.
@@ -291,36 +289,51 @@ export function FeaturesView({
     const trimmedDescription = taskEditor.description.trim();
     const trimmedModel = taskEditor.model.trim();
 
-    if (taskEditor.mode === "add") {
-      await runMutation(
-        () =>
-          addFeatureTask(selectedFeature.id, {
-            title: trimmedTitle,
-            description: trimmedDescription || undefined,
-            acceptanceCriteria: criteria.length > 0 ? criteria : undefined,
-            agentType: taskEditor.agentType || undefined,
-            model: trimmedModel || undefined,
-          }),
-        "Không thể thêm task mới.",
-        () => setTaskEditor(null)
-      );
-      return;
-    }
-
     const editTaskId = taskEditor.taskId;
-    if (!editTaskId) return;
-    await runMutation(
-      () =>
-        updateFeatureTask(selectedFeature.id, editTaskId, {
+    if (taskEditor.mode === "edit" && !editTaskId) return;
+
+    setBusy(true);
+    setError(null);
+    setTaskEditor((prev) => (prev ? { ...prev, validationError: null } : prev));
+    let saved = false;
+    try {
+      if (taskEditor.mode === "add") {
+        await addFeatureTask(selectedFeature.id, {
+          title: trimmedTitle,
+          description: trimmedDescription || undefined,
+          acceptanceCriteria: criteria.length > 0 ? criteria : undefined,
+          agentType: taskEditor.agentType || undefined,
+          model: trimmedModel || undefined,
+        });
+      } else {
+        await updateFeatureTask(selectedFeature.id, editTaskId!, {
           title: trimmedTitle,
           description: trimmedDescription,
           acceptanceCriteria: criteria,
           agentType: taskEditor.agentType || null,
           model: trimmedModel,
-        }),
-      "Không thể cập nhật task.",
-      () => setTaskEditor(null)
-    );
+        });
+      }
+      saved = true;
+      setTaskEditor(null);
+      await onRefresh();
+    } catch (err) {
+      const msg = formatApiError(
+        err,
+        taskEditor.mode === "add"
+          ? "Không thể thêm task mới."
+          : "Không thể cập nhật task."
+      );
+      if (saved) {
+        setError(msg);
+      } else {
+        setTaskEditor((prev) =>
+          prev ? { ...prev, validationError: msg } : prev
+        );
+      }
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleConfirmModalSubmit = async () => {
@@ -606,9 +619,17 @@ export function FeaturesView({
     const canConfirm =
       !feature.confirmed && feature.tasks.length > 0 && !isPlanning;
     const canReplan = !feature.confirmed || feature.progress.status === "plan_failed";
-    const hasRunnableTasks = feature.tasks.some((task) =>
-      canRunTaskRow(false, false, task.status)
+    const hasReviewTask = feature.tasks.some(
+      (task) => task.status === "review"
     );
+    const hasRunnableTasks =
+      !hasReviewTask &&
+      feature.tasks.some(
+        (task) =>
+          task.status === "todo" ||
+          task.status === "reopen" ||
+          task.status === "failed"
+      );
     const showPause = canPauseFeature(feature);
     const showResume = canResumeFeature(feature);
     const showCancel = canCancelFeature(feature);
@@ -1511,7 +1532,7 @@ export function FeaturesView({
           <div className="header-actions">
             <button
               type="button"
-              className="btn btn--primary btn--sm feat-touch-btn"
+              className="btn btn--primary btn--sm feat-touch-btn feat-create-btn"
               onClick={() => setCreateSheetOpen(true)}
             >
               + Tạo mới
@@ -1612,63 +1633,57 @@ export function FeaturesView({
                 aria-label="Các Feature đang hoạt động"
               >
                 {banners.map((banner) => (
-                  <div
+                  <article
                     key={banner.featureId}
-                    role="button"
-                    tabIndex={0}
                     className={`feat-banner feat-banner--${banner.status}`}
-                    onClick={() => onSelectFeature(banner.featureId)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        onSelectFeature(banner.featureId);
-                      }
-                    }}
                   >
-                    <div className="feat-card-head">
-                      <span className="feat-card-title">{banner.title}</span>
-                      <span className={`feat-pill feat-pill--${banner.status}`}>
-                        {featureStatusLabel(banner.status)}
-                      </span>
-                    </div>
-
-                    <div className="feat-meta-row">
-                      {banner.projectName && (
-                        <span className="project-tag">
-                          {banner.projectName}
+                    <button
+                      type="button"
+                      className="feat-banner-main"
+                      onClick={() => onSelectFeature(banner.featureId)}
+                    >
+                      <div className="feat-card-head">
+                        <span className="feat-card-title">{banner.title}</span>
+                        <span className={`feat-pill feat-pill--${banner.status}`}>
+                          {featureStatusLabel(banner.status)}
                         </span>
-                      )}
-                      {banner.currentTaskTitle && (
-                        <span className="feat-banner-task">
-                          {banner.currentTaskTitle}
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="feat-banner-progress">
-                      <div className="feat-progress-track">
-                        <div
-                          className="feat-progress-fill"
-                          style={{
-                            width: `${Math.max(0, Math.min(100, banner.percent))}%`,
-                          }}
-                        />
                       </div>
-                      <span className="feat-meta-text feat-progress-label">
-                        {banner.doneTasks}/{banner.totalTasks} ({banner.percent}
-                        %)
-                      </span>
-                    </div>
+
+                      <div className="feat-meta-row">
+                        {banner.projectName && (
+                          <span className="project-tag">
+                            {banner.projectName}
+                          </span>
+                        )}
+                        {banner.currentTaskTitle && (
+                          <span className="feat-banner-task">
+                            {banner.currentTaskTitle}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="feat-banner-progress">
+                        <div className="feat-progress-track">
+                          <div
+                            className="feat-progress-fill"
+                            style={{
+                              width: `${Math.max(0, Math.min(100, banner.percent))}%`,
+                            }}
+                          />
+                        </div>
+                        <span className="feat-meta-text feat-progress-label">
+                          {banner.doneTasks}/{banner.totalTasks} ({banner.percent}
+                          %)
+                        </span>
+                      </div>
+                    </button>
 
                     <div className="feat-controls-row">
                       {banner.canConfirm && (
                         <button
                           type="button"
                           className="btn btn--primary btn--sm feat-touch-btn"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onSelectFeature(banner.featureId);
-                          }}
+                          onClick={() => onSelectFeature(banner.featureId)}
                         >
                           Xác nhận
                         </button>
@@ -1677,10 +1692,7 @@ export function FeaturesView({
                         <button
                           type="button"
                           className="btn btn--sm feat-touch-btn"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenSession(banner.latestSessionId!);
-                          }}
+                          onClick={() => onOpenSession(banner.latestSessionId!)}
                         >
                           Mở Chat
                         </button>
@@ -1690,13 +1702,12 @@ export function FeaturesView({
                           type="button"
                           className="btn btn--sm feat-btn-warn feat-touch-btn"
                           disabled={busy}
-                          onClick={(e) => {
-                            e.stopPropagation();
+                          onClick={() =>
                             void runMutation(
                               () => pauseFeature(banner.featureId),
                               "Không thể tạm dừng Feature."
-                            );
-                          }}
+                            )
+                          }
                         >
                           Tạm dừng
                         </button>
@@ -1706,19 +1717,18 @@ export function FeaturesView({
                           type="button"
                           className="btn btn--primary btn--sm feat-touch-btn"
                           disabled={busy}
-                          onClick={(e) => {
-                            e.stopPropagation();
+                          onClick={() =>
                             void runMutation(
                               () => resumeFeature(banner.featureId),
                               "Không thể tiếp tục Feature."
-                            );
-                          }}
+                            )
+                          }
                         >
                           Tiếp tục
                         </button>
                       )}
                     </div>
-                  </div>
+                  </article>
                 ))}
               </section>
             )}

@@ -8519,15 +8519,25 @@ button:disabled {
   gap: 8px;
   border: 1px solid var(--accent-primary-border);
   background: var(--accent-primary-surface);
+}
+
+.feat-banner-main {
+  width: 100%;
+  min-width: 0;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-radius: 10px;
   cursor: pointer;
   transition: opacity 120ms var(--ease-out);
 }
 
-.feat-banner:active {
-  opacity: 0.9;
+.feat-banner-main:active {
+  opacity: 0.85;
 }
 
-.feat-banner:focus-visible {
+.feat-banner-main:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
@@ -8740,6 +8750,11 @@ button:disabled {
   min-width: 0;
 }
 
+.feat-create-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .feat-touch-btn {
   min-height: 36px;
   padding: 0 12px;
@@ -8805,12 +8820,15 @@ button:disabled {
 
 .feat-segmented-btn {
   min-height: 36px;
-  padding: 0 10px;
+  min-width: 0;
+  padding: 4px 10px;
   border-radius: 9px;
   font-size: 13px;
   font-weight: 600;
+  line-height: 1.2;
+  text-align: center;
   color: var(--text-secondary);
-  white-space: nowrap;
+  white-space: normal;
   transition: background 120ms var(--ease-out), color 120ms var(--ease-out);
 }
 
