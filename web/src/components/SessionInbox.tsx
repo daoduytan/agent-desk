@@ -1,5 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { matchesSearchQuery } from "../lib/search";
+import {
+  isRecentlyFinishedSession,
+  stripMarkdownPreview,
+} from "../lib/notifications";
 import { CodingAgentIcon } from "./CodingAgentIcon";
 import { StatusSpinner } from "./StatusSpinner";
 import { formatActiveSubagentsSummary } from "../lib/subagents";
@@ -34,7 +38,7 @@ import {
   type WsConnectionStatus,
 } from "../types";
 
-type QuickFilter = "all" | "attention" | "running";
+type QuickFilter = "all" | "attention" | "running" | "finished";
 
 interface InboxThread {
   root: Session;
@@ -55,6 +59,7 @@ interface SessionInboxProps {
   pendingPermissions: PendingPermissionInfo[];
   streamingTurns: Record<string, ServerStreamingTurn>;
   workflowRuns: WorkflowRun[];
+  unreadCompletedIds?: ReadonlySet<string>;
   loading: boolean;
   error: string | null;
   onDismissError: () => void;
@@ -165,6 +170,7 @@ export function SessionInbox({
   pendingPermissions,
   streamingTurns,
   workflowRuns,
+  unreadCompletedIds,
   loading,
   error,
   onDismissError,
@@ -195,6 +201,12 @@ export function SessionInbox({
   const [collapsedParentIds, setCollapsedParentIds] = useState<Set<string>>(
     () => new Set()
   );
+  const [finishedClockMs, setFinishedClockMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setFinishedClockMs(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const activeSecondaryFilterCount =
     (selectedLifecycle !== "all" ? 1 : 0) +
@@ -286,6 +298,7 @@ export function SessionInbox({
   const counts = useMemo(() => {
     let attention = 0;
     let running = 0;
+    let finished = 0;
     const lifecycle: Record<SessionLifecycleState, number> = {
       active: 0,
       on_hold: 0,
@@ -300,13 +313,25 @@ export function SessionInbox({
       );
       if (st === "waiting_permission") attention += 1;
       if (st === "running") running += 1;
+      if (
+        st === "idle" &&
+        isRecentlyFinishedSession(sess, finishedClockMs, unreadCompletedIds)
+      ) {
+        finished += 1;
+      }
       const lc = sess.lifecycleState ?? "active";
       if (lc in lifecycle) {
         lifecycle[lc] += 1;
       }
     }
-    return { attention, running, lifecycle };
-  }, [sessions, permsBySession, streamingTurns]);
+    return { attention, running, finished, lifecycle };
+  }, [
+    sessions,
+    permsBySession,
+    streamingTurns,
+    finishedClockMs,
+    unreadCompletedIds,
+  ]);
 
   const visibleSessions = useMemo(() => {
     const filtered = sessions.filter((sess) => {
@@ -321,6 +346,13 @@ export function SessionInbox({
         return false;
       }
       if (quickFilter === "running" && st !== "running") {
+        return false;
+      }
+      if (
+        quickFilter === "finished" &&
+        (st !== "idle" ||
+          !isRecentlyFinishedSession(sess, finishedClockMs, unreadCompletedIds))
+      ) {
         return false;
       }
       if (selectedProject !== "all" && sess.projectName !== selectedProject) {
@@ -385,6 +417,8 @@ export function SessionInbox({
     search,
     labelsById,
     groupsById,
+    finishedClockMs,
+    unreadCompletedIds,
   ]);
 
   const {
@@ -603,6 +637,14 @@ export function SessionInbox({
       session.id
     );
     const firstPermSubagent = perms[0]?.subagentName?.trim() ?? "";
+    const isUnreadCompleted = Boolean(unreadCompletedIds?.has(session.id));
+    const isRecentlyDone =
+      st === "idle" &&
+      isRecentlyFinishedSession(session, finishedClockMs, unreadCompletedIds);
+    const cleanedSummary = stripMarkdownPreview(session.summary, 140);
+    const showSummary =
+      cleanedSummary.length > 0 &&
+      cleanedSummary.toLowerCase() !== title.trim().toLowerCase();
 
     return (
       <div
@@ -610,7 +652,11 @@ export function SessionInbox({
         className={`session-card ${
           perms.length > 0 || st === "waiting_permission"
             ? "session-card--permission"
-            : ""
+            : st === "error"
+              ? "session-card--error"
+              : isUnreadCompleted
+                ? "session-card--completed"
+                : ""
         } ${isDropped ? "session-card--dropped" : ""} ${
           opts.isChild ? "session-card--child" : ""
         }`}
@@ -646,12 +692,26 @@ export function SessionInbox({
                 </span>
               </button>
             )}
+            {isRecentlyDone && (
+              <span
+                className={`session-done-badge ${
+                  isUnreadCompleted ? "session-done-badge--unread" : ""
+                }`}
+              >
+                <span className="session-done-dot" aria-hidden="true" />
+                Vừa xong
+              </span>
+            )}
             <StatusSpinner
               status={st}
               waitingSubagents={isWaitingSubagent}
             />
           </div>
         </div>
+
+        {showSummary && (
+          <p className="session-card-summary">{cleanedSummary}</p>
+        )}
 
         <div className="session-card-meta">
           {pinned && <span className="pin-badge">📌 Đã ghim</span>}
@@ -796,6 +856,16 @@ export function SessionInbox({
           </div>
 
           <div className="header-actions">
+            <button
+              type="button"
+              className="icon-btn icon-btn--ghost"
+              aria-label="Làm mới danh sách"
+              title="Làm mới"
+              disabled={loading}
+              onClick={onRefresh}
+            >
+              ↻
+            </button>
             <button
               type="button"
               className="icon-btn icon-btn--primary"
@@ -956,6 +1026,15 @@ export function SessionInbox({
             onClick={() => setQuickFilter("running")}
           >
             Đang chạy <span className="chip-count">{counts.running}</span>
+          </button>
+          <button
+            type="button"
+            className={`chip ${counts.finished > 0 ? "chip--done" : ""} ${
+              quickFilter === "finished" ? "chip--active" : ""
+            }`}
+            onClick={() => setQuickFilter("finished")}
+          >
+            Vừa xong <span className="chip-count">{counts.finished}</span>
           </button>
           <button
             type="button"

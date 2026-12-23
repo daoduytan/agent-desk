@@ -4677,6 +4677,65 @@ pub(crate) fn build_permission_push_payload(info: &PendingPermissionInfo) -> Pus
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionPushKind {
+    Done,
+    Error,
+}
+
+/// Builds a rich Web Push payload for session completion or error events, matching Go parity.
+pub(crate) fn build_session_push_payload(
+    kind: SessionPushKind,
+    session_id: &str,
+    project_name: &str,
+    session_title: &str,
+    detail: Option<&str>,
+) -> PushPayload {
+    let sid = session_id.trim();
+    let proj = project_name.trim();
+    let title_text = session_title.trim();
+    let detail_text = detail.map(str::trim).unwrap_or("");
+
+    let body = match (title_text.is_empty(), detail_text.is_empty()) {
+        (false, false) if !detail_text.eq_ignore_ascii_case(title_text) => {
+            format!("{title_text} — {detail_text}")
+        }
+        (false, _) => title_text.to_string(),
+        (true, false) => detail_text.to_string(),
+        (true, true) => match kind {
+            SessionPushKind::Done => "Phiên làm việc đã trả lời xong.".to_string(),
+            SessionPushKind::Error => "Phiên làm việc gặp lỗi.".to_string(),
+        },
+    };
+
+    match kind {
+        SessionPushKind::Done => PushPayload {
+            title: if proj.is_empty() {
+                "✅ Agent đã hoàn tất".to_string()
+            } else {
+                format!("✅ Hoàn tất • 📁 {proj}")
+            },
+            body,
+            tag: format!("done-{sid}"),
+            url: format!("/#/session/{sid}"),
+            kind: "done".to_string(),
+            session_id: sid.to_string(),
+        },
+        SessionPushKind::Error => PushPayload {
+            title: if proj.is_empty() {
+                "❌ Agent gặp lỗi".to_string()
+            } else {
+                format!("❌ Lỗi • 📁 {proj}")
+            },
+            body,
+            tag: format!("err-{sid}"),
+            url: format!("/#/session/{sid}"),
+            kind: "error".to_string(),
+            session_id: sid.to_string(),
+        },
+    }
+}
+
 pub(crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
@@ -7739,5 +7798,44 @@ mod tests {
         assert_eq!(sub_push.title, "⚡ Cần duyệt lệnh · Code Auditor");
         assert_eq!(sub_push.url, "/#/session/root-1/subagent/sub-1");
         assert_eq!(sub_push.session_id, "root-1");
+    }
+
+    #[test]
+    fn build_session_push_payload_formats_rich_done_and_error_copy() {
+        let done = build_session_push_payload(
+            SessionPushKind::Done,
+            "s-42",
+            "agent-desk",
+            "Fix PWA push",
+            Some("Added toast banner and transition poller."),
+        );
+        assert_eq!(done.title, "✅ Hoàn tất • 📁 agent-desk");
+        assert_eq!(
+            done.body,
+            "Fix PWA push — Added toast banner and transition poller."
+        );
+        assert_eq!(done.tag, "done-s-42");
+        assert_eq!(done.url, "/#/session/s-42");
+        assert_eq!(done.kind, "done");
+        assert_eq!(done.session_id, "s-42");
+
+        let done_fallback =
+            build_session_push_payload(SessionPushKind::Done, "s-empty", "", "", None);
+        assert_eq!(done_fallback.title, "✅ Agent đã hoàn tất");
+        assert_eq!(done_fallback.body, "Phiên làm việc đã trả lời xong.");
+
+        let err = build_session_push_payload(
+            SessionPushKind::Error,
+            "s-err",
+            "agent-desk",
+            "Run deploy",
+            Some("command exited with 1"),
+        );
+        assert_eq!(err.title, "❌ Lỗi • 📁 agent-desk");
+        assert_eq!(err.body, "Run deploy — command exited with 1");
+        assert_eq!(err.tag, "err-s-err");
+        assert_eq!(err.url, "/#/session/s-err");
+        assert_eq!(err.kind, "error");
+        assert_eq!(err.session_id, "s-err");
     }
 }

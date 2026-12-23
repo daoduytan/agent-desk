@@ -65,8 +65,9 @@ use crate::ls_poller::{
 };
 use crate::push::{DEFAULT_VAPID_SUBJECT, PushPayload, PushService};
 use crate::routes::{
-    AppServerState, ServerUiEvent, StopSubagentOutcome, build_permission_push_payload,
-    build_router, cancel_subagent_ls_if_eligible, emit_metadata_resync_parts, emit_ui_event_to,
+    AppServerState, ServerUiEvent, SessionPushKind, StopSubagentOutcome,
+    build_permission_push_payload, build_router, build_session_push_payload,
+    cancel_subagent_ls_if_eligible, emit_metadata_resync_parts, emit_ui_event_to,
     finalize_subagent_stop_and_resync, load_merged_snapshot_blocking, now_epoch_ms,
     read_unpoisoned, record_stop_and_deny_subagent_hooks, resolve_hook_permission_in_live,
     stop_session_coordinated_blocking, sweep_pending_permissions_for_auto_approve,
@@ -1951,7 +1952,6 @@ fn handle_acp_bridge_event(
     event: AcpEvent,
     now_ms: i64,
 ) {
-    let maybe_push = push_payload_for_acp_event(&event);
     let created_sid = match &event {
         AcpEvent::SessionCreated { session_id, .. } => Some(session_id.clone()),
         _ => None,
@@ -1973,7 +1973,7 @@ fn handle_acp_bridge_event(
         &event,
         AcpEvent::ModelsDiscovered { models, .. } if !models.is_empty()
     );
-    let (subagent_perm_cleared, catalog_to_save, completed_summary) = {
+    let (subagent_perm_cleared, catalog_to_save, completed_summary, maybe_push) = {
         let mut guard = write_unpoisoned(live);
         let completed_summary = match completed_info.as_ref() {
             Some((sid, false, None)) => guard.streaming_turns.get(sid).and_then(|turn| {
@@ -1984,9 +1984,13 @@ fn handle_acp_bridge_event(
         };
         let cleared = acp_event_clears_subagent_permission(&guard, &event);
         guard.apply_acp_event(&event, now_ms);
+        if let Some((ref sid, _, _)) = completed_info {
+            guard.record_recent_acp_completion(sid, now_ms);
+        }
+        let maybe_push = push_payload_for_acp_event(&event, &guard, completed_summary.as_deref());
         let _ = ws_tx.send(WsServerMessage::AcpEvent { event });
         let catalog = has_new_models.then(|| guard.models_catalog.clone());
-        (cleared, catalog, completed_summary)
+        (cleared, catalog, completed_summary, maybe_push)
     };
     if let (Some(store), Some(catalog)) = (settings_store, catalog_to_save)
         && let Err(err) = save_cached_model_catalog(store, &catalog)
@@ -2076,31 +2080,44 @@ fn handle_acp_bridge_event(
     }
 }
 
-fn push_payload_for_acp_event(event: &AcpEvent) -> Option<PushPayload> {
+fn push_payload_for_acp_event(
+    event: &AcpEvent,
+    live: &ServerLiveState,
+    completed_summary: Option<&str>,
+) -> Option<PushPayload> {
     match event {
         AcpEvent::PermissionRequested(info) => Some(build_permission_push_payload(info)),
         AcpEvent::TurnCompleted {
             session_id,
             cancelled: false,
             error,
-        } => match error {
-            Some(err) => Some(PushPayload {
-                title: "❌ Agent gặp lỗi".to_string(),
-                body: err.clone(),
-                tag: format!("err-{session_id}"),
-                url: format!("/#/session/{session_id}"),
-                kind: "error".to_string(),
-                session_id: session_id.clone(),
-            }),
-            None => Some(PushPayload {
-                title: "✅ Agent đã hoàn tất".to_string(),
-                body: "Phiên làm việc đã trả lời xong.".to_string(),
-                tag: format!("done-{session_id}"),
-                url: format!("/#/session/{session_id}"),
-                kind: "done".to_string(),
-                session_id: session_id.clone(),
-            }),
-        },
+        } => {
+            let synth = live.synthetic_sessions.get(session_id);
+            let project_name = synth.map(|s| s.project_name.as_str()).unwrap_or("");
+            let session_title = synth.map(|s| s.title.as_str()).unwrap_or("");
+            match error {
+                Some(err) => Some(build_session_push_payload(
+                    SessionPushKind::Error,
+                    session_id,
+                    project_name,
+                    session_title,
+                    Some(err.as_str()),
+                )),
+                None => {
+                    let summary = synth
+                        .map(|s| s.summary.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .or(completed_summary);
+                    Some(build_session_push_payload(
+                        SessionPushKind::Done,
+                        session_id,
+                        project_name,
+                        session_title,
+                        summary,
+                    ))
+                }
+            }
+        }
         _ => None,
     }
 }
@@ -2766,6 +2783,11 @@ mod tests {
         );
         let generic_push = push_rx.try_recv().expect("unrelated turn should emit push");
         assert_eq!(generic_push.tag, "done-s-unrelated");
+        assert!(
+            live.read()
+                .unwrap()
+                .is_recent_acp_completion("s-unrelated", now_ms + 41)
+        );
 
         // Early TurnCompleted for a pending workflow-created new session suppresses generic push
         // even before `finish_new_session_dispatch` binds the session ID, and cleans up after once.

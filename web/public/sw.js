@@ -1,4 +1,8 @@
-const CACHE_NAME = "agent-desk-shell-v1";
+const RAW_CACHE_VERSION = "/*__VITE_CACHE_VERSION__*/";
+const CACHE_VERSION = RAW_CACHE_VERSION.includes("__VITE_CACHE_VERSION__")
+  ? "dev"
+  : RAW_CACHE_VERSION;
+const CACHE_NAME = `agent-desk-shell-${CACHE_VERSION}`;
 const SHELL_ASSETS = [
   "/",
   "/manifest.json",

@@ -27,8 +27,14 @@ import { SessionDetail } from "./components/SessionDetail";
 import { SessionInbox } from "./components/SessionInbox";
 import { SettingsSheet } from "./components/SettingsSheet";
 import { SubagentDetail } from "./components/SubagentDetail";
+import { ToastBanner } from "./components/ToastBanner";
 import { VoiceSettingsModal } from "./components/VoiceSettingsModal";
 import { VoiceStatusStrip } from "./components/VoiceStatusStrip";
+import {
+  toastDurationMs,
+  toastFromVoiceEvent,
+  type ToastNotice,
+} from "./lib/notifications";
 import {
   VoiceRuntimeProvider,
   useVoiceRuntime,
@@ -271,6 +277,11 @@ export function App() {
 
   const [loadingState, setLoadingState] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
+  const [toastNotice, setToastNotice] = useState<ToastNotice | null>(null);
+  const [unreadCompletedIds, setUnreadCompletedIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const toastTimerRef = useRef<number | null>(null);
 
   const [route, setRoute] = useState<ParsedHashRoute>(() =>
     parseRouteFromHash(window.location.hash)
@@ -342,6 +353,98 @@ export function App() {
   streamingTurnsRef.current = streamingTurns;
   sessionErrorsRef.current = sessionErrors;
 
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToastNotice(null);
+  }, []);
+
+  const clearUnreadCompleted = useCallback((sessionId: string) => {
+    setUnreadCompletedIds((prev) => {
+      if (!prev.has(sessionId)) return prev;
+      const next = new Set(prev);
+      next.delete(sessionId);
+      return next;
+    });
+  }, []);
+
+  const dispatchNotificationEvents = useCallback(
+    (
+      events: VoiceEvent[],
+      nextSessions: Session[],
+      nextPermissions: PendingPermissionInfo[]
+    ) => {
+      if (events.length === 0) return;
+      voiceEmitRef.current?.(events, nextPermissions);
+
+      const newlyCompleted: string[] = [];
+      for (const ev of events) {
+        if (
+          ev.kind === "completed" &&
+          activeSessionIdRef.current !== ev.sessionId
+        ) {
+          newlyCompleted.push(ev.sessionId);
+        }
+      }
+      if (newlyCompleted.length > 0) {
+        setUnreadCompletedIds((prev) => {
+          let changed = false;
+          const next = new Set(prev);
+          for (const sid of newlyCompleted) {
+            if (!next.has(sid)) {
+              next.add(sid);
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
+
+      // Surface the highest-priority / latest notification as an in-app toast.
+      const prioritized =
+        events.find((e) => e.kind === "permission") ??
+        events.find((e) => e.kind === "error") ??
+        events[events.length - 1];
+      const notice = toastFromVoiceEvent(
+        prioritized,
+        nextSessions,
+        nextPermissions
+      );
+      setToastNotice(notice);
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      toastTimerRef.current = window.setTimeout(() => {
+        setToastNotice((cur) => (cur?.id === notice.id ? null : cur));
+        toastTimerRef.current = null;
+      }, toastDurationMs(notice.kind));
+
+      if (
+        typeof navigator !== "undefined" &&
+        typeof navigator.vibrate === "function"
+      ) {
+        try {
+          navigator.vibrate(
+            notice.kind === "done" ? [80, 40, 80] : [120, 60, 120]
+          );
+        } catch {
+          // Ignore vibrate restrictions on desktop/iOS browsers.
+        }
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
   const loadState = useCallback(async () => {
     const gen = ++loadGenRef.current;
     setLoadingState(true);
@@ -396,7 +499,11 @@ export function App() {
           state.sessionErrors
         );
         if (voiceEvents.length > 0) {
-          voiceEmitRef.current?.(voiceEvents, state.pendingPermissions);
+          dispatchNotificationEvents(
+            voiceEvents,
+            state.sessions,
+            state.pendingPermissions
+          );
         }
       }
       setKeepAwake(Boolean(state.keepAwake));
@@ -437,7 +544,7 @@ export function App() {
         setLoadingState(false);
       }
     }
-  }, []);
+  }, [dispatchNotificationEvents]);
 
   // Boot: handle ?token= auto-verify + strip from URL, check health, load initial state
   useEffect(() => {
@@ -764,7 +871,11 @@ export function App() {
             sessionsRef.current
           );
           if (permVoiceEvents.length > 0) {
-            voiceEmitRef.current?.(permVoiceEvents, pendingPermissionsRef.current);
+            dispatchNotificationEvents(
+              permVoiceEvents,
+              sessionsRef.current,
+              pendingPermissionsRef.current
+            );
           }
           break;
         }
@@ -828,7 +939,11 @@ export function App() {
             session: completedSession ?? null,
           });
           if (voiceEvents.length > 0) {
-            voiceEmitRef.current?.(voiceEvents, pendingPermissionsRef.current);
+            dispatchNotificationEvents(
+              voiceEvents,
+              sessionsRef.current,
+              pendingPermissionsRef.current
+            );
           }
           if (sessionId in streamingTurnsRef.current) {
             const nextTurns = { ...streamingTurnsRef.current };
@@ -910,7 +1025,7 @@ export function App() {
         }
       }
     },
-    [loadState]
+    [loadState, dispatchNotificationEvents]
   );
 
   // Live WebSocket connection when authenticated
@@ -1195,18 +1310,22 @@ export function App() {
     );
   }, [pendingPermissions, activeSessionId]);
 
-  const handleSelectSession = useCallback((sessionId: string) => {
-    if (awaitingCreateKindRef.current === "branch") {
-      awaitingCreateKindRef.current = null;
-      setPendingCreateError(null);
-    }
-    navigateToHash(hashForSession(sessionId));
-    setRoute({ sessionId, subagentId: null });
-    setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
-    setPrRoute({ open: false, repoId: null, number: null });
-    setExtRoute({ open: false, tab: "subagents" });
-    setFeatureRoute({ isFeatures: false, featureId: null });
-  }, []);
+  const handleSelectSession = useCallback(
+    (sessionId: string) => {
+      if (awaitingCreateKindRef.current === "branch") {
+        awaitingCreateKindRef.current = null;
+        setPendingCreateError(null);
+      }
+      clearUnreadCompleted(sessionId);
+      navigateToHash(hashForSession(sessionId));
+      setRoute({ sessionId, subagentId: null });
+      setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
+      setPrRoute({ open: false, repoId: null, number: null });
+      setExtRoute({ open: false, tab: "subagents" });
+      setFeatureRoute({ isFeatures: false, featureId: null });
+    },
+    [clearUnreadCompleted]
+  );
 
   const handleSelectSubagent = useCallback(
     (parentSessionId: string, subagentId: string) => {
@@ -1214,6 +1333,7 @@ export function App() {
         awaitingCreateKindRef.current = null;
         setPendingCreateError(null);
       }
+      clearUnreadCompleted(parentSessionId);
       navigateToHash(hashForSubagent(parentSessionId, subagentId));
       setRoute({ sessionId: parentSessionId, subagentId });
       setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
@@ -1221,7 +1341,20 @@ export function App() {
       setExtRoute({ open: false, tab: "subagents" });
       setFeatureRoute({ isFeatures: false, featureId: null });
     },
-    []
+    [clearUnreadCompleted]
+  );
+
+  const handleOpenToast = useCallback(
+    (notice: ToastNotice) => {
+      dismissToast();
+      if (!notice.sessionId) return;
+      if (notice.subagentId) {
+        handleSelectSubagent(notice.sessionId, notice.subagentId);
+      } else {
+        handleSelectSession(notice.sessionId);
+      }
+    },
+    [dismissToast, handleSelectSession, handleSelectSubagent]
   );
 
   const handleBackToInbox = useCallback(() => {
@@ -1626,6 +1759,11 @@ export function App() {
     <VoiceRuntimeProvider viewContext={voiceViewContext}>
       <VoiceEventBridge emitterRef={voiceEmitRef} />
       <div className="app-shell">
+        <ToastBanner
+          toast={toastNotice}
+          onOpen={handleOpenToast}
+          onDismiss={dismissToast}
+        />
         {!activeSession && <VoiceStatusStrip compact />}
         {activeSession && activeSubagentId ? (
         <SubagentDetail
@@ -1802,6 +1940,7 @@ export function App() {
           pendingPermissions={pendingPermissions}
           streamingTurns={streamingTurns}
           workflowRuns={workflowRuns}
+          unreadCompletedIds={unreadCompletedIds}
           loading={loadingState}
           error={globalError}
           onDismissError={() => setGlobalError(null)}
