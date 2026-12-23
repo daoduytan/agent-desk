@@ -2257,6 +2257,7 @@ impl AgentDeskView {
             state.split_workspace = SplitWorkspaceManager::load_from_store(store);
         }
         state.apply_models_catalog_with_statuses(acp.models_catalog(), acp.discovery_statuses());
+        state.refresh_available_install_tools_sync();
         state.sync_split_layout_with_selection(init_now_ms);
         apply_workflow_engine_availability(&mut state.workflows, server_handle.is_some());
         apply_automation_engine_availability(&mut state.automations, server_handle.is_some());
@@ -10115,6 +10116,7 @@ impl AgentDeskView {
         let store = self.settings_store.clone();
         let server_handle = self.server_handle.clone();
         let task = cx.background_executor().spawn(async move {
+            let tools = agent_desk_core::coding_agent_install::detect_available_tools();
             let result =
                 acp.refresh_models_with_options(probe_workspace.as_deref(), None, Some(&enabled));
             let mut save_error = None;
@@ -10129,13 +10131,14 @@ impl AgentDeskView {
                     result.statuses.clone(),
                 );
             }
-            (result, save_error)
+            (result, save_error, tools)
         });
         cx.spawn(async move |this, cx| {
-            let (result, save_error) = task.await;
+            let (result, save_error, tools) = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.state.models_refreshing = false;
                 view.state.models_refresh_error = save_error;
+                view.state.apply_available_install_tools(tools);
                 view.state
                     .apply_models_catalog_with_statuses(result.catalog, result.statuses);
                 cx.notify();
@@ -10250,6 +10253,210 @@ impl AgentDeskView {
                 view.state.apply_coding_agent_quotas(probed);
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_install_agent_cli(
+        &mut self,
+        agent: AgentType,
+        method_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        use agent_desk_core::coding_agent_install::{
+            DEFAULT_INSTALL_TIMEOUT, DEFAULT_MAX_LOG_BYTES, InstallPhase, InstallState,
+            TailLogBuffer, augment_install_env, current_time_ms, detect_available_tools,
+            extra_bin_dirs_for_os, find_install_method_spec, run_install_spec,
+        };
+
+        if self.state.is_agent_installing(&agent) {
+            return;
+        }
+
+        let host_os = std::env::consts::OS;
+        let spec = match find_install_method_spec(&agent, &method_id, host_os) {
+            Ok(spec) => spec,
+            Err(err) => {
+                self.state.remote_access.agent_settings_error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let Some(exec_spec) = spec.exec.clone() else {
+            self.state.remote_access.agent_settings_error = Some(format!(
+                "Method '{}' cannot be run automatically.",
+                spec.label
+            ));
+            cx.notify();
+            return;
+        };
+
+        let tools = detect_available_tools();
+        self.state.apply_available_install_tools(tools.clone());
+        if let Some(req_bin) = spec.requires_bin
+            && !tools.contains(req_bin)
+        {
+            self.state.remote_access.agent_settings_error = Some(format!(
+                "Cannot install {} via {}: '{req_bin}' is not installed.",
+                agent.display_name(),
+                spec.label
+            ));
+            cx.notify();
+            return;
+        }
+
+        let started_at_ms = current_time_ms();
+        self.state.remote_access.agent_settings_error = None;
+        self.state.remote_access.expanded_install_agent = Some(agent.clone());
+        self.state.apply_install_state(
+            &agent,
+            InstallState {
+                phase: InstallPhase::Installing,
+                method_id: Some(method_id.clone()),
+                message: Some(format!(
+                    "Installing {} ({})...",
+                    agent.display_name(),
+                    spec.label
+                )),
+                log: String::new(),
+                started_at_ms: Some(started_at_ms),
+                finished_at_ms: None,
+            },
+        );
+        cx.notify();
+
+        let (tx, rx) = std::sync::mpsc::channel::<InstallState>();
+        let agent_for_thread = agent.clone();
+        let method_for_thread = method_id.clone();
+        let label = spec.label;
+
+        std::thread::spawn(move || {
+            let base_env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+            let home_dir = base_env
+                .get("HOME")
+                .or_else(|| base_env.get("USERPROFILE"))
+                .map(std::path::PathBuf::from);
+            let extra_dirs = extra_bin_dirs_for_os(host_os, home_dir.as_deref(), &base_env);
+            let install_env = augment_install_env(&base_env, host_os, &extra_dirs);
+
+            let log_buf = Arc::new(std::sync::Mutex::new(TailLogBuffer::new(
+                DEFAULT_MAX_LOG_BYTES,
+            )));
+            let log_buf_cb = Arc::clone(&log_buf);
+            let tx_cb = tx.clone();
+            let agent_name = agent_for_thread.display_name().to_string();
+            let method_cb = method_for_thread.clone();
+
+            let result = run_install_spec(
+                &exec_spec,
+                host_os,
+                &install_env,
+                DEFAULT_INSTALL_TIMEOUT,
+                move |line| {
+                    let snapshot = {
+                        let Ok(mut guard) = log_buf_cb.lock() else {
+                            return;
+                        };
+                        guard.append_line(line);
+                        guard.as_string()
+                    };
+                    let _ = tx_cb.send(InstallState {
+                        phase: InstallPhase::Installing,
+                        method_id: Some(method_cb.clone()),
+                        message: Some(format!("Installing {agent_name} ({label})...")),
+                        log: snapshot,
+                        started_at_ms: Some(started_at_ms),
+                        finished_at_ms: None,
+                    });
+                },
+            );
+
+            let final_log = log_buf.lock().map(|g| g.as_string()).unwrap_or_default();
+            let finished_at_ms = current_time_ms();
+            let final_state = match result {
+                Ok(()) => InstallState {
+                    phase: InstallPhase::Success,
+                    method_id: Some(method_for_thread),
+                    message: Some(format!(
+                        "Installed {} successfully.",
+                        agent_for_thread.display_name()
+                    )),
+                    log: final_log,
+                    started_at_ms: Some(started_at_ms),
+                    finished_at_ms: Some(finished_at_ms),
+                },
+                Err(err) => {
+                    let log = if final_log.trim().is_empty() {
+                        err.to_string()
+                    } else {
+                        final_log
+                    };
+                    InstallState {
+                        phase: InstallPhase::Error,
+                        method_id: Some(method_for_thread),
+                        message: Some(format!(
+                            "Failed to install {}: {err}",
+                            agent_for_thread.display_name()
+                        )),
+                        log,
+                        started_at_ms: Some(started_at_ms),
+                        finished_at_ms: Some(finished_at_ms),
+                    }
+                }
+            };
+            let _ = tx.send(final_state);
+        });
+
+        let agent_for_ui = agent;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let mut latest: Option<InstallState> = None;
+                let mut disconnected = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(st) => latest = Some(st),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(st) = latest {
+                    let finished_phase = st.phase;
+                    let is_done =
+                        matches!(finished_phase, InstallPhase::Success | InstallPhase::Error);
+                    let agent_clone = agent_for_ui.clone();
+                    let _ = this.update(cx, |view, cx| {
+                        view.state.apply_install_state(&agent_clone, st);
+                        if finished_phase == InstallPhase::Success {
+                            view.handle_refresh_models_for_agent(agent_clone.clone(), cx);
+                            if agent_desk_core::coding_agent_quota::agent_supports_quota(
+                                &agent_clone,
+                            ) && view.state.is_agent_enabled(&agent_clone)
+                            {
+                                view.handle_refresh_coding_agent_quotas(
+                                    Some(agent_clone.clone()),
+                                    cx,
+                                );
+                            }
+                        }
+                        cx.notify();
+                    });
+                    if is_done {
+                        break;
+                    }
+                }
+
+                if disconnected {
+                    break;
+                }
+
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+            }
         })
         .detach();
     }
