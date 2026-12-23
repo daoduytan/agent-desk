@@ -2195,29 +2195,6 @@ impl AgentDeskView {
 
         let mut right = div().flex().items_center().h_full().flex_shrink_0();
 
-        if !sess.workspace_path.trim().is_empty() {
-            let ws_ed = sess.workspace_path.clone();
-            let ws_fd = sess.workspace_path.clone();
-            if !self.state.editors.editors.is_empty() {
-                right = right.child(sep()).child(
-                    flat_btn("bottom-bar-open-editor", p.text_secondary)
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.handle_open_project_in_editor(ws_ed.clone(), None, cx);
-                        }))
-                        .child(icon(IconName::ExternalLink, p.text_muted, px(12.0)))
-                        .child("Editor"),
-                );
-            }
-            right = right.child(sep()).child(
-                flat_btn("bottom-bar-open-finder", p.text_secondary)
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.handle_open_folder(ws_fd.clone(), cx);
-                    }))
-                    .child(icon(IconName::FolderOpen, p.text_muted, px(12.0)))
-                    .child("Finder"),
-            );
-        }
-
         let is_diff_mode = self.state.chat_view_mode == ChatViewMode::Diff;
         let is_files_open = self.markdown_panel.is_open_for_session(&sess.id);
         let has_files_dirty_or_comments = self
