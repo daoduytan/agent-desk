@@ -8,6 +8,7 @@ use gpui::{Context, Div, MouseButton, Rgba, Stateful, WindowControlArea, div, pr
 use crate::icons::{IconName, icon};
 use crate::remote_access_state::SettingsTab;
 use crate::shell_layout::{TITLEBAR_BAND_HEIGHT, TRAFFIC_LIGHT_RESERVED_WIDTH};
+use crate::shortcuts::{ShortcutActionId, format_binding_mac, resolve_effective_bindings};
 use crate::sidebar_view::{SettingsIndicator, settings_indicator};
 use crate::state::{ActiveModal, ChatViewMode};
 use crate::theme::ThemeTokens;
@@ -380,6 +381,7 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let model = self.top_bar_tools_model();
+        let effective_shortcuts = resolve_effective_bindings(&self.state.shortcut_overrides);
         let mut menu = div()
             .id("top-bar-tools-menu")
             .absolute()
@@ -406,7 +408,16 @@ impl AgentDeskView {
                 item.count_label.is_some(),
                 item.active,
             );
-            // Pass `checked: false` so we control trailing order: [dot] [count] [check].
+            let shortcut_label = match item.id {
+                ToolMenuId::Workflows => Some(ShortcutActionId::OpenWorkflows),
+                ToolMenuId::PullRequests => Some(ShortcutActionId::OpenPullRequests),
+                ToolMenuId::Extensions => Some(ShortcutActionId::OpenExtensions),
+                ToolMenuId::Features => None,
+            }
+            .and_then(|action| {
+                format_binding_mac(effective_shortcuts.get(&action).and_then(|o| o.as_deref()))
+            });
+            // Pass `checked: false` so we control trailing order: [dot] [count] [check] [kbd].
             let mut row = ui_kit::menu_item_row(
                 gpui::ElementId::named_usize("top-bar-tool-item", idx),
                 Some(item.icon),
@@ -416,7 +427,7 @@ impl AgentDeskView {
                 item.active,
                 p,
             );
-            if !slots.is_empty() {
+            if !slots.is_empty() || shortcut_label.is_some() {
                 let mut trailing = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
                 for slot in slots {
                     match slot {
@@ -444,6 +455,9 @@ impl AgentDeskView {
                         }
                         _ => {}
                     }
+                }
+                if let Some(label) = shortcut_label {
+                    trailing = trailing.child(ui_kit::kbd_chip(label, p));
                 }
                 row = row.child(trailing);
             }

@@ -102,6 +102,10 @@ pub(crate) fn resolve_shortcut_dispatch(
         if *active_modal != ActiveModal::None {
             let allowed_in_modal = match def.id {
                 ShortcutActionId::OpenShortcutsHelp => *active_modal == ActiveModal::Shortcuts,
+                ShortcutActionId::OpenSettings => {
+                    *active_modal == ActiveModal::Settings
+                        || !binding_requires_non_input_focus(binding)
+                }
                 ShortcutActionId::OpenSpotlight => !binding_requires_non_input_focus(binding),
                 _ => false,
             };
@@ -361,8 +365,17 @@ impl AgentDeskView {
             ShortcutActionId::OpenSpotlight => {
                 self.toggle_spotlight_modal(window, cx);
             }
+            ShortcutActionId::ShowAllSessions => {
+                self.sidebar_nav_select_all(cx);
+            }
             ShortcutActionId::ToggleRunningFilter => {
                 self.update_selection_and_notify(cx, |state| state.toggle_only_active());
+            }
+            ShortcutActionId::ShowRecentlyFinished => {
+                self.sidebar_nav_status_filter(
+                    crate::state::SessionStatusFilter::RecentlyFinished,
+                    cx,
+                );
             }
             ShortcutActionId::OpenWorkflows => {
                 if self.state.chat_view_mode == ChatViewMode::Workflows {
@@ -374,6 +387,20 @@ impl AgentDeskView {
                         window,
                         cx,
                     );
+                }
+            }
+            ShortcutActionId::OpenExtensions => {
+                if self.state.chat_view_mode == ChatViewMode::Extensions {
+                    self.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
+                } else {
+                    self.open_extensions_view(self.state.extensions.active_tab, false, cx);
+                }
+            }
+            ShortcutActionId::OpenPullRequests => {
+                if self.state.chat_view_mode == ChatViewMode::PullRequests {
+                    self.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
+                } else {
+                    self.open_pull_requests_view(true, cx);
                 }
             }
             ShortcutActionId::ToggleDiffView => {
@@ -409,6 +436,20 @@ impl AgentDeskView {
             }
             ShortcutActionId::ClosePane => {
                 self.handle_close_focused_split_pane(cx);
+            }
+            ShortcutActionId::OpenSettings => {
+                if self.state.active_modal == ActiveModal::Settings {
+                    self.close_active_modal(window, cx);
+                } else {
+                    self.open_settings_modal(
+                        crate::remote_access_state::SettingsTab::General,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            ShortcutActionId::ToggleTheme => {
+                self.toggle_theme_mode(cx);
             }
             ShortcutActionId::OpenShortcutsHelp => {
                 self.toggle_shortcuts_modal(window, cx);
@@ -2922,6 +2963,43 @@ mod tests {
         assert_eq!(
             resolve_shortcut_dispatch(&q_ks, &effective, &ActiveModal::LabelManager, false, false),
             None
+        );
+
+        // New sidebar / workspace shortcuts dispatch outside inputs and stay blocked inside inputs.
+        for (key, expected) in [
+            ("a", ShortcutActionId::ShowAllSessions),
+            ("f", ShortcutActionId::ShowRecentlyFinished),
+            ("e", ShortcutActionId::OpenExtensions),
+            ("p", ShortcutActionId::OpenPullRequests),
+            ("t", ShortcutActionId::ToggleTheme),
+        ] {
+            let keystroke = ks(key, Some(key), Modifiers::default());
+            assert_eq!(
+                resolve_shortcut_dispatch(&keystroke, &effective, &ActiveModal::None, false, false),
+                Some(expected)
+            );
+            assert_eq!(
+                resolve_shortcut_dispatch(&keystroke, &effective, &ActiveModal::None, true, false),
+                None
+            );
+        }
+
+        // `Mod+,` opens Settings even inside inputs and toggles Settings closed when already open.
+        let cmd_comma = ks(
+            ",",
+            None,
+            Modifiers {
+                platform: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(
+            resolve_shortcut_dispatch(&cmd_comma, &effective, &ActiveModal::None, true, false),
+            Some(ShortcutActionId::OpenSettings)
+        );
+        assert_eq!(
+            resolve_shortcut_dispatch(&cmd_comma, &effective, &ActiveModal::Settings, false, false),
+            Some(ShortcutActionId::OpenSettings)
         );
     }
 
