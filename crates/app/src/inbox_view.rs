@@ -33,6 +33,89 @@ use crate::workflow_state::WorkflowTab;
 
 #[allow(dead_code)]
 const FILTER_POPOVER_WIDTH_PX: f32 = 304.0;
+
+/// Outcome of stepping keyboard focus inside Column 2 (Inbox).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboxNavStep {
+    Select { row_ix: usize, session_id: String },
+    LoadMore,
+    None,
+}
+
+/// Finds the virtualized `InboxRow` index of the currently selected session.
+pub fn find_selected_inbox_row(
+    rows: &[InboxRow],
+    sessions: &[Session],
+    selected_session_id: Option<&str>,
+) -> Option<usize> {
+    let selected_id = selected_session_id?;
+    rows.iter().enumerate().find_map(|(row_ix, row)| match row {
+        InboxRow::Session { session_index, .. } => sessions
+            .get(*session_index)
+            .filter(|s| s.id == selected_id)
+            .map(|_| row_ix),
+        _ => None,
+    })
+}
+
+/// Computes the next session row to select when navigating the Inbox with `↑`/`↓`/`j`/`k`.
+pub fn step_inbox_session_row(
+    rows: &[InboxRow],
+    sessions: &[Session],
+    selected_session_id: Option<&str>,
+    delta: isize,
+) -> InboxNavStep {
+    let session_entries: Vec<(usize, &str)> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(row_ix, row)| match row {
+            InboxRow::Session { session_index, .. } => sessions
+                .get(*session_index)
+                .map(|s| (row_ix, s.id.as_str())),
+            _ => None,
+        })
+        .collect();
+    if session_entries.is_empty() {
+        return InboxNavStep::None;
+    }
+    let has_show_more = rows
+        .iter()
+        .any(|row| matches!(row, InboxRow::ShowMore { .. }));
+    let current_pos =
+        selected_session_id.and_then(|sel| session_entries.iter().position(|(_, id)| *id == sel));
+
+    let target_pos = match current_pos {
+        None => {
+            if delta < 0 {
+                session_entries.len() - 1
+            } else {
+                0
+            }
+        }
+        Some(pos) => {
+            if delta > 0 {
+                if pos + 1 >= session_entries.len() {
+                    if has_show_more {
+                        return InboxNavStep::LoadMore;
+                    }
+                    session_entries.len() - 1
+                } else {
+                    pos + 1
+                }
+            } else if delta < 0 {
+                pos.saturating_sub(1)
+            } else {
+                pos
+            }
+        }
+    };
+
+    let (row_ix, session_id) = session_entries[target_pos];
+    InboxNavStep::Select {
+        row_ix,
+        session_id: session_id.to_string(),
+    }
+}
 const FILTER_POPOVER_MAX_HEIGHT_PX: f32 = 460.0;
 const SESSION_MENU_WIDTH_PX: f32 = 228.0;
 const VIEW_SWITCHER_WIDTH_PX: f32 = 264.0;
@@ -278,6 +361,40 @@ impl AgentDeskView {
         self.state.load_more_inbox_sessions();
         self.sync_inbox_list(false);
         cx.notify();
+    }
+
+    pub(crate) fn handle_inbox_nav_step(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        let step = step_inbox_session_row(
+            &self.inbox_rows,
+            &self.state.snapshot.sessions,
+            self.state.selected_session_id.as_deref(),
+            delta,
+        );
+        match step {
+            InboxNavStep::Select { row_ix, session_id } => {
+                self.update_selection_and_notify(cx, move |state| {
+                    state.select_session(session_id);
+                });
+                self.inbox_list.scroll_to_reveal_item(row_ix);
+                true
+            }
+            InboxNavStep::LoadMore => {
+                self.handle_show_more_sessions(cx);
+                if let InboxNavStep::Select { row_ix, session_id } = step_inbox_session_row(
+                    &self.inbox_rows,
+                    &self.state.snapshot.sessions,
+                    self.state.selected_session_id.as_deref(),
+                    delta,
+                ) {
+                    self.update_selection_and_notify(cx, move |state| {
+                        state.select_session(session_id);
+                    });
+                    self.inbox_list.scroll_to_reveal_item(row_ix);
+                }
+                true
+            }
+            InboxNavStep::None => false,
+        }
     }
 
     pub(crate) fn handle_open_approval_item(
@@ -540,20 +657,33 @@ impl AgentDeskView {
             .into_any_element()
         };
 
+        let is_focused = self.focused_column == Some(crate::shell_layout::FocusedColumn::Inbox);
         let mut col = div()
+            .relative()
             .w(px(inbox_width))
             .h_full()
             .flex_shrink_0()
             .bg(surfaces.col2_bg)
             .text_color(p.text_primary)
             .flex()
-            .flex_col();
+            .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    if this.focused_column.take().is_some()
+                        || this.sidebar_nav_item.take().is_some()
+                    {
+                        cx.notify();
+                    }
+                }),
+            );
 
         col = col.child(header);
         if let Some(approval) = needs_approval {
             col = col.child(approval);
         }
         col.child(body)
+            .when(is_focused, |el| el.child(ui_kit::column_focus_bar(p)))
     }
 
     fn render_inbox_header(
@@ -3212,5 +3342,80 @@ mod tests {
             assert_eq!(run_border, p.status_positive_border);
             assert_ne!(idle_border, wait_border);
         }
+    }
+
+    #[test]
+    fn step_inbox_session_row_skips_headers_clamps_and_triggers_load_more() {
+        let sessions = vec![
+            Session {
+                id: "s1".into(),
+                ..Session::default()
+            },
+            Session {
+                id: "s2".into(),
+                ..Session::default()
+            },
+        ];
+        let rows = vec![
+            InboxRow::SectionHeader {
+                title: "Active",
+                count: 1,
+                is_first: true,
+            },
+            InboxRow::Session {
+                section_prefix: "active",
+                session_index: 0,
+                is_child: false,
+                child_count: 0,
+                children_collapsed: false,
+            },
+            InboxRow::SectionHeader {
+                title: "Recent",
+                count: 1,
+                is_first: false,
+            },
+            InboxRow::Session {
+                section_prefix: "recent",
+                session_index: 1,
+                is_child: false,
+                child_count: 0,
+                children_collapsed: false,
+            },
+            InboxRow::ShowMore { remaining: 5 },
+        ];
+
+        assert_eq!(
+            find_selected_inbox_row(&rows, &sessions, Some("s2")),
+            Some(3)
+        );
+        // Stepping down from s1 skips the "Recent" header and selects s2 at row 3.
+        assert_eq!(
+            step_inbox_session_row(&rows, &sessions, Some("s1"), 1),
+            InboxNavStep::Select {
+                row_ix: 3,
+                session_id: "s2".into(),
+            }
+        );
+        // Stepping down past s2 when ShowMore exists requests LoadMore.
+        assert_eq!(
+            step_inbox_session_row(&rows, &sessions, Some("s2"), 1),
+            InboxNavStep::LoadMore
+        );
+        // Stepping up from s1 clamps at s1 (row 1).
+        assert_eq!(
+            step_inbox_session_row(&rows, &sessions, Some("s1"), -1),
+            InboxNavStep::Select {
+                row_ix: 1,
+                session_id: "s1".into(),
+            }
+        );
+        // Stepping up from s2 jumps back across header to s1 (row 1).
+        assert_eq!(
+            step_inbox_session_row(&rows, &sessions, Some("s2"), -1),
+            InboxNavStep::Select {
+                row_ix: 1,
+                session_id: "s1".into(),
+            }
+        );
     }
 }

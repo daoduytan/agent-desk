@@ -1308,8 +1308,9 @@ pub fn apply_markdown_paste_url(
     Some((next, cursor..cursor))
 }
 
-/// Returns `true` for app-global shortcuts (`Cmd+Q`, `Cmd+W`, `Cmd+R`, `Cmd+B`, `Cmd+K`)
-/// that `ComposerView::on_key_down` must let propagate to GPUI's global keybindings.
+/// Returns `true` for app-global shortcuts (`Cmd+Q`, `Cmd+W`, `Cmd+R`, `Cmd+B`, `Cmd+K`,
+/// `Cmd+1`, `Cmd+2`, `Cmd+3`, `Cmd+,`) that `ComposerView::on_key_down` must let propagate
+/// to GPUI's global keybindings and root shortcut dispatcher.
 pub fn should_propagate_global_shortcut(
     key: &str,
     platform: bool,
@@ -1323,7 +1324,7 @@ pub fn should_propagate_global_shortcut(
         && !alt
         && matches!(
             key.to_ascii_lowercase().as_str(),
-            "q" | "w" | "r" | "b" | "k"
+            "q" | "w" | "r" | "b" | "k" | "1" | "2" | "3" | ","
         )
 }
 
@@ -3549,7 +3550,9 @@ mod tests {
 
     #[test]
     fn global_shortcut_propagation_allows_cmd_q_w_r_b_k_and_keeps_edit_keys_local() {
-        for key in ["q", "Q", "w", "W", "r", "R", "b", "B", "k", "K"] {
+        for key in [
+            "q", "Q", "w", "W", "r", "R", "b", "B", "k", "K", "1", "2", "3", ",",
+        ] {
             assert!(
                 should_propagate_global_shortcut(key, true, false, false, false),
                 "expected cmd-{key} to propagate"

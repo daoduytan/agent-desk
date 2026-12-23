@@ -862,6 +862,150 @@ fn sidebar_trailing_with_shortcut(
     Some(wrap.into_any_element())
 }
 
+/// Keyboard-focusable row inside Column 1 (Sidebar), ordered top-to-bottom as rendered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarNavItem {
+    Search,
+    AllSessions,
+    RunningSessions,
+    RecentlyFinished,
+    Project {
+        name: String,
+    },
+    Group {
+        project_name: String,
+        group_id: String,
+    },
+    Lifecycle(SessionLifecycleState),
+    Label {
+        label_id: String,
+    },
+    Workflows,
+    Extensions,
+    PullRequests,
+}
+
+/// Builds the ordered list of currently visible Sidebar rows for `↑`/`↓`/`j`/`k` navigation.
+pub fn build_sidebar_nav_items(state: &WorkspaceState) -> Vec<SidebarNavItem> {
+    let mut items = vec![
+        SidebarNavItem::Search,
+        SidebarNavItem::AllSessions,
+        SidebarNavItem::RunningSessions,
+        SidebarNavItem::RecentlyFinished,
+    ];
+    if !state
+        .shell_layout
+        .is_section_collapsed(SidebarSection::Projects)
+    {
+        for entry in state.project_entries() {
+            items.push(SidebarNavItem::Project {
+                name: entry.name.clone(),
+            });
+            let groups = state.groups_for_project_name(&entry.name);
+            if !groups.is_empty() {
+                let expand_key = project_expand_key(
+                    state.resolve_project_id_for_name(&entry.name).as_deref(),
+                    &entry.name,
+                );
+                if state.expanded_project_ids.contains(&expand_key) {
+                    for grp in groups {
+                        items.push(SidebarNavItem::Group {
+                            project_name: entry.name.clone(),
+                            group_id: grp.id.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if !state
+        .shell_layout
+        .is_section_collapsed(SidebarSection::Status)
+    {
+        for (lc, _) in state.lifecycle_counts() {
+            items.push(SidebarNavItem::Lifecycle(lc));
+        }
+    }
+    if !state.snapshot.labels.is_empty()
+        && !state
+            .shell_layout
+            .is_section_collapsed(SidebarSection::Labels)
+    {
+        for (label, _) in state.label_counts() {
+            items.push(SidebarNavItem::Label {
+                label_id: label.id.clone(),
+            });
+        }
+    }
+    items.push(SidebarNavItem::Workflows);
+    items.push(SidebarNavItem::Extensions);
+    items.push(SidebarNavItem::PullRequests);
+    items
+}
+
+/// Returns the Sidebar item that best matches the active view/filter state.
+pub fn active_sidebar_nav_item(state: &WorkspaceState) -> SidebarNavItem {
+    match state.chat_view_mode {
+        ChatViewMode::Workflows => return SidebarNavItem::Workflows,
+        ChatViewMode::Extensions => return SidebarNavItem::Extensions,
+        ChatViewMode::PullRequests => return SidebarNavItem::PullRequests,
+        _ => {}
+    }
+    if let (Some(project), Some(group_id)) = (
+        state.selected_project.as_ref(),
+        state.selected_group_id.as_ref(),
+    ) {
+        return SidebarNavItem::Group {
+            project_name: project.clone(),
+            group_id: group_id.clone(),
+        };
+    }
+    if let Some(project) = state.selected_project.as_ref() {
+        return SidebarNavItem::Project {
+            name: project.clone(),
+        };
+    }
+    if let Some(lc) = state.selected_lifecycle {
+        return SidebarNavItem::Lifecycle(lc);
+    }
+    if let Some(label_id) = state.selected_label_id.as_ref() {
+        return SidebarNavItem::Label {
+            label_id: label_id.clone(),
+        };
+    }
+    match state.status_filter() {
+        SessionStatusFilter::Running => SidebarNavItem::RunningSessions,
+        SessionStatusFilter::RecentlyFinished => SidebarNavItem::RecentlyFinished,
+        SessionStatusFilter::All => SidebarNavItem::AllSessions,
+    }
+}
+
+/// Steps the highlighted Sidebar item forward (`delta > 0`) or backward (`delta < 0`) with wrap-around.
+pub fn step_sidebar_nav_item(
+    items: &[SidebarNavItem],
+    current: Option<&SidebarNavItem>,
+    delta: isize,
+) -> Option<SidebarNavItem> {
+    if items.is_empty() {
+        return None;
+    }
+    let idx = current.and_then(|cur| items.iter().position(|item| item == cur));
+    let next_idx = match idx {
+        Some(i) => {
+            let len = items.len() as isize;
+            ((i as isize + delta).rem_euclid(len)) as usize
+        }
+        None => {
+            if delta < 0 {
+                items.len() - 1
+            } else {
+                0
+            }
+        }
+    };
+    items.get(next_idx).cloned()
+}
+
 fn sidebar_return_to_chat(state: &mut WorkspaceState) {
     if matches!(
         state.chat_view_mode,
@@ -1204,6 +1348,93 @@ impl AgentDeskView {
         });
     }
 
+    fn is_sidebar_item_kb_focused(&self, item: &SidebarNavItem) -> bool {
+        self.focused_column == Some(shell_layout::FocusedColumn::Sidebar)
+            && self.sidebar_nav_item.as_ref() == Some(item)
+    }
+
+    pub(crate) fn activate_sidebar_nav_item(
+        &mut self,
+        item: SidebarNavItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match item {
+            SidebarNavItem::Search => {
+                self.open_spotlight_modal(window, cx);
+            }
+            SidebarNavItem::AllSessions => {
+                self.sidebar_nav_select_all(cx);
+            }
+            SidebarNavItem::RunningSessions => {
+                self.sidebar_nav_status_filter(SessionStatusFilter::Running, cx);
+            }
+            SidebarNavItem::RecentlyFinished => {
+                self.sidebar_nav_status_filter(SessionStatusFilter::RecentlyFinished, cx);
+            }
+            SidebarNavItem::Project { name } => {
+                let is_row_active = self
+                    .state
+                    .selected_project
+                    .as_deref()
+                    .is_some_and(|sel| sel.trim().eq_ignore_ascii_case(name.trim()))
+                    && self.state.chat_view_mode == ChatViewMode::Chat
+                    && self.state.selected_group_id.is_none();
+                let has_groups = !self.state.groups_for_project_name(&name).is_empty();
+                let expand_key = project_expand_key(
+                    self.state.resolve_project_id_for_name(&name).as_deref(),
+                    &name,
+                );
+                let is_expanded =
+                    has_groups && self.state.expanded_project_ids.contains(&expand_key);
+                self.close_inbox_overlays(cx);
+                if has_groups {
+                    let next_expanded =
+                        next_project_expanded_on_click(true, is_row_active, is_expanded);
+                    self.set_project_expanded(&name, next_expanded);
+                }
+                self.update_selection_and_notify(cx, move |state| {
+                    sidebar_select_project(state, name);
+                });
+            }
+            SidebarNavItem::Group {
+                project_name,
+                group_id,
+            } => {
+                let g_active = self.state.selected_group_id.as_deref() == Some(group_id.as_str())
+                    && self.state.chat_view_mode == ChatViewMode::Chat;
+                let target_gid = (!g_active).then_some(group_id);
+                self.close_inbox_overlays(cx);
+                self.update_selection_and_notify(cx, move |state| {
+                    sidebar_select_group(state, project_name, target_gid);
+                });
+            }
+            SidebarNavItem::Lifecycle(lc) => {
+                self.close_inbox_overlays(cx);
+                self.update_selection_and_notify(cx, move |state| {
+                    sidebar_return_to_chat(state);
+                    state.toggle_lifecycle(lc);
+                });
+            }
+            SidebarNavItem::Label { label_id } => {
+                self.close_inbox_overlays(cx);
+                self.update_selection_and_notify(cx, move |state| {
+                    sidebar_return_to_chat(state);
+                    state.toggle_label(label_id);
+                });
+            }
+            SidebarNavItem::Workflows => {
+                self.handle_open_workflows(WorkflowTab::Runs, None, window, cx);
+            }
+            SidebarNavItem::Extensions => {
+                self.open_extensions_view(self.state.extensions.active_tab, false, cx);
+            }
+            SidebarNavItem::PullRequests => {
+                self.open_pull_requests_view(true, cx);
+            }
+        }
+    }
+
     // ----- Sidebar render -----
 
     /// Renders Column 1 (the new English sidebar). Only called while the
@@ -1216,7 +1447,9 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) -> Div {
         let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let is_focused = self.focused_column == Some(shell_layout::FocusedColumn::Sidebar);
         div()
+            .relative()
             .w(px(sidebar_w))
             .h_full()
             .flex_shrink_0()
@@ -1224,8 +1457,19 @@ impl AgentDeskView {
             .flex()
             .flex_col()
             .text_color(p.text_primary)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    if this.focused_column.take().is_some()
+                        || this.sidebar_nav_item.take().is_some()
+                    {
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.render_sidebar_scroll(now_ms, cx, p))
             .child(self.render_sidebar_footer(cx, p))
+            .when(is_focused, |el| el.child(ui_kit::column_focus_bar(p)))
     }
 
     /// Scrollable nav + collapsible sections + tools group (spec §4.6.3–4.6.8).
@@ -1240,17 +1484,21 @@ impl AgentDeskView {
         let effective_shortcuts = resolve_effective_bindings(&self.state.shortcut_overrides);
 
         // --- Top nav: Search / All / Running / Recently finished ---
-        let search_row = ui_kit::sidebar_row(
-            "sidebar-nav-search",
-            Some(ui_kit::SidebarRowLeading::Icon {
-                name: IconName::Search,
-                accent: None,
-            }),
-            "Search",
-            None,
-            self.state.active_modal == ActiveModal::Spotlight,
-            sidebar_shortcut_label(&effective_shortcuts, ShortcutActionId::OpenSpotlight)
-                .map(|label| ui_kit::kbd_chip(label, p).into_any_element()),
+        let search_row = ui_kit::with_menu_focus_highlight(
+            ui_kit::sidebar_row(
+                "sidebar-nav-search",
+                Some(ui_kit::SidebarRowLeading::Icon {
+                    name: IconName::Search,
+                    accent: None,
+                }),
+                "Search",
+                None,
+                self.state.active_modal == ActiveModal::Spotlight,
+                sidebar_shortcut_label(&effective_shortcuts, ShortcutActionId::OpenSpotlight)
+                    .map(|label| ui_kit::kbd_chip(label, p).into_any_element()),
+                p,
+            ),
+            self.is_sidebar_item_kb_focused(&SidebarNavItem::Search),
             p,
         )
         .on_click(cx.listener(|this, _event, window, cx| {
@@ -1260,16 +1508,20 @@ impl AgentDeskView {
         let all_active = status_filter == SessionStatusFilter::All
             && !scope_filtered
             && self.state.chat_view_mode == ChatViewMode::Chat;
-        let all_row = ui_kit::sidebar_row(
-            "sidebar-nav-all",
-            Some(ui_kit::SidebarRowLeading::Icon {
-                name: IconName::MessageSquare,
-                accent: None,
-            }),
-            "All sessions",
-            Some(self.state.snapshot.sessions.len()),
-            all_active,
-            None,
+        let all_row = ui_kit::with_menu_focus_highlight(
+            ui_kit::sidebar_row(
+                "sidebar-nav-all",
+                Some(ui_kit::SidebarRowLeading::Icon {
+                    name: IconName::MessageSquare,
+                    accent: None,
+                }),
+                "All sessions",
+                Some(self.state.snapshot.sessions.len()),
+                all_active,
+                None,
+                p,
+            ),
+            self.is_sidebar_item_kb_focused(&SidebarNavItem::AllSessions),
             p,
         )
         .on_click(cx.listener(|this, _event, _window, cx| {
@@ -1309,16 +1561,20 @@ impl AgentDeskView {
         } else {
             (Some(0), None)
         };
-        let running_row = ui_kit::sidebar_row(
-            "sidebar-nav-running",
-            Some(ui_kit::SidebarRowLeading::Icon {
-                name: IconName::Activity,
-                accent: None,
-            }),
-            "Running sessions",
-            running_count_arg,
-            running_active,
-            running_trailing,
+        let running_row = ui_kit::with_menu_focus_highlight(
+            ui_kit::sidebar_row(
+                "sidebar-nav-running",
+                Some(ui_kit::SidebarRowLeading::Icon {
+                    name: IconName::Activity,
+                    accent: None,
+                }),
+                "Running sessions",
+                running_count_arg,
+                running_active,
+                running_trailing,
+                p,
+            ),
+            self.is_sidebar_item_kb_focused(&SidebarNavItem::RunningSessions),
             p,
         )
         .on_click(cx.listener(|this, _event, _window, cx| {
@@ -1345,16 +1601,20 @@ impl AgentDeskView {
         } else {
             (Some(finished_count), None)
         };
-        let finished_row = ui_kit::sidebar_row(
-            "sidebar-nav-finished",
-            Some(ui_kit::SidebarRowLeading::Icon {
-                name: IconName::Clock,
-                accent: None,
-            }),
-            "Recently finished",
-            finished_count_arg,
-            finished_active,
-            finished_trailing,
+        let finished_row = ui_kit::with_menu_focus_highlight(
+            ui_kit::sidebar_row(
+                "sidebar-nav-finished",
+                Some(ui_kit::SidebarRowLeading::Icon {
+                    name: IconName::Clock,
+                    accent: None,
+                }),
+                "Recently finished",
+                finished_count_arg,
+                finished_active,
+                finished_trailing,
+                p,
+            ),
+            self.is_sidebar_item_kb_focused(&SidebarNavItem::RecentlyFinished),
             p,
         )
         .on_click(cx.listener(|this, _event, _window, cx| {
@@ -1385,16 +1645,20 @@ impl AgentDeskView {
             workflows_active,
             p,
         );
-        let workflows_row = ui_kit::sidebar_row(
-            "sidebar-tool-workflows",
-            Some(ui_kit::SidebarRowLeading::Icon {
-                name: IconName::Workflow,
-                accent: None,
-            }),
-            "Workflows",
-            None,
-            workflows_active,
-            wf_trailing,
+        let workflows_row = ui_kit::with_menu_focus_highlight(
+            ui_kit::sidebar_row(
+                "sidebar-tool-workflows",
+                Some(ui_kit::SidebarRowLeading::Icon {
+                    name: IconName::Workflow,
+                    accent: None,
+                }),
+                "Workflows",
+                None,
+                workflows_active,
+                wf_trailing,
+                p,
+            ),
+            self.is_sidebar_item_kb_focused(&SidebarNavItem::Workflows),
             p,
         )
         .on_click(cx.listener(|this, _event, window, cx| {
@@ -1402,17 +1666,21 @@ impl AgentDeskView {
         }));
 
         let ext_active = self.state.chat_view_mode == ChatViewMode::Extensions;
-        let extensions_row = ui_kit::sidebar_row(
-            "sidebar-tool-extensions",
-            Some(ui_kit::SidebarRowLeading::Icon {
-                name: IconName::Blocks,
-                accent: None,
-            }),
-            "Extensions",
-            None,
-            ext_active,
-            sidebar_shortcut_label(&effective_shortcuts, ShortcutActionId::OpenExtensions)
-                .map(|label| ui_kit::kbd_chip(label, p).into_any_element()),
+        let extensions_row = ui_kit::with_menu_focus_highlight(
+            ui_kit::sidebar_row(
+                "sidebar-tool-extensions",
+                Some(ui_kit::SidebarRowLeading::Icon {
+                    name: IconName::Blocks,
+                    accent: None,
+                }),
+                "Extensions",
+                None,
+                ext_active,
+                sidebar_shortcut_label(&effective_shortcuts, ShortcutActionId::OpenExtensions)
+                    .map(|label| ui_kit::kbd_chip(label, p).into_any_element()),
+                p,
+            ),
+            self.is_sidebar_item_kb_focused(&SidebarNavItem::Extensions),
             p,
         )
         .on_click(cx.listener(|this, _event, _window, cx| {
@@ -1430,16 +1698,20 @@ impl AgentDeskView {
             prs_active,
             p,
         );
-        let prs_row = ui_kit::sidebar_row(
-            "sidebar-tool-prs",
-            Some(ui_kit::SidebarRowLeading::Icon {
-                name: IconName::GitPullRequest,
-                accent: None,
-            }),
-            "Merge / Pull Request",
-            None,
-            prs_active,
-            pr_trailing,
+        let prs_row = ui_kit::with_menu_focus_highlight(
+            ui_kit::sidebar_row(
+                "sidebar-tool-prs",
+                Some(ui_kit::SidebarRowLeading::Icon {
+                    name: IconName::GitPullRequest,
+                    accent: None,
+                }),
+                "Merge / Pull Request",
+                None,
+                prs_active,
+                pr_trailing,
+                p,
+            ),
+            self.is_sidebar_item_kb_focused(&SidebarNavItem::PullRequests),
             p,
         )
         .on_click(cx.listener(|this, _event, _window, cx| {
@@ -1668,16 +1940,23 @@ impl AgentDeskView {
             trailing = trailing.child(sidebar_count_text(entry.session_count, is_row_active, p));
 
             let select_name = entry.name.clone();
-            let row = ui_kit::sidebar_row(
-                row_id,
-                Some(ui_kit::SidebarRowLeading::Icon {
-                    name: icon_name,
-                    accent,
-                }),
-                entry.name.clone(),
-                None,
-                is_row_active,
-                Some(trailing.into_any_element()),
+            let kb_focused = self.is_sidebar_item_kb_focused(&SidebarNavItem::Project {
+                name: entry.name.clone(),
+            });
+            let row = ui_kit::with_menu_focus_highlight(
+                ui_kit::sidebar_row(
+                    row_id,
+                    Some(ui_kit::SidebarRowLeading::Icon {
+                        name: icon_name,
+                        accent,
+                    }),
+                    entry.name.clone(),
+                    None,
+                    is_row_active,
+                    Some(trailing.into_any_element()),
+                    p,
+                ),
+                kb_focused,
                 p,
             )
             .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -1818,13 +2097,21 @@ impl AgentDeskView {
             trailing = trailing.child(sidebar_count_text(stats.thread_count, g_active, p));
 
             let select_project_name = project_name.to_string();
-            let group_row = ui_kit::sidebar_row(
-                row_id,
-                None,
-                grp.name.clone(),
-                None,
-                g_active,
-                Some(trailing.into_any_element()),
+            let kb_focused = self.is_sidebar_item_kb_focused(&SidebarNavItem::Group {
+                project_name: project_name.to_string(),
+                group_id: grp.id.clone(),
+            });
+            let group_row = ui_kit::with_menu_focus_highlight(
+                ui_kit::sidebar_row(
+                    row_id,
+                    None,
+                    grp.name.clone(),
+                    None,
+                    g_active,
+                    Some(trailing.into_any_element()),
+                    p,
+                ),
+                kb_focused,
                 p,
             )
             .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -1924,17 +2211,22 @@ impl AgentDeskView {
                 let color = meta.color_key.resolve(p);
                 let is_selected =
                     selected == Some(lc) && self.state.chat_view_mode == ChatViewMode::Chat;
+                let kb_focused = self.is_sidebar_item_kb_focused(&SidebarNavItem::Lifecycle(lc));
                 body = body.child(
-                    ui_kit::sidebar_row(
-                        ElementId::named_usize("sidebar-lifecycle", idx),
-                        Some(ui_kit::SidebarRowLeading::Icon {
-                            name: meta.icon,
-                            accent: Some(color),
-                        }),
-                        meta.label,
-                        sidebar_optional_count(count),
-                        is_selected,
-                        None,
+                    ui_kit::with_menu_focus_highlight(
+                        ui_kit::sidebar_row(
+                            ElementId::named_usize("sidebar-lifecycle", idx),
+                            Some(ui_kit::SidebarRowLeading::Icon {
+                                name: meta.icon,
+                                accent: Some(color),
+                            }),
+                            meta.label,
+                            sidebar_optional_count(count),
+                            is_selected,
+                            None,
+                            p,
+                        ),
+                        kb_focused,
                         p,
                     )
                     .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -2030,14 +2322,21 @@ impl AgentDeskView {
                     let label_id = label.id.clone();
                     let dot_color =
                         theme::label_color_tokens(&label.color, self.state.theme.mode).dot;
+                    let kb_focused = self.is_sidebar_item_kb_focused(&SidebarNavItem::Label {
+                        label_id: label.id.clone(),
+                    });
                     body = body.child(
-                        ui_kit::sidebar_row(
-                            ElementId::named_usize("sidebar-label", idx),
-                            Some(ui_kit::SidebarRowLeading::Dot(dot_color)),
-                            label.name.clone(),
-                            sidebar_optional_count(*count),
-                            is_selected,
-                            None,
+                        ui_kit::with_menu_focus_highlight(
+                            ui_kit::sidebar_row(
+                                ElementId::named_usize("sidebar-label", idx),
+                                Some(ui_kit::SidebarRowLeading::Dot(dot_color)),
+                                label.name.clone(),
+                                sidebar_optional_count(*count),
+                                is_selected,
+                                None,
+                                p,
+                            ),
+                            kb_focused,
                             p,
                         )
                         .on_click(cx.listener(
@@ -3390,5 +3689,34 @@ mod tests {
         assert!(next_project_expanded_on_click(true, false, true));
         assert!(!next_project_expanded_on_click(true, true, true));
         assert!(next_project_expanded_on_click(true, true, false));
+    }
+
+    #[test]
+    fn sidebar_nav_items_build_respects_sections_and_steps_with_wrap_around() {
+        let mut state = WorkspaceState::new(agent_desk_core::models::WorkspaceSnapshot::default());
+        let items = build_sidebar_nav_items(&state);
+        assert_eq!(items.first(), Some(&SidebarNavItem::Search));
+        assert_eq!(items.last(), Some(&SidebarNavItem::PullRequests));
+        assert_eq!(active_sidebar_nav_item(&state), SidebarNavItem::AllSessions);
+
+        // Wrapping backward from Search lands on PullRequests.
+        assert_eq!(
+            step_sidebar_nav_item(&items, Some(&SidebarNavItem::Search), -1),
+            Some(SidebarNavItem::PullRequests)
+        );
+        // Wrapping forward from PullRequests lands on Search.
+        assert_eq!(
+            step_sidebar_nav_item(&items, Some(&SidebarNavItem::PullRequests), 1),
+            Some(SidebarNavItem::Search)
+        );
+
+        // Collapsing Status removes lifecycle rows from keyboard traversal.
+        state.shell_layout.toggle_section(SidebarSection::Status);
+        let collapsed_items = build_sidebar_nav_items(&state);
+        assert!(
+            !collapsed_items
+                .iter()
+                .any(|item| matches!(item, SidebarNavItem::Lifecycle(_)))
+        );
     }
 }

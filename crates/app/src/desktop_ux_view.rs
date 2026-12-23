@@ -80,6 +80,28 @@ pub(crate) fn compute_drag_new_left_pct(drag: &ActiveSplitDrag, cursor_pos_px: f
     (drag.initial_left_pct + delta_pct).clamp(0.0, drag.pair_total)
 }
 
+/// Keyboard navigation key recognized while Column 1 (Sidebar) or Column 2 (Inbox) is focused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColumnNavKey {
+    Prev,
+    Next,
+    Confirm,
+}
+
+/// Classifies an unmodified GPUI keystroke (`↑`/`↓`, `k`/`j`, `Enter`) for column navigation.
+pub(crate) fn classify_column_nav_key(ks: &Keystroke) -> Option<ColumnNavKey> {
+    let mods = ks.modifiers;
+    if mods.platform || mods.control || mods.alt || mods.shift {
+        return None;
+    }
+    match ks.key.as_str() {
+        "up" | "k" => Some(ColumnNavKey::Prev),
+        "down" | "j" => Some(ColumnNavKey::Next),
+        "enter" => Some(ColumnNavKey::Confirm),
+        _ => None,
+    }
+}
+
 /// Decides which customizable shortcut action (if any) should dispatch for `ks`.
 pub(crate) fn resolve_shortcut_dispatch(
     ks: &Keystroke,
@@ -362,6 +384,40 @@ impl AgentDeskView {
             ShortcutActionId::ToggleSidebar => {
                 self.toggle_sidebar(cx);
             }
+            ShortcutActionId::FocusSidebar => {
+                if self.state.sidebar_collapsed {
+                    self.toggle_sidebar(cx);
+                }
+                self.focused_column = Some(crate::shell_layout::FocusedColumn::Sidebar);
+                self.sidebar_nav_item =
+                    Some(crate::sidebar_view::active_sidebar_nav_item(&self.state));
+                window.focus(&self.focus_handle);
+                cx.notify();
+            }
+            ShortcutActionId::FocusInbox => {
+                self.focused_column = Some(crate::shell_layout::FocusedColumn::Inbox);
+                self.sidebar_nav_item = None;
+                if let Some(row_ix) = crate::inbox_view::find_selected_inbox_row(
+                    &self.inbox_rows,
+                    &self.state.snapshot.sessions,
+                    self.state.selected_session_id.as_deref(),
+                ) {
+                    self.inbox_list.scroll_to_reveal_item(row_ix);
+                }
+                window.focus(&self.focus_handle);
+                cx.notify();
+            }
+            ShortcutActionId::FocusChat => {
+                self.focused_column = Some(crate::shell_layout::FocusedColumn::Chat);
+                self.sidebar_nav_item = None;
+                if self.state.chat_view_mode == ChatViewMode::Chat {
+                    let focus = self.composer.read(cx).focus_handle().clone();
+                    window.focus(&focus);
+                } else {
+                    window.focus(&self.focus_handle);
+                }
+                cx.notify();
+            }
             ShortcutActionId::OpenSpotlight => {
                 self.toggle_spotlight_modal(window, cx);
             }
@@ -454,6 +510,61 @@ impl AgentDeskView {
             ShortcutActionId::OpenShortcutsHelp => {
                 self.toggle_shortcuts_modal(window, cx);
             }
+        }
+    }
+
+    pub(crate) fn handle_focused_column_key_down(
+        &mut self,
+        ks: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(column) = self.focused_column else {
+            return false;
+        };
+        let Some(nav_key) = classify_column_nav_key(ks) else {
+            return false;
+        };
+        match column {
+            crate::shell_layout::FocusedColumn::Sidebar => {
+                let items = crate::sidebar_view::build_sidebar_nav_items(&self.state);
+                match nav_key {
+                    ColumnNavKey::Prev => {
+                        self.sidebar_nav_item = crate::sidebar_view::step_sidebar_nav_item(
+                            &items,
+                            self.sidebar_nav_item.as_ref(),
+                            -1,
+                        );
+                        cx.notify();
+                        true
+                    }
+                    ColumnNavKey::Next => {
+                        self.sidebar_nav_item = crate::sidebar_view::step_sidebar_nav_item(
+                            &items,
+                            self.sidebar_nav_item.as_ref(),
+                            1,
+                        );
+                        cx.notify();
+                        true
+                    }
+                    ColumnNavKey::Confirm => {
+                        let target = self.sidebar_nav_item.clone().unwrap_or_else(|| {
+                            crate::sidebar_view::active_sidebar_nav_item(&self.state)
+                        });
+                        self.activate_sidebar_nav_item(target, window, cx);
+                        true
+                    }
+                }
+            }
+            crate::shell_layout::FocusedColumn::Inbox => match nav_key {
+                ColumnNavKey::Prev => self.handle_inbox_nav_step(-1, cx),
+                ColumnNavKey::Next => self.handle_inbox_nav_step(1, cx),
+                ColumnNavKey::Confirm => {
+                    self.execute_shortcut_action(ShortcutActionId::FocusChat, window, cx);
+                    true
+                }
+            },
+            crate::shell_layout::FocusedColumn::Chat => false,
         }
     }
 
@@ -3001,6 +3112,30 @@ mod tests {
             resolve_shortcut_dispatch(&cmd_comma, &effective, &ActiveModal::Settings, false, false),
             Some(ShortcutActionId::OpenSettings)
         );
+
+        // `Mod+1`/`Mod+2`/`Mod+3` focus columns 1, 2, 3 even while a text input is focused.
+        for (digit, expected) in [
+            ("1", ShortcutActionId::FocusSidebar),
+            ("2", ShortcutActionId::FocusInbox),
+            ("3", ShortcutActionId::FocusChat),
+        ] {
+            let cmd_digit = ks(
+                digit,
+                None,
+                Modifiers {
+                    platform: true,
+                    ..Modifiers::default()
+                },
+            );
+            assert_eq!(
+                resolve_shortcut_dispatch(&cmd_digit, &effective, &ActiveModal::None, true, false),
+                Some(expected)
+            );
+            assert_eq!(
+                resolve_shortcut_dispatch(&cmd_digit, &effective, &ActiveModal::None, false, false),
+                Some(expected)
+            );
+        }
     }
 
     #[test]
@@ -3037,5 +3172,51 @@ mod tests {
             None,
         )];
         assert!(composer_allows_empty_submit(&ready, false, false));
+    }
+
+    #[test]
+    fn classify_column_nav_key_accepts_arrows_jk_enter_and_rejects_modifiers() {
+        assert_eq!(
+            classify_column_nav_key(&ks("up", None, Modifiers::default())),
+            Some(ColumnNavKey::Prev)
+        );
+        assert_eq!(
+            classify_column_nav_key(&ks("k", Some("k"), Modifiers::default())),
+            Some(ColumnNavKey::Prev)
+        );
+        assert_eq!(
+            classify_column_nav_key(&ks("down", None, Modifiers::default())),
+            Some(ColumnNavKey::Next)
+        );
+        assert_eq!(
+            classify_column_nav_key(&ks("j", Some("j"), Modifiers::default())),
+            Some(ColumnNavKey::Next)
+        );
+        assert_eq!(
+            classify_column_nav_key(&ks("enter", None, Modifiers::default())),
+            Some(ColumnNavKey::Confirm)
+        );
+        assert_eq!(
+            classify_column_nav_key(&ks(
+                "j",
+                None,
+                Modifiers {
+                    platform: true,
+                    ..Modifiers::default()
+                }
+            )),
+            None
+        );
+        assert_eq!(
+            classify_column_nav_key(&ks(
+                "down",
+                None,
+                Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                }
+            )),
+            None
+        );
     }
 }
