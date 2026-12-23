@@ -24,8 +24,8 @@ use crate::hook_bridge::{HOOK_PERM_ID_PREFIX, HookBridge};
 use crate::live::{ServerLiveState, WsServerMessage};
 use crate::push::PushPayload;
 use crate::routes::{
-    ServerUiEvent, build_permission_push_payload, emit_metadata_resync_parts, emit_ui_event_to,
-    load_merged_snapshot_blocking,
+    ServerUiEvent, SessionPushKind, build_permission_push_payload, build_session_push_payload,
+    emit_metadata_resync_parts, emit_ui_event_to, load_merged_snapshot_blocking,
 };
 
 /// Default interval between background LS permission polls (2 seconds).
@@ -85,6 +85,7 @@ pub struct LsPollStats {
     pub surfaced: usize,
     pub cleared: usize,
     pub auto_approved: usize,
+    pub status_transitions: usize,
 }
 
 /// Error returned by [`LsPermissionManager::decide_permission_blocking`].
@@ -132,6 +133,7 @@ pub struct LsPermissionManager {
     hooks: RwLock<LsPermissionHooks>,
     inflight_decisions: Mutex<HashSet<String>>,
     recently_resolved: Mutex<HashMap<String, Instant>>,
+    seen_statuses: Mutex<Option<HashMap<String, SessionStatus>>>,
 }
 
 impl Default for LsPermissionManager {
@@ -147,6 +149,7 @@ impl LsPermissionManager {
             hooks: RwLock::new(LsPermissionHooks::default()),
             inflight_decisions: Mutex::new(HashSet::new()),
             recently_resolved: Mutex::new(HashMap::new()),
+            seen_statuses: Mutex::new(None),
         }
     }
 
@@ -283,16 +286,20 @@ impl LsPermissionManager {
             .map(load_all_session_agent_meta)
             .unwrap_or_default();
 
-        let (stopped_ids, existing_ls_by_session, non_ls_sessions): (
-            HashSet<String>,
-            HashMap<String, Vec<String>>,
-            HashSet<String>,
-        ) = {
+        let (stopped_ids, existing_ls_by_session, non_ls_sessions, recent_acp_ids) = {
             let mut guard = live
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let stopped: HashSet<String> =
                 guard.active_stopped_subagents(now_ms).into_keys().collect();
+            let recent_acp: HashSet<String> = guard
+                .recent_acp_completions
+                .iter()
+                .filter(|(_, ts)| {
+                    now_ms.saturating_sub(**ts) < crate::live::RECENT_ACP_COMPLETION_TTL_MS
+                })
+                .map(|(sid, _)| sid.clone())
+                .collect();
             let mut ls_map: HashMap<String, Vec<String>> = HashMap::new();
             let mut non_ls: HashSet<String> = HashSet::new();
             for (id, perm) in &guard.pending_permissions {
@@ -305,8 +312,106 @@ impl LsPermissionManager {
                     non_ls.insert(perm.session_id.clone());
                 }
             }
-            (stopped, ls_map, non_ls)
+            (stopped, ls_map, non_ls, recent_acp)
         };
+
+        // Detect external session status transitions (e.g. Antigravity IDE Running -> Idle/Error)
+        // so connected PWAs resync live and subscribed devices receive Web Push notifications.
+        let mut status_pushes: Vec<PushPayload> = Vec::new();
+        let mut completed_sids: Vec<String> = Vec::new();
+        let mut restarted_sids: Vec<String> = Vec::new();
+        {
+            let mut seen_guard = self
+                .seen_statuses
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut next_statuses = HashMap::with_capacity(meta.snapshot.sessions.len());
+            for sess in &meta.snapshot.sessions {
+                next_statuses.insert(sess.id.clone(), sess.status);
+            }
+            if let Some(prev_statuses) = seen_guard.as_ref() {
+                for sess in &meta.snapshot.sessions {
+                    let Some(&prev) = prev_statuses.get(&sess.id) else {
+                        continue;
+                    };
+                    if prev == sess.status {
+                        continue;
+                    }
+                    stats.status_transitions = stats.status_transitions.saturating_add(1);
+                    let was_active = matches!(
+                        prev,
+                        SessionStatus::Running | SessionStatus::WaitingPermission
+                    );
+                    let is_active = matches!(
+                        sess.status,
+                        SessionStatus::Running | SessionStatus::WaitingPermission
+                    );
+                    if was_active && sess.status == SessionStatus::Idle {
+                        let suppressed =
+                            stopped_ids.contains(&sess.id) || recent_acp_ids.contains(&sess.id);
+                        if !suppressed {
+                            completed_sids.push(sess.id.clone());
+                            let summary =
+                                (!sess.summary.trim().is_empty()).then_some(sess.summary.as_str());
+                            status_pushes.push(build_session_push_payload(
+                                SessionPushKind::Done,
+                                &sess.id,
+                                &sess.project_name,
+                                &sess.title,
+                                summary,
+                            ));
+                        }
+                    } else if was_active && sess.status == SessionStatus::Error {
+                        if !recent_acp_ids.contains(&sess.id) {
+                            let summary =
+                                (!sess.summary.trim().is_empty()).then_some(sess.summary.as_str());
+                            status_pushes.push(build_session_push_payload(
+                                SessionPushKind::Error,
+                                &sess.id,
+                                &sess.project_name,
+                                &sess.title,
+                                summary,
+                            ));
+                        }
+                    } else if !was_active && is_active {
+                        restarted_sids.push(sess.id.clone());
+                    }
+                }
+            }
+            *seen_guard = Some(next_statuses);
+        }
+
+        if let Some(store) = settings_store {
+            for sid in &completed_sids {
+                if let Err(err) = agent_desk_core::metadata::set_session_completed_at(
+                    store,
+                    sid,
+                    Some(now_ms),
+                    now_ms,
+                ) {
+                    eprintln!(
+                        "[agent-desk-server] warning: failed to persist session_completed_at for {sid}: {err}"
+                    );
+                }
+            }
+            for sid in &restarted_sids {
+                if let Err(err) =
+                    agent_desk_core::metadata::set_session_completed_at(store, sid, None, now_ms)
+                {
+                    eprintln!(
+                        "[agent-desk-server] warning: failed to clear session_completed_at for {sid}: {err}"
+                    );
+                }
+            }
+        }
+        if let Some(tx) = push_tx {
+            for payload in status_pushes {
+                let _ = tx.send(payload);
+            }
+        }
+        if stats.status_transitions > 0 {
+            emit_metadata_resync_parts(ws_tx, ui_event_tx);
+        }
 
         let mut candidates = Vec::new();
         for sess in &meta.snapshot.sessions {
@@ -795,5 +900,161 @@ mod tests {
             filter_default_reason(Some(" use pnpm instead ")),
             Some("use pnpm instead")
         );
+    }
+
+    #[test]
+    fn poll_once_detects_session_completion_and_error_transitions_without_startup_spam() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-ls-poller-transitions-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let paths = WorkspacePaths::from_home(&temp_dir);
+        let hub_store = SettingsStore::open(paths.hub_db.clone()).unwrap();
+        let store = SettingsStore::open(temp_dir.join("state.db")).unwrap();
+        let live = RwLock::new(ServerLiveState::default());
+        let hooks = HookBridge::new(false);
+        let auto_approve = AutoApproveManager::new(AutoApproveConfig::default());
+        let (ws_tx, mut ws_rx) = broadcast::channel(32);
+        let ui_event_tx = Mutex::new(Vec::new());
+        let (push_tx, mut push_rx) = tokio_mpsc::unbounded_channel();
+
+        let mgr = LsPermissionManager::new();
+        mgr.set_hooks(LsPermissionHooks {
+            inspect: Arc::new(|_| (None, true)),
+            resolve: Arc::new(|_, _, _, _, _| Ok(())),
+        });
+
+        let put_hub_session = |sid: &str, status: &str, summary: &str, updated_at: &str| {
+            let payload = serde_json::json!({
+                "id": sid,
+                "nodeId": "local",
+                "agentType": "antigravity",
+                "workspacePath": "/tmp/demo",
+                "projectName": "DemoProj",
+                "title": "Build feature",
+                "status": status,
+                "summary": summary,
+                "updatedAt": updated_at,
+            });
+            hub_store
+                .set_kv("session", sid, &payload.to_string())
+                .unwrap();
+        };
+
+        // 1. Seed initial hub.db state with three Running sessions.
+        put_hub_session("s-run", "running", "Working...", "2026-12-23T10:00:00Z");
+        put_hub_session("s-acp", "running", "Managed turn", "2026-12-23T10:00:00Z");
+        put_hub_session("s-err", "running", "Deploying", "2026-12-23T10:00:00Z");
+
+        let stats1 = mgr.poll_once(
+            &paths,
+            Some(&store),
+            &live,
+            &hooks,
+            &auto_approve,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&push_tx),
+            10_000,
+        );
+        assert_eq!(stats1.status_transitions, 0);
+        assert!(push_rx.try_recv().is_err(), "first poll must not emit push");
+        assert!(ws_rx.try_recv().is_err(), "first poll must not emit resync");
+
+        // 2. Transition s-run -> Idle, s-acp -> Idle (marked recent ACP), s-err -> Error.
+        put_hub_session("s-run", "idle", "All tests green", "2026-12-23T10:00:02Z");
+        put_hub_session("s-acp", "idle", "Managed turn", "2026-12-23T10:00:02Z");
+        put_hub_session("s-err", "error", "Build failed", "2026-12-23T10:00:02Z");
+        {
+            let mut g = live.write().unwrap();
+            g.record_recent_acp_completion("s-acp", 11_500);
+        }
+
+        let stats2 = mgr.poll_once(
+            &paths,
+            Some(&store),
+            &live,
+            &hooks,
+            &auto_approve,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&push_tx),
+            12_000,
+        );
+        assert_eq!(stats2.status_transitions, 3);
+
+        let mut pushes = Vec::new();
+        while let Ok(p) = push_rx.try_recv() {
+            pushes.push(p);
+        }
+        assert_eq!(
+            pushes.len(),
+            2,
+            "expected done push for s-run and error push for s-err, skipping s-acp"
+        );
+        let done_push = pushes
+            .iter()
+            .find(|p| p.session_id == "s-run")
+            .expect("missing done push for s-run");
+        assert_eq!(done_push.kind, "done");
+        assert_eq!(done_push.tag, "done-s-run");
+        assert_eq!(done_push.title, "✅ Hoàn tất • 📁 DemoProj");
+        assert_eq!(done_push.body, "Build feature — All tests green");
+
+        let err_push = pushes
+            .iter()
+            .find(|p| p.session_id == "s-err")
+            .expect("missing error push for s-err");
+        assert_eq!(err_push.kind, "error");
+        assert_eq!(err_push.tag, "err-s-err");
+        assert_eq!(err_push.title, "❌ Lỗi • 📁 DemoProj");
+
+        assert!(
+            matches!(ws_rx.try_recv(), Ok(WsServerMessage::Resync)),
+            "status transition must broadcast WS Resync"
+        );
+
+        let (overrides, _) = agent_desk_core::metadata::read_state_overrides(&store).unwrap();
+        assert_eq!(
+            overrides
+                .session_completed_at
+                .get("s-run")
+                .and_then(|e| e.completed_at_ms),
+            Some(12_000)
+        );
+
+        // 3. Re-running s-run clears session_completed_at and emits Resync without push.
+        put_hub_session("s-run", "running", "Working again", "2026-12-23T10:00:05Z");
+        let stats3 = mgr.poll_once(
+            &paths,
+            Some(&store),
+            &live,
+            &hooks,
+            &auto_approve,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&push_tx),
+            15_000,
+        );
+        assert_eq!(stats3.status_transitions, 1);
+        assert!(push_rx.try_recv().is_err());
+        assert!(matches!(ws_rx.try_recv(), Ok(WsServerMessage::Resync)));
+        let (overrides2, _) = agent_desk_core::metadata::read_state_overrides(&store).unwrap();
+        assert_eq!(
+            overrides2
+                .session_completed_at
+                .get("s-run")
+                .and_then(|e| e.completed_at_ms),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

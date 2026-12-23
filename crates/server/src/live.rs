@@ -127,7 +127,12 @@ pub struct ServerLiveState {
     pub stopped_subagents: HashMap<String, i64>,
     pub last_completed_outputs: HashMap<String, String>,
     pub last_completed_outputs_raw: HashMap<String, String>,
+    pub recent_acp_completions: HashMap<String, i64>,
 }
+
+/// Window (15 seconds) during which an ACP `TurnCompleted` suppresses duplicate
+/// completion/error pushes from the background LS status poller.
+pub const RECENT_ACP_COMPLETION_TTL_MS: i64 = 15_000;
 
 impl ServerLiveState {
     fn recompute_default_model_id(&mut self) {
@@ -167,6 +172,24 @@ impl ServerLiveState {
     ) {
         self.agent_discovery_statuses = statuses;
         self.apply_models_catalog(catalog);
+    }
+
+    /// Records that an ACP `TurnCompleted` already handled completion/error notifications
+    /// for `session_id` at `now_ms`, pruning expired entries.
+    pub fn record_recent_acp_completion(&mut self, session_id: &str, now_ms: i64) {
+        self.recent_acp_completions
+            .retain(|_, ts| now_ms.saturating_sub(*ts) < RECENT_ACP_COMPLETION_TTL_MS);
+        let sid = session_id.trim();
+        if !sid.is_empty() {
+            self.recent_acp_completions.insert(sid.to_string(), now_ms);
+        }
+    }
+
+    /// Returns `true` when `session_id` had an ACP `TurnCompleted` within [`RECENT_ACP_COMPLETION_TTL_MS`].
+    pub fn is_recent_acp_completion(&self, session_id: &str, now_ms: i64) -> bool {
+        self.recent_acp_completions
+            .get(session_id.trim())
+            .is_some_and(|ts| now_ms.saturating_sub(*ts) < RECENT_ACP_COMPLETION_TTL_MS)
     }
 
     /// Applies one [`AcpEvent`] from `AcpManager` into the in-memory overlay.
