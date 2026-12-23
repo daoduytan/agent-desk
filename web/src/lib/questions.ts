@@ -1,6 +1,7 @@
 import type {
   AskQuestionAnswer,
   AskQuestionItem,
+  ChatMessage,
   PendingPermissionInfo,
 } from "../types";
 
@@ -134,6 +135,34 @@ export function extractQuestionsFromPermission(
   }
 
   return [];
+}
+
+/**
+ * Extracts structured question items from an assistant ChatMessage
+ * (`ask_question` / `user_question` tool args or raw JSON array in content),
+ * matching Go's `extractQuestionsFromMessage`.
+ */
+export function extractQuestionsFromMessage(
+  msg: ChatMessage
+): AskQuestionItem[] | null {
+  if (String(msg.role || "").trim().toLowerCase() !== "assistant") {
+    return null;
+  }
+  const toolLower = String(msg.toolName || "").trim().toLowerCase();
+  if (
+    (toolLower === "ask_question" || toolLower === "user_question") &&
+    msg.toolArgs &&
+    msg.toolArgs.trim().length > 0
+  ) {
+    const fromArgs = parseQuestionsList(msg.toolArgs);
+    if (fromArgs.length > 0) return fromArgs;
+  }
+  const trimmed = String(msg.content || "").trim();
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    const fromContent = parseQuestionsList(trimmed);
+    if (fromContent.length > 0) return fromContent;
+  }
+  return null;
 }
 
 export function splitRecommendedOption(option: string): {

@@ -507,6 +507,7 @@ pub fn is_project_auto_approve_enabled(
 /// Clickable actions inside the project `…` menu (spec §4.6.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectMenuAction {
+    NewSession,
     OpenInEditor,
     OpenInFinder,
     Groups,
@@ -533,9 +534,10 @@ pub enum ProjectMenuItem {
     IconGrid,
 }
 
-/// Builds the project `…` menu model (spec §4.6.4). Editor/Finder require a
-/// workspace path; the editor item additionally requires an available editor;
-/// `Groups…` requires a managed project id; `Auto-Approve` carries the check.
+/// Builds the project `…` menu model (spec §4.6.4). `New session` and
+/// Editor/Finder require a workspace path; the editor item additionally
+/// requires an available editor; `Add group` requires a managed project id;
+/// `Auto-Approve` carries the check.
 pub fn project_menu_model(
     has_workspace: bool,
     has_editor: bool,
@@ -543,6 +545,15 @@ pub fn project_menu_model(
     auto_approve_enabled: bool,
 ) -> Vec<ProjectMenuItem> {
     let mut items = Vec::new();
+    if has_workspace {
+        items.push(ProjectMenuItem::Action {
+            action: ProjectMenuAction::NewSession,
+            icon: IconName::Plus,
+            label: "New session",
+            checked: false,
+            danger: false,
+        });
+    }
     if has_workspace && has_editor {
         items.push(ProjectMenuItem::Action {
             action: ProjectMenuAction::OpenInEditor,
@@ -565,7 +576,7 @@ pub fn project_menu_model(
         items.push(ProjectMenuItem::Action {
             action: ProjectMenuAction::Groups,
             icon: IconName::Layers,
-            label: "Groups…",
+            label: "Add group",
             checked: false,
             danger: false,
         });
@@ -2171,6 +2182,9 @@ impl AgentDeskView {
         // without its own notify (e.g. Open in Editor/Finder with no server).
         self.close_sidebar_popover(cx);
         match action {
+            ProjectMenuAction::NewSession => {
+                self.handle_begin_new_session_draft_for_project(&project_name, window, cx);
+            }
             ProjectMenuAction::OpenInEditor => {
                 if let Some(workspace) = self.sidebar_project_workspace_path(&project_name) {
                     self.handle_open_project_in_editor(workspace, None, cx);
@@ -2747,10 +2761,11 @@ mod tests {
     #[test]
     fn project_menu_model_hides_editor_and_finder_without_workspace_and_shows_check_when_auto_approve_on()
      {
-        // No workspace: Open in Editor / Open in Finder hidden; Groups… hidden
-        // without project id; Auto-Approve present with check flag.
+        // No workspace: New session / Open in Editor / Open in Finder hidden;
+        // Add group hidden without project id; Auto-Approve present with check flag.
         let model = project_menu_model(false, true, false, true);
         let acts = actions(&model);
+        assert!(!acts.contains(&ProjectMenuAction::NewSession));
         assert!(!acts.contains(&ProjectMenuAction::OpenInEditor));
         assert!(!acts.contains(&ProjectMenuAction::OpenInFinder));
         assert!(!acts.contains(&ProjectMenuAction::Groups));
@@ -2767,6 +2782,7 @@ mod tests {
         assert_eq!(
             acts,
             vec![
+                ProjectMenuAction::NewSession,
                 ProjectMenuAction::OpenInEditor,
                 ProjectMenuAction::OpenInFinder,
                 ProjectMenuAction::Groups,
@@ -2774,11 +2790,20 @@ mod tests {
                 ProjectMenuAction::Hide,
             ]
         );
+        assert!(model.iter().any(|item| matches!(
+            item,
+            ProjectMenuItem::Action {
+                action: ProjectMenuAction::Groups,
+                label: "Add group",
+                ..
+            }
+        )));
         assert!(!checked(&model, ProjectMenuAction::AutoApprove));
 
-        // Workspace without editor: Finder stays, Editor hidden.
+        // Workspace without editor: New session & Finder stay, Editor hidden.
         let model = project_menu_model(true, false, true, false);
         let acts = actions(&model);
+        assert!(acts.contains(&ProjectMenuAction::NewSession));
         assert!(!acts.contains(&ProjectMenuAction::OpenInEditor));
         assert!(acts.contains(&ProjectMenuAction::OpenInFinder));
 

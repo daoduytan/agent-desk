@@ -26,6 +26,38 @@ pub const DEFAULT_MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 
 const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// Formats a compact model label (display name from `models` when available,
+/// stripping a redundant `provider/` prefix, or stripping the leading `provider/`
+/// segment from an unknown OpenCode-style model id), matching Go's `formatModelShortLabel`.
+pub fn format_model_short_label(model_id: &str, models: &[AgentModelInfo]) -> String {
+    let clean_id = model_id.trim();
+    if clean_id.is_empty() {
+        return String::new();
+    }
+    if let Some(found) = models.iter().find(|m| m.id == clean_id) {
+        let name = found.name.trim();
+        if !name.is_empty() {
+            let provider = found.provider.trim();
+            if !provider.is_empty() {
+                let prefix = format!("{provider}/");
+                if let Some(rest) = name.strip_prefix(&prefix)
+                    && !rest.trim().is_empty()
+                {
+                    return rest.to_string();
+                }
+            }
+            return name.to_string();
+        }
+    }
+    if let Some(slash_idx) = clean_id.find('/')
+        && slash_idx > 0
+        && slash_idx.saturating_add(1) < clean_id.len()
+    {
+        return clean_id[slash_idx.saturating_add(1)..].to_string();
+    }
+    clean_id.to_string()
+}
+
 /// Per-agent model catalogs discovered from live ACP/CLI backends or loaded from cache.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -89,6 +121,11 @@ impl AgentModelCatalog {
         self.models_for(agent)
             .iter()
             .find(|model| model.id == target)
+    }
+
+    /// Formats a compact model label for `agent` using the catalog when available.
+    pub fn format_short_label(&self, agent: &AgentType, model_id: &str) -> String {
+        format_model_short_label(model_id, self.models_for(agent))
     }
 
     /// Replaces `agent`'s model slice when `models` is non-empty.
@@ -1186,5 +1223,43 @@ trailing-slash/\n";
             err.to_string().contains("timed out"),
             "unexpected err: {err}"
         );
+    }
+
+    #[test]
+    fn format_model_short_label_uses_catalog_name_and_strips_provider_prefix() {
+        let models = vec![
+            model("openai/gpt-5.2", "openai/GPT 5.2", "openai", true),
+            model(
+                "anthropic/claude-opus-4",
+                "Claude Opus 4",
+                "anthropic",
+                false,
+            ),
+            model("gemini-2.5-pro", "Gemini 2.5 Pro", "", false),
+        ];
+
+        assert_eq!(
+            format_model_short_label("openai/gpt-5.2", &models),
+            "GPT 5.2"
+        );
+        assert_eq!(
+            format_model_short_label("anthropic/claude-opus-4", &models),
+            "Claude Opus 4"
+        );
+        assert_eq!(
+            format_model_short_label("gemini-2.5-pro", &models),
+            "Gemini 2.5 Pro"
+        );
+        // Unknown catalog entry falls back to stripping provider prefix before `/`.
+        assert_eq!(
+            format_model_short_label("openrouter/deepseek-r1", &models),
+            "deepseek-r1"
+        );
+        // Plain ID without slash is preserved.
+        assert_eq!(
+            format_model_short_label("codex-mini", &models),
+            "codex-mini"
+        );
+        assert_eq!(format_model_short_label("   ", &models), "");
     }
 }

@@ -84,6 +84,29 @@ pub fn parse_ask_question_items_from_json(args_json: &str) -> Vec<AskQuestionIte
     parse_ask_question_items(&val)
 }
 
+/// Extracts structured question items from an assistant [`crate::models::ChatMessage`]
+/// (from `ask_question`/`user_question` tool args or a raw JSON array in `content`),
+/// matching Go's `extractQuestionsFromMessage`.
+pub fn extract_questions_from_message(msg: &crate::models::ChatMessage) -> Vec<AskQuestionItem> {
+    if !msg.role.trim().eq_ignore_ascii_case("assistant") {
+        return Vec::new();
+    }
+    if is_ask_tool(&msg.tool_name) && !msg.tool_args.trim().is_empty() {
+        let from_args = parse_ask_question_items_from_json(&msg.tool_args);
+        if !from_args.is_empty() {
+            return from_args;
+        }
+    }
+    let trimmed = msg.content.trim();
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        let from_content = parse_ask_question_items_from_json(trimmed);
+        if !from_content.is_empty() {
+            return from_content;
+        }
+    }
+    Vec::new()
+}
+
 /// Returns `true` if `option` contains a recognized recommendation marker
 /// (`(recommended)`, `(khuyên dùng)`, or `(đề xuất)`), UTF-8 case-insensitive.
 pub fn is_recommended_option(option: &str) -> bool {
@@ -590,5 +613,53 @@ mod tests {
             format_ask_question_hook_reason(true, Some("   "), None),
             "User answered via Agent Desk (do not ask again)."
         );
+    }
+
+    #[test]
+    fn extract_questions_from_message_reads_tool_args_and_json_array_content_for_assistant_only() {
+        let mut base = crate::models::ChatMessage {
+            id: "m1".to_string(),
+            session_id: "s1".to_string(),
+            step_index: 1,
+            role: "assistant".to_string(),
+            content: String::new(),
+            attachments: Vec::new(),
+            thinking: String::new(),
+            tool_name: "ask_question".to_string(),
+            tool_args: r#"{"questions":[{"question":"Pick DB?","options":["(Recommended) SQLite","Postgres"],"isMultiSelect":false}]}"#.to_string(),
+            agent_type: None,
+            model: String::new(),
+            backend_session_id: String::new(),
+            source_step_index: None,
+            is_branch_context: false,
+            spawned_subagents: Vec::new(),
+            created_at_ms: 0,
+        };
+        let from_tool = extract_questions_from_message(&base);
+        assert_eq!(from_tool.len(), 1);
+        assert_eq!(from_tool[0].question, "Pick DB?");
+        assert_eq!(
+            from_tool[0].options,
+            vec!["(Recommended) SQLite".to_string(), "Postgres".to_string()]
+        );
+
+        // Falls back to JSON array in content when tool_args is absent.
+        base.tool_name.clear();
+        base.tool_args.clear();
+        base.content =
+            r#"[{"question":"Features?","options":["A","B"],"is_multi_select":true}]"#.to_string();
+        let from_content = extract_questions_from_message(&base);
+        assert_eq!(from_content.len(), 1);
+        assert_eq!(from_content[0].question, "Features?");
+        assert!(from_content[0].is_multi_select);
+
+        // Non-assistant roles are ignored even with JSON content.
+        base.role = "user".to_string();
+        assert!(extract_questions_from_message(&base).is_empty());
+
+        // Plain assistant markdown returns empty.
+        base.role = "assistant".to_string();
+        base.content = "Regular markdown response".to_string();
+        assert!(extract_questions_from_message(&base).is_empty());
     }
 }

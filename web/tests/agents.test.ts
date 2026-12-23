@@ -10,6 +10,7 @@ import {
   enabledAgentOptions,
   fileAcceptForAgent,
   formatModelOptionLabel,
+  formatModelShortLabel,
   hasImageAttachment,
   inferAgentTypeFromSessionId,
   isAgentEnabled,
@@ -289,4 +290,16 @@ test("isExternalPermissionId matches hook and Antigravity LS permission ids only
   assert.equal(isExternalPermissionId("perm-conv-1-ls-a1b2c3d4-abc-run"), false);
   assert.equal(isExternalPermissionId("perm-conv-1-ls-a1b2c3d4-4-"), false);
   assert.equal(isExternalPermissionId(""), false);
+});
+
+test("formatModelShortLabel resolves catalog display name and strips provider prefix", () => {
+  const models = [
+    { id: "openai/gpt-5.2", name: "openai/GPT 5.2", provider: "openai", isDefault: true },
+    { id: "anthropic/claude-opus-4", name: "Claude Opus 4", provider: "anthropic" },
+  ];
+  assert.equal(formatModelShortLabel("openai/gpt-5.2", models), "GPT 5.2");
+  assert.equal(formatModelShortLabel("anthropic/claude-opus-4", models), "Claude Opus 4");
+  assert.equal(formatModelShortLabel("openrouter/deepseek-r1", models), "deepseek-r1");
+  assert.equal(formatModelShortLabel("codex-mini", models), "codex-mini");
+  assert.equal(formatModelShortLabel("  ", models), "");
 });

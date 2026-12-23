@@ -16,13 +16,16 @@ use gpui::{
     UnderlineStyle, div, prelude::*, px,
 };
 
-use crate::icons::{IconName, icon};
+use crate::attachment_state::is_valid_preceding_boundary;
+use crate::icons::{IconName, agent_logo, icon};
+use crate::prompt_mention_bars::BUILTIN_MENTION_SPECS;
 use crate::text_select::{
     ChatTextSelection, SelectableText, SelectionTarget, TextLayoutRegistry,
     merge_selection_highlight,
 };
 use crate::theme::ThemeTokens;
 use crate::view::AgentDeskView;
+use agent_desk_core::models::AgentType;
 use agent_desk_core::session_files::{
     ParsedSessionFileHref, SessionFileKind, parse_session_file_href,
 };
@@ -32,6 +35,30 @@ use agent_desk_core::session_files::{
 pub struct MarkdownFileLinkCtx<'a> {
     pub view_entity: &'a Entity<AgentDeskView>,
     pub session_id: &'a str,
+}
+
+/// Optional feedback context so block Copy buttons (code, table, blockquote)
+/// show a transient `"Copied"` confirmation using `AgentDeskView::copied_feedback_key`.
+#[derive(Clone, Copy)]
+pub struct MarkdownCopyFeedbackCtx<'a> {
+    pub view_entity: &'a Entity<AgentDeskView>,
+    pub copied_feedback_key: Option<&'a str>,
+}
+
+/// Feature flags controlling inline badge highlighting during Markdown parsing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MarkdownRenderOptions {
+    pub highlight_skills: bool,
+    pub highlight_agent_mentions: bool,
+}
+
+/// Full rendering context for [`render_markdown_with_ctx`].
+#[derive(Clone, Copy, Default)]
+pub struct MarkdownRenderCtx<'a> {
+    pub selection: Option<&'a MarkdownSelectionCtx<'a>>,
+    pub file_link: Option<MarkdownFileLinkCtx<'a>>,
+    pub copy_feedback: Option<MarkdownCopyFeedbackCtx<'a>>,
+    pub options: MarkdownRenderOptions,
 }
 
 /// Selection context passed to [`render_markdown_selectable`] so every paragraph,
@@ -88,7 +115,38 @@ pub enum InlineNode {
     Italic(Vec<InlineNode>),
     Strike(Vec<InlineNode>),
     Code(String),
-    Link { label: Vec<InlineNode>, url: String },
+    Link {
+        label: Vec<InlineNode>,
+        url: String,
+    },
+    SkillToken {
+        prefix: char,
+        name: String,
+        raw: String,
+    },
+    AgentMention {
+        agent_type: AgentType,
+        raw: String,
+    },
+}
+
+/// Byte span of a detected `/skill` or `$skill` token in plain text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillTextSpan {
+    pub start: usize,
+    pub end: usize,
+    pub prefix: char,
+    pub name: String,
+    pub raw: String,
+}
+
+/// Byte span of a detected built-in `@agent` mention in plain text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentMentionTextSpan {
+    pub start: usize,
+    pub end: usize,
+    pub agent_type: AgentType,
+    pub raw: String,
 }
 
 /// Parses a Markdown document into block-level AST nodes.
@@ -96,6 +154,340 @@ pub fn parse_markdown(input: &str) -> Vec<MarkdownBlock> {
     let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
     let raw_lines: Vec<&str> = normalized.split('\n').collect();
     parse_blocks(&raw_lines, 0)
+}
+
+/// Parses a Markdown document and optionally highlights inline `/skill`, `$skill`,
+/// and built-in `@agent` tokens outside code blocks, inline code, and links.
+pub fn parse_markdown_with_options(
+    input: &str,
+    options: MarkdownRenderOptions,
+) -> Vec<MarkdownBlock> {
+    let mut blocks = parse_markdown(input);
+    if options.highlight_agent_mentions || options.highlight_skills {
+        apply_options_to_blocks(&mut blocks, options);
+    }
+    blocks
+}
+
+fn is_skill_name_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':' | '-')
+}
+
+fn is_dollar_skill_preceding(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | '"' | '\'')
+}
+
+fn is_dollar_skill_trailing(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']' | '}' | '"' | '\''
+        )
+}
+
+/// Finds `/skill-name` (at line start, and at text start when `allow_leading_slash` is true)
+/// and `$skill-name` (inline or line start) tokens inside plain message text,
+/// matching Go's `findSkillTokensInText`.
+pub fn find_skill_tokens_in_text(text: &str, allow_leading_slash: bool) -> Vec<SkillTextSpan> {
+    if text.is_empty() || (!text.contains('/') && !text.contains('$')) {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+
+    // 1. Line-start `/skill-name` tokens (optional leading spaces/tabs).
+    if text.contains('/') {
+        let mut line_start = 0usize;
+        let mut is_first_line = true;
+        while line_start <= text.len() {
+            let line_end = text[line_start..]
+                .find('\n')
+                .map_or(text.len(), |rel| line_start.saturating_add(rel));
+            if !is_first_line || allow_leading_slash {
+                let line = &text[line_start..line_end];
+                let ws_len = line
+                    .bytes()
+                    .take_while(|&b| b == b' ' || b == b'\t')
+                    .count();
+                let token_start = line_start.saturating_add(ws_len);
+                if text.as_bytes().get(token_start) == Some(&b'/') {
+                    let after_slash = &text[token_start.saturating_add(1)..line_end];
+                    if after_slash
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_ascii_alphabetic())
+                    {
+                        let name_len = after_slash
+                            .char_indices()
+                            .find(|(_, ch)| !is_skill_name_char(*ch))
+                            .map_or(after_slash.len(), |(idx, _)| idx);
+                        let token_end = token_start.saturating_add(1).saturating_add(name_len);
+                        let trailing_ok = token_end == line_end
+                            || text[token_end..]
+                                .chars()
+                                .next()
+                                .is_some_and(char::is_whitespace);
+                        if trailing_ok && name_len > 0 {
+                            let name = &after_slash[..name_len];
+                            spans.push(SkillTextSpan {
+                                start: token_start,
+                                end: token_end,
+                                prefix: '/',
+                                name: name.to_string(),
+                                raw: text[token_start..token_end].to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            if line_end == text.len() {
+                break;
+            }
+            line_start = line_end.saturating_add(1);
+            is_first_line = false;
+        }
+    }
+
+    // 2. Inline or line-start `$skill-name` tokens.
+    if text.contains('$') {
+        let mut search_from = 0usize;
+        while search_from < text.len() {
+            let Some(rel) = text[search_from..].find('$') else {
+                break;
+            };
+            let dollar_idx = search_from.saturating_add(rel);
+            let preceding_ok = dollar_idx == 0
+                || text[..dollar_idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_dollar_skill_preceding);
+            let after_dollar = &text[dollar_idx.saturating_add(1)..];
+            if preceding_ok
+                && after_dollar
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_alphabetic())
+            {
+                let name_len = after_dollar
+                    .char_indices()
+                    .find(|(_, ch)| !is_skill_name_char(*ch))
+                    .map_or(after_dollar.len(), |(idx, _)| idx);
+                let token_end = dollar_idx.saturating_add(1).saturating_add(name_len);
+                let trailing_ok = token_end == text.len()
+                    || text[token_end..]
+                        .chars()
+                        .next()
+                        .is_some_and(is_dollar_skill_trailing);
+                if trailing_ok && name_len > 0 {
+                    let name = &after_dollar[..name_len];
+                    spans.push(SkillTextSpan {
+                        start: dollar_idx,
+                        end: token_end,
+                        prefix: '$',
+                        name: name.to_string(),
+                        raw: text[dollar_idx..token_end].to_string(),
+                    });
+                    search_from = token_end;
+                    continue;
+                }
+            }
+            search_from = dollar_idx.saturating_add(1);
+        }
+    }
+
+    if spans.len() <= 1 {
+        return spans;
+    }
+    spans.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+    let mut merged: Vec<SkillTextSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        if merged.last().is_none_or(|prev| span.start >= prev.end) {
+            merged.push(span);
+        }
+    }
+    merged
+}
+
+/// Finds built-in `@agent` mentions (`@agy`, `@opencode`, `@codex`, `@cline`,
+/// `@grok`, `@cursor`, `@devin`, and aliases) inside plain text while avoiding
+/// emails and identifiers, matching Go's `findAgentMentionsInText`.
+pub fn find_agent_mentions_in_text(text: &str) -> Vec<AgentMentionTextSpan> {
+    if text.is_empty() || !text.contains('@') {
+        return Vec::new();
+    }
+    let mut candidates: Vec<(&'static str, AgentType)> = Vec::new();
+    for spec in BUILTIN_MENTION_SPECS {
+        for &alias in spec.aliases {
+            candidates.push((alias, spec.agent_type.clone()));
+        }
+    }
+    candidates.sort_by_key(|(alias, _)| std::cmp::Reverse(alias.len()));
+
+    let mut spans = Vec::new();
+    let mut search_from = 0usize;
+    while search_from < text.len() {
+        let Some(rel_at) = text[search_from..].find('@') else {
+            break;
+        };
+        let at_idx = search_from.saturating_add(rel_at);
+        let after_at = at_idx.saturating_add(1);
+        if is_valid_preceding_boundary(text, at_idx) {
+            let tail = &text[after_at..];
+            let mut matched = None;
+            for (alias, agent_type) in &candidates {
+                if tail.len() >= alias.len()
+                    && tail.is_char_boundary(alias.len())
+                    && tail[..alias.len()].eq_ignore_ascii_case(alias)
+                {
+                    let end_byte = after_at.saturating_add(alias.len());
+                    let trailing_ok = text[end_byte..]
+                        .chars()
+                        .next()
+                        .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_');
+                    if trailing_ok {
+                        matched = Some((end_byte, agent_type.clone()));
+                        break;
+                    }
+                }
+            }
+            if let Some((end_byte, agent_type)) = matched {
+                spans.push(AgentMentionTextSpan {
+                    start: at_idx,
+                    end: end_byte,
+                    agent_type,
+                    raw: text[at_idx..end_byte].to_string(),
+                });
+                search_from = end_byte;
+                continue;
+            }
+        }
+        search_from = after_at;
+    }
+    spans
+}
+
+fn apply_options_to_blocks(blocks: &mut [MarkdownBlock], options: MarkdownRenderOptions) {
+    for block in blocks {
+        match block {
+            MarkdownBlock::Heading { inlines, .. } | MarkdownBlock::Paragraph(inlines) => {
+                *inlines = apply_options_to_inlines(std::mem::take(inlines), options, true);
+            }
+            MarkdownBlock::BulletList(items) | MarkdownBlock::OrderedList { items, .. } => {
+                for item in items {
+                    item.inlines =
+                        apply_options_to_inlines(std::mem::take(&mut item.inlines), options, true);
+                }
+            }
+            MarkdownBlock::Blockquote(inner) => apply_options_to_blocks(inner, options),
+            MarkdownBlock::Table { headers, rows } => {
+                for cell in headers {
+                    *cell = apply_options_to_inlines(std::mem::take(cell), options, true);
+                }
+                for row in rows {
+                    for cell in row {
+                        *cell = apply_options_to_inlines(std::mem::take(cell), options, true);
+                    }
+                }
+            }
+            MarkdownBlock::CodeBlock { .. } | MarkdownBlock::HorizontalRule => {}
+        }
+    }
+}
+
+fn apply_options_to_inlines(
+    nodes: Vec<InlineNode>,
+    options: MarkdownRenderOptions,
+    at_block_start: bool,
+) -> Vec<InlineNode> {
+    let nodes = if options.highlight_agent_mentions {
+        split_inlines_for_agent_mentions(nodes)
+    } else {
+        nodes
+    };
+    if options.highlight_skills {
+        split_inlines_for_skill_tokens(nodes, at_block_start)
+    } else {
+        nodes
+    }
+}
+
+fn split_inlines_for_agent_mentions(nodes: Vec<InlineNode>) -> Vec<InlineNode> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        match node {
+            InlineNode::Text(s) => {
+                let spans = find_agent_mentions_in_text(&s);
+                if spans.is_empty() {
+                    out.push(InlineNode::Text(s));
+                } else {
+                    let mut cursor = 0usize;
+                    for span in spans {
+                        if span.start > cursor {
+                            out.push(InlineNode::Text(s[cursor..span.start].to_string()));
+                        }
+                        out.push(InlineNode::AgentMention {
+                            agent_type: span.agent_type,
+                            raw: span.raw,
+                        });
+                        cursor = span.end;
+                    }
+                    if cursor < s.len() {
+                        out.push(InlineNode::Text(s[cursor..].to_string()));
+                    }
+                }
+            }
+            InlineNode::Bold(c) => out.push(InlineNode::Bold(split_inlines_for_agent_mentions(c))),
+            InlineNode::Italic(c) => {
+                out.push(InlineNode::Italic(split_inlines_for_agent_mentions(c)))
+            }
+            InlineNode::Strike(c) => {
+                out.push(InlineNode::Strike(split_inlines_for_agent_mentions(c)))
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn split_inlines_for_skill_tokens(nodes: Vec<InlineNode>, at_block_start: bool) -> Vec<InlineNode> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for (idx, node) in nodes.into_iter().enumerate() {
+        let is_leading = at_block_start && idx == 0;
+        match node {
+            InlineNode::Text(s) => {
+                let spans = find_skill_tokens_in_text(&s, is_leading);
+                if spans.is_empty() {
+                    out.push(InlineNode::Text(s));
+                } else {
+                    let mut cursor = 0usize;
+                    for span in spans {
+                        if span.start > cursor {
+                            out.push(InlineNode::Text(s[cursor..span.start].to_string()));
+                        }
+                        out.push(InlineNode::SkillToken {
+                            prefix: span.prefix,
+                            name: span.name,
+                            raw: span.raw,
+                        });
+                        cursor = span.end;
+                    }
+                    if cursor < s.len() {
+                        out.push(InlineNode::Text(s[cursor..].to_string()));
+                    }
+                }
+            }
+            InlineNode::Bold(c) => out.push(InlineNode::Bold(split_inlines_for_skill_tokens(
+                c, is_leading,
+            ))),
+            InlineNode::Italic(c) => out.push(InlineNode::Italic(split_inlines_for_skill_tokens(
+                c, is_leading,
+            ))),
+            InlineNode::Strike(c) => out.push(InlineNode::Strike(split_inlines_for_skill_tokens(
+                c, is_leading,
+            ))),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn parse_blocks(lines: &[&str], depth: usize) -> Vec<MarkdownBlock> {
@@ -886,6 +1278,41 @@ fn flatten_rec(
                     highlights,
                 );
             }
+            InlineNode::SkillToken { raw, .. } => {
+                let start = text.len();
+                text.push_str(raw);
+                let end = text.len();
+                if start < end {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(Hsla::from(p.accent_amber_ink)),
+                            font_weight: Some(FontWeight::SEMIBOLD),
+                            background_color: Some(Hsla::from(p.accent_amber_surface)),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            InlineNode::AgentMention { raw, .. } => {
+                let start = text.len();
+                text.push_str(raw);
+                let end = text.len();
+                if start < end {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(Hsla::from(p.link_ink)),
+                            font_weight: Some(FontWeight::SEMIBOLD),
+                            background_color: Some(Hsla::from(Rgba {
+                                a: 0.14,
+                                ..p.link_ink
+                            })),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
         }
     }
 }
@@ -916,6 +1343,17 @@ fn wrap_selectable_text(
     base_color: Rgba,
     sel_ctx: Option<&MarkdownSelectionCtx<'_>>,
 ) -> AnyElement {
+    wrap_selectable_text_sized(text, highlights, block_id, base_color, sel_ctx, true)
+}
+
+fn wrap_selectable_text_sized(
+    text: String,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    block_id: &str,
+    base_color: Rgba,
+    sel_ctx: Option<&MarkdownSelectionCtx<'_>>,
+    full_width: bool,
+) -> AnyElement {
     let Some(ctx) = sel_ctx else {
         let el = if highlights.is_empty() {
             StyledText::new(text)
@@ -923,7 +1361,8 @@ fn wrap_selectable_text(
             StyledText::new(text).with_highlights(highlights)
         };
         return div()
-            .w_full()
+            .when(full_width, |d| d.w_full())
+            .when(!full_width, |d| d.max_w_full())
             .min_w(px(0.0))
             .text_color(base_color)
             .child(el)
@@ -959,7 +1398,8 @@ fn wrap_selectable_text(
 
     div()
         .id(SharedString::from(format!("sel-block-{block_id}")))
-        .w_full()
+        .when(full_width, |d| d.w_full())
+        .when(!full_width, |d| d.max_w_full())
         .min_w(px(0.0))
         .cursor(CursorStyle::IBeam)
         .text_color(base_color)
@@ -1014,12 +1454,141 @@ fn plain_inline_text(nodes: &[InlineNode], out: &mut String) {
     for node in nodes {
         match node {
             InlineNode::Text(s) | InlineNode::Code(s) => out.push_str(s),
+            InlineNode::SkillToken { raw, .. } | InlineNode::AgentMention { raw, .. } => {
+                out.push_str(raw);
+            }
             InlineNode::Bold(c)
             | InlineNode::Italic(c)
             | InlineNode::Strike(c)
             | InlineNode::Link { label: c, .. } => plain_inline_text(c, out),
         }
     }
+}
+
+fn escape_markdown_table_cell(raw: &str) -> String {
+    let mut normalized = String::with_capacity(raw.len());
+    let mut prev_ws = false;
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                normalized.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            prev_ws = false;
+            if ch == '|' {
+                normalized.push_str("\\|");
+            } else {
+                normalized.push(ch);
+            }
+        }
+    }
+    normalized
+}
+
+/// Serializes a parsed Markdown table into a clean GFM Markdown table string,
+/// matching Go's `extractTableMarkdown`.
+pub fn serialize_table_markdown(
+    headers: &[Vec<InlineNode>],
+    rows: &[Vec<Vec<InlineNode>>],
+) -> String {
+    let max_row_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let col_count = headers.len().max(max_row_cols);
+    if col_count == 0 {
+        return String::new();
+    }
+
+    let format_row = |cells: &[Vec<InlineNode>]| -> String {
+        let mut parts = Vec::with_capacity(col_count);
+        for idx in 0..col_count {
+            if let Some(cell) = cells.get(idx) {
+                let mut text = String::new();
+                plain_inline_text(cell, &mut text);
+                parts.push(escape_markdown_table_cell(&text));
+            } else {
+                parts.push(String::new());
+            }
+        }
+        format!("| {} |", parts.join(" | "))
+    };
+
+    let sep = format!("| {} |", vec!["---"; col_count].join(" | "));
+    let mut lines = Vec::with_capacity(rows.len().saturating_add(2));
+    lines.push(format_row(headers));
+    lines.push(sep);
+    for row in rows {
+        lines.push(format_row(row));
+    }
+    lines.join("\n")
+}
+
+/// Serializes nested blockquote blocks into clean readable plain text,
+/// preserving line breaks between paragraphs and list items.
+pub fn serialize_blockquote_text(blocks: &[MarkdownBlock]) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    for block in blocks {
+        match block {
+            MarkdownBlock::Heading { inlines, .. } | MarkdownBlock::Paragraph(inlines) => {
+                let mut text = String::new();
+                plain_inline_text(inlines, &mut text);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    sections.push(trimmed.to_string());
+                }
+            }
+            MarkdownBlock::BulletList(items) => {
+                let mut list_lines = Vec::new();
+                for item in items {
+                    let mut text = String::new();
+                    plain_inline_text(&item.inlines, &mut text);
+                    let trimmed = text.trim();
+                    let prefix = match item.task {
+                        Some(true) => "- [x] ",
+                        Some(false) => "- [ ] ",
+                        None => "- ",
+                    };
+                    list_lines.push(format!("{prefix}{trimmed}"));
+                }
+                if !list_lines.is_empty() {
+                    sections.push(list_lines.join("\n"));
+                }
+            }
+            MarkdownBlock::OrderedList { start, items } => {
+                let mut list_lines = Vec::new();
+                for (idx, item) in items.iter().enumerate() {
+                    let mut text = String::new();
+                    plain_inline_text(&item.inlines, &mut text);
+                    let num = start.saturating_add(idx);
+                    list_lines.push(format!("{num}. {}", text.trim()));
+                }
+                if !list_lines.is_empty() {
+                    sections.push(list_lines.join("\n"));
+                }
+            }
+            MarkdownBlock::Blockquote(inner) => {
+                let inner_text = serialize_blockquote_text(inner);
+                if !inner_text.is_empty() {
+                    sections.push(inner_text);
+                }
+            }
+            MarkdownBlock::CodeBlock { code, .. } => {
+                let trimmed = code.trim_end_matches('\n');
+                if !trimmed.is_empty() {
+                    sections.push(trimmed.to_string());
+                }
+            }
+            MarkdownBlock::Table { headers, rows } => {
+                let table_md = serialize_table_markdown(headers, rows);
+                if !table_md.is_empty() {
+                    sections.push(table_md);
+                }
+            }
+            MarkdownBlock::HorizontalRule => {
+                sections.push("---".to_string());
+            }
+        }
+    }
+    sections.join("\n\n")
 }
 
 /// Extracts unique safe `http://` / `https://` links from parsed inline nodes.
@@ -1046,7 +1615,10 @@ pub fn extract_safe_http_links(nodes: &[InlineNode]) -> Vec<(String, String)> {
                 InlineNode::Bold(c) | InlineNode::Italic(c) | InlineNode::Strike(c) => {
                     visit(c, seen, out);
                 }
-                InlineNode::Text(_) | InlineNode::Code(_) => {}
+                InlineNode::Text(_)
+                | InlineNode::Code(_)
+                | InlineNode::SkillToken { .. }
+                | InlineNode::AgentMention { .. } => {}
             }
         }
     }
@@ -1056,6 +1628,7 @@ pub fn extract_safe_http_links(nodes: &[InlineNode]) -> Vec<(String, String)> {
 
 /// Extracts unique local/artifact session file links (`#L10`, `#L10-L20`, `file://`,
 /// `@artifact/...`, workspace-relative code & markdown paths) from parsed inline nodes.
+#[cfg(test)]
 pub fn extract_session_file_links(nodes: &[InlineNode]) -> Vec<(String, ParsedSessionFileHref)> {
     let mut seen: HashSet<(String, Option<usize>, Option<usize>)> = HashSet::new();
     let mut out = Vec::new();
@@ -1070,22 +1643,7 @@ pub fn extract_session_file_links(nodes: &[InlineNode]) -> Vec<(String, ParsedSe
                     if let Some(parsed) = parse_session_file_href(url)
                         && seen.insert((parsed.path.clone(), parsed.line, parsed.end_line))
                     {
-                        let mut label_text = String::new();
-                        plain_inline_text(label, &mut label_text);
-                        let base_label = if label_text.trim().is_empty() {
-                            parsed.path.clone()
-                        } else {
-                            label_text.trim().to_string()
-                        };
-                        let display = match (parsed.line, parsed.end_line) {
-                            (Some(s), Some(e)) if !base_label.contains(&format!(":{s}")) => {
-                                format!("{base_label}:{s}-{e}")
-                            }
-                            (Some(s), None) if !base_label.contains(&format!(":{s}")) => {
-                                format!("{base_label}:{s}")
-                            }
-                            _ => base_label,
-                        };
+                        let display = format_session_file_link_label(label, &parsed);
                         out.push((display, parsed));
                     }
                     visit(label, seen, out);
@@ -1093,12 +1651,34 @@ pub fn extract_session_file_links(nodes: &[InlineNode]) -> Vec<(String, ParsedSe
                 InlineNode::Bold(c) | InlineNode::Italic(c) | InlineNode::Strike(c) => {
                     visit(c, seen, out);
                 }
-                InlineNode::Text(_) | InlineNode::Code(_) => {}
+                InlineNode::Text(_)
+                | InlineNode::Code(_)
+                | InlineNode::SkillToken { .. }
+                | InlineNode::AgentMention { .. } => {}
             }
         }
     }
     visit(nodes, &mut seen, &mut out);
     out
+}
+
+fn format_session_file_link_label(label: &[InlineNode], parsed: &ParsedSessionFileHref) -> String {
+    let mut label_text = String::new();
+    plain_inline_text(label, &mut label_text);
+    let base_label = if label_text.trim().is_empty() {
+        parsed.path.clone()
+    } else {
+        label_text.trim().to_string()
+    };
+    match (parsed.line, parsed.end_line) {
+        (Some(s), Some(e)) if !base_label.contains(&format!(":{s}")) => {
+            format!("{base_label}:{s}-{e}")
+        }
+        (Some(s), None) if !base_label.contains(&format!(":{s}")) => {
+            format!("{base_label}:{s}")
+        }
+        _ => base_label,
+    }
 }
 
 fn render_link_chips(
@@ -1108,61 +1688,15 @@ fn render_link_chips(
     file_link_ctx: Option<MarkdownFileLinkCtx<'_>>,
 ) -> Option<Div> {
     let http_links = extract_safe_http_links(nodes);
-    let file_links = if file_link_ctx.is_some() {
-        extract_session_file_links(nodes)
-    } else {
-        Vec::new()
-    };
-    if http_links.is_empty() && file_links.is_empty() {
+    // When `file_link_ctx` is present, local/artifact session file links are rendered
+    // inline at their natural position in the sentence, so only external HTTP links need
+    // trailing chips below the block.
+    let _ = file_link_ctx;
+    if http_links.is_empty() {
         return None;
     }
     let hover_bg = p.bg_hover;
     let mut row = div().flex().flex_wrap().items_center().gap(px(5.0));
-    if let Some(ctx) = file_link_ctx {
-        for (idx, (label, target)) in file_links.into_iter().enumerate() {
-            let entity = ctx.view_entity.clone();
-            let sid = ctx.session_id.to_string();
-            let target_path = target.path.clone();
-            let target_line = target.line;
-            let target_end = target.end_line;
-            let chip_icon = if target.kind == SessionFileKind::Markdown {
-                IconName::Book
-            } else {
-                IconName::Code
-            };
-            row = row.child(
-                div()
-                    .id(SharedString::from(format!("{id}-file-link-{idx}")))
-                    .max_w(px(300.0))
-                    .px(px(6.5))
-                    .py(px(2.0))
-                    .rounded(px(5.0))
-                    .border_1()
-                    .border_color(p.border_hairline)
-                    .bg(p.bg_raised)
-                    .hover(move |s| s.bg(hover_bg))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .text_size(px(11.0))
-                    .text_color(p.link_ink)
-                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(move |_event, _window, cx| {
-                        cx.stop_propagation();
-                        let s = sid.clone();
-                        let path = target_path.clone();
-                        entity.update(cx, |this, cx| {
-                            this.handle_open_session_file(s, path, target_line, target_end, cx);
-                        });
-                    })
-                    .child(icon(chip_icon, p.accent_primary, px(11.0)).flex_shrink_0())
-                    .child(div().min_w(px(0.0)).truncate().child(label)),
-            );
-        }
-    }
     for (idx, (label, url)) in http_links.into_iter().enumerate() {
         let open_url = url.clone();
         row = row.child(
@@ -1196,20 +1730,463 @@ fn render_link_chips(
     Some(row)
 }
 
-fn styled_inlines(
+enum InlinePiece {
+    Text {
+        text: String,
+        style: ActiveStyle,
+    },
+    Skill {
+        raw: String,
+    },
+    Agent {
+        agent_type: AgentType,
+        raw: String,
+    },
+    FileLink {
+        label: String,
+        target: ParsedSessionFileHref,
+    },
+}
+
+fn has_inline_widgets(nodes: &[InlineNode], inline_file_links: bool) -> bool {
+    for node in nodes {
+        match node {
+            InlineNode::SkillToken { .. } | InlineNode::AgentMention { .. } => return true,
+            InlineNode::Link { label, url } => {
+                if inline_file_links && parse_session_file_href(url).is_some() {
+                    return true;
+                }
+                if has_inline_widgets(label, inline_file_links) {
+                    return true;
+                }
+            }
+            InlineNode::Bold(c) | InlineNode::Italic(c) | InlineNode::Strike(c) => {
+                if has_inline_widgets(c, inline_file_links) {
+                    return true;
+                }
+            }
+            InlineNode::Text(_) | InlineNode::Code(_) => {}
+        }
+    }
+    false
+}
+
+fn collect_inline_pieces(
+    nodes: &[InlineNode],
+    style: ActiveStyle,
+    inline_file_links: bool,
+    out: &mut Vec<InlinePiece>,
+) {
+    for node in nodes {
+        match node {
+            InlineNode::Text(s) => {
+                if !s.is_empty() {
+                    out.push(InlinePiece::Text {
+                        text: s.clone(),
+                        style,
+                    });
+                }
+            }
+            InlineNode::Code(s) => {
+                if !s.is_empty() {
+                    out.push(InlinePiece::Text {
+                        text: s.clone(),
+                        style: ActiveStyle {
+                            code: true,
+                            ..style
+                        },
+                    });
+                }
+            }
+            InlineNode::Bold(c) => collect_inline_pieces(
+                c,
+                ActiveStyle {
+                    bold: true,
+                    ..style
+                },
+                inline_file_links,
+                out,
+            ),
+            InlineNode::Italic(c) => collect_inline_pieces(
+                c,
+                ActiveStyle {
+                    italic: true,
+                    ..style
+                },
+                inline_file_links,
+                out,
+            ),
+            InlineNode::Strike(c) => collect_inline_pieces(
+                c,
+                ActiveStyle {
+                    strike: true,
+                    ..style
+                },
+                inline_file_links,
+                out,
+            ),
+            InlineNode::Link { label, url } => {
+                if inline_file_links && let Some(parsed) = parse_session_file_href(url) {
+                    let display = format_session_file_link_label(label, &parsed);
+                    out.push(InlinePiece::FileLink {
+                        label: display,
+                        target: parsed,
+                    });
+                } else {
+                    collect_inline_pieces(
+                        label,
+                        ActiveStyle {
+                            link: true,
+                            ..style
+                        },
+                        inline_file_links,
+                        out,
+                    );
+                }
+            }
+            InlineNode::SkillToken { raw, .. } => {
+                out.push(InlinePiece::Skill { raw: raw.clone() });
+            }
+            InlineNode::AgentMention { agent_type, raw } => {
+                out.push(InlinePiece::Agent {
+                    agent_type: agent_type.clone(),
+                    raw: raw.clone(),
+                });
+            }
+        }
+    }
+}
+
+fn render_skill_pill(raw: String, p: &ThemeTokens) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .px(px(6.5))
+        .py(px(1.0))
+        .rounded(px(999.0))
+        .border_1()
+        .border_color(p.accent_amber_border)
+        .bg(p.accent_amber_surface)
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .font_family("Menlo")
+        .text_size(px(11.5))
+        .line_height(px(15.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.accent_amber_ink)
+        .child(icon(IconName::Command, p.accent_amber_ink, px(11.0)).flex_shrink_0())
+        .child(raw)
+        .into_any_element()
+}
+
+fn render_agent_mention_pill(agent_type: &AgentType, raw: String, p: &ThemeTokens) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(999.0))
+        .border_1()
+        .border_color(Rgba {
+            a: 0.28,
+            ..p.link_ink
+        })
+        .bg(Rgba {
+            a: 0.13,
+            ..p.link_ink
+        })
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .text_size(px(11.5))
+        .line_height(px(15.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.link_ink)
+        .child(agent_logo(agent_type, p.link_ink, px(12.0)))
+        .child(raw)
+        .into_any_element()
+}
+
+fn render_inline_file_link_button(
+    id: String,
+    label: String,
+    target: ParsedSessionFileHref,
+    p: &ThemeTokens,
+    ctx: MarkdownFileLinkCtx<'_>,
+) -> AnyElement {
+    let hover_bg = p.bg_hover;
+    let entity = ctx.view_entity.clone();
+    let sid = ctx.session_id.to_string();
+    let target_path = target.path;
+    let target_line = target.line;
+    let target_end = target.end_line;
+    let chip_icon = if target.kind == SessionFileKind::Markdown {
+        IconName::Book
+    } else {
+        IconName::Code
+    };
+    div()
+        .id(SharedString::from(id))
+        .flex_shrink_0()
+        .max_w(px(300.0))
+        .px(px(5.5))
+        .py(px(1.0))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(p.border_hairline)
+        .bg(p.bg_raised)
+        .hover(move |s| s.bg(hover_bg))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .text_size(px(12.0))
+        .line_height(px(16.0))
+        .text_color(p.link_ink)
+        .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(move |_event, _window, cx| {
+            cx.stop_propagation();
+            let s = sid.clone();
+            let path = target_path.clone();
+            entity.update(cx, |this, cx| {
+                this.handle_open_session_file(s, path, target_line, target_end, cx);
+            });
+        })
+        .child(icon(chip_icon, p.accent_primary, px(11.0)).flex_shrink_0())
+        .child(div().min_w(px(0.0)).truncate().child(label))
+        .into_any_element()
+}
+
+fn styled_inlines_with_widgets(
     nodes: &[InlineNode],
     block_id: &str,
     p: &ThemeTokens,
     base_color: Rgba,
     sel_ctx: Option<&MarkdownSelectionCtx<'_>>,
+    file_link_ctx: Option<MarkdownFileLinkCtx<'_>>,
 ) -> AnyElement {
-    let (text, highlights) = flatten_inlines(nodes, p, base_color);
-    wrap_selectable_text(text, highlights, block_id, base_color, sel_ctx)
+    let inline_file_links = file_link_ctx.is_some();
+    if !has_inline_widgets(nodes, inline_file_links) {
+        let (text, highlights) = flatten_inlines(nodes, p, base_color);
+        return wrap_selectable_text(text, highlights, block_id, base_color, sel_ctx);
+    }
+
+    let mut pieces = Vec::new();
+    collect_inline_pieces(
+        nodes,
+        ActiveStyle::default(),
+        inline_file_links,
+        &mut pieces,
+    );
+
+    // Split pieces on explicit `\n` so multi-line user prompts and paragraphs
+    // preserve line breaks cleanly while keeping badges inline on each line.
+    let mut lines: Vec<Vec<InlinePiece>> = vec![Vec::new()];
+    for piece in pieces {
+        match piece {
+            InlinePiece::Text { text, style } if text.contains('\n') => {
+                let mut parts = text.split('\n').peekable();
+                while let Some(part) = parts.next() {
+                    if !part.is_empty()
+                        && let Some(cur) = lines.last_mut()
+                    {
+                        cur.push(InlinePiece::Text {
+                            text: part.to_string(),
+                            style,
+                        });
+                    }
+                    if parts.peek().is_some() {
+                        lines.push(Vec::new());
+                    }
+                }
+            }
+            other => {
+                if let Some(cur) = lines.last_mut() {
+                    cur.push(other);
+                }
+            }
+        }
+    }
+
+    let mut rendered_lines: Vec<AnyElement> = Vec::with_capacity(lines.len());
+    let mut file_link_seq = 0usize;
+
+    for (line_idx, line_pieces) in lines.into_iter().enumerate() {
+        let mut row = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(4.0))
+            .gap_y(px(3.0));
+
+        let mut seg_text = String::new();
+        let mut seg_highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+        let mut seg_idx = 0usize;
+
+        let flush_text_seg = |row: &mut Div,
+                              seg_text: &mut String,
+                              seg_highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
+                              seg_idx: &mut usize| {
+            let trimmed = seg_text.trim();
+            if trimmed.is_empty() {
+                seg_text.clear();
+                seg_highlights.clear();
+                return;
+            }
+            let raw = std::mem::take(seg_text);
+            let hls = std::mem::take(seg_highlights);
+            // Trim single leading/trailing spaces next to pill gaps while keeping highlight bounds valid.
+            let trim_start = raw.len().saturating_sub(raw.trim_start_matches(' ').len());
+            let trimmed_end = raw.trim_end_matches(' ').len();
+            let (clean_text, clean_hls) = if trim_start < trimmed_end {
+                let slice = raw[trim_start..trimmed_end].to_string();
+                let shifted = hls
+                    .into_iter()
+                    .filter_map(|(r, st)| {
+                        let s = r.start.max(trim_start).saturating_sub(trim_start);
+                        let e = r.end.min(trimmed_end).saturating_sub(trim_start);
+                        (s < e && slice.is_char_boundary(s) && slice.is_char_boundary(e))
+                            .then_some((s..e, st))
+                    })
+                    .collect();
+                (slice, shifted)
+            } else {
+                (raw, hls)
+            };
+            let sub_id = format!("{block_id}-l{line_idx}-s{}", *seg_idx);
+            *seg_idx = seg_idx.saturating_add(1);
+            let el = wrap_selectable_text_sized(
+                clean_text, clean_hls, &sub_id, base_color, sel_ctx, false,
+            );
+            *row = std::mem::replace(row, div()).child(el);
+        };
+
+        for piece in line_pieces {
+            match piece {
+                InlinePiece::Text { text, style } => {
+                    push_segment(
+                        &text,
+                        style,
+                        p,
+                        base_color,
+                        &mut seg_text,
+                        &mut seg_highlights,
+                    );
+                }
+                InlinePiece::Skill { raw } => {
+                    flush_text_seg(&mut row, &mut seg_text, &mut seg_highlights, &mut seg_idx);
+                    row = row.child(render_skill_pill(raw, p));
+                }
+                InlinePiece::Agent { agent_type, raw } => {
+                    flush_text_seg(&mut row, &mut seg_text, &mut seg_highlights, &mut seg_idx);
+                    row = row.child(render_agent_mention_pill(&agent_type, raw, p));
+                }
+                InlinePiece::FileLink { label, target } => {
+                    flush_text_seg(&mut row, &mut seg_text, &mut seg_highlights, &mut seg_idx);
+                    if let Some(ctx) = file_link_ctx {
+                        let btn_id = format!("{block_id}-inline-file-{file_link_seq}");
+                        file_link_seq = file_link_seq.saturating_add(1);
+                        row = row.child(render_inline_file_link_button(
+                            btn_id, label, target, p, ctx,
+                        ));
+                    }
+                }
+            }
+        }
+        flush_text_seg(&mut row, &mut seg_text, &mut seg_highlights, &mut seg_idx);
+        rendered_lines.push(row.into_any_element());
+    }
+
+    if rendered_lines.len() == 1 {
+        rendered_lines
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| div().into_any_element())
+    } else {
+        let mut col = div().w_full().min_w(px(0.0)).flex().flex_col().gap(px(3.0));
+        for line_el in rendered_lines {
+            col = col.child(line_el);
+        }
+        col.into_any_element()
+    }
+}
+
+fn render_block_copy_button(
+    copy_id: String,
+    copy_key: String,
+    copy_text: String,
+    p: &ThemeTokens,
+    copy_feedback: Option<MarkdownCopyFeedbackCtx<'_>>,
+) -> AnyElement {
+    let is_copied = copy_feedback.and_then(|c| c.copied_feedback_key) == Some(copy_key.as_str());
+    let copy_hover = Rgba {
+        a: 0.08,
+        ..p.text_primary
+    };
+    let feedback_entity = copy_feedback.map(|c| c.view_entity.clone());
+
+    let btn = if is_copied {
+        div()
+            .id(SharedString::from(copy_id))
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(p.status_positive_border)
+            .bg(p.status_positive_surface)
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(px(11.0))
+            .text_color(p.status_positive_ink)
+            .child(icon(IconName::Check, p.status_positive_ink, px(11.5)))
+            .child("Copied")
+    } else {
+        div()
+            .id(SharedString::from(copy_id))
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded(px(4.0))
+            .hover(move |style| style.bg(copy_hover))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(px(11.0))
+            .text_color(p.text_secondary)
+            .child(icon(IconName::Copy, p.text_muted, px(11.5)))
+            .child("Copy")
+    };
+
+    btn.on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+        cx.stop_propagation();
+    })
+    .on_click(move |_event, _window, cx| {
+        cx.stop_propagation();
+        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+        if let Some(entity) = &feedback_entity {
+            let key = copy_key.clone();
+            entity.update(cx, |this, cx| {
+                this.trigger_copied_feedback(key, cx);
+            });
+        }
+    })
+    .into_any_element()
 }
 
 /// Renders Markdown content into a vertical themed GPUI column without text selection.
 pub fn render_markdown(content: &str, id_prefix: &str, p: &ThemeTokens, text_color: Rgba) -> Div {
-    render_markdown_full(content, id_prefix, p, text_color, None, None)
+    render_markdown_with_ctx(
+        content,
+        id_prefix,
+        p,
+        text_color,
+        MarkdownRenderCtx::default(),
+    )
 }
 
 /// Renders Markdown content with clickable local/artifact file links (no drag selection).
@@ -1220,34 +2197,28 @@ pub fn render_markdown_with_file_links(
     text_color: Rgba,
     file_link_ctx: Option<MarkdownFileLinkCtx<'_>>,
 ) -> Div {
-    render_markdown_full(content, id_prefix, p, text_color, None, file_link_ctx)
+    render_markdown_with_ctx(
+        content,
+        id_prefix,
+        p,
+        text_color,
+        MarkdownRenderCtx {
+            file_link: file_link_ctx,
+            ..Default::default()
+        },
+    )
 }
 
-/// Renders Markdown content with optional native drag-to-select support and automatic
-/// clickable local/artifact file links when selection context is provided.
-pub fn render_markdown_selectable(
+/// Renders Markdown content with full control over selection, clickable inline file links,
+/// block copy feedback, and user-message skill/agent-mention badge highlighting.
+pub fn render_markdown_with_ctx(
     content: &str,
     id_prefix: &str,
     p: &ThemeTokens,
     text_color: Rgba,
-    sel_ctx: Option<&MarkdownSelectionCtx<'_>>,
+    ctx: MarkdownRenderCtx<'_>,
 ) -> Div {
-    let file_link_ctx = sel_ctx.map(|s| MarkdownFileLinkCtx {
-        view_entity: s.view_entity,
-        session_id: s.session_id,
-    });
-    render_markdown_full(content, id_prefix, p, text_color, sel_ctx, file_link_ctx)
-}
-
-fn render_markdown_full(
-    content: &str,
-    id_prefix: &str,
-    p: &ThemeTokens,
-    text_color: Rgba,
-    sel_ctx: Option<&MarkdownSelectionCtx<'_>>,
-    file_link_ctx: Option<MarkdownFileLinkCtx<'_>>,
-) -> Div {
-    let blocks = parse_markdown(content);
+    let blocks = parse_markdown_with_options(content, ctx.options);
     let mut col = div()
         .w_full()
         .min_w(px(0.0))
@@ -1260,14 +2231,7 @@ fn render_markdown_full(
 
     for (idx, block) in blocks.iter().enumerate() {
         let block_id = format!("{id_prefix}-b{idx}");
-        col = col.child(render_block(
-            block,
-            &block_id,
-            p,
-            text_color,
-            sel_ctx,
-            file_link_ctx,
-        ));
+        col = col.child(render_block(block, &block_id, p, text_color, ctx));
     }
     col
 }
@@ -1277,9 +2241,12 @@ fn render_block(
     id: &str,
     p: &ThemeTokens,
     text_color: Rgba,
-    sel_ctx: Option<&MarkdownSelectionCtx<'_>>,
-    file_link_ctx: Option<MarkdownFileLinkCtx<'_>>,
+    ctx: MarkdownRenderCtx<'_>,
 ) -> AnyElement {
+    let sel_ctx = ctx.selection;
+    let file_link_ctx = ctx.file_link;
+    let copy_feedback = ctx.copy_feedback;
+
     match block {
         MarkdownBlock::Heading { level, inlines } => {
             let (size_px, weight, pt_px) = match level {
@@ -1296,7 +2263,14 @@ fn render_block(
                 .line_height(px(size_px + 7.0))
                 .font_weight(weight)
                 .text_color(text_color)
-                .child(styled_inlines(inlines, id, p, text_color, sel_ctx));
+                .child(styled_inlines_with_widgets(
+                    inlines,
+                    id,
+                    p,
+                    text_color,
+                    sel_ctx,
+                    file_link_ctx,
+                ));
             if let Some(chips) = render_link_chips(inlines, id, p, file_link_ctx) {
                 div()
                     .w_full()
@@ -1312,7 +2286,8 @@ fn render_block(
             }
         }
         MarkdownBlock::Paragraph(inlines) => {
-            let body = styled_inlines(inlines, id, p, text_color, sel_ctx);
+            let body =
+                styled_inlines_with_widgets(inlines, id, p, text_color, sel_ctx, file_link_ctx);
             if let Some(chips) = render_link_chips(inlines, id, p, file_link_ctx) {
                 div()
                     .w_full()
@@ -1334,7 +2309,31 @@ fn render_block(
             .bg(p.border_hairline)
             .into_any_element(),
         MarkdownBlock::Blockquote(inner_blocks) => {
-            let mut inner = div()
+            let quote_text = serialize_blockquote_text(inner_blocks);
+            let quote_group = SharedString::from(format!("{id}-quote-grp"));
+            let copy_key = format!("{id}-quote-copy");
+            let is_copied =
+                copy_feedback.and_then(|c| c.copied_feedback_key) == Some(copy_key.as_str());
+
+            let mut content_col = div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .text_color(p.text_secondary);
+            for (idx, sub) in inner_blocks.iter().enumerate() {
+                content_col = content_col.child(render_block(
+                    sub,
+                    &format!("{id}-q{idx}"),
+                    p,
+                    p.text_secondary,
+                    ctx,
+                ));
+            }
+
+            div()
+                .group(quote_group.clone())
                 .w_full()
                 .min_w(px(0.0))
                 .pl(px(12.0))
@@ -1342,20 +2341,25 @@ fn render_block(
                 .border_l_2()
                 .border_color(p.border_strong)
                 .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .text_color(p.text_secondary);
-            for (idx, sub) in inner_blocks.iter().enumerate() {
-                inner = inner.child(render_block(
-                    sub,
-                    &format!("{id}-q{idx}"),
-                    p,
-                    p.text_secondary,
-                    sel_ctx,
-                    file_link_ctx,
-                ));
-            }
-            inner.into_any_element()
+                .items_start()
+                .gap(px(8.0))
+                .child(content_col)
+                .when(!quote_text.trim().is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .opacity(if is_copied { 1.0 } else { 0.45 })
+                            .group_hover(quote_group, |s| s.opacity(1.0))
+                            .child(render_block_copy_button(
+                                format!("{id}-quote-copy-btn"),
+                                copy_key,
+                                quote_text,
+                                p,
+                                copy_feedback,
+                            )),
+                    )
+                })
+                .into_any_element()
         }
         MarkdownBlock::BulletList(items) => {
             let mut list_col = div().w_full().min_w(px(0.0)).flex().flex_col().gap(px(4.0));
@@ -1413,12 +2417,13 @@ fn render_block(
                                 .flex()
                                 .flex_col()
                                 .gap(px(3.0))
-                                .child(styled_inlines(
+                                .child(styled_inlines_with_widgets(
                                     &item.inlines,
                                     &item_id,
                                     p,
                                     text_color,
                                     sel_ctx,
+                                    file_link_ctx,
                                 ))
                                 .when_some(
                                     render_link_chips(&item.inlines, &item_id, p, file_link_ctx),
@@ -1458,12 +2463,13 @@ fn render_block(
                                 .flex()
                                 .flex_col()
                                 .gap(px(3.0))
-                                .child(styled_inlines(
+                                .child(styled_inlines_with_widgets(
                                     &item.inlines,
                                     &item_id,
                                     p,
                                     text_color,
                                     sel_ctx,
+                                    file_link_ctx,
                                 ))
                                 .when_some(
                                     render_link_chips(&item.inlines, &item_id, p, file_link_ctx),
@@ -1481,12 +2487,8 @@ fn render_block(
                 lang.trim().to_string()
             };
             let copy_code = code.clone();
-            let copy_id = SharedString::from(format!("{id}-copy"));
+            let copy_key = format!("{id}-code-copy");
             let code_block_id = format!("{id}-code");
-            let copy_hover = Rgba {
-                a: 0.08,
-                ..p.text_primary
-            };
             let code_display = if code.is_empty() {
                 " ".to_string()
             } else {
@@ -1522,28 +2524,13 @@ fn render_block(
                                 .text_color(p.text_muted)
                                 .child(lang_label),
                         )
-                        .child(
-                            div()
-                                .id(copy_id)
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .hover(move |style| style.bg(copy_hover))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .text_size(px(11.0))
-                                .text_color(p.text_secondary)
-                                .on_click(move |_event, _window, cx| {
-                                    cx.stop_propagation();
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_code.clone(),
-                                    ));
-                                })
-                                .child(icon(IconName::Copy, p.text_muted, px(12.0)))
-                                .child("Copy"),
-                        ),
+                        .child(render_block_copy_button(
+                            format!("{id}-copy"),
+                            copy_key,
+                            copy_code,
+                            p,
+                            copy_feedback,
+                        )),
                 )
                 .child(
                     div()
@@ -1569,6 +2556,12 @@ fn render_block(
         }
         MarkdownBlock::Table { headers, rows } => {
             let col_count = headers.len();
+            let table_md = serialize_table_markdown(headers, rows);
+            let table_group = SharedString::from(format!("{id}-table-grp"));
+            let copy_key = format!("{id}-table-copy");
+            let is_copied =
+                copy_feedback.and_then(|c| c.copied_feedback_key) == Some(copy_key.as_str());
+
             let mut table = div()
                 .w_full()
                 .min_w(px(0.0))
@@ -1600,12 +2593,13 @@ fn render_block(
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_primary)
-                        .child(styled_inlines(
+                        .child(styled_inlines_with_widgets(
                             cell,
                             &format!("{id}-th{c_idx}"),
                             p,
                             p.text_primary,
                             sel_ctx,
+                            file_link_ctx,
                         )),
                 );
             }
@@ -1642,23 +2636,52 @@ fn render_block(
                             })
                             .text_size(px(12.0))
                             .text_color(text_color)
-                            .child(styled_inlines(
+                            .child(styled_inlines_with_widgets(
                                 cell,
                                 &format!("{id}-tr{row_idx}-td{col_idx}"),
                                 p,
                                 text_color,
                                 sel_ctx,
+                                file_link_ctx,
                             )),
                     );
                 }
                 table = table.child(tr);
             }
+
             div()
-                .id(SharedString::from(format!("{id}-table-scroll")))
+                .group(table_group.clone())
                 .w_full()
                 .min_w(px(0.0))
-                .overflow_x_scroll()
-                .child(table)
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .when(!table_md.trim().is_empty(), |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .opacity(if is_copied { 1.0 } else { 0.55 })
+                            .group_hover(table_group, |s| s.opacity(1.0))
+                            .child(render_block_copy_button(
+                                format!("{id}-table-copy-btn"),
+                                copy_key,
+                                table_md,
+                                p,
+                                copy_feedback,
+                            )),
+                    )
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id}-table-scroll")))
+                        .w_full()
+                        .min_w(px(0.0))
+                        .overflow_x_scroll()
+                        .child(table),
+                )
                 .into_any_element()
         }
     }
@@ -1872,5 +2895,120 @@ mod tests {
         assert_eq!(links[1].0, "plan:5");
         assert_eq!(links[1].1.path, "docs/plan.md");
         assert_eq!(links[2].1.path, "@artifact/notes.md");
+    }
+
+    #[test]
+    fn finds_skill_tokens_at_line_start_and_inline_dollar_while_ignoring_paths() {
+        let spans = find_skill_tokens_in_text(
+            "/brainstorming thiết kế UI rồi dùng $plan và $test-driven-development.\n  /verification-before-completion\nĐừng khớp /Users/dev/file.rs hoặc a/b hoặc /foo.bar",
+            true,
+        );
+        let raw_tokens: Vec<(char, &str)> =
+            spans.iter().map(|s| (s.prefix, s.raw.as_str())).collect();
+        assert_eq!(
+            raw_tokens,
+            vec![
+                ('/', "/brainstorming"),
+                ('$', "$plan"),
+                ('$', "$test-driven-development"),
+                ('/', "/verification-before-completion"),
+            ]
+        );
+
+        // Mid-block text without leading newline does not match slash token, only dollar token.
+        let mid = find_skill_tokens_in_text("/plan and $codex-skill", false);
+        assert_eq!(mid.len(), 1);
+        assert_eq!(mid[0].raw, "$codex-skill");
+    }
+
+    #[test]
+    fn finds_agent_mentions_and_ignores_emails_and_identifiers() {
+        let spans = find_agent_mentions_in_text(
+            "Nhờ @agy và @codex, sau đó @grok-build và @OC kiểm tra; bỏ qua test@codex.dev và foo@agy và @codex123",
+        );
+        let pairs: Vec<(AgentType, &str)> = spans
+            .iter()
+            .map(|s| (s.agent_type.clone(), s.raw.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (AgentType::Antigravity, "@agy"),
+                (AgentType::Codex, "@codex"),
+                (AgentType::Cursor, "@grok-build"),
+                (AgentType::OpenCode, "@OC"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_markdown_with_options_highlights_skills_and_mentions_outside_code_and_links() {
+        let opts = MarkdownRenderOptions {
+            highlight_skills: true,
+            highlight_agent_mentions: true,
+        };
+        let blocks = parse_markdown_with_options(
+            "/plan dùng @codex và $tdd nhưng bỏ qua `@agy` `/nope` [link @codex](https://example.com)",
+            opts,
+        );
+        assert_eq!(blocks.len(), 1);
+        let MarkdownBlock::Paragraph(inlines) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert!(inlines.iter().any(|n| matches!(
+            n,
+            InlineNode::SkillToken { prefix: '/', name, raw }
+                if name == "plan" && raw == "/plan"
+        )));
+        assert!(inlines.iter().any(|n| matches!(
+            n,
+            InlineNode::AgentMention { agent_type, raw }
+                if *agent_type == AgentType::Codex && raw == "@codex"
+        )));
+        assert!(inlines.iter().any(|n| matches!(
+            n,
+            InlineNode::SkillToken { prefix: '$', name, raw }
+                if name == "tdd" && raw == "$tdd"
+        )));
+        // Code spans remain literal Code nodes.
+        assert!(
+            inlines
+                .iter()
+                .any(|n| matches!(n, InlineNode::Code(s) if s == "@agy"))
+        );
+        assert!(
+            inlines
+                .iter()
+                .any(|n| matches!(n, InlineNode::Code(s) if s == "/nope"))
+        );
+        // Links keep inner text untouched (no nested AgentMention).
+        assert!(inlines.iter().any(|n| matches!(
+            n,
+            InlineNode::Link { label, .. }
+                if !label.iter().any(|c| matches!(c, InlineNode::AgentMention { .. }))
+        )));
+    }
+
+    #[test]
+    fn serialize_table_markdown_and_blockquote_text_format_cleanly() {
+        let md = "| Col A | Col B |\n| --- | --- |\n| `a|b` | **Bold** text |\n| c\\|d | plain |\n\n> Line one\n> **Bold** two\n>\n> - Item 1\n> - Item 2";
+        let blocks = parse_markdown(md);
+        assert_eq!(blocks.len(), 2);
+
+        let MarkdownBlock::Table { headers, rows } = &blocks[0] else {
+            panic!("expected table");
+        };
+        assert_eq!(
+            serialize_table_markdown(headers, rows),
+            "| Col A | Col B |\n| --- | --- |\n| a\\|b | Bold text |\n| c\\|d | plain |"
+        );
+
+        let MarkdownBlock::Blockquote(inner) = &blocks[1] else {
+            panic!("expected blockquote");
+        };
+        assert_eq!(
+            serialize_blockquote_text(inner),
+            "Line one\nBold two\n\n- Item 1\n- Item 2"
+        );
     }
 }

@@ -10,8 +10,12 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use agent_desk_core::acp::AcpToolStatus;
+use agent_desk_core::model_catalog::{AgentModelCatalog, format_model_short_label};
 use agent_desk_core::models::{
     AgentType, ChatMessage, PromptAttachment, Session, SessionStatus, SubagentInfo,
+};
+use agent_desk_core::questions::{
+    AskQuestionItem, extract_questions_from_message, split_recommended_option,
 };
 use agent_desk_core::streaming::{StreamingBlock, StreamingToolCall, streaming_tool_group_badges};
 use agent_desk_core::workflow::WorkflowRunStatus;
@@ -22,10 +26,10 @@ use gpui::{
 };
 use serde_json::Value;
 
-use crate::icons::{IconName, icon};
+use crate::icons::{IconName, agent_logo, icon};
 use crate::markdown::{
-    MarkdownFileLinkCtx, MarkdownSelectionCtx, render_markdown_selectable,
-    render_markdown_with_file_links,
+    MarkdownCopyFeedbackCtx, MarkdownFileLinkCtx, MarkdownRenderCtx, MarkdownRenderOptions,
+    MarkdownSelectionCtx, render_markdown_with_ctx,
 };
 use crate::quote_reply::{quote_from_chat_message, quote_from_tool_output};
 use crate::shell_layout::{DIFF_SPLIT_DEFAULT_PCT, DiffSplitDrag, ShellLayout};
@@ -334,6 +338,192 @@ pub fn build_chat_toc_entries(chat_rows: &[ChatRow], messages: &[ChatMessage]) -
         });
     }
     out
+}
+
+/// Pure header metadata resolved for an assistant message (or live streaming turn),
+/// matching Go's `MessageBubble` coding-agent icon + short model label layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AssistantHeaderDisplay {
+    pub agent: Option<AgentType>,
+    pub show_agent_badge: bool,
+    pub model_short_label: String,
+    pub fallback_role_label: String,
+}
+
+pub(crate) fn resolve_assistant_header_display(
+    msg_agent: Option<&AgentType>,
+    msg_model: &str,
+    session: Option<&Session>,
+    catalog: &AgentModelCatalog,
+    fallback_role: &str,
+) -> AssistantHeaderDisplay {
+    let resolved_agent = msg_agent
+        .cloned()
+        .or_else(|| session.map(|s| s.agent_type.clone()));
+    let show_agent_badge = msg_agent.is_some_and(|ma| {
+        session.is_some_and(|sess| sess.is_multi_agent || *ma != sess.agent_type)
+    });
+    let model_short_label = match &resolved_agent {
+        Some(agent) => catalog.format_short_label(agent, msg_model),
+        None => format_model_short_label(msg_model, &[]),
+    };
+    let fallback_role_label = resolved_agent
+        .as_ref()
+        .map(|a| a.display_name().to_string())
+        .unwrap_or_else(|| fallback_role.to_string());
+    AssistantHeaderDisplay {
+        agent: resolved_agent,
+        show_agent_badge,
+        model_short_label,
+        fallback_role_label,
+    }
+}
+
+/// Renders structured `ask_question` / `user_question` items inside an assistant
+/// message bubble, matching Go's `MessageQuestionsList`.
+fn render_message_questions_list(
+    questions: &[AskQuestionItem],
+    row_ix: usize,
+    msg_id: &str,
+    p: &'static ThemeTokens,
+) -> Stateful<Div> {
+    let show_numbers = questions.len() > 1;
+    let mut list_col = div()
+        .id(SharedString::from(format!(
+            "msg-questions-{row_ix}-{msg_id}"
+        )))
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(10.0));
+
+    for (q_idx, q) in questions.iter().enumerate() {
+        let mut title_row = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
+        if show_numbers {
+            title_row = title_row.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_secondary)
+                    .child(format!("Question {}", q_idx.saturating_add(1))),
+            );
+        }
+        title_row = title_row.child(
+            div()
+                .min_w(px(0.0))
+                .text_size(px(13.0))
+                .line_height(px(19.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_primary)
+                .child(q.question.clone()),
+        );
+        if q.is_multi_select {
+            title_row = title_row.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(p.accent_amber_border)
+                    .bg(p.accent_amber_surface)
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.accent_amber_ink)
+                    .child("Multi-select"),
+            );
+        }
+
+        let mut item_card = div()
+            .w_full()
+            .min_w(px(0.0))
+            .px(px(11.0))
+            .py(px(9.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(title_row);
+
+        if !q.options.is_empty() {
+            let mut opts_col = div()
+                .w_full()
+                .min_w(px(0.0))
+                .pl(px(4.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0));
+            for opt in &q.options {
+                let (recommended, label) = split_recommended_option(opt);
+                let mut opt_row = div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .w(px(4.5))
+                            .h(px(4.5))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(if recommended {
+                                p.status_positive
+                            } else {
+                                p.text_muted
+                            }),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .text_size(px(12.5))
+                            .line_height(px(18.0))
+                            .text_color(p.text_secondary)
+                            .child(label),
+                    );
+                if recommended {
+                    opt_row = opt_row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(999.0))
+                            .border_1()
+                            .border_color(p.status_positive_border)
+                            .bg(p.status_positive_surface)
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.status_positive_ink)
+                            .child("Recommended"),
+                    );
+                }
+                opts_col = opts_col.child(opt_row);
+            }
+            item_card = item_card.child(opts_col);
+        }
+
+        list_col = list_col.child(item_card);
+    }
+
+    list_col
 }
 
 /// Returns `true` when `msg.content` should be rendered as a markdown body
@@ -2945,21 +3135,77 @@ impl AgentDeskView {
             .gap(px(2.0));
 
         if let Some(draft) = draft {
-            let draft_heading = if draft.branch_source.is_some() {
-                "Branch new conversation"
+            if draft.branch_source.is_some() {
+                header_left = header_left.child(
+                    div()
+                        .truncate()
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .child("Branch new conversation"),
+                );
             } else if draft.parent_session_id.is_some() {
-                "New Antigravity sub-session"
+                let parent_title = draft
+                    .parent_session_title
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or("Parent session")
+                    .to_string();
+                let hover_bg = p.bg_hover;
+                let can_back = !draft.submitting;
+                let parent_link = div()
+                    .id("draft-sub-parent-breadcrumb")
+                    .max_w(px(320.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(13.0))
+                    .text_color(p.text_secondary)
+                    .when(can_back, |el| {
+                        el.hover(move |s| s.bg(hover_bg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.handle_cancel_new_session_draft(cx);
+                            }))
+                    })
+                    .child(icon(IconName::GitBranch, p.accent_primary, px(13.0)).flex_shrink_0())
+                    .child(div().min_w(px(0.0)).truncate().child(parent_title));
+                header_left = header_left.child(
+                    div()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(parent_link)
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(p.text_muted)
+                                .flex_shrink_0()
+                                .child("/"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .flex_shrink_0()
+                                .child("New sub"),
+                        ),
+                );
             } else {
-                "New session"
-            };
-            header_left = header_left.child(
-                div()
-                    .truncate()
-                    .text_size(px(14.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_primary)
-                    .child(draft_heading),
-            );
+                header_left = header_left.child(
+                    div()
+                        .truncate()
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .child("New session"),
+                );
+            }
         } else if let ChatViewMode::Subagent {
             parent_session_id,
             subagent_id,
@@ -3084,59 +3330,52 @@ impl AgentDeskView {
                     .min_w(px(0.0))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(4.0))
+                    .when(sess.pinned_at_ms.is_some(), |el| {
+                        el.child(icon(IconName::Pin, p.accent_amber_ink, px(13.0)).flex_shrink_0())
+                    })
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(140.0))
-                            .max_w(px(380.0))
+                            .max_w(px(420.0))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(p.bg_raised)
+                            .border_1()
+                            .border_color(p.accent_primary)
                             .child(self.rename_input.clone()),
                     );
+                let hover_bg = p.bg_hover;
                 let mut save_btn = div()
                     .id("chat-rename-save-btn")
                     .flex_shrink_0()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(6.0))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD);
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center();
                 if submitting {
-                    save_btn = save_btn
-                        .w(px(26.0))
-                        .h(px(26.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(p.bg_raised)
-                        .child(icon(IconName::Check, p.text_muted, px(14.0)));
+                    save_btn = save_btn.child(icon(IconName::Check, p.text_muted, px(13.0)));
                 } else {
-                    let save_hover = p.btn_primary_hover;
                     save_btn = save_btn
-                        .w(px(26.0))
-                        .h(px(26.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(p.btn_primary_bg)
-                        .hover(move |style| style.bg(save_hover))
+                        .hover(move |style| style.bg(hover_bg))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _event, window, cx| {
                             let next_title = this.rename_input.read(cx).content().to_string();
                             this.submit_inline_rename(next_title, window, cx);
                         }))
-                        .child(icon(IconName::Check, p.btn_primary_ink, px(14.0)));
+                        .child(icon(IconName::Check, p.accent_primary, px(13.0)));
                 }
-                let cancel_hover = p.bg_hover;
                 let cancel_btn = div()
                     .id("chat-rename-cancel-btn")
                     .flex_shrink_0()
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(p.border_hairline)
-                    .bg(p.bg_raised)
-                    .hover(move |style| style.bg(cancel_hover))
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(5.0))
+                    .hover(move |style| style.bg(hover_bg))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -3144,7 +3383,7 @@ impl AgentDeskView {
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.cancel_inline_rename(window, cx);
                     }))
-                    .child(icon(IconName::X, p.text_secondary, px(14.0)));
+                    .child(icon(IconName::X, p.text_muted, px(13.0)));
                 row = row.child(save_btn).child(cancel_btn);
                 row
             } else {
@@ -3154,35 +3393,40 @@ impl AgentDeskView {
                     .min_w(px(0.0))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(4.0))
                     .when(sess.pinned_at_ms.is_some(), |el| {
                         el.child(icon(IconName::Pin, p.accent_amber_ink, px(13.0)).flex_shrink_0())
                     })
                     .child(
                         div()
+                            .id("chat-rename-title-trigger")
                             .min_w(px(0.0))
-                            .truncate()
-                            .text_size(px(14.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .id("chat-rename-edit-btn")
-                            .flex_shrink_0()
-                            .w(px(22.0))
-                            .h(px(22.0))
+                            .max_w(px(480.0))
+                            .px(px(4.0))
+                            .py(px(1.5))
                             .rounded(px(5.0))
                             .hover(move |style| style.bg(hover_bg))
-                            .cursor_pointer()
+                            .cursor_text()
                             .flex()
                             .items_center()
-                            .justify_center()
+                            .gap(px(6.0))
                             .on_click(cx.listener(|this, _event, window, cx| {
                                 this.start_inline_rename(window, cx);
                             }))
-                            .child(icon(IconName::Pencil, p.text_muted, px(13.0))),
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(title),
+                            )
+                            .child(
+                                icon(IconName::Pencil, p.text_muted, px(12.0))
+                                    .flex_shrink_0()
+                                    .opacity(0.65),
+                            ),
                     )
             };
 
@@ -3590,53 +3834,87 @@ impl AgentDeskView {
         } else {
             role_display_name(&msg.role).to_string()
         };
-        let mut meta_left = div().flex().items_center().gap(px(7.0)).child(
-            div()
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(role_color)
-                .child(role_label),
-        );
-        if is_subagent_task_card {
+        let mut meta_left = div().flex().items_center().gap(px(7.0));
+        if is_system || is_subagent_task_card {
             meta_left = meta_left.child(
                 div()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(tinted(p.diff_renamed_ink, 0.35))
-                    .bg(tinted(p.diff_renamed_ink, 0.14))
-                    .text_size(px(10.0))
-                    .text_color(p.diff_renamed_ink)
-                    .child("System task"),
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(role_color)
+                    .child(role_label),
             );
-        }
-        let show_agent_badge = msg.agent_type.as_ref().is_some_and(|msg_agent| {
-            self.state
-                .active_session()
-                .is_some_and(|sess| sess.is_multi_agent || *msg_agent != sess.agent_type)
-        });
-        if show_agent_badge && let Some(msg_agent) = &msg.agent_type {
-            meta_left = meta_left.child(
-                div()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(p.accent_amber_border)
-                    .bg(p.accent_amber_surface)
-                    .text_size(px(10.0))
-                    .text_color(p.accent_amber_ink)
-                    .child(msg_agent.display_name().to_string()),
+            if is_subagent_task_card {
+                meta_left = meta_left.child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(tinted(p.diff_renamed_ink, 0.35))
+                        .bg(tinted(p.diff_renamed_ink, 0.14))
+                        .text_size(px(10.0))
+                        .text_color(p.diff_renamed_ink)
+                        .child("System task"),
+                );
+            }
+        } else if !is_user {
+            let header = resolve_assistant_header_display(
+                msg.agent_type.as_ref(),
+                &msg.model,
+                self.state.active_session(),
+                &self.state.models_catalog,
+                &role_label,
             );
-        }
-        if !msg.model.trim().is_empty() {
-            meta_left = meta_left.child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(p.text_muted)
-                    .child(msg.model.clone()),
-            );
+            if let Some(agent) = &header.agent {
+                meta_left = meta_left.child(agent_logo(agent, p.text_secondary, px(13.5)));
+                if header.show_agent_badge {
+                    meta_left = meta_left.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(p.accent_amber_border)
+                            .bg(p.accent_amber_surface)
+                            .text_size(px(10.0))
+                            .text_color(p.accent_amber_ink)
+                            .child(agent.display_name().to_string()),
+                    );
+                }
+                if !header.model_short_label.is_empty() {
+                    meta_left = meta_left.child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child(header.model_short_label),
+                    );
+                } else if !header.show_agent_badge {
+                    meta_left = meta_left.child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(role_color)
+                            .child(header.fallback_role_label),
+                    );
+                }
+            } else {
+                meta_left = meta_left.child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(role_color)
+                        .child(header.fallback_role_label),
+                );
+                if !header.model_short_label.is_empty() {
+                    meta_left = meta_left.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.text_muted)
+                            .child(header.model_short_label),
+                    );
+                }
+            }
         }
         if msg.is_branch_context {
             meta_left = meta_left.child(
@@ -3918,9 +4196,14 @@ impl AgentDeskView {
                 container.child(self.render_message_thinking(row_ix, msg, p, view_entity.clone()));
         }
 
+        let questions = extract_questions_from_message(msg);
         let show_tool_card =
             !msg.tool_name.trim().is_empty() && !should_hide_redundant_subagent_tool_block(msg);
-        if should_render_message_content(msg, is_user, show_tool_card) {
+        if !questions.is_empty() {
+            container = container.child(render_message_questions_list(
+                &questions, row_ix, &msg.id, p,
+            ));
+        } else if should_render_message_content(msg, is_user, show_tool_card) {
             let body_color = if is_user {
                 p.msg_user_ink
             } else if is_system && !is_subagent_task_card {
@@ -3943,12 +4226,27 @@ impl AgentDeskView {
                 message_id: &msg.id,
                 author: &sel_author,
             };
-            container = container.child(render_markdown_selectable(
+            let md_ctx = MarkdownRenderCtx {
+                selection: Some(&sel_ctx),
+                file_link: Some(MarkdownFileLinkCtx {
+                    view_entity: &view_entity,
+                    session_id: &source_session_id,
+                }),
+                copy_feedback: Some(MarkdownCopyFeedbackCtx {
+                    view_entity: &view_entity,
+                    copied_feedback_key: self.copied_feedback_key.as_deref(),
+                }),
+                options: MarkdownRenderOptions {
+                    highlight_skills: is_user,
+                    highlight_agent_mentions: is_user,
+                },
+            };
+            container = container.child(render_markdown_with_ctx(
                 &msg.content,
                 &format!("msg-{row_ix}-{}", msg.id),
                 p,
                 body_color,
-                Some(&sel_ctx),
+                md_ctx,
             ));
         }
 
@@ -4231,12 +4529,23 @@ impl AgentDeskView {
                             view_entity,
                             session_id: sid,
                         });
-                user_prompt_area = user_prompt_area.child(render_markdown_with_file_links(
+                user_prompt_area = user_prompt_area.child(render_markdown_with_ctx(
                     &turn.user_prompt,
                     "stream-user",
                     p,
                     p.msg_user_ink,
-                    link_ctx,
+                    MarkdownRenderCtx {
+                        selection: None,
+                        file_link: link_ctx,
+                        copy_feedback: Some(MarkdownCopyFeedbackCtx {
+                            view_entity,
+                            copied_feedback_key: self.copied_feedback_key.as_deref(),
+                        }),
+                        options: MarkdownRenderOptions {
+                            highlight_skills: true,
+                            highlight_agent_mentions: true,
+                        },
+                    },
                 ));
             }
 
@@ -4272,8 +4581,17 @@ impl AgentDeskView {
         });
 
         let sid_owned = self.state.selected_session_id.clone().unwrap_or_default();
+        let active_session = self.state.active_session();
+        let streaming_model = active_session.map(|s| s.model.as_str()).unwrap_or("");
+        let streaming_header = resolve_assistant_header_display(
+            None,
+            streaming_model,
+            active_session,
+            &self.state.models_catalog,
+            "Assistant",
+        );
 
-        let assistant_meta = div()
+        let mut assistant_meta = div()
             .flex()
             .items_center()
             .gap(px(7.0))
@@ -4286,39 +4604,55 @@ impl AgentDeskView {
                     .rounded_full()
                     .flex_shrink_0()
                     .bg(p.accent_primary),
-            )
-            .child(
+            );
+        if let Some(agent) = &streaming_header.agent {
+            assistant_meta = assistant_meta.child(agent_logo(agent, p.text_secondary, px(13.5)));
+            let label = if !streaming_header.model_short_label.is_empty() {
+                streaming_header.model_short_label
+            } else {
+                streaming_header.fallback_role_label
+            };
+            assistant_meta = assistant_meta.child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .child(label),
+            );
+        } else {
+            assistant_meta = assistant_meta.child(
                 div()
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_secondary)
-                    .child("Assistant"),
-            )
-            .child(
-                div()
-                    .px(px(7.0))
-                    .py(px(1.5))
-                    .rounded(px(999.0))
-                    .border_1()
-                    .border_color(p.status_positive_border)
-                    .bg(p.status_positive_surface)
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(crate::ui_kit::status_spinner(
-                        "stream-header-spinner",
-                        crate::ui_kit::StatusSpinnerTone::Running,
-                        px(11.0),
-                        p,
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.status_positive_ink)
-                            .child("Running"),
-                    ),
+                    .child(streaming_header.fallback_role_label),
             );
+        }
+        let assistant_meta = assistant_meta.child(
+            div()
+                .px(px(7.0))
+                .py(px(1.5))
+                .rounded(px(999.0))
+                .border_1()
+                .border_color(p.status_positive_border)
+                .bg(p.status_positive_surface)
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(crate::ui_kit::status_spinner(
+                    "stream-header-spinner",
+                    crate::ui_kit::StatusSpinnerTone::Running,
+                    px(11.0),
+                    p,
+                ))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.status_positive_ink)
+                        .child("Running"),
+                ),
+        );
 
         let mut assistant_area = div()
             .w_full()
@@ -4349,6 +4683,15 @@ impl AgentDeskView {
                 view_entity,
                 session_id: sid,
             });
+        let stream_md_ctx = MarkdownRenderCtx {
+            selection: None,
+            file_link: link_ctx,
+            copy_feedback: Some(MarkdownCopyFeedbackCtx {
+                view_entity,
+                copied_feedback_key: self.copied_feedback_key.as_deref(),
+            }),
+            options: MarkdownRenderOptions::default(),
+        };
         if !turn.blocks.is_empty() {
             let block_count = turn.blocks.len();
             for (idx, block) in turn.blocks.iter().enumerate() {
@@ -4376,12 +4719,12 @@ impl AgentDeskView {
                             ));
                     }
                     StreamingBlock::AssistantText { id, text } => {
-                        assistant_area = assistant_area.child(render_markdown_with_file_links(
+                        assistant_area = assistant_area.child(render_markdown_with_ctx(
                             text,
                             &format!("stream-md-{id}"),
                             p,
                             p.text_primary,
-                            link_ctx,
+                            stream_md_ctx,
                         ));
                     }
                 }
@@ -4398,12 +4741,12 @@ impl AgentDeskView {
                 ));
             }
             if !turn.assistant_text.is_empty() {
-                assistant_area = assistant_area.child(render_markdown_with_file_links(
+                assistant_area = assistant_area.child(render_markdown_with_ctx(
                     &turn.assistant_text,
                     "stream-assistant",
                     p,
                     p.text_primary,
-                    link_ctx,
+                    stream_md_ctx,
                 ));
             } else if turn.thinking_text.trim().is_empty() {
                 assistant_area = assistant_area.child(
@@ -5358,5 +5701,52 @@ mod tests {
             ..cmd_msg.clone()
         };
         assert!(should_render_message_content(&prose_msg, false, true));
+    }
+
+    #[test]
+    fn resolve_assistant_header_display_uses_agent_fallback_and_short_model_label() {
+        let mut catalog = AgentModelCatalog::default();
+        catalog.set_models_for(
+            &AgentType::OpenCode,
+            vec![agent_desk_core::acp::wire::AgentModelInfo {
+                id: "anthropic/claude-sonnet-4".to_string(),
+                name: "anthropic/Claude Sonnet 4".to_string(),
+                provider: "anthropic".to_string(),
+                is_default: true,
+            }],
+            None,
+            None,
+        );
+        let session = Session {
+            id: "s1".into(),
+            agent_type: AgentType::OpenCode,
+            is_multi_agent: false,
+            ..Default::default()
+        };
+
+        // Inherits session agent and strips redundant provider prefix from catalog display name.
+        let hdr = resolve_assistant_header_display(
+            None,
+            "anthropic/claude-sonnet-4",
+            Some(&session),
+            &catalog,
+            "Assistant",
+        );
+        assert_eq!(hdr.agent, Some(AgentType::OpenCode));
+        assert!(!hdr.show_agent_badge);
+        assert_eq!(hdr.model_short_label, "Claude Sonnet 4");
+        assert_eq!(hdr.fallback_role_label, "OpenCode");
+
+        // Cross-agent message triggers agent badge and strips unknown provider prefix.
+        let cross = resolve_assistant_header_display(
+            Some(&AgentType::Codex),
+            "openai/gpt-5.2-codex",
+            Some(&session),
+            &catalog,
+            "Assistant",
+        );
+        assert_eq!(cross.agent, Some(AgentType::Codex));
+        assert!(cross.show_agent_badge);
+        assert_eq!(cross.model_short_label, "gpt-5.2-codex");
     }
 }
