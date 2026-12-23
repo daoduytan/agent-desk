@@ -144,6 +144,35 @@ export function isActiveFeatureStatus(status: FeatureStatus): boolean {
   );
 }
 
+function compareFeaturesForList(a: FeatureView, b: FeatureView): number {
+  const aActive = isActiveFeatureStatus(a.progress.status) ? 1 : 0;
+  const bActive = isActiveFeatureStatus(b.progress.status) ? 1 : 0;
+  if (bActive !== aActive) return bActive - aActive;
+  if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
+  if (a.id < b.id) return -1;
+  if (a.id > b.id) return 1;
+  return 0;
+}
+
+export function upsertFeatureInList(
+  features: readonly FeatureView[],
+  next: FeatureView
+): FeatureView[] {
+  const index = features.findIndex((item) => item.id === next.id);
+  const merged =
+    index >= 0
+      ? features.map((item, i) => (i === index ? next : item))
+      : [...features, next];
+  return merged.sort(compareFeaturesForList);
+}
+
+export function removeFeatureFromList(
+  features: readonly FeatureView[],
+  id: string
+): FeatureView[] {
+  return features.filter((item) => item.id !== id);
+}
+
 export function computeFeatureBadgeCounts(
   features: readonly FeatureView[] | null | undefined
 ): FeatureBadgeCounts {

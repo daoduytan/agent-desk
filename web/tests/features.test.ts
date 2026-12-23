@@ -40,6 +40,8 @@ import {
   hashForFeatures,
   isActiveFeatureStatus,
   parseFeatureRouteFromHash,
+  removeFeatureFromList,
+  upsertFeatureInList,
   validateNewFeatureDraft,
   validateTaskDraft,
 } from "../src/lib/features.ts";
@@ -767,5 +769,115 @@ test("all 17 /api/features* client functions issue exact methods, paths, and pay
       new ApiRequestError(409, "busy", "feature_busy"),
       "fallback"
     ).includes("Feature")
+  );
+});
+
+test("upsertFeatureInList inserts, replaces, promotes active, sorts accurately, and does not mutate", () => {
+  const doneNew = makeFeature("feat-done", { status: "done", updatedAt: 9_000 });
+  const draftLower = makeFeature("feat-a", {
+    status: "draft",
+    confirmed: false,
+    updatedAt: 5_000,
+  });
+  const draftUpper = makeFeature("feat-B", {
+    status: "plan_failed",
+    confirmed: false,
+    updatedAt: 5_000,
+  });
+  const runningOld = makeFeature("feat-run", {
+    status: "running",
+    updatedAt: 1_000,
+  });
+
+  // Insert into empty list.
+  assert.deepEqual(
+    upsertFeatureInList([], doneNew).map((f) => f.id),
+    ["feat-done"]
+  );
+
+  // Build list through sequential inserts and verify active-first, updatedAt DESC, code-unit id ASC.
+  const input = [draftLower, doneNew, draftUpper];
+  const snapshotBefore = input.map((f) => `${f.id}:${f.progress.status}:${f.updatedAt}`);
+
+  const withActive = upsertFeatureInList(input, runningOld);
+  assert.notEqual(withActive, input);
+  assert.deepEqual(
+    input.map((f) => `${f.id}:${f.progress.status}:${f.updatedAt}`),
+    snapshotBefore
+  );
+  // Active runningOld (ts 1000) beats doneNew (ts 9000); "feat-B" < "feat-a" in code-unit order.
+  assert.deepEqual(
+    withActive.map((f) => f.id),
+    ["feat-run", "feat-done", "feat-B", "feat-a"]
+  );
+
+  // Replace existing non-active feature, promoting it to active waiting_confirm.
+  const promotedDraft = makeFeature("feat-a", {
+    status: "waiting_confirm",
+    title: "Promoted",
+    updatedAt: 2_000,
+  });
+  const withPromoted = upsertFeatureInList(withActive, promotedDraft);
+  assert.deepEqual(
+    withActive.map((f) => `${f.id}:${f.progress.status}`),
+    [
+      "feat-run:running",
+      "feat-done:done",
+      "feat-B:plan_failed",
+      "feat-a:draft",
+    ]
+  );
+  assert.deepEqual(
+    withPromoted.map((f) => f.id),
+    ["feat-a", "feat-run", "feat-done", "feat-B"]
+  );
+  assert.equal(withPromoted[0].title, "Promoted");
+  assert.equal(withPromoted.length, 4);
+
+  // Demote active feature to done and verify it moves after remaining active items.
+  const demotedRun = makeFeature("feat-run", {
+    status: "done",
+    updatedAt: 8_000,
+  });
+  const withDemoted = upsertFeatureInList(withPromoted, demotedRun);
+  assert.deepEqual(
+    withDemoted.map((f) => f.id),
+    ["feat-a", "feat-done", "feat-run", "feat-B"]
+  );
+
+  // Tie-break two active features with same updatedAt by code-unit id ASC.
+  const planningUpper = makeFeature("feat-A", {
+    status: "planning",
+    confirmed: false,
+    updatedAt: 2_000,
+  });
+  const withTie = upsertFeatureInList(withDemoted, planningUpper);
+  assert.deepEqual(
+    withTie.map((f) => f.id),
+    ["feat-A", "feat-a", "feat-done", "feat-run", "feat-B"]
+  );
+});
+
+test("removeFeatureFromList removes matching id without mutating input", () => {
+  const f1 = makeFeature("feat-1", { status: "running", updatedAt: 3_000 });
+  const f2 = makeFeature("feat-2", { status: "done", updatedAt: 2_000 });
+  const input = [f1, f2];
+
+  const removed = removeFeatureFromList(input, "feat-1");
+  assert.notEqual(removed, input);
+  assert.deepEqual(
+    input.map((f) => f.id),
+    ["feat-1", "feat-2"]
+  );
+  assert.deepEqual(
+    removed.map((f) => f.id),
+    ["feat-2"]
+  );
+
+  const missing = removeFeatureFromList(input, "feat-missing");
+  assert.notEqual(missing, input);
+  assert.deepEqual(
+    missing.map((f) => f.id),
+    ["feat-1", "feat-2"]
   );
 });

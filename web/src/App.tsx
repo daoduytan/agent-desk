@@ -61,6 +61,8 @@ import {
   computeFeatureBadgeCounts,
   hashForFeatures,
   parseFeatureRouteFromHash,
+  removeFeatureFromList,
+  upsertFeatureInList,
   type ParsedFeatureRoute,
 } from "./lib/features";
 import {
@@ -1280,6 +1282,14 @@ export function App() {
     await loadState();
   }, [loadState]);
 
+  const handleFeatureUpserted = useCallback((next: FeatureView) => {
+    setFeatures((prev) => upsertFeatureInList(prev, next));
+  }, []);
+
+  const handleFeatureDeleted = useCallback((id: string) => {
+    setFeatures((prev) => removeFeatureFromList(prev, id));
+  }, []);
+
   const handleSessionPatched = useCallback((updated: Session) => {
     loadGenRef.current += 1;
     setLoadingState(false);
@@ -1772,9 +1782,13 @@ export function App() {
           modelsCatalog={modelsCatalog}
           codingAgentSettings={codingAgentSettings}
           loading={loadingState}
+          loadError={globalError}
+          onDismissLoadError={() => setGlobalError(null)}
           onBackToInbox={handleBackToInbox}
           onSelectFeature={(fid) => handleNavigateFeatures(fid)}
           onOpenSession={handleSelectSession}
+          onFeatureUpserted={handleFeatureUpserted}
+          onFeatureDeleted={handleFeatureDeleted}
           onRefresh={handleMetadataUpdated}
         />
       ) : (

@@ -64,9 +64,13 @@ export interface FeaturesViewProps {
   modelsCatalog?: AgentModelCatalog | null;
   codingAgentSettings?: CodingAgentSettings | null;
   loading: boolean;
+  loadError?: string | null;
+  onDismissLoadError?: () => void;
   onBackToInbox: () => void;
   onSelectFeature: (featureId: string | null) => void;
   onOpenSession: (sessionId: string) => void;
+  onFeatureUpserted?: (feature: FeatureView) => void;
+  onFeatureDeleted?: (id: string) => void;
   onRefresh: () => Promise<void>;
 }
 
@@ -128,9 +132,13 @@ export function FeaturesView({
   modelsCatalog = null,
   codingAgentSettings = null,
   loading,
+  loadError = null,
+  onDismissLoadError,
   onBackToInbox,
   onSelectFeature,
   onOpenSession,
+  onFeatureUpserted,
+  onFeatureDeleted,
   onRefresh,
 }: FeaturesViewProps) {
   const [createSheetOpen, setCreateSheetOpen] = useState(false);
@@ -201,6 +209,14 @@ export function FeaturesView({
     setCheckpointNote("");
   }, [checkpointTaskId]);
 
+  // Clear stale detail modals if the selected feature is missing (e.g., deleted remotely).
+  useEffect(() => {
+    if (selectedFeatureId !== null && !selectedFeature && !loading) {
+      setConfirmModal(null);
+      setTaskEditor(null);
+    }
+  }, [selectedFeatureId, selectedFeature, loading]);
+
   // Escape dismissal for task editor and confirmation modal.
   useEffect(() => {
     if (!taskEditor && !confirmModal) return;
@@ -217,17 +233,18 @@ export function FeaturesView({
   }, [taskEditor, confirmModal, busy]);
 
   const runMutation = async (
-    action: () => Promise<unknown>,
+    action: () => Promise<FeatureView>,
     fallbackMessage: string,
-    onSuccess?: () => void
+    onSuccess?: (updated: FeatureView) => void
   ) => {
     if (busy) return;
     setBusy(true);
     setError(null);
     try {
-      await action();
-      onSuccess?.();
-      await onRefresh();
+      const updated = await action();
+      onFeatureUpserted?.(updated);
+      onSuccess?.(updated);
+      void onRefresh();
     } catch (err) {
       setError(formatApiError(err, fallbackMessage));
     } finally {
@@ -295,10 +312,10 @@ export function FeaturesView({
     setBusy(true);
     setError(null);
     setTaskEditor((prev) => (prev ? { ...prev, validationError: null } : prev));
-    let saved = false;
     try {
+      let updated: FeatureView;
       if (taskEditor.mode === "add") {
-        await addFeatureTask(selectedFeature.id, {
+        updated = await addFeatureTask(selectedFeature.id, {
           title: trimmedTitle,
           description: trimmedDescription || undefined,
           acceptanceCriteria: criteria.length > 0 ? criteria : undefined,
@@ -306,7 +323,7 @@ export function FeaturesView({
           model: trimmedModel || undefined,
         });
       } else {
-        await updateFeatureTask(selectedFeature.id, editTaskId!, {
+        updated = await updateFeatureTask(selectedFeature.id, editTaskId!, {
           title: trimmedTitle,
           description: trimmedDescription,
           acceptanceCriteria: criteria,
@@ -314,9 +331,9 @@ export function FeaturesView({
           model: trimmedModel,
         });
       }
-      saved = true;
+      onFeatureUpserted?.(updated);
       setTaskEditor(null);
-      await onRefresh();
+      void onRefresh();
     } catch (err) {
       const msg = formatApiError(
         err,
@@ -324,13 +341,9 @@ export function FeaturesView({
           ? "Không thể thêm task mới."
           : "Không thể cập nhật task."
       );
-      if (saved) {
-        setError(msg);
-      } else {
-        setTaskEditor((prev) =>
-          prev ? { ...prev, validationError: msg } : prev
-        );
-      }
+      setTaskEditor((prev) =>
+        prev ? { ...prev, validationError: msg } : prev
+      );
     } finally {
       setBusy(false);
     }
@@ -344,18 +357,24 @@ export function FeaturesView({
       if (confirmModal.kind === "delete_feature") {
         const deletedId = confirmModal.feature.id;
         await deleteFeature(deletedId);
+        onFeatureDeleted?.(deletedId);
         if (selectedFeatureId === deletedId) {
           onSelectFeature(null);
         }
       } else if (confirmModal.kind === "cancel_run") {
-        await cancelFeature(confirmModal.feature.id, {
+        const updated = await cancelFeature(confirmModal.feature.id, {
           stopActiveSession: confirmModal.stopActiveSession,
         });
+        onFeatureUpserted?.(updated);
       } else if (confirmModal.kind === "delete_task") {
-        await deleteFeatureTask(confirmModal.feature.id, confirmModal.task.id);
+        const updated = await deleteFeatureTask(
+          confirmModal.feature.id,
+          confirmModal.task.id
+        );
+        onFeatureUpserted?.(updated);
       }
       setConfirmModal(null);
-      await onRefresh();
+      void onRefresh();
     } catch (err) {
       setError(formatApiError(err, "Thao tác thất bại."));
       setConfirmModal(null);
@@ -1550,6 +1569,42 @@ export function FeaturesView({
         </div>
       </header>
 
+      {loadError && (
+        <div className="banner banner--error" role="alert">
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+              flex: 1,
+              minWidth: 0,
+            }}
+          >
+            <span>{loadError}</span>
+            <div>
+              <button
+                type="button"
+                className="btn btn--sm feat-touch-btn"
+                disabled={loading || busy}
+                onClick={() => void onRefresh()}
+              >
+                Thử lại
+              </button>
+            </div>
+          </div>
+          {onDismissLoadError && (
+            <button
+              type="button"
+              className="banner-dismiss"
+              aria-label="Đóng thông báo lỗi tải dữ liệu"
+              onClick={onDismissLoadError}
+            >
+              ×
+            </button>
+          )}
+        </div>
+      )}
+
       {error && (
         <div className="banner banner--error" role="alert">
           <span>{error}</span>
@@ -1608,6 +1663,28 @@ export function FeaturesView({
           ) : loading ? (
             <div className="empty-state">
               <p className="empty-state-title">Đang tải Feature...</p>
+            </div>
+          ) : loadError ? (
+            <div className="empty-state">
+              <p className="empty-state-title">Không thể tải Feature.</p>
+              <p className="empty-state-desc">{loadError}</p>
+              <div className="feat-controls-row" style={{ justifyContent: "center" }}>
+                <button
+                  type="button"
+                  className="btn btn--primary btn--sm feat-touch-btn"
+                  disabled={loading || busy}
+                  onClick={() => void onRefresh()}
+                >
+                  Thử lại
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--sm feat-touch-btn"
+                  onClick={() => onSelectFeature(null)}
+                >
+                  ← Danh sách Feature
+                </button>
+              </div>
             </div>
           ) : (
             <div className="empty-state">
@@ -1826,6 +1903,7 @@ export function FeaturesView({
         codingAgentSettings={codingAgentSettings}
         onClose={() => setCreateSheetOpen(false)}
         onCreated={(created) => {
+          onFeatureUpserted?.(created);
           onSelectFeature(created.id);
           void onRefresh();
         }}
@@ -1833,7 +1911,7 @@ export function FeaturesView({
 
       {renderTaskEditorSheet()}
 
-      {confirmModal && (
+      {confirmModal && selectedFeature !== null && (
         <div
           className="sheet-backdrop"
           onClick={(e) => {
