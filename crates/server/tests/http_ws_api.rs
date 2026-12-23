@@ -868,6 +868,21 @@ async fn state_messages_skills_and_diff_endpoints_serve_temp_workspace_and_rejec
 
     // Pre-create Antigravity transcript for `sess-demo-1` with 4 messages for pagination tests.
     let paths = WorkspacePaths::from_home(&home_dir);
+    let hub_store = SettingsStore::open(paths.hub_db.clone()).unwrap();
+    hub_store
+        .set_kv(
+            "project",
+            "p-demo",
+            &json!({
+                "id": "p-demo",
+                "name": "demo-repo",
+                "path": repo_dir.display().to_string(),
+                "nodeId": "local",
+                "source": "local"
+            })
+            .to_string(),
+        )
+        .unwrap();
     let tx_dir = paths
         .antigravity_brain_dir
         .join("sess-demo-1")
@@ -1000,6 +1015,18 @@ async fn state_messages_skills_and_diff_endpoints_serve_temp_workspace_and_rejec
     assert!(
         skills_arr.iter().any(|s| s["name"] == "demo-skill"),
         "expected demo-skill in {skills_arr:?}"
+    );
+
+    // GET /api/skills without workspacePath must NOT leak project-only skills
+    let global_skills_resp = send_http(addr, "GET", "/api/skills", &[], None).await;
+    assert_eq!(global_skills_resp.status, 200);
+    let global_skills_arr = global_skills_resp.json()["skills"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        !global_skills_arr.iter().any(|s| s["name"] == "demo-skill"),
+        "project-only demo-skill leaked into global /api/skills response: {global_skills_arr:?}"
     );
 
     // GET /api/skills with outside workspacePath violates allowed_roots -> 400

@@ -2589,6 +2589,16 @@ impl WorkspaceState {
             .find(|session| session.id == session_id)
     }
 
+    /// Returns the selected session from `snapshot.sessions` or `synthetic_sessions`.
+    pub fn active_session_or_synthetic(&self) -> Option<&Session> {
+        let session_id = self.selected_session_id.as_deref()?;
+        self.snapshot
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .or_else(|| self.synthetic_sessions.get(session_id))
+    }
+
     /// Caches loaded chat messages for a session ID.
     pub fn set_messages(&mut self, session_id: String, messages: Vec<ChatMessage>) {
         self.messages_by_session.insert(session_id, messages);
@@ -2626,6 +2636,14 @@ impl WorkspaceState {
 
     /// Sets the selected project filter, clears any incompatible group filter, and updates selection.
     pub fn select_project(&mut self, project: Option<String>) {
+        if self
+            .new_session_draft
+            .as_ref()
+            .is_some_and(|draft| !draft.submitting)
+        {
+            self.new_session_draft = None;
+            self.close_composer_pickers();
+        }
         self.selected_project = project;
         self.selected_group_id = None;
         self.reset_visible_recent_count();
@@ -2634,6 +2652,14 @@ impl WorkspaceState {
 
     /// Sets the selected group filter and updates the default session selection.
     pub fn select_group(&mut self, group_id: Option<String>) {
+        if self
+            .new_session_draft
+            .as_ref()
+            .is_some_and(|draft| !draft.submitting)
+        {
+            self.new_session_draft = None;
+            self.close_composer_pickers();
+        }
         self.selected_group_id = group_id
             .map(|id| id.trim().to_string())
             .filter(|id| !id.is_empty());
@@ -2732,6 +2758,14 @@ impl WorkspaceState {
 
     /// Selects a group from Spotlight, scoping to its project and clearing competing filters.
     pub fn select_group_from_spotlight(&mut self, group_id: &str, project_name: &str) {
+        if self
+            .new_session_draft
+            .as_ref()
+            .is_some_and(|draft| !draft.submitting)
+        {
+            self.new_session_draft = None;
+            self.close_composer_pickers();
+        }
         self.selected_label_id = None;
         self.selected_lifecycle = None;
         self.selected_agent = None;
@@ -5395,7 +5429,7 @@ impl WorkspaceState {
     pub fn active_skills(&self) -> Vec<&SkillInfo> {
         let workspace_path = if let Some(draft) = &self.new_session_draft {
             draft.workspace_path.as_str()
-        } else if let Some(session) = self.active_session() {
+        } else if let Some(session) = self.active_session_or_synthetic() {
             session.workspace_path.as_str()
         } else {
             ""
@@ -5415,13 +5449,19 @@ impl WorkspaceState {
             .new_session_draft
             .as_ref()
             .map(|d| d.workspace_path.as_str())
-            .or_else(|| self.active_session().map(|s| s.workspace_path.as_str()))
+            .or_else(|| {
+                self.active_session_or_synthetic()
+                    .map(|s| s.workspace_path.as_str())
+            })
             .unwrap_or("");
         let proj_name = self
             .new_session_draft
             .as_ref()
             .map(|d| d.project_name.as_str())
-            .or_else(|| self.active_session().map(|s| s.project_name.as_str()))
+            .or_else(|| {
+                self.active_session_or_synthetic()
+                    .map(|s| s.project_name.as_str())
+            })
             .unwrap_or("");
         let active_agent = self.active_composer_agent_type();
         let enabled_agents = self.enabled_agents();
@@ -5437,6 +5477,11 @@ impl WorkspaceState {
             &scoped_subagents,
         );
         let available_skills = self.active_skills();
+        let scoped_templates = crate::workflow_state::filter_workflow_templates_for_project(
+            &self.workflows.templates,
+            (!proj_name.trim().is_empty()).then_some(proj_name),
+            (!ws_path.trim().is_empty()).then_some(ws_path),
+        );
         let workspace_files =
             if query.trigger == crate::prompt_mention_picker::PromptMentionTrigger::At {
                 self.attachments.at_mention.items.as_slice()
@@ -5455,7 +5500,7 @@ impl WorkspaceState {
                 active_agent: &active_agent,
                 skill_target_agent: &skill_target_agent,
                 custom_subagents: &scoped_subagents,
-                workflow_templates: &self.workflows.templates,
+                workflow_templates: &scoped_templates,
                 project_name: proj_name,
                 available_skills: &available_skills,
                 workspace_files,
@@ -18787,5 +18832,119 @@ mod tests {
         assert!(!draft.submitting);
         assert!(draft.pending_submission.is_none());
         assert!(draft.optimistic_streaming_turn().is_none());
+    }
+
+    #[test]
+    fn prompt_mention_picker_scopes_skills_and_workflows_and_clears_idle_draft_on_project_switch() {
+        use agent_desk_core::workflow::{WorkflowStepSpec, WorkflowTemplate};
+
+        let mut s_tad = make_session("s-tad");
+        s_tad.project_name = "tad-workspace".into();
+        s_tad.workspace_path = "/ws/tad-workspace".into();
+        s_tad.agent_type = AgentType::Antigravity;
+        s_tad.status = SessionStatus::Idle;
+        s_tad.updated_at_ms = 200;
+
+        let mut s_other = make_session("s-other");
+        s_other.project_name = "other-proj".into();
+        s_other.workspace_path = "/ws/other-proj".into();
+        s_other.agent_type = AgentType::Antigravity;
+        s_other.status = SessionStatus::Idle;
+        s_other.updated_at_ms = 100;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![
+                Project {
+                    id: "p-tad".into(),
+                    name: "tad-workspace".into(),
+                    path: "/ws/tad-workspace".into(),
+                    ..Project::default()
+                },
+                Project {
+                    id: "p-other".into(),
+                    name: "other-proj".into(),
+                    path: "/ws/other-proj".into(),
+                    ..Project::default()
+                },
+            ],
+            sessions: vec![s_tad, s_other],
+            ..WorkspaceSnapshot::default()
+        });
+
+        state.set_installed_skills(vec![
+            SkillInfo {
+                name: "brainstorming".into(),
+                description: "global".into(),
+                source: "global".into(),
+                path: "/home/.agents/skills/brainstorming/SKILL.md".into(),
+                workspace_path: String::new(),
+                model_binding: None,
+            },
+            SkillInfo {
+                name: "tad-cook".into(),
+                description: "TAD cook".into(),
+                source: "tad-workspace".into(),
+                path: "/ws/tad-workspace/.agents/skills/tad-cook/SKILL.md".into(),
+                workspace_path: "/ws/tad-workspace".into(),
+                model_binding: None,
+            },
+            SkillInfo {
+                name: "other-skill".into(),
+                description: "Other".into(),
+                source: "other-proj".into(),
+                path: "/ws/other-proj/.agents/skills/other-skill/SKILL.md".into(),
+                workspace_path: "/ws/other-proj".into(),
+                model_binding: None,
+            },
+        ]);
+
+        state.workflows.templates = vec![
+            WorkflowTemplate {
+                id: "wft-tad".into(),
+                name: "TAD ship".into(),
+                default_project_name: "tad-workspace".into(),
+                steps: vec![WorkflowStepSpec::default()],
+                ..WorkflowTemplate::default()
+            },
+            WorkflowTemplate {
+                id: "wft-global".into(),
+                name: "Merge code".into(),
+                default_project_name: String::new(),
+                steps: vec![WorkflowStepSpec::default()],
+                ..WorkflowTemplate::default()
+            },
+        ];
+
+        // 1. In other-proj, typing `/tad-` must NOT return tad-workspace skills or workflows.
+        state.select_session("s-other".into());
+        let text = "/tad-";
+        state
+            .prompt_mention_popup
+            .sync_from_composer(text, text.len());
+        let other_res = state.build_prompt_mention_sections_for_composer(text);
+        assert!(
+            other_res.flat_items.is_empty(),
+            "expected no tad-workspace skills or workflows in other-proj, got: {:?}",
+            other_res.flat_items
+        );
+
+        // 2. Opening a non-submitting draft in tad-workspace and then switching project via
+        //    select_project must exit the stale draft so tad-* skills do not leak into other-proj.
+        state.select_project(Some("tad-workspace".into()));
+        assert_eq!(state.begin_new_session_draft(), Ok(()));
+        assert!(
+            state.active_skills().iter().any(|s| s.name == "tad-cook"),
+            "tad-workspace draft should see tad-cook"
+        );
+
+        state.select_project(Some("other-proj".into()));
+        assert!(
+            state.new_session_draft.is_none(),
+            "switching projects must clear non-submitting draft"
+        );
+        assert!(
+            !state.active_skills().iter().any(|s| s.name == "tad-cook"),
+            "tad-cook must not leak into other-proj after project switch"
+        );
     }
 }
