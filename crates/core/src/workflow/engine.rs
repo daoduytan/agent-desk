@@ -18,11 +18,11 @@ use crate::workspace::WorkspacePaths;
 
 use super::WorkflowError;
 use super::models::{
-    DEFAULT_WORKFLOW_NODE_ID, MAX_PREV_OUTPUT_CHARS, MAX_WORKFLOW_NAME_CHARS,
-    MAX_WORKFLOW_SESSION_TITLE_CHARS, WorkflowRetrySessionMode, WorkflowRun, WorkflowRunStatus,
-    WorkflowSessionMode, WorkflowStepKind, WorkflowStepRun, WorkflowStepSpec, WorkflowStepStatus,
-    WorkflowTemplate, next_run_id, next_template_id, step_specs_to_runs, tail_chars,
-    truncate_chars, validate_workflow_step_specs,
+    DEFAULT_WORKFLOW_NODE_ID, MAX_PLANNING_OUTPUT_CHARS, MAX_PREV_OUTPUT_CHARS,
+    MAX_WORKFLOW_NAME_CHARS, MAX_WORKFLOW_SESSION_TITLE_CHARS, WorkflowRetrySessionMode,
+    WorkflowRun, WorkflowRunStatus, WorkflowSessionMode, WorkflowStepKind, WorkflowStepRun,
+    WorkflowStepSpec, WorkflowStepStatus, WorkflowTemplate, next_run_id, next_template_id,
+    step_specs_to_runs, tail_chars, truncate_chars, validate_workflow_step_specs,
 };
 use super::store::{
     delete_workflow_template, get_workflow_run, get_workflow_template, list_workflow_runs,
@@ -105,6 +105,13 @@ pub trait WorkflowSessionRunner: Send + Sync {
     fn get_session(&self, session_id: &str) -> Option<WorkflowSessionRef>;
     fn is_session_busy(&self, session_id: &str) -> bool;
     fn extract_session_output(&self, session_id: &str) -> String;
+
+    /// Extracts the latest assistant output with a generous cap for AI planning JSON parsing.
+    ///
+    /// Defaults to [`Self::extract_session_output`] for backwards compatibility with custom runners.
+    fn extract_session_output_raw(&self, session_id: &str) -> String {
+        self.extract_session_output(session_id)
+    }
 
     /// Validates/normalizes step attachments for a target workspace before workflow state is mutated.
     fn validate_and_normalize_step_attachments(
@@ -312,15 +319,20 @@ pub(crate) struct InFlightDispatch {
     pub(crate) step_index: usize,
     pub(crate) seq: u64,
     pub(crate) session_id: String,
+    pub(crate) is_feature_planning: bool,
     pub(crate) early_completed: bool,
     pub(crate) early_completed_output: Option<String>,
+    pub(crate) early_completed_raw_output: Option<String>,
     pub(crate) early_stopped: bool,
     pub(crate) early_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum EarlySessionEvent {
-    Completed(String),
+    Completed {
+        output: String,
+        raw_output: Option<String>,
+    },
     Stopped,
     Error(String),
 }
@@ -339,6 +351,7 @@ pub(crate) struct DispatchJob {
     pub(crate) seq: u64,
     pub(crate) mode: DispatchMode,
     pub(crate) session_id: String,
+    pub(crate) is_feature_planning: bool,
     pub(crate) agent_type: AgentType,
     pub(crate) model: Option<String>,
     pub(crate) hidden_context: Option<String>,
@@ -443,6 +456,7 @@ pub(crate) struct CachedSessionInfo {
     pub(crate) session: Option<WorkflowSessionRef>,
     pub(crate) is_busy: bool,
     pub(crate) output: Option<String>,
+    pub(crate) raw_output: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -460,6 +474,15 @@ impl RunnerSessionCache {
     }
 
     pub(crate) fn has_entry(&self, session_id: &str, need_output: bool) -> bool {
+        self.has_entry_with_raw(session_id, need_output, false)
+    }
+
+    pub(crate) fn has_entry_with_raw(
+        &self,
+        session_id: &str,
+        need_output: bool,
+        need_raw_output: bool,
+    ) -> bool {
         if !self.has_runner {
             return true;
         }
@@ -469,7 +492,10 @@ impl RunnerSessionCache {
         }
         match self.entries.get(sid) {
             None => false,
-            Some(entry) => !need_output || entry.output.is_some(),
+            Some(entry) => {
+                (!need_output || entry.output.is_some())
+                    && (!need_raw_output || entry.raw_output.is_some())
+            }
         }
     }
 
@@ -587,7 +613,10 @@ pub(crate) enum TargetResolveOutcome {
 }
 
 pub(crate) enum CompletedStep {
-    RetryMissing(Vec<String>),
+    RetryMissing {
+        missing: Vec<String>,
+        include_raw_output: bool,
+    },
     Proceed {
         consumed: bool,
         notify: bool,
@@ -1489,7 +1518,8 @@ impl WorkflowEngine {
 
         let mut cache = self.new_session_cache();
         let mut task_cache = TaskStatusCache::default();
-        self.populate_cache(&mut cache, &[sid.to_string()], true);
+        let include_raw = self.session_needs_raw_output(store, sid);
+        self.populate_cache_with_raw(&mut cache, &[sid.to_string()], true, include_raw);
 
         let outcome = (|| {
             for _ in 0..16 {
@@ -1511,7 +1541,17 @@ impl WorkflowEngine {
                             false,
                         );
                         if !missing.is_empty() {
-                            CompletedStep::RetryMissing(missing)
+                            CompletedStep::RetryMissing {
+                                missing,
+                                include_raw_output: false,
+                            }
+                        } else if run.is_feature_planning
+                            && !cache.has_entry_with_raw(sid, true, true)
+                        {
+                            CompletedStep::RetryMissing {
+                                missing: vec![sid.to_string()],
+                                include_raw_output: true,
+                            }
                         } else {
                             self.handle_session_completed_locked_inner(
                                 &mut guard,
@@ -1535,11 +1575,19 @@ impl WorkflowEngine {
                 };
 
                 match step {
-                    CompletedStep::RetryMissing(missing) => {
+                    CompletedStep::RetryMissing {
+                        missing,
+                        include_raw_output,
+                    } => {
                         if missing.is_empty() || !cache.has_runner {
                             return (false, false, None, None);
                         }
-                        self.populate_cache(&mut cache, &missing, false);
+                        self.populate_cache_with_raw(
+                            &mut cache,
+                            &missing,
+                            include_raw_output,
+                            include_raw_output,
+                        );
                     }
                     CompletedStep::Proceed {
                         mut consumed,
@@ -1637,10 +1685,20 @@ impl WorkflowEngine {
             .values_mut()
             .find(|d| d.session_id.trim() == sid)
         {
+            if in_flight.is_feature_planning && !cache.has_entry_with_raw(sid, true, true) {
+                return CompletedStep::RetryMissing {
+                    missing: vec![sid.to_string()],
+                    include_raw_output: true,
+                };
+            }
             let fallback = cache.session_summary(sid);
             let output = extract_output_from_cache(cache, sid, &fallback);
+            let raw_output = in_flight
+                .is_feature_planning
+                .then(|| extract_raw_output_from_cache(cache, sid, &fallback));
             in_flight.early_completed = true;
             in_flight.early_completed_output = Some(output);
+            in_flight.early_completed_raw_output = raw_output;
             consumed_event = true;
         } else if let Some(mut run) = self.find_running_run_by_session_locked(guard, store, sid) {
             consumed_event = true;
@@ -1662,9 +1720,22 @@ impl WorkflowEngine {
                 && run.steps[idx].status == WorkflowStepStatus::Running
                 && run.steps[idx].session_id.trim() == sid
             {
+                if run.is_feature_planning && !cache.has_entry_with_raw(sid, true, true) {
+                    return CompletedStep::RetryMissing {
+                        missing: vec![sid.to_string()],
+                        include_raw_output: true,
+                    };
+                }
                 let fallback = cache.session_summary(sid);
-                let output = extract_output_from_cache(cache, sid, &fallback);
-                let completed_ev = complete_step_locked(&mut run, idx, output, now_ms);
+                let (output, hook_output) =
+                    extract_step_outputs_from_cache(cache, &run, sid, &fallback);
+                let completed_ev = complete_step_with_hook_output_locked(
+                    &mut run,
+                    idx,
+                    output,
+                    hook_output,
+                    now_ms,
+                );
                 let _ = upsert_workflow_run(store, &run);
                 handled_primary = true;
                 let outcome = self.advance_after_event_locked_with_cache(
@@ -1696,9 +1767,22 @@ impl WorkflowEngine {
                 handled_primary = true;
                 consumed_event = true;
             } else if let Some(idx) = valid_step_index(&paused_run) {
+                if paused_run.is_feature_planning && !cache.has_entry_with_raw(sid, true, true) {
+                    return CompletedStep::RetryMissing {
+                        missing: vec![sid.to_string()],
+                        include_raw_output: true,
+                    };
+                }
                 let fallback = cache.session_summary(sid);
-                let output = extract_output_from_cache(cache, sid, &fallback);
-                let completed_ev = complete_step_locked(&mut paused_run, idx, output, now_ms);
+                let (output, hook_output) =
+                    extract_step_outputs_from_cache(cache, &paused_run, sid, &fallback);
+                let completed_ev = complete_step_with_hook_output_locked(
+                    &mut paused_run,
+                    idx,
+                    output,
+                    hook_output,
+                    now_ms,
+                );
                 let _ = upsert_workflow_run(store, &paused_run);
                 primary_eff = Some(AdvanceEffects {
                     hook_events: vec![completed_ev],
@@ -1743,12 +1827,23 @@ impl WorkflowEngine {
             && wake_need_retry.is_none()
             && has_pending_new_session_dispatch(guard)
         {
+            let need_raw = has_pending_new_session_planning_dispatch(guard);
+            if need_raw && !cache.has_entry_with_raw(sid, true, true) {
+                return CompletedStep::RetryMissing {
+                    missing: vec![sid.to_string()],
+                    include_raw_output: true,
+                };
+            }
             let fallback = cache.session_summary(sid);
             let output = extract_output_from_cache(cache, sid, &fallback);
+            let raw_output = need_raw.then(|| extract_raw_output_from_cache(cache, sid, &fallback));
             prune_early_unmatched_locked(guard);
             guard.early_unmatched_events.insert(
                 sid.to_string(),
-                (Instant::now(), EarlySessionEvent::Completed(output)),
+                (
+                    Instant::now(),
+                    EarlySessionEvent::Completed { output, raw_output },
+                ),
             );
             // Leave `consumed_event = false` until the pending new-session handshake claims this ID.
         }
@@ -2101,7 +2196,17 @@ impl WorkflowEngine {
         ids: &[String],
         include_output: bool,
     ) {
-        self.populate_cache_inner(cache, ids, include_output, false);
+        self.populate_cache_inner(cache, ids, include_output, false, false);
+    }
+
+    pub(crate) fn populate_cache_with_raw(
+        &self,
+        cache: &mut RunnerSessionCache,
+        ids: &[String],
+        include_output: bool,
+        include_raw_output: bool,
+    ) {
+        self.populate_cache_inner(cache, ids, include_output, include_raw_output, false);
     }
 
     pub(crate) fn refresh_cache(
@@ -2110,7 +2215,25 @@ impl WorkflowEngine {
         ids: &[String],
         include_output: bool,
     ) {
-        self.populate_cache_inner(cache, ids, include_output, true);
+        self.populate_cache_inner(cache, ids, include_output, false, true);
+    }
+
+    fn session_needs_raw_output(&self, store: &SettingsStore, sid: &str) -> bool {
+        let guard = self.lock_mu();
+        if guard.in_flight_dispatch.values().any(|d| {
+            d.is_feature_planning && (d.session_id.trim().is_empty() || d.session_id.trim() == sid)
+        }) {
+            return true;
+        }
+        list_workflow_runs(&self.inner.paths, store)
+            .ok()
+            .is_some_and(|runs| {
+                runs.iter().any(|r| {
+                    r.is_feature_planning
+                        && r.status.is_active()
+                        && workflow_run_references_session(r, sid)
+                })
+            })
     }
 
     fn populate_cache_inner(
@@ -2118,6 +2241,7 @@ impl WorkflowEngine {
         cache: &mut RunnerSessionCache,
         ids: &[String],
         include_output: bool,
+        include_raw_output: bool,
         force_refresh: bool,
     ) {
         let Some(ref runner) = self.inner.runner else {
@@ -2126,6 +2250,7 @@ impl WorkflowEngine {
         for raw in ids {
             let mut cur = raw.trim().to_string();
             let mut cur_need_output = include_output;
+            let mut cur_need_raw = include_raw_output;
             let mut visited = HashSet::new();
             for _ in 0..32 {
                 if cur.is_empty() || !visited.insert(cur.clone()) {
@@ -2134,13 +2259,23 @@ impl WorkflowEngine {
                 let already_present = cache.entries.contains_key(&cur);
                 let missing_output =
                     cur_need_output && cache.entries.get(&cur).is_some_and(|e| e.output.is_none());
-                if force_refresh || !already_present || missing_output {
+                let missing_raw = cur_need_raw
+                    && cache
+                        .entries
+                        .get(&cur)
+                        .is_some_and(|e| e.raw_output.is_none());
+                if force_refresh || !already_present || missing_output || missing_raw {
                     let sess = runner.get_session(&cur);
                     let is_busy = runner.is_session_busy(&cur);
                     let output = if cur_need_output {
                         Some(runner.extract_session_output(&cur))
                     } else {
                         cache.entries.get(&cur).and_then(|e| e.output.clone())
+                    };
+                    let raw_output = if cur_need_raw {
+                        Some(runner.extract_session_output_raw(&cur))
+                    } else {
+                        cache.entries.get(&cur).and_then(|e| e.raw_output.clone())
                     };
                     let next_parent = sess
                         .as_ref()
@@ -2152,6 +2287,7 @@ impl WorkflowEngine {
                             session: sess,
                             is_busy,
                             output,
+                            raw_output,
                         },
                     );
                     cur = next_parent;
@@ -2164,6 +2300,7 @@ impl WorkflowEngine {
                         .unwrap_or_default();
                 }
                 cur_need_output = false;
+                cur_need_raw = false;
             }
         }
     }
@@ -2774,8 +2911,10 @@ impl WorkflowEngine {
                             step_index: idx,
                             seq,
                             session_id: target_session_id.clone(),
+                            is_feature_planning: run.is_feature_planning,
                             early_completed: false,
                             early_completed_output: None,
+                            early_completed_raw_output: None,
                             early_stopped: false,
                             early_error: None,
                         },
@@ -2801,6 +2940,7 @@ impl WorkflowEngine {
                         seq,
                         mode,
                         session_id: target_session_id,
+                        is_feature_planning: run.is_feature_planning,
                         agent_type: effective_agent,
                         model: step_model,
                         hidden_context: step_hidden_context,
@@ -3001,7 +3141,12 @@ impl WorkflowEngine {
         // Pre-fetch session ref + output OUTSIDE `self.inner.mu`.
         let mut cache = self.new_session_cache();
         let mut task_cache = TaskStatusCache::default();
-        self.populate_cache(&mut cache, std::slice::from_ref(&job.session_id), true);
+        self.populate_cache_with_raw(
+            &mut cache,
+            std::slice::from_ref(&job.session_id),
+            true,
+            job.is_feature_planning,
+        );
 
         enum PostContinueAction {
             None,
@@ -3093,10 +3238,20 @@ impl WorkflowEngine {
                     && run.current_step_index == job.step_index as isize
                     && run.steps[job.step_index].status == WorkflowStepStatus::Running
                 {
-                    let output =
-                        resolve_step_completion_output(&in_flight, &cache, &job.session_id, None);
-                    let completed_ev =
-                        complete_step_locked(&mut run, job.step_index, output, now_ms);
+                    let (output, hook_output) = resolve_step_completion_outputs(
+                        &in_flight,
+                        &cache,
+                        &run,
+                        &job.session_id,
+                        None,
+                    );
+                    let completed_ev = complete_step_with_hook_output_locked(
+                        &mut run,
+                        job.step_index,
+                        output,
+                        hook_output,
+                        now_ms,
+                    );
                     let _ = upsert_workflow_run(store, &run);
 
                     let mut wake_eff = None;
@@ -3163,14 +3318,20 @@ impl WorkflowEngine {
                         if !in_flight.early_completed {
                             record_recent_sync_completed_locked(&mut guard, &job.session_id);
                         }
-                        let output = resolve_step_completion_output(
+                        let (output, hook_output) = resolve_step_completion_outputs(
                             &in_flight,
                             &cache,
+                            &run,
                             &job.session_id,
                             sess_opt.as_ref(),
                         );
-                        let completed_ev =
-                            complete_step_locked(&mut run, job.step_index, output, now_ms);
+                        let completed_ev = complete_step_with_hook_output_locked(
+                            &mut run,
+                            job.step_index,
+                            output,
+                            hook_output,
+                            now_ms,
+                        );
                         let _ = upsert_workflow_run(store, &run);
 
                         let mut primary_eff = AdvanceEffects {
@@ -3318,7 +3479,12 @@ impl WorkflowEngine {
         if let Ok(ref raw_sid) = result {
             let trimmed = raw_sid.trim();
             if !trimmed.is_empty() {
-                self.populate_cache(&mut cache, &[trimmed.to_string()], true);
+                self.populate_cache_with_raw(
+                    &mut cache,
+                    &[trimmed.to_string()],
+                    true,
+                    job.is_feature_planning,
+                );
             }
         }
 
@@ -3370,9 +3536,10 @@ impl WorkflowEngine {
                     && let Some((_, ev)) = guard.early_unmatched_events.remove(&new_sid)
                 {
                     match ev {
-                        EarlySessionEvent::Completed(output) => {
+                        EarlySessionEvent::Completed { output, raw_output } => {
                             in_flight.early_completed = true;
                             in_flight.early_completed_output = Some(output);
+                            in_flight.early_completed_raw_output = raw_output;
                         }
                         EarlySessionEvent::Stopped => in_flight.early_stopped = true,
                         EarlySessionEvent::Error(msg) => {
@@ -3452,10 +3619,16 @@ impl WorkflowEngine {
                         && run.current_step_index == job.step_index as isize
                         && run.steps[job.step_index].status == WorkflowStepStatus::Running
                     {
-                        let output =
-                            resolve_step_completion_output(&in_flight, &cache, &new_sid, None);
-                        let completed_ev =
-                            complete_step_locked(&mut run, job.step_index, output, now_ms);
+                        let (output, hook_output) = resolve_step_completion_outputs(
+                            &in_flight, &cache, &run, &new_sid, None,
+                        );
+                        let completed_ev = complete_step_with_hook_output_locked(
+                            &mut run,
+                            job.step_index,
+                            output,
+                            hook_output,
+                            now_ms,
+                        );
                         hook_events.push(completed_ev);
                         let _ = upsert_workflow_run(store, &run);
                     } else {
@@ -3489,14 +3662,20 @@ impl WorkflowEngine {
                             if !in_flight.early_completed && !new_sid.is_empty() {
                                 record_recent_sync_completed_locked(&mut guard, &new_sid);
                             }
-                            let output = resolve_step_completion_output(
+                            let (output, hook_output) = resolve_step_completion_outputs(
                                 &in_flight,
                                 &cache,
+                                &run,
                                 &new_sid,
                                 sess_opt.as_ref(),
                             );
-                            let completed_ev =
-                                complete_step_locked(&mut run, job.step_index, output, now_ms);
+                            let completed_ev = complete_step_with_hook_output_locked(
+                                &mut run,
+                                job.step_index,
+                                output,
+                                hook_output,
+                                now_ms,
+                            );
                             let _ = upsert_workflow_run(store, &run);
                             let mut combined = AdvanceEffects::default();
                             if let Some(ev) = linked_ev {
@@ -3852,16 +4031,17 @@ pub fn render_step_prompt(run: &WorkflowRun, step_index: usize, retry_note: &str
 }
 
 /// Extracts the latest real assistant response from `live_output`, falling back to `messages`
-/// (scanned backwards skipping synthetic tool-only entries), then `summary`, capped at 4000 chars.
-pub fn extract_latest_assistant_output(
+/// (scanned backwards skipping synthetic tool-only entries), then `summary`, capped at `max_chars`.
+pub fn extract_latest_assistant_output_with_limit(
     live_output: Option<&str>,
     messages: &[ChatMessage],
     summary: &str,
+    max_chars: usize,
 ) -> String {
     if let Some(live) = live_output {
         let trimmed = live.trim();
         if !trimmed.is_empty() && !is_tool_only_message_content(trimmed) {
-            return tail_chars(trimmed, MAX_PREV_OUTPUT_CHARS);
+            return tail_chars(trimmed, max_chars);
         }
     }
     for msg in messages.iter().rev() {
@@ -3878,14 +4058,29 @@ pub fn extract_latest_assistant_output(
         {
             continue;
         }
-        return tail_chars(trimmed, MAX_PREV_OUTPUT_CHARS);
+        return tail_chars(trimmed, max_chars);
     }
     let trimmed_summary = summary.trim();
     if trimmed_summary.is_empty() || is_tool_only_message_content(trimmed_summary) {
         String::new()
     } else {
-        tail_chars(trimmed_summary, MAX_PREV_OUTPUT_CHARS)
+        tail_chars(trimmed_summary, max_chars)
     }
+}
+
+/// Extracts the latest real assistant response from `live_output`, falling back to `messages`
+/// (scanned backwards skipping synthetic tool-only entries), then `summary`, capped at 4000 chars.
+pub fn extract_latest_assistant_output(
+    live_output: Option<&str>,
+    messages: &[ChatMessage],
+    summary: &str,
+) -> String {
+    extract_latest_assistant_output_with_limit(
+        live_output,
+        messages,
+        summary,
+        MAX_PREV_OUTPUT_CHARS,
+    )
 }
 
 /// Reports whether `content` is a synthetic tool activity status line rather than assistant prose.
@@ -4081,6 +4276,13 @@ fn has_pending_new_session_dispatch(guard: &EngineState) -> bool {
         .any(|d| d.session_id.trim().is_empty())
 }
 
+fn has_pending_new_session_planning_dispatch(guard: &EngineState) -> bool {
+    guard
+        .in_flight_dispatch
+        .values()
+        .any(|d| d.is_feature_planning && d.session_id.trim().is_empty())
+}
+
 fn prune_early_unmatched_locked(guard: &mut EngineState) {
     let now = Instant::now();
     guard
@@ -4159,16 +4361,17 @@ fn push_step_started_hook_events(
     }
 }
 
-pub(crate) fn complete_step_locked(
+pub(crate) fn complete_step_with_hook_output_locked(
     run: &mut WorkflowRun,
     step_index: usize,
     output_summary: String,
+    hook_output_summary: String,
     now_ms: i64,
 ) -> TaskHookEvent {
     let task_id = effective_step_task_id(run, step_index);
     if let Some(step) = run.steps.get_mut(step_index) {
         step.status = WorkflowStepStatus::Completed;
-        step.output_summary = output_summary.clone();
+        step.output_summary = output_summary;
         step.error_message.clear();
         step.pending_retry_note.clear();
         step.pending_retry_mode = None;
@@ -4181,7 +4384,7 @@ pub(crate) fn complete_step_locked(
         task_id,
         run_id: run.id.clone(),
         is_planning: run.is_feature_planning,
-        output_summary,
+        output_summary: hook_output_summary,
         now_ms,
     }
 }
@@ -4260,43 +4463,93 @@ pub(crate) fn validate_existing_step_guards_from_cache(
     Ok(())
 }
 
-pub(crate) fn extract_output_from_cache(
-    cache: &RunnerSessionCache,
-    session_id: &str,
+fn extract_output_from_cache_with_limit(
+    raw_opt: Option<&str>,
     fallback_summary: &str,
+    max_chars: usize,
 ) -> String {
-    let sid = session_id.trim();
-    if !sid.is_empty()
-        && let Some(raw) = cache.get_entry(sid).and_then(|e| e.output.as_deref())
-    {
+    if let Some(raw) = raw_opt {
         let trimmed = raw.trim();
         if !trimmed.is_empty() && !is_tool_only_message_content(trimmed) {
-            return tail_chars(trimmed, MAX_PREV_OUTPUT_CHARS);
+            return tail_chars(trimmed, max_chars);
         }
     }
     let trimmed_fallback = fallback_summary.trim();
     if trimmed_fallback.is_empty() || is_tool_only_message_content(trimmed_fallback) {
         String::new()
     } else {
-        tail_chars(trimmed_fallback, MAX_PREV_OUTPUT_CHARS)
+        tail_chars(trimmed_fallback, max_chars)
     }
 }
 
-fn resolve_step_completion_output(
-    in_flight: &InFlightDispatch,
+pub(crate) fn extract_output_from_cache(
     cache: &RunnerSessionCache,
     session_id: &str,
-    sess_opt: Option<&WorkflowSessionRef>,
+    fallback_summary: &str,
 ) -> String {
-    if in_flight.early_completed
-        && let Some(ref output) = in_flight.early_completed_output
-    {
-        return output.clone();
-    }
+    let sid = session_id.trim();
+    let raw_opt = (!sid.is_empty())
+        .then(|| cache.get_entry(sid).and_then(|e| e.output.as_deref()))
+        .flatten();
+    extract_output_from_cache_with_limit(raw_opt, fallback_summary, MAX_PREV_OUTPUT_CHARS)
+}
+
+pub(crate) fn extract_raw_output_from_cache(
+    cache: &RunnerSessionCache,
+    session_id: &str,
+    fallback_summary: &str,
+) -> String {
+    let sid = session_id.trim();
+    let raw_opt = (!sid.is_empty())
+        .then(|| {
+            cache
+                .get_entry(sid)
+                .and_then(|e| e.raw_output.as_deref().or(e.output.as_deref()))
+        })
+        .flatten();
+    extract_output_from_cache_with_limit(raw_opt, fallback_summary, MAX_PLANNING_OUTPUT_CHARS)
+}
+
+pub(crate) fn extract_step_outputs_from_cache(
+    cache: &RunnerSessionCache,
+    run: &WorkflowRun,
+    session_id: &str,
+    fallback_summary: &str,
+) -> (String, String) {
+    let capped = extract_output_from_cache(cache, session_id, fallback_summary);
+    let hook_output = if run.is_feature_planning {
+        extract_raw_output_from_cache(cache, session_id, fallback_summary)
+    } else {
+        capped.clone()
+    };
+    (capped, hook_output)
+}
+
+fn resolve_step_completion_outputs(
+    in_flight: &InFlightDispatch,
+    cache: &RunnerSessionCache,
+    run: &WorkflowRun,
+    session_id: &str,
+    sess_opt: Option<&WorkflowSessionRef>,
+) -> (String, String) {
     let fallback = sess_opt
         .map(|s| s.summary.clone())
         .unwrap_or_else(|| cache.session_summary(session_id));
-    extract_output_from_cache(cache, session_id, &fallback)
+    if in_flight.early_completed
+        && let Some(ref output) = in_flight.early_completed_output
+    {
+        let capped = output.clone();
+        let hook_output = if run.is_feature_planning {
+            in_flight
+                .early_completed_raw_output
+                .clone()
+                .unwrap_or_else(|| extract_raw_output_from_cache(cache, session_id, &fallback))
+        } else {
+            capped.clone()
+        };
+        return (capped, hook_output);
+    }
+    extract_step_outputs_from_cache(cache, run, session_id, &fallback)
 }
 
 fn resolve_agent_step_target_from_cache(
@@ -5338,6 +5591,39 @@ mod tests {
         assert_eq!(
             extract_latest_assistant_output(Some("Tool: ping"), &[], "Fallback summary"),
             "Fallback summary"
+        );
+
+        let long_prefix = "```json\n{\"tasks\":[";
+        let long_body = "x".repeat(5_000);
+        let long_answer = format!("{long_prefix}\"{long_body}\"]}}\n```");
+        assert_eq!(
+            extract_latest_assistant_output(Some(&long_answer), &[], "")
+                .chars()
+                .count(),
+            MAX_PREV_OUTPUT_CHARS
+        );
+        assert_eq!(
+            extract_latest_assistant_output_with_limit(
+                Some(&long_answer),
+                &[],
+                "",
+                MAX_PLANNING_OUTPUT_CHARS,
+            ),
+            long_answer
+        );
+        let long_msgs = vec![ChatMessage {
+            role: "assistant".to_string(),
+            content: long_answer.clone(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            extract_latest_assistant_output_with_limit(
+                None,
+                &long_msgs,
+                "",
+                MAX_PLANNING_OUTPUT_CHARS,
+            ),
+            long_answer
         );
 
         assert!(build_dispatched_prompt(None, "Prompt").is_none());

@@ -24,6 +24,9 @@ pub const MAX_STEP_TITLE_CHARS: usize = 120;
 /// Maximum Unicode scalar characters retained from `{{prev_output}}` tail.
 pub const MAX_PREV_OUTPUT_CHARS: usize = 4000;
 
+/// Maximum Unicode scalar characters retained for raw AI planning output parsing.
+pub const MAX_PLANNING_OUTPUT_CHARS: usize = 256 * 1024;
+
 /// Maximum Unicode scalar characters allowed in an auto-created workflow session title.
 pub const MAX_WORKFLOW_SESSION_TITLE_CHARS: usize = 200;
 

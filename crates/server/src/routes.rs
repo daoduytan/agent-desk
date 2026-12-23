@@ -2204,6 +2204,7 @@ async fn delete_session_handler(
         live.synthetic_sessions.remove(&sid);
         live.session_errors.remove(&sid);
         live.last_completed_outputs.remove(&sid);
+        live.last_completed_outputs_raw.remove(&sid);
     }
 
     if let Some(next_cfg) = auto_approve_update {
@@ -6555,6 +6556,7 @@ fn prune_deleted_sessions_from_live(state: &AppServerState, deleted_ids: &[Strin
         live.streaming_turns.remove(sid);
         live.session_errors.remove(sid);
         live.last_completed_outputs.remove(sid);
+        live.last_completed_outputs_raw.remove(sid);
         live.pending_permissions
             .retain(|_, perm| !perm.belongs_to_session(sid));
     }

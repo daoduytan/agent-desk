@@ -357,6 +357,7 @@ impl WorkflowEngine {
             NeedFetch {
                 ids: Vec<String>,
                 need_output: bool,
+                need_raw_output: bool,
             },
             Done {
                 run: Box<WorkflowRun>,
@@ -403,31 +404,43 @@ impl WorkflowEngine {
                 } else if run.waiting_current_turn
                     && !cache.has_entry(&run.current_session_id, true)
                 {
-                    Some((vec![run.current_session_id.clone()], true))
+                    Some((vec![run.current_session_id.clone()], true, false))
                 } else if !run.waiting_target_session_id.trim().is_empty()
                     && action != ResumeRunAction::Skip
                     && !cache.has_entry(&run.waiting_target_session_id, false)
                 {
-                    Some((vec![run.waiting_target_session_id.clone()], false))
+                    Some((vec![run.waiting_target_session_id.clone()], false, false))
                 } else if action != ResumeRunAction::Skip
                     && !guard.in_flight_dispatch.contains_key(&run.id)
                     && let Some(idx) = valid_step_index(&run)
                     && run.steps[idx].status == WorkflowStepStatus::Running
                     && !run.steps[idx].session_id.trim().is_empty()
-                    && !cache.has_entry(&run.steps[idx].session_id, true)
+                    && !cache.has_entry_with_raw(
+                        &run.steps[idx].session_id,
+                        true,
+                        run.is_feature_planning,
+                    )
                 {
-                    Some((vec![run.steps[idx].session_id.clone()], true))
+                    Some((
+                        vec![run.steps[idx].session_id.clone()],
+                        true,
+                        run.is_feature_planning,
+                    ))
                 } else {
                     let missing = collect_missing_with_ancestors(
                         &cache,
                         &collect_run_session_ids(&run),
                         false,
                     );
-                    (!missing.is_empty()).then_some((missing, false))
+                    (!missing.is_empty()).then_some((missing, false, false))
                 };
 
-                if let Some((ids, need_output)) = needed_fetch {
-                    ResumeStep::NeedFetch { ids, need_output }
+                if let Some((ids, need_output, need_raw_output)) = needed_fetch {
+                    ResumeStep::NeedFetch {
+                        ids,
+                        need_output,
+                        need_raw_output,
+                    }
                 } else if run.waiting_current_turn {
                     let sess_opt = cache.get_session(&run.current_session_id);
                     if cache.is_session_busy(&run.current_session_id) {
@@ -724,14 +737,24 @@ impl WorkflowEngine {
                                     } else if let Some(ref sess) = sess_opt
                                         && sess.status == SessionStatus::Idle
                                     {
-                                        let output =
-                                            extract_output_from_cache(&cache, &sid, &sess.summary);
+                                        let (output, hook_output) =
+                                            super::engine::extract_step_outputs_from_cache(
+                                                &cache,
+                                                &run,
+                                                &sid,
+                                                &sess.summary,
+                                            );
                                         run.status = WorkflowRunStatus::Running;
                                         run.pause_reason.clear();
                                         run.error_message.clear();
-                                        let completed_ev = super::engine::complete_step_locked(
-                                            &mut run, idx, output, now_ms,
-                                        );
+                                        let completed_ev =
+                                            super::engine::complete_step_with_hook_output_locked(
+                                                &mut run,
+                                                idx,
+                                                output,
+                                                hook_output,
+                                                now_ms,
+                                            );
                                         upsert_workflow_run(store, &run)?;
                                         let outcome = self.advance_run_locked_with_cache(
                                             &mut guard,
@@ -854,8 +877,12 @@ impl WorkflowEngine {
             };
 
             match step {
-                ResumeStep::NeedFetch { ids, need_output } => {
-                    self.populate_cache(&mut cache, &ids, need_output);
+                ResumeStep::NeedFetch {
+                    ids,
+                    need_output,
+                    need_raw_output,
+                } => {
+                    self.populate_cache_with_raw(&mut cache, &ids, need_output, need_raw_output);
                 }
                 ResumeStep::Done {
                     run,

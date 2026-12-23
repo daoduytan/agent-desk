@@ -4,7 +4,9 @@ use agent_desk_core::feature::{
     CreateFeatureInput, CreateTaskInput, FeatureAdvanceMode, FeatureError, FeatureManager,
     FeatureView, UpdateFeatureInput, UpdateTaskInput,
 };
-use agent_desk_core::workflow::{CancelRunInput, CheckpointDecisionInput, ResumeRunInput};
+use agent_desk_core::workflow::{
+    CancelRunInput, CheckpointDecisionInput, ResumeRunInput, WorkflowEngine,
+};
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
@@ -85,7 +87,52 @@ pub(crate) fn map_feature_error(err: FeatureError) -> ApiError {
     }
 }
 
-fn active_run_id_or_conflict(fm: &FeatureManager, feature_id: &str) -> Result<String, ApiError> {
+fn verify_run_belongs_to_feature(
+    engine: &WorkflowEngine,
+    run_id: &str,
+    feature_id: &str,
+) -> Result<(), ApiError> {
+    let run = engine.get_run(run_id).map_err(map_workflow_error)?;
+    if run.feature_id.trim() != feature_id.trim() {
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "run_feature_mismatch",
+            "Workflow run does not belong to this feature",
+        ));
+    }
+    Ok(())
+}
+
+fn active_owned_run_id(
+    engine: &WorkflowEngine,
+    raw_run_id: &str,
+    feature_id: &str,
+) -> Result<Option<String>, ApiError> {
+    let run_id = raw_run_id.trim();
+    if run_id.is_empty() {
+        return Ok(None);
+    }
+    let Ok(run) = engine.get_run(run_id) else {
+        return Ok(None);
+    };
+    if !run.status.is_active() {
+        return Ok(None);
+    }
+    if run.feature_id.trim() != feature_id.trim() {
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "run_feature_mismatch",
+            "Workflow run does not belong to this feature",
+        ));
+    }
+    Ok(Some(run_id.to_string()))
+}
+
+fn active_run_id_or_conflict(
+    fm: &FeatureManager,
+    engine: &WorkflowEngine,
+    feature_id: &str,
+) -> Result<String, ApiError> {
     let view = fm.get_view(feature_id).map_err(map_feature_error)?;
     let run_id = view.feature.active_run_id.trim();
     if run_id.is_empty() {
@@ -95,7 +142,27 @@ fn active_run_id_or_conflict(fm: &FeatureManager, feature_id: &str) -> Result<St
             "Feature has no active run",
         ));
     }
+    verify_run_belongs_to_feature(engine, run_id, feature_id)?;
     Ok(run_id.to_string())
+}
+
+fn cancellable_run_id_or_conflict(
+    fm: &FeatureManager,
+    engine: &WorkflowEngine,
+    feature_id: &str,
+) -> Result<String, ApiError> {
+    let view = fm.get_view(feature_id).map_err(map_feature_error)?;
+    if let Some(run_id) = active_owned_run_id(engine, &view.feature.active_run_id, feature_id)? {
+        return Ok(run_id);
+    }
+    if let Some(run_id) = active_owned_run_id(engine, &view.feature.planning_run_id, feature_id)? {
+        return Ok(run_id);
+    }
+    Err(ApiError::with_code(
+        StatusCode::CONFLICT,
+        "no_active_run",
+        "Feature has no active run",
+    ))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -347,7 +414,7 @@ async fn pause_feature_handler(
     let _: Value = parse_optional_workflow_json(body)?;
     let now_ms = now_epoch_ms();
     let view = tokio::task::spawn_blocking(move || {
-        let run_id = active_run_id_or_conflict(&fm, &id)?;
+        let run_id = active_run_id_or_conflict(&fm, &engine, &id)?;
         engine
             .pause_run(&run_id, now_ms)
             .map_err(map_workflow_error)?;
@@ -368,7 +435,7 @@ async fn resume_feature_handler(
     let input: ResumeRunInput = parse_optional_workflow_json(body)?;
     let now_ms = now_epoch_ms();
     let view = tokio::task::spawn_blocking(move || {
-        let run_id = active_run_id_or_conflict(&fm, &id)?;
+        let run_id = active_run_id_or_conflict(&fm, &engine, &id)?;
         engine
             .resume_run(&run_id, input, now_ms)
             .map_err(map_workflow_error)?;
@@ -389,7 +456,7 @@ async fn cancel_feature_handler(
     let input: CancelRunInput = parse_optional_workflow_json(body)?;
     let now_ms = now_epoch_ms();
     let view = tokio::task::spawn_blocking(move || {
-        let run_id = active_run_id_or_conflict(&fm, &id)?;
+        let run_id = cancellable_run_id_or_conflict(&fm, &engine, &id)?;
         engine
             .cancel_run(&run_id, input, now_ms)
             .map_err(map_workflow_error)?;
@@ -410,7 +477,7 @@ async fn decide_feature_checkpoint_handler(
     let input: CheckpointDecisionInput = parse_workflow_json(body)?;
     let now_ms = now_epoch_ms();
     let view = tokio::task::spawn_blocking(move || {
-        let run_id = active_run_id_or_conflict(&fm, &id)?;
+        let run_id = active_run_id_or_conflict(&fm, &engine, &id)?;
         engine
             .decide_checkpoint(&run_id, input, now_ms)
             .map_err(map_workflow_error)?;
@@ -1174,6 +1241,326 @@ mod tests {
         assert_eq!(features[0]["id"], fid);
 
         handle.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cancel_feature_endpoint_cancels_active_planning_run_and_guards_run_owner() {
+        let root = temp_dir("cancel-plan");
+        let home = root.join("home");
+        let ws = root.join("demo-proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let paths = WorkspacePaths::from_home(&home);
+        let store =
+            Arc::new(SettingsStore::open(home.join(".agent-desk").join("state.db")).unwrap());
+        let (acp, _rx) = AgentRuntime::new(AcpConfig::default_antigravity(Some(&home)));
+        let keep_awake = Arc::new(KeepAwakeManager::with_inhibitor(Arc::new(NoopInhibitor)));
+        let auto_approve = Arc::new(AutoApproveManager::new(AutoApproveConfig::default()));
+        let runner = Arc::new(MockFeatureRunner::new(ws.clone()));
+        let engine = Arc::new(WorkflowEngine::new(WorkflowEngineConfig {
+            paths: paths.clone(),
+            settings_store: Some(Arc::clone(&store)),
+            runner: Some(Arc::clone(&runner) as Arc<dyn WorkflowSessionRunner>),
+            notifier: None,
+            node_id: "test-node".to_string(),
+        }));
+        let fm = FeatureManager::new(Arc::clone(&store), Arc::clone(&engine), None);
+
+        let cfg = ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            access_token: Some("feat-pin".to_string()),
+            home_dir: Some(home.clone()),
+            allowed_roots: Some(vec![root.clone()]),
+            ..Default::default()
+        };
+        let (ws_tx, _) = broadcast::channel(16);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let project_fs = Arc::new(ProjectFsService::new(home));
+        let project_cloner = Arc::new(ProjectCloneManager::new(CloneManagerConfig {
+            fs: Arc::clone(&project_fs),
+            runner: None,
+            timeout: None,
+            on_complete: None,
+            on_change: None,
+        }));
+        let editors = Arc::new(EditorManager::new(Arc::new(EmptyEditorEnv)));
+        let state = Arc::new(AppServerState {
+            live_settings: Arc::new(RwLock::new(LiveServerSettings::from_config(&cfg, None))),
+            config: cfg,
+            paths,
+            acp: Arc::new(acp),
+            app_info: AppInfo::default(),
+            live: Arc::new(RwLock::new(ServerLiveState::default())),
+            ws_tx,
+            shutdown_rx,
+            keep_awake,
+            settings_store: Some(Arc::clone(&store)),
+            access_urls: Arc::new(RwLock::new(Vec::new())),
+            ui_event_tx: Arc::new(Mutex::new(Vec::new())),
+            push: None,
+            push_tx: None,
+            hook_bridge: Arc::new(HookBridge::new(false)),
+            auto_approve,
+            queued_sessions: Arc::new(RwLock::new(HashSet::new())),
+            workflow_engine: Some(Arc::clone(&engine)),
+            automation_engine: None,
+            feature_manager: Some(Arc::clone(&fm)),
+            workspace_file_cache: Arc::new(WorkspaceFileCache::new()),
+            protected_attachment_ids: Arc::new(RwLock::new(HashSet::new())),
+            ls_permissions: Arc::new(LsPermissionManager::new()),
+            project_fs,
+            project_cloner,
+            editors,
+            git_forge: None,
+            extensions: None,
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(state);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = http_client();
+        let base = format!("http://{addr}");
+        let auth = "Bearer feat-pin";
+
+        // 1. Create feature with autoPlan: true and cancel the active planning run.
+        let (st, created) = req_json(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/api/features"),
+            auth,
+            Some(json!({
+                "workspacePath": ws.to_string_lossy(),
+                "title": "Plan Cancel Test",
+                "requirement": "Split work into tasks",
+                "autoPlan": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let fid = created["id"].as_str().unwrap().to_string();
+        let planning_run_id = created["planningRunId"].as_str().unwrap().to_string();
+        assert!(!planning_run_id.is_empty());
+
+        let _ = wait_for_run_condition(&engine, &planning_run_id, |r| {
+            !r.current_session_id.is_empty()
+        })
+        .await;
+
+        let (st, cancel_res) = req_json(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/api/features/{fid}/cancel"),
+            auth,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "expected cancel on active planning run to succeed, got: {cancel_res}"
+        );
+        let cancelled_run = wait_for_run_condition(&engine, &planning_run_id, |r| {
+            r.status == agent_desk_core::workflow::WorkflowRunStatus::Cancelled
+        })
+        .await;
+        assert_eq!(
+            cancelled_run.status,
+            agent_desk_core::workflow::WorkflowRunStatus::Cancelled
+        );
+        let after_cancel = fm.get_view(&fid).unwrap();
+        assert!(after_cancel.feature.planning_run_id.is_empty());
+
+        // 2. Defense-in-depth: mismatched run owner returns 409 run_feature_mismatch.
+        let (st, other) = req_json(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/api/features"),
+            auth,
+            Some(json!({
+                "workspacePath": ws.to_string_lossy(),
+                "title": "Other Feature",
+                "requirement": "Separate feature",
+                "autoPlan": false
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let other_fid = other["id"].as_str().unwrap().to_string();
+
+        let foreign_run = engine
+            .start_run(
+                agent_desk_core::workflow::StartRunInput {
+                    name: "Foreign run".to_string(),
+                    workspace_path: ws.to_string_lossy().into_owned(),
+                    feature_id: other_fid.clone(),
+                    steps: vec![agent_desk_core::workflow::WorkflowStepSpec {
+                        id: "s1".to_string(),
+                        title: "Wait".to_string(),
+                        kind: agent_desk_core::workflow::WorkflowStepKind::Checkpoint,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                now_epoch_ms(),
+            )
+            .unwrap();
+        let _ = wait_for_run_condition(&engine, &foreign_run.id, |r| r.status.is_active()).await;
+
+        let mut tampered = agent_desk_core::feature::get_feature(&store, &fid)
+            .unwrap()
+            .unwrap();
+        tampered.active_run_id = foreign_run.id.clone();
+        agent_desk_core::feature::upsert_feature(&store, &tampered).unwrap();
+
+        for (path, body) in [
+            (format!("{base}/api/features/{fid}/pause"), json!({})),
+            (format!("{base}/api/features/{fid}/resume"), json!({})),
+            (format!("{base}/api/features/{fid}/cancel"), json!({})),
+            (
+                format!("{base}/api/features/{fid}/checkpoint"),
+                json!({ "action": "continue" }),
+            ),
+        ] {
+            let (st, err_body) = req_json(
+                &client,
+                reqwest::Method::POST,
+                path.clone(),
+                auth,
+                Some(body),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::CONFLICT,
+                "expected 409 mismatch for {path}, got {err_body}"
+            );
+            assert_eq!(err_body["code"], "run_feature_mismatch");
+        }
+
+        engine.shutdown();
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_and_owner_guard_helpers_handle_planning_and_mismatch() {
+        use super::{CancelRunInput, active_run_id_or_conflict, cancellable_run_id_or_conflict};
+
+        let root = temp_dir("helpers-plan-cancel");
+        let home = root.join("home");
+        let ws = root.join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let paths = WorkspacePaths::from_home(&home);
+        let store =
+            Arc::new(SettingsStore::open(home.join(".agent-desk").join("state.db")).unwrap());
+        let runner = Arc::new(MockFeatureRunner::new(ws.clone()));
+        let engine = Arc::new(WorkflowEngine::new(WorkflowEngineConfig {
+            paths,
+            settings_store: Some(Arc::clone(&store)),
+            runner: Some(Arc::clone(&runner) as Arc<dyn WorkflowSessionRunner>),
+            notifier: None,
+            node_id: "test-node".to_string(),
+        }));
+        let fm = FeatureManager::new(Arc::clone(&store), Arc::clone(&engine), None);
+
+        let created = fm
+            .create_feature(
+                agent_desk_core::feature::CreateFeatureInput {
+                    workspace_path: ws.to_string_lossy().into_owned(),
+                    title: "Plan Cancel Helper".to_string(),
+                    requirement: "Break down work".to_string(),
+                    auto_plan: Some(true),
+                    ..Default::default()
+                },
+                now_epoch_ms(),
+            )
+            .unwrap();
+        let fid = created.feature.id.clone();
+        let plan_rid = created.feature.planning_run_id.clone();
+        assert!(!plan_rid.is_empty());
+
+        // Cancellable resolver falls back to active planning_run_id.
+        let resolved = cancellable_run_id_or_conflict(&fm, &engine, &fid).unwrap();
+        assert_eq!(resolved, plan_rid);
+
+        // Active resolver still rejects when only planning_run_id is set.
+        let active_err = active_run_id_or_conflict(&fm, &engine, &fid).unwrap_err();
+        assert_eq!(active_err.status, StatusCode::CONFLICT);
+        assert_eq!(active_err.code, Some("no_active_run"));
+
+        // Cancel the planning run and verify it clears planning_run_id.
+        engine
+            .cancel_run(
+                &resolved,
+                CancelRunInput {
+                    stop_active_session: true,
+                },
+                now_epoch_ms(),
+            )
+            .unwrap();
+        let after_cancel = fm.get_view(&fid).unwrap();
+        assert!(after_cancel.feature.planning_run_id.is_empty());
+        let no_run = cancellable_run_id_or_conflict(&fm, &engine, &fid).unwrap_err();
+        assert_eq!(no_run.status, StatusCode::CONFLICT);
+        assert_eq!(no_run.code, Some("no_active_run"));
+
+        // Owner guard rejects runs belonging to a different feature.
+        let other = fm
+            .create_feature(
+                agent_desk_core::feature::CreateFeatureInput {
+                    workspace_path: ws.to_string_lossy().into_owned(),
+                    title: "Other".to_string(),
+                    requirement: "Foreign owner".to_string(),
+                    auto_plan: Some(false),
+                    ..Default::default()
+                },
+                now_epoch_ms(),
+            )
+            .unwrap();
+        let foreign_run = engine
+            .start_run(
+                agent_desk_core::workflow::StartRunInput {
+                    name: "Foreign".to_string(),
+                    workspace_path: ws.to_string_lossy().into_owned(),
+                    feature_id: other.feature.id.clone(),
+                    steps: vec![agent_desk_core::workflow::WorkflowStepSpec {
+                        id: "cp".to_string(),
+                        title: "Wait".to_string(),
+                        kind: agent_desk_core::workflow::WorkflowStepKind::Checkpoint,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                now_epoch_ms(),
+            )
+            .unwrap();
+        let mut tampered = agent_desk_core::feature::get_feature(&store, &fid)
+            .unwrap()
+            .unwrap();
+        tampered.active_run_id = foreign_run.id;
+        agent_desk_core::feature::upsert_feature(&store, &tampered).unwrap();
+
+        let active_mismatch = active_run_id_or_conflict(&fm, &engine, &fid).unwrap_err();
+        assert_eq!(active_mismatch.status, StatusCode::CONFLICT);
+        assert_eq!(active_mismatch.code, Some("run_feature_mismatch"));
+
+        let cancel_mismatch = cancellable_run_id_or_conflict(&fm, &engine, &fid).unwrap_err();
+        assert_eq!(cancel_mismatch.status, StatusCode::CONFLICT);
+        assert_eq!(cancel_mismatch.code, Some("run_feature_mismatch"));
+
+        engine.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

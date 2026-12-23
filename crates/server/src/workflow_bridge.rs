@@ -19,10 +19,11 @@ use agent_desk_core::metadata::{
 use agent_desk_core::models::{AgentType, Session, SessionStatus};
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::workflow::{
-    MAX_PREV_OUTPUT_CHARS, WorkflowError, WorkflowNotifier, WorkflowPushAlert,
-    WorkflowSendPromptParams, WorkflowSessionRef, WorkflowSessionRunner,
-    WorkflowStartSessionParams, build_dispatched_prompt, extract_latest_assistant_output,
-    is_tool_only_message_content, map_attachment_error_to_workflow, tail_chars,
+    MAX_PLANNING_OUTPUT_CHARS, MAX_PREV_OUTPUT_CHARS, WorkflowError, WorkflowNotifier,
+    WorkflowPushAlert, WorkflowSendPromptParams, WorkflowSessionRef, WorkflowSessionRunner,
+    WorkflowStartSessionParams, build_dispatched_prompt,
+    extract_latest_assistant_output_with_limit, is_tool_only_message_content,
+    map_attachment_error_to_workflow, tail_chars,
 };
 use agent_desk_core::workspace::{
     WorkspacePaths, load_session_messages_with_store, load_workspace_snapshot_with_store,
@@ -293,6 +294,68 @@ impl ServerWorkflowRunner {
         }
         Ok(settings_default_model)
     }
+
+    fn extract_session_output_with_limit(
+        &self,
+        session_id: &str,
+        max_chars: usize,
+        use_raw_cache: bool,
+    ) -> String {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return String::new();
+        }
+
+        let (live_output, synth_summary) = {
+            let live = read_unpoisoned(&self.live);
+            let cached = if use_raw_cache {
+                live.last_completed_outputs_raw
+                    .get(sid)
+                    .or_else(|| live.last_completed_outputs.get(sid))
+            } else {
+                live.last_completed_outputs.get(sid)
+            };
+            (
+                cached.cloned(),
+                live.synthetic_sessions
+                    .get(sid)
+                    .map(|s| s.summary.clone())
+                    .unwrap_or_default(),
+            )
+        };
+        if let Some(ref raw) = live_output {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !is_tool_only_message_content(trimmed) {
+                return tail_chars(trimmed, max_chars);
+            }
+        }
+
+        let session = load_merged_snapshot_blocking(
+            &self.paths,
+            self.settings_store.as_deref(),
+            &self.live,
+            now_epoch_ms(),
+        )
+        .ok()
+        .and_then(|(meta, _)| meta.snapshot.sessions.into_iter().find(|s| s.id == sid))
+        .unwrap_or_else(|| Session {
+            id: sid.to_string(),
+            agent_type: agent_type_from_session_id(sid).unwrap_or(AgentType::Antigravity),
+            summary: synth_summary,
+            ..Session::default()
+        });
+
+        let messages =
+            load_session_messages_with_store(&self.paths, &session, self.settings_store.as_deref())
+                .unwrap_or_default();
+
+        extract_latest_assistant_output_with_limit(
+            live_output.as_deref(),
+            &messages,
+            &session.summary,
+            max_chars,
+        )
+    }
 }
 
 impl WorkflowSessionRunner for ServerWorkflowRunner {
@@ -415,48 +478,11 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
     }
 
     fn extract_session_output(&self, session_id: &str) -> String {
-        let sid = session_id.trim();
-        if sid.is_empty() {
-            return String::new();
-        }
+        self.extract_session_output_with_limit(session_id, MAX_PREV_OUTPUT_CHARS, false)
+    }
 
-        let (live_output, synth_summary) = {
-            let live = read_unpoisoned(&self.live);
-            (
-                live.last_completed_outputs.get(sid).cloned(),
-                live.synthetic_sessions
-                    .get(sid)
-                    .map(|s| s.summary.clone())
-                    .unwrap_or_default(),
-            )
-        };
-        if let Some(ref raw) = live_output {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() && !is_tool_only_message_content(trimmed) {
-                return tail_chars(trimmed, MAX_PREV_OUTPUT_CHARS);
-            }
-        }
-
-        let session = load_merged_snapshot_blocking(
-            &self.paths,
-            self.settings_store.as_deref(),
-            &self.live,
-            now_epoch_ms(),
-        )
-        .ok()
-        .and_then(|(meta, _)| meta.snapshot.sessions.into_iter().find(|s| s.id == sid))
-        .unwrap_or_else(|| Session {
-            id: sid.to_string(),
-            agent_type: agent_type_from_session_id(sid).unwrap_or(AgentType::Antigravity),
-            summary: synth_summary,
-            ..Session::default()
-        });
-
-        let messages =
-            load_session_messages_with_store(&self.paths, &session, self.settings_store.as_deref())
-                .unwrap_or_default();
-
-        extract_latest_assistant_output(live_output.as_deref(), &messages, &session.summary)
+    fn extract_session_output_raw(&self, session_id: &str) -> String {
+        self.extract_session_output_with_limit(session_id, MAX_PLANNING_OUTPUT_CHARS, true)
     }
 
     fn validate_and_normalize_step_attachments(
@@ -1066,6 +1092,112 @@ mod tests {
             .unwrap()
             .summary = "From summary".to_string();
         assert_eq!(runner.extract_session_output(sid), "From summary");
+
+        runner.acp.shutdown();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn extract_session_output_raw_preserves_long_planning_json_from_live_and_transcript() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-wf-bridge-raw-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let (runner, _store) = make_test_runner(&temp_dir);
+
+        let sid = "s-bridge-raw";
+        let tasks_json: Vec<String> = (1..=20)
+            .map(|i| {
+                format!(
+                    r#"{{"title":"Task {i}","description":"{}"}}"#,
+                    "b".repeat(250)
+                )
+            })
+            .collect();
+        let full_json = format!(
+            "```json\n{{\"title\":\"Big Plan\",\"tasks\":[{}]}}\n```",
+            tasks_json.join(",")
+        );
+        assert!(full_json.chars().count() > 5_000);
+
+        let tx_path = subagent_transcript_path(&runner.paths, sid).unwrap();
+        std::fs::create_dir_all(tx_path.parent().unwrap()).unwrap();
+        let tx_line = serde_json::json!({
+            "step_index": 0,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "content": full_json,
+        });
+        std::fs::write(&tx_path, format!("{tx_line}\n")).unwrap();
+
+        {
+            let mut live = runner.live.write().unwrap();
+            live.apply_acp_event(
+                &AcpEvent::TurnStarted {
+                    session_id: sid.to_string(),
+                    prompt: "plan".to_string(),
+                    attachments: Vec::new(),
+                },
+                1_000,
+            );
+            live.apply_acp_event(
+                &AcpEvent::Update {
+                    session_id: sid.to_string(),
+                    kind: AcpUpdateKind::AgentMessageChunk,
+                    text: full_json.clone(),
+                    tool: None,
+                },
+                1_010,
+            );
+            live.apply_acp_event(
+                &AcpEvent::TurnCompleted {
+                    session_id: sid.to_string(),
+                    cancelled: false,
+                    error: None,
+                },
+                1_020,
+            );
+        }
+
+        // 1. Live cache: standard output capped at 4000, raw output preserves full JSON.
+        assert_eq!(
+            runner.extract_session_output(sid).chars().count(),
+            MAX_PREV_OUTPUT_CHARS
+        );
+        assert_eq!(runner.extract_session_output_raw(sid), full_json);
+
+        // 2. Transcript fallback: standard output capped at 4000, raw output preserves full JSON.
+        {
+            let mut live = runner.live.write().unwrap();
+            live.last_completed_outputs.clear();
+            live.last_completed_outputs_raw.clear();
+        }
+        assert_eq!(
+            runner.extract_session_output(sid).chars().count(),
+            MAX_PREV_OUTPUT_CHARS
+        );
+        assert_eq!(runner.extract_session_output_raw(sid), full_json);
+
+        // 3. TurnStarted clears both live caches.
+        runner.live.write().unwrap().apply_acp_event(
+            &AcpEvent::TurnStarted {
+                session_id: sid.to_string(),
+                prompt: "next".to_string(),
+                attachments: Vec::new(),
+            },
+            1_030,
+        );
+        assert!(
+            !runner
+                .live
+                .read()
+                .unwrap()
+                .last_completed_outputs_raw
+                .contains_key(sid)
+        );
 
         runner.acp.shutdown();
         let _ = std::fs::remove_dir_all(&temp_dir);

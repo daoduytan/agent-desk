@@ -619,6 +619,7 @@ impl EmbeddedServerHandle {
         live.synthetic_sessions.remove(sid);
         live.session_errors.remove(sid);
         live.last_completed_outputs.remove(sid);
+        live.last_completed_outputs_raw.remove(sid);
     }
 
     /// Replaces the tracked set of session IDs that currently have desktop-queued prompts.

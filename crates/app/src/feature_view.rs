@@ -17,9 +17,9 @@ use gpui::{
 
 use crate::feature_state::{
     FeatureBannerEntry, FeatureProjectFilter, FeatureStatusFilter,
-    active_checkpoint_review_task_id, feature_offline_banner_text, feature_status_label,
-    feature_task_status_label, format_feature_error, format_progress_summary, swap_task_order,
-    top_bar_feature_indicators,
+    active_checkpoint_review_task_id, can_edit_task_status_row, can_run_task_row,
+    feature_offline_banner_text, feature_status_label, feature_task_status_label,
+    format_feature_error, format_progress_summary, swap_task_order, top_bar_feature_indicators,
 };
 use crate::icons::{IconName, agent_logo, icon};
 use crate::state::ChatViewMode;
@@ -1744,7 +1744,6 @@ impl AgentDeskView {
         let busy = ui.action_pending || ui.offline_unavailable;
         let is_planning = progress.status == FeatureStatus::Planning;
         let has_active_run = !feature.active_run_id.trim().is_empty();
-        let has_planning_run = !feature.planning_run_id.trim().is_empty();
         let is_run_busy = has_active_run
             && progress
                 .active_run_status
@@ -1857,8 +1856,8 @@ impl AgentDeskView {
                 ),
             );
         }
-        if is_run_busy || has_planning_run {
-            let rid = if has_planning_run {
+        if is_run_busy || is_planning {
+            let rid = if is_planning {
                 feature.planning_run_id.clone()
             } else {
                 feature.active_run_id.clone()
@@ -2722,7 +2721,7 @@ impl AgentDeskView {
                 );
             }
         } else {
-            let run_disabled = locked || is_run_busy;
+            let run_disabled = !can_run_task_row(locked, is_run_busy, task.status);
             let run_fid = fid.clone();
             let run_tid = tid.clone();
             actions = actions.child(
@@ -2786,6 +2785,7 @@ impl AgentDeskView {
                     );
             }
 
+            let status_disabled = !can_edit_task_status_row(locked, is_checkpoint_task);
             for (label, target) in [
                 ("Done", FeatureTaskStatus::Done),
                 ("Reopen", FeatureTaskStatus::Reopen),
@@ -2802,10 +2802,10 @@ impl AgentDeskView {
                         label,
                         false,
                         false,
-                        locked,
+                        status_disabled,
                         p,
                     )
-                    .when(!locked, |btn| {
+                    .when(!status_disabled, |btn| {
                         btn.on_click(cx.listener(move |this, _, _, cx| {
                             let id = st_fid.clone();
                             let t = st_tid.clone();

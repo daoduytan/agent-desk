@@ -387,6 +387,16 @@ pub fn active_checkpoint_review_task_id(view: &FeatureView) -> Option<&str> {
     active_review_task_id(view)
 }
 
+/// Reports whether a task row's `Run` button should be enabled.
+pub fn can_run_task_row(locked: bool, is_run_busy: bool, status: FeatureTaskStatus) -> bool {
+    !locked && !is_run_busy && status != FeatureTaskStatus::Done
+}
+
+/// Reports whether a task row's quick-status buttons (`Done`/`Reopen`/`Todo`) should be enabled.
+pub fn can_edit_task_status_row(locked: bool, is_checkpoint_task: bool) -> bool {
+    !locked && !is_checkpoint_task
+}
+
 /// Returns active feature count and dot flags for the top-bar `Features` menu item.
 pub fn top_bar_feature_indicators(features: &[FeatureView]) -> FeatureTopBarSummary {
     let mut summary = FeatureTopBarSummary::default();
@@ -913,5 +923,20 @@ mod tests {
                 }) if feature_id == "feat-auth"
             )
         }));
+    }
+
+    #[test]
+    fn task_row_action_guards_disable_run_on_done_and_status_on_checkpoint() {
+        assert!(can_run_task_row(false, false, FeatureTaskStatus::Todo));
+        assert!(can_run_task_row(false, false, FeatureTaskStatus::Reopen));
+        assert!(can_run_task_row(false, false, FeatureTaskStatus::Failed));
+        assert!(!can_run_task_row(false, false, FeatureTaskStatus::Done));
+        assert!(!can_run_task_row(true, false, FeatureTaskStatus::Todo));
+        assert!(!can_run_task_row(false, true, FeatureTaskStatus::Todo));
+
+        assert!(can_edit_task_status_row(false, false));
+        assert!(!can_edit_task_status_row(false, true));
+        assert!(!can_edit_task_status_row(true, false));
+        assert!(!can_edit_task_status_row(true, true));
     }
 }

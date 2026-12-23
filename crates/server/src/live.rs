@@ -16,7 +16,9 @@ use agent_desk_core::models::{
 };
 use agent_desk_core::network::AccessEndpoint;
 use agent_desk_core::streaming::{StreamingBlock, apply_streaming_update};
-use agent_desk_core::workflow::{MAX_PREV_OUTPUT_CHARS, is_tool_only_message_content, tail_chars};
+use agent_desk_core::workflow::{
+    MAX_PLANNING_OUTPUT_CHARS, MAX_PREV_OUTPUT_CHARS, is_tool_only_message_content, tail_chars,
+};
 use agent_desk_core::workspace::SUBAGENT_STOP_GUARD_MS;
 use serde::Serialize;
 
@@ -124,6 +126,7 @@ pub struct ServerLiveState {
     pub session_errors: HashMap<String, String>,
     pub stopped_subagents: HashMap<String, i64>,
     pub last_completed_outputs: HashMap<String, String>,
+    pub last_completed_outputs_raw: HashMap<String, String>,
 }
 
 impl ServerLiveState {
@@ -203,6 +206,7 @@ impl ServerLiveState {
                     .insert(session_id.clone(), synthetic);
                 self.session_errors.remove(session_id);
                 self.last_completed_outputs.remove(session_id);
+                self.last_completed_outputs_raw.remove(session_id);
                 self.streaming_turns.insert(
                     session_id.clone(),
                     ServerStreamingTurn {
@@ -225,6 +229,7 @@ impl ServerLiveState {
             } => {
                 self.session_errors.remove(session_id);
                 self.last_completed_outputs.remove(session_id);
+                self.last_completed_outputs_raw.remove(session_id);
                 self.streaming_turns.insert(
                     session_id.clone(),
                     ServerStreamingTurn {
@@ -364,6 +369,10 @@ impl ServerLiveState {
                         self.last_completed_outputs.insert(
                             session_id.clone(),
                             tail_chars(trimmed, MAX_PREV_OUTPUT_CHARS),
+                        );
+                        self.last_completed_outputs_raw.insert(
+                            session_id.clone(),
+                            tail_chars(trimmed, MAX_PLANNING_OUTPUT_CHARS),
                         );
                     }
                 }

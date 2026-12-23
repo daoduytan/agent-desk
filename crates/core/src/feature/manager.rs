@@ -1769,6 +1769,7 @@ mod tests {
     #[derive(Default)]
     struct FakeRunnerState {
         next_sid: u64,
+        truncate_standard_output: bool,
         sessions: HashMap<String, WorkflowSessionRef>,
         outputs: HashMap<String, String>,
         started_params: Vec<WorkflowStartSessionParams>,
@@ -1781,6 +1782,10 @@ mod tests {
     }
 
     impl FakeRunner {
+        fn set_truncate_standard_output(&self, truncate: bool) {
+            self.mu.lock().unwrap().truncate_standard_output = truncate;
+        }
+
         fn set_output(&self, session_id: &str, output: &str) {
             let mut st = self.mu.lock().unwrap();
             st.outputs
@@ -1837,13 +1842,19 @@ mod tests {
         }
 
         fn extract_session_output(&self, session_id: &str) -> String {
-            self.mu
-                .lock()
-                .unwrap()
-                .outputs
-                .get(session_id)
-                .cloned()
-                .unwrap_or_default()
+            let st = self.mu.lock().unwrap();
+            let raw = st.outputs.get(session_id).cloned().unwrap_or_default();
+            if st.truncate_standard_output {
+                tail_chars(&raw, MAX_PREV_OUTPUT_CHARS)
+            } else {
+                raw
+            }
+        }
+
+        fn extract_session_output_raw(&self, session_id: &str) -> String {
+            let st = self.mu.lock().unwrap();
+            let raw = st.outputs.get(session_id).cloned().unwrap_or_default();
+            tail_chars(&raw, crate::workflow::MAX_PLANNING_OUTPUT_CHARS)
         }
 
         fn start_new_session(
@@ -2954,5 +2965,74 @@ mod tests {
         );
         let after_err = env.manager.get_view("feat-stale-restore").unwrap();
         assert_eq!(after_err.feature.active_run_id, "wfr-stale-restore");
+    }
+
+    #[test]
+    fn ai_planning_parses_output_longer_than_4000_chars_while_capping_step_summary() {
+        let env = TestEnv::new("long-plan-json");
+        env.runner.set_truncate_standard_output(true);
+
+        let created = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: env.workspace(),
+                    title: "Large Plan".to_string(),
+                    requirement: "Decompose a large feature".to_string(),
+                    auto_plan: Some(true),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = created.feature.id.clone();
+        let planning_run_id = created.feature.planning_run_id.clone();
+        assert!(!planning_run_id.is_empty());
+
+        env.engine.wait_dispatches_for_test();
+        let run = env.engine.get_run(&planning_run_id).unwrap();
+        let sid = run.current_session_id.clone();
+        assert!(!sid.is_empty());
+
+        // Build >5,000-char valid fenced JSON so tail_chars(4000) cuts off the opening fence.
+        let tasks_json: Vec<String> = (1..=20)
+            .map(|i| {
+                let desc = format!("Detailed step {i}: {}", "a".repeat(250));
+                format!(
+                    r#"{{"title":"Task {i}","description":"{desc}","acceptanceCriteria":["Check {i}"]}}"#
+                )
+            })
+            .collect();
+        let long_json = format!(
+            "```json\n{{\"title\":\"Large Parsed Feature\",\"tasks\":[{}]}}\n```",
+            tasks_json.join(",")
+        );
+        assert!(long_json.chars().count() > 5_000);
+        assert!(
+            parse_planned_tasks(&tail_chars(&long_json, MAX_PREV_OUTPUT_CHARS)).is_err(),
+            "sanity check: 4000-char tail must fail to parse"
+        );
+
+        env.runner.set_output(&sid, &long_json);
+        let consumed = env.engine.handle_session_completed(&sid, BASE_TS + 10);
+        assert!(consumed);
+
+        let finished_run = env.engine.get_run(&planning_run_id).unwrap();
+        assert_eq!(
+            finished_run.steps[0].output_summary.chars().count(),
+            MAX_PREV_OUTPUT_CHARS,
+            "workflow step.output_summary must stay capped at MAX_PREV_OUTPUT_CHARS"
+        );
+
+        let after_plan = env.manager.get_view(&fid).unwrap();
+        assert!(
+            after_plan.feature.plan_error.is_empty(),
+            "unexpected plan_error: {}",
+            after_plan.feature.plan_error
+        );
+        assert!(after_plan.feature.planning_run_id.is_empty());
+        assert_eq!(after_plan.feature.tasks.len(), 20);
+        assert_eq!(after_plan.feature.tasks[0].title, "Task 1");
+        assert_eq!(after_plan.feature.tasks[19].title, "Task 20");
     }
 }
