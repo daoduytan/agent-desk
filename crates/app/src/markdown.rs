@@ -1630,7 +1630,6 @@ pub fn extract_safe_http_links(nodes: &[InlineNode]) -> Vec<(String, String)> {
 
 /// Extracts unique local/artifact session file links (`#L10`, `#L10-L20`, `file://`,
 /// `@artifact/...`, workspace-relative code & markdown paths) from parsed inline nodes.
-#[cfg(test)]
 pub fn extract_session_file_links(nodes: &[InlineNode]) -> Vec<(String, ParsedSessionFileHref)> {
     let mut seen: HashSet<(String, Option<usize>, Option<usize>)> = HashSet::new();
     let mut out = Vec::new();
@@ -1690,15 +1689,24 @@ fn render_link_chips(
     file_link_ctx: Option<MarkdownFileLinkCtx<'_>>,
 ) -> Option<Div> {
     let http_links = extract_safe_http_links(nodes);
-    // When `file_link_ctx` is present, local/artifact session file links are rendered
-    // inline at their natural position in the sentence, so only external HTTP links need
-    // trailing chips below the block.
-    let _ = file_link_ctx;
-    if http_links.is_empty() {
+    let file_links = if file_link_ctx.is_some() {
+        extract_session_file_links(nodes)
+    } else {
+        Vec::new()
+    };
+    if http_links.is_empty() && file_links.is_empty() {
         return None;
     }
     let hover_bg = p.bg_hover;
     let mut row = div().flex().flex_wrap().items_center().gap(px(5.0));
+    if let Some(ctx) = file_link_ctx {
+        for (idx, (label, target)) in file_links.into_iter().enumerate() {
+            let btn_id = format!("{id}-file-link-{idx}");
+            row = row.child(render_inline_file_link_button(
+                btn_id, label, target, p, ctx,
+            ));
+        }
+    }
     for (idx, (label, url)) in http_links.into_iter().enumerate() {
         let open_url = url.clone();
         row = row.child(
@@ -1968,7 +1976,11 @@ fn styled_inlines_with_widgets(
     sel_ctx: Option<&MarkdownSelectionCtx<'_>>,
     file_link_ctx: Option<MarkdownFileLinkCtx<'_>>,
 ) -> AnyElement {
-    let inline_file_links = file_link_ctx.is_some();
+    // Keep session file links inside the single native `StyledText` run so long
+    // sentences and list items always wrap cleanly at word boundaries without
+    // triggering Taffy `flex_wrap` + `StyledText` collapse. Clickable chips are
+    // rendered right below the block in `render_link_chips`.
+    let inline_file_links = false;
     if !has_inline_widgets(nodes, inline_file_links) {
         let (text, highlights) = flatten_inlines(nodes, p, base_color);
         return wrap_selectable_text(text, highlights, block_id, base_color, sel_ctx);

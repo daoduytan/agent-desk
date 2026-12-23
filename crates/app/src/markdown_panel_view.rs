@@ -729,6 +729,7 @@ impl AgentDeskView {
         let mut root = div()
             .id("markdown-split-panel")
             .flex_1()
+            .w_full()
             .min_h(px(0.0))
             .min_w(px(0.0))
             .flex()
@@ -1374,7 +1375,9 @@ impl AgentDeskView {
             .id("md-panel-read-scroll")
             .track_scroll(&self.markdown_panel_scroll)
             .flex_1()
+            .w_full()
             .min_h(px(0.0))
+            .min_w(px(0.0))
             .overflow_y_scroll()
             .px(px(16.0))
             .py(px(14.0))
@@ -1404,6 +1407,7 @@ impl AgentDeskView {
                 let block_box = div()
                     .w_full()
                     .min_w(px(0.0))
+                    .flex_shrink_0()
                     .rounded(px(6.0))
                     .px(px(8.0))
                     .py(px(6.0))
@@ -1418,11 +1422,11 @@ impl AgentDeskView {
                     .child(
                         div()
                             .w_full()
+                            .min_w(px(0.0))
                             .flex()
                             .items_start()
-                            .justify_between()
                             .gap(px(8.0))
-                            .child(div().flex_1().min_w(px(0.0)).child(
+                            .child(div().flex_1().min_w(px(0.0)).flex().flex_col().child(
                                 render_markdown_with_file_links(
                                     &block.raw_markdown,
                                     &format!("md-panel-blk-{b_idx}"),
