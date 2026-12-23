@@ -736,6 +736,7 @@ export function SessionDetail({
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
   const [skillSheetOpen, setSkillSheetOpen] = useState(false);
   const [skills, setSkills] = useState<SkillInfo[]>([]);
+  const skillsReqSeqRef = useRef(0);
   const [loadingSkills, setLoadingSkills] = useState(false);
   const [skillsError, setSkillsError] = useState<string | null>(null);
   const [skillSearch, setSkillSearch] = useState("");
@@ -2170,20 +2171,33 @@ export function SessionDetail({
     }
   };
 
+  useEffect(() => {
+    skillsReqSeqRef.current += 1;
+    setSkills([]);
+    setSkillsError(null);
+    setLoadingSkills(false);
+  }, [session.workspacePath]);
+
   const openSkillPicker = async () => {
+    const reqSeq = ++skillsReqSeqRef.current;
     setSkillSheetOpen(true);
     setSkillSearch("");
+    setSkills([]);
     setLoadingSkills(true);
     setSkillsError(null);
     try {
       const res = await getSkills(session.workspacePath);
+      if (skillsReqSeqRef.current !== reqSeq) return;
       setSkills(res.skills);
     } catch (err) {
+      if (skillsReqSeqRef.current !== reqSeq) return;
       setSkillsError(
         err instanceof Error ? err.message : "Không thể tải danh sách skill."
       );
     } finally {
-      setLoadingSkills(false);
+      if (skillsReqSeqRef.current === reqSeq) {
+        setLoadingSkills(false);
+      }
     }
   };
 

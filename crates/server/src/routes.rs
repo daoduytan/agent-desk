@@ -2263,8 +2263,6 @@ async fn get_skills(
 
     let home_dir = state.config.home_dir.clone();
     let allowed_roots = state.live_allowed_roots();
-    let paths = state.paths.clone();
-    let settings_store = state.settings_store.clone();
     let ext_mgr = state.extensions.clone();
 
     let skills = tokio::task::spawn_blocking(move || -> Result<Vec<SkillInfo>, ApiError> {
@@ -2284,33 +2282,11 @@ async fn get_skills(
             return Ok(filtered);
         }
 
-        let mut ws_paths = Vec::new();
-        let mut seen = HashSet::new();
-        if let Ok(snapshot) =
-            load_workspace_snapshot_with_store(&paths, settings_store.as_deref(), now_epoch_ms())
-        {
-            for raw in snapshot
-                .projects
-                .into_iter()
-                .map(|p| p.path)
-                .chain(snapshot.sessions.into_iter().map(|s| s.workspace_path))
-            {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() || trimmed.contains('\0') {
-                    continue;
-                }
-                if let Some(ref roots) = allowed_roots
-                    && validate_workspace_dir(trimmed, Some(roots.as_slice())).is_err()
-                {
-                    continue;
-                }
-                if seen.insert(trimmed.to_string()) {
-                    ws_paths.push(PathBuf::from(trimmed));
-                }
-            }
-        }
-
-        let mut discovered = discover_installed_skills(home_dir.as_deref(), &ws_paths);
+        let all = discover_installed_skills(home_dir.as_deref(), &[]);
+        let mut discovered: Vec<SkillInfo> = skills_for_workspace(&all, "")
+            .into_iter()
+            .cloned()
+            .collect();
         if let Some(ref mgr) = ext_mgr {
             mgr.attach_skill_model_bindings(&mut discovered);
         }
