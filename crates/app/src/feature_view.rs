@@ -16,9 +16,10 @@ use gpui::{
 };
 
 use crate::feature_state::{
-    FeatureBannerEntry, FeatureProjectFilter, FeatureStatusFilter, feature_offline_banner_text,
-    feature_status_label, feature_task_status_label, format_feature_error, format_progress_summary,
-    swap_task_order,
+    FeatureBannerEntry, FeatureProjectFilter, FeatureStatusFilter,
+    active_checkpoint_review_task_id, feature_offline_banner_text, feature_status_label,
+    feature_task_status_label, format_feature_error, format_progress_summary, swap_task_order,
+    top_bar_feature_indicators,
 };
 use crate::icons::{IconName, agent_logo, icon};
 use crate::state::ChatViewMode;
@@ -309,19 +310,19 @@ impl AgentDeskView {
         .detach();
     }
 
+    fn clear_checkpoint_note(&mut self, cx: &mut Context<Self>) {
+        self.state.features.checkpoint_note.clear();
+        self.feat_checkpoint_note_input
+            .update(cx, |input, cx| input.restore_text(String::new(), cx));
+    }
+
     fn sync_feature_checkpoint_note_input(&mut self, cx: &mut Context<Self>) {
         let current_key = self.state.features.selected_feature().and_then(|v| {
-            v.feature
-                .tasks
-                .iter()
-                .find(|t| t.status == FeatureTaskStatus::Review)
-                .map(|t| format!("{}:{}", v.feature.id, t.id))
+            active_checkpoint_review_task_id(v).map(|tid| format!("{}:{tid}", v.feature.id))
         });
         if self.state.features.checkpoint_note_feature_id != current_key {
             self.state.features.checkpoint_note_feature_id = current_key;
-            self.state.features.checkpoint_note.clear();
-            self.feat_checkpoint_note_input
-                .update(cx, |input, cx| input.restore_text(String::new(), cx));
+            self.clear_checkpoint_note(cx);
         }
     }
 
@@ -625,15 +626,15 @@ impl AgentDeskView {
         feature_id: String,
         task_id: String,
         active_run_id: String,
-        is_waiting_checkpoint: bool,
+        is_checkpoint_task: bool,
         cx: &mut Context<Self>,
     ) {
-        let note = self
-            .feat_checkpoint_note_input
-            .read(cx)
-            .content()
-            .to_string();
-        if is_waiting_checkpoint && !active_run_id.trim().is_empty() {
+        if is_checkpoint_task && !active_run_id.trim().is_empty() {
+            let note = self
+                .feat_checkpoint_note_input
+                .read(cx)
+                .content()
+                .to_string();
             self.run_feature_workflow_action(
                 move |engine, now_ms| {
                     engine
@@ -650,9 +651,7 @@ impl AgentDeskView {
                         .map(|_| ())
                 },
                 |view, cx| {
-                    view.state.features.checkpoint_note.clear();
-                    view.feat_checkpoint_note_input
-                        .update(cx, |input, cx| input.restore_text(String::new(), cx));
+                    view.clear_checkpoint_note(cx);
                 },
                 cx,
             );
@@ -671,9 +670,7 @@ impl AgentDeskView {
                     .map(|v| Some(v.feature.id))
                 },
                 |view, _, cx| {
-                    view.state.features.checkpoint_note.clear();
-                    view.feat_checkpoint_note_input
-                        .update(cx, |input, cx| input.restore_text(String::new(), cx));
+                    view.clear_checkpoint_note(cx);
                 },
                 cx,
             );
@@ -685,16 +682,16 @@ impl AgentDeskView {
         feature_id: String,
         task_id: String,
         active_run_id: String,
-        is_waiting_checkpoint: bool,
+        is_checkpoint_task: bool,
         mode: WorkflowRetrySessionMode,
         cx: &mut Context<Self>,
     ) {
-        let note = self
-            .feat_checkpoint_note_input
-            .read(cx)
-            .content()
-            .to_string();
-        if is_waiting_checkpoint && !active_run_id.trim().is_empty() {
+        if is_checkpoint_task && !active_run_id.trim().is_empty() {
+            let note = self
+                .feat_checkpoint_note_input
+                .read(cx)
+                .content()
+                .to_string();
             self.run_feature_workflow_action(
                 move |engine, now_ms| {
                     engine
@@ -711,9 +708,7 @@ impl AgentDeskView {
                         .map(|_| ())
                 },
                 |view, cx| {
-                    view.state.features.checkpoint_note.clear();
-                    view.feat_checkpoint_note_input
-                        .update(cx, |input, cx| input.restore_text(String::new(), cx));
+                    view.clear_checkpoint_note(cx);
                 },
                 cx,
             );
@@ -723,7 +718,9 @@ impl AgentDeskView {
                     fm.run_task(&feature_id, &task_id, None, now_ms)
                         .map(|v| Some(v.feature.id))
                 },
-                |_, _, _| {},
+                |view, _, cx| {
+                    view.clear_checkpoint_note(cx);
+                },
                 cx,
             );
         }
@@ -736,7 +733,7 @@ impl AgentDeskView {
         let (active_path, active_name) = active_project_context(self);
         let filtered = ui.filtered_features(active_path.as_deref(), active_name.as_deref());
         let active_banners = ui.active_banners();
-        let active_count = active_banners.len();
+        let active_count = top_bar_feature_indicators(&ui.features).active_count;
 
         let header = self.render_features_header(active_count, p, cx);
         let toolbar = self.render_features_toolbar(filtered.len(), active_name.as_deref(), p, cx);
@@ -2468,10 +2465,10 @@ impl AgentDeskView {
             return section;
         }
 
-        let is_waiting_checkpoint =
-            view.progress.active_run_status == Some(WorkflowRunStatus::WaitingCheckpoint);
+        let checkpoint_task_id = active_checkpoint_review_task_id(view);
 
         for (idx, task) in feature.tasks.iter().enumerate() {
+            let is_checkpoint_task = checkpoint_task_id == Some(task.id.as_str());
             section = section.child(self.render_task_row(
                 feature,
                 task,
@@ -2479,7 +2476,7 @@ impl AgentDeskView {
                 &all_task_ids,
                 busy,
                 is_run_busy,
-                is_waiting_checkpoint,
+                is_checkpoint_task,
                 p,
                 cx,
             ));
@@ -2644,7 +2641,7 @@ impl AgentDeskView {
         all_task_ids: &[String],
         busy: bool,
         is_run_busy: bool,
-        is_waiting_checkpoint: bool,
+        is_checkpoint_task: bool,
         p: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -2958,7 +2955,8 @@ impl AgentDeskView {
             card = card.child(self.render_inline_confirm_card(
                 feature,
                 task,
-                is_waiting_checkpoint,
+                is_checkpoint_task,
+                is_run_busy,
                 busy,
                 p,
                 cx,
@@ -2968,11 +2966,13 @@ impl AgentDeskView {
         card
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_inline_confirm_card(
         &self,
         feature: &agent_desk_core::feature::Feature,
         task: &FeatureTask,
-        is_waiting_checkpoint: bool,
+        is_checkpoint_task: bool,
+        is_run_busy: bool,
         busy: bool,
         p: &ThemeTokens,
         cx: &mut Context<Self>,
@@ -2989,10 +2989,10 @@ impl AgentDeskView {
         let tid_new = task.id.clone();
         let rid_new = feature.active_run_id.clone();
 
-        let has_run = !feature.active_run_id.trim().is_empty() && is_waiting_checkpoint;
+        let tid_key = task.id.clone();
         let rid_cancel = feature.active_run_id.clone();
 
-        div()
+        let mut card = div()
             .p(px(10.0))
             .rounded(px(7.0))
             .border_1()
@@ -3007,7 +3007,11 @@ impl AgentDeskView {
                     .text_size(px(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.accent_amber_ink)
-                    .child("Review & Confirm to Continue"),
+                    .child(if is_checkpoint_task {
+                        "Review & Confirm to Continue"
+                    } else {
+                        "Ready for Review"
+                    }),
             )
             .when(!task.output_summary.trim().is_empty(), |el| {
                 el.child(
@@ -3016,9 +3020,11 @@ impl AgentDeskView {
                         .text_color(p.text_secondary)
                         .child(task.output_summary.clone()),
                 )
-            })
-            .child(self.feat_checkpoint_note_input.clone())
-            .child(
+            });
+
+        if is_checkpoint_task {
+            let has_run = !feature.active_run_id.trim().is_empty();
+            card = card.child(self.feat_checkpoint_note_input.clone()).child(
                 div()
                     .flex()
                     .flex_wrap()
@@ -3026,7 +3032,7 @@ impl AgentDeskView {
                     .gap(px(6.0))
                     .child(
                         compact_button(
-                            "feat-cp-confirm-btn",
+                            gpui::ElementId::Name(format!("feat-cp-confirm-btn-{tid_key}").into()),
                             "Confirm & Next",
                             true,
                             false,
@@ -3039,7 +3045,7 @@ impl AgentDeskView {
                                     fid_confirm.clone(),
                                     tid_confirm.clone(),
                                     rid_confirm.clone(),
-                                    is_waiting_checkpoint,
+                                    true,
                                     cx,
                                 );
                             }))
@@ -3047,7 +3053,9 @@ impl AgentDeskView {
                     )
                     .child(
                         compact_button(
-                            "feat-cp-retry-reuse-btn",
+                            gpui::ElementId::Name(
+                                format!("feat-cp-retry-reuse-btn-{tid_key}").into(),
+                            ),
                             "Retry Task (Reuse)",
                             false,
                             false,
@@ -3060,7 +3068,7 @@ impl AgentDeskView {
                                     fid_reuse.clone(),
                                     tid_reuse.clone(),
                                     rid_reuse.clone(),
-                                    is_waiting_checkpoint,
+                                    true,
                                     WorkflowRetrySessionMode::Reuse,
                                     cx,
                                 );
@@ -3069,7 +3077,9 @@ impl AgentDeskView {
                     )
                     .child(
                         compact_button(
-                            "feat-cp-retry-new-btn",
+                            gpui::ElementId::Name(
+                                format!("feat-cp-retry-new-btn-{tid_key}").into(),
+                            ),
                             "Retry Task (New)",
                             false,
                             false,
@@ -3082,7 +3092,7 @@ impl AgentDeskView {
                                     fid_new.clone(),
                                     tid_new.clone(),
                                     rid_new.clone(),
-                                    is_waiting_checkpoint,
+                                    true,
                                     WorkflowRetrySessionMode::New,
                                     cx,
                                 );
@@ -3092,7 +3102,9 @@ impl AgentDeskView {
                     .when(has_run, |el| {
                         el.child(
                             compact_button(
-                                "feat-cp-cancel-btn",
+                                gpui::ElementId::Name(
+                                    format!("feat-cp-cancel-btn-{tid_key}").into(),
+                                ),
                                 "Cancel Run",
                                 false,
                                 true,
@@ -3114,13 +3126,72 @@ impl AgentDeskView {
                                                 )
                                                 .map(|_| ())
                                         },
-                                        |_, _| {},
+                                        |view, cx| {
+                                            view.clear_checkpoint_note(cx);
+                                        },
                                         cx,
                                     );
                                 }))
                             }),
                         )
                     }),
-            )
+            );
+        } else {
+            let disabled = busy || is_run_busy;
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        compact_button(
+                            gpui::ElementId::Name(format!("feat-review-done-btn-{tid_key}").into()),
+                            "Mark Done",
+                            true,
+                            false,
+                            disabled,
+                            p,
+                        )
+                        .when(!disabled, |btn| {
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.handle_feature_confirm_next(
+                                    fid_confirm.clone(),
+                                    tid_confirm.clone(),
+                                    rid_confirm.clone(),
+                                    false,
+                                    cx,
+                                );
+                            }))
+                        }),
+                    )
+                    .child(
+                        compact_button(
+                            gpui::ElementId::Name(
+                                format!("feat-review-rerun-btn-{tid_key}").into(),
+                            ),
+                            "Re-run Task",
+                            false,
+                            false,
+                            disabled,
+                            p,
+                        )
+                        .when(!disabled, |btn| {
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.handle_feature_retry_task(
+                                    fid_new.clone(),
+                                    tid_new.clone(),
+                                    rid_new.clone(),
+                                    false,
+                                    WorkflowRetrySessionMode::New,
+                                    cx,
+                                );
+                            }))
+                        }),
+                    ),
+            );
+        }
+
+        card
     }
 }

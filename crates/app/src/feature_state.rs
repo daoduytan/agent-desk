@@ -355,6 +355,38 @@ fn matches_active_project(
     active_path.is_none() && active_name_lower.is_none()
 }
 
+/// Selects the single `Review` task ID for `view`, prioritizing `progress.current_task_id`
+/// and falling back to the first `Review` task in order.
+pub fn active_review_task_id(view: &FeatureView) -> Option<&str> {
+    if let Some(cur_id) = view.progress.current_task_id.as_deref()
+        && view
+            .feature
+            .tasks
+            .iter()
+            .any(|t| t.id == cur_id && t.status == FeatureTaskStatus::Review)
+    {
+        return Some(cur_id);
+    }
+    view.feature
+        .tasks
+        .iter()
+        .find(|t| t.status == FeatureTaskStatus::Review)
+        .map(|t| t.id.as_str())
+}
+
+/// Returns the single task ID that owns the shared checkpoint note input card.
+///
+/// Only returns `Some` when the feature has an active run waiting at a checkpoint.
+pub fn active_checkpoint_review_task_id(view: &FeatureView) -> Option<&str> {
+    if view.feature.active_run_id.trim().is_empty()
+        || view.progress.active_run_status
+            != Some(agent_desk_core::workflow::WorkflowRunStatus::WaitingCheckpoint)
+    {
+        return None;
+    }
+    active_review_task_id(view)
+}
+
 /// Returns active feature count and dot flags for the top-bar `Features` menu item.
 pub fn top_bar_feature_indicators(features: &[FeatureView]) -> FeatureTopBarSummary {
     let mut summary = FeatureTopBarSummary::default();
@@ -788,6 +820,49 @@ mod tests {
         assert_eq!(summary_both.active_count, 2);
         assert!(summary_both.has_running);
         assert!(summary_both.has_waiting_confirm);
+    }
+
+    #[test]
+    fn top_bar_feature_indicators_counts_planning_as_active() {
+        let mut planning = make_view("f-plan", "alpha", false, vec![], "", None, 10);
+        planning.feature.planning_run_id = "wfr-plan-1".to_string();
+        planning.progress = planning.feature.progress(Some(WorkflowRunStatus::Running));
+        assert_eq!(planning.progress.status, FeatureStatus::Planning);
+
+        let summary = top_bar_feature_indicators(std::slice::from_ref(&planning));
+        assert_eq!(summary.active_count, 1);
+        assert!(summary.has_running);
+        assert!(!summary.has_waiting_confirm);
+        assert!(active_feature_banners(&[planning]).is_empty());
+    }
+
+    #[test]
+    fn active_checkpoint_review_task_selects_single_task_and_ignores_non_checkpoint() {
+        let mut multi_review = make_view(
+            "f-multi",
+            "alpha",
+            true,
+            vec![
+                make_task("t1", "First review", FeatureTaskStatus::Review, 0, "s1"),
+                make_task("t2", "Second review", FeatureTaskStatus::Review, 1, "s2"),
+            ],
+            "wfr-cp",
+            Some(WorkflowRunStatus::WaitingCheckpoint),
+            100,
+        );
+        // Falls back to first Review task when current_task_id points to t1.
+        assert_eq!(active_checkpoint_review_task_id(&multi_review), Some("t1"));
+
+        // Prioritizes progress.current_task_id when it points to a different Review task.
+        multi_review.progress.current_task_id = Some("t2".to_string());
+        assert_eq!(active_checkpoint_review_task_id(&multi_review), Some("t2"));
+
+        // Returns None when not waiting at a checkpoint or active_run_id is empty.
+        multi_review.progress.active_run_status = None;
+        assert_eq!(active_checkpoint_review_task_id(&multi_review), None);
+        multi_review.progress.active_run_status = Some(WorkflowRunStatus::WaitingCheckpoint);
+        multi_review.feature.active_run_id.clear();
+        assert_eq!(active_checkpoint_review_task_id(&multi_review), None);
     }
 
     #[test]
