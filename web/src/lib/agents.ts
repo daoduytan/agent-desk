@@ -323,6 +323,32 @@ export function permissionToolLabel(toolName: string): string {
   return CLINE_PERMISSION_TOOL_LABELS[normalized] ?? trimmed;
 }
 
+/** Formats a compact model label using catalog display name (stripping redundant provider/) or provider-stripped ID. */
+export function formatModelShortLabel(
+  modelId: string | null | undefined,
+  models: readonly AgentModelInfo[] = []
+): string {
+  const cleanId = String(modelId ?? "").trim();
+  if (!cleanId) return "";
+  const found = models.find((m) => m.id === cleanId);
+  if (found) {
+    const name = String(found.name ?? "").trim();
+    if (name) {
+      const provider = String(found.provider ?? "").trim();
+      if (provider && name.startsWith(`${provider}/`)) {
+        const rest = name.slice(provider.length + 1).trim();
+        if (rest) return rest;
+      }
+      return name;
+    }
+  }
+  const slashIdx = cleanId.indexOf("/");
+  if (slashIdx > 0 && slashIdx < cleanId.length - 1) {
+    return cleanId.slice(slashIdx + 1);
+  }
+  return cleanId;
+}
+
 /** Returns true when `permId` belongs to an external permission source (Hook bridge or Antigravity LS). */
 export function isExternalPermissionId(permId: string): boolean {
   return (

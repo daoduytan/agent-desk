@@ -1,13 +1,16 @@
 import { useEffect, useState } from "react";
 import type {
+  AgentType,
   ServerStreamingTurn,
   StreamingBlock,
   StreamingToolCall,
 } from "../types";
+import { agentDisplayName } from "../lib/agents";
 import {
   resolveStreamingBlocks,
   streamingToolGroupBadges,
 } from "../lib/streamingTurn";
+import { CodingAgentIcon } from "./CodingAgentIcon";
 import { MarkdownContent } from "./MarkdownContent";
 import { StatusSpinner } from "./StatusSpinner";
 
@@ -56,9 +59,13 @@ function hasAnyRunningTool(blocks: readonly StreamingBlock[]): boolean {
 
 export function StreamingTurnView({
   turn,
+  agentType,
+  modelLabel,
   onOpenFileLink,
 }: {
   turn: ServerStreamingTurn;
+  agentType?: AgentType;
+  modelLabel?: string;
   onOpenFileLink?: (path: string) => void;
 }) {
   const turnKey = `${turn.sessionId}:${turn.startedAt}`;
@@ -103,7 +110,16 @@ export function StreamingTurnView({
     <div className="msg-row msg-row--assistant">
       <div className="msg-bubble msg-bubble--assistant msg-bubble--streaming">
         <div className="streaming-header">
-          <span>Agent đang phản hồi</span>
+          {agentType ? (
+            <span className="msg-assistant-header msg-assistant-header--inline">
+              <CodingAgentIcon agentType={agentType} size={13} />
+              <span className="msg-model-label">
+                {modelLabel || agentDisplayName(agentType)}
+              </span>
+            </span>
+          ) : (
+            <span>Agent đang phản hồi</span>
+          )}
           <span className="streaming-dots">
             <span />
             <span />

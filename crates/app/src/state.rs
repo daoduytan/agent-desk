@@ -3218,6 +3218,48 @@ impl WorkspaceState {
         Ok(())
     }
 
+    /// Opens a new-session draft scoped to `project_name` without mutating
+    /// the current sidebar project/group filter.
+    pub fn begin_new_session_draft_for_project(
+        &mut self,
+        project_name: &str,
+    ) -> Result<(), String> {
+        if self
+            .new_session_draft
+            .as_ref()
+            .is_some_and(|draft| draft.submitting)
+        {
+            return Ok(());
+        }
+
+        let Some((resolved_project, workspace_path)) =
+            self.resolve_project_workspace_for_name(project_name)
+        else {
+            return Err("Không tìm thấy workspace path hợp lệ để tạo phiên mới.".to_string());
+        };
+
+        self.new_session_draft = Some(NewSessionDraft {
+            project_name: resolved_project,
+            workspace_path,
+            submitting: false,
+            pending_submission: None,
+            parent_session_id: None,
+            parent_session_title: None,
+            group_id: None,
+            group_name: None,
+            branch_source: None,
+            agent_type: self.coding_agent_settings.effective_default_agent(),
+        });
+        self.chat_view_mode = ChatViewMode::Chat;
+        self.subagent_loading = None;
+        self.subagent_error = None;
+        self.close_composer_pickers();
+        self.workflows.set_attach(None);
+        self.active_header_popover = ActiveHeaderPopover::None;
+        self.inline_rename = None;
+        Ok(())
+    }
+
     /// Opens a new-session draft scoped to `project_name` and `group_id`
     /// without mutating the current sidebar project/group filter.
     pub fn begin_new_session_draft_for_group(
@@ -18184,6 +18226,33 @@ mod tests {
         assert!(!state.agent_picker_open);
         assert!(!state.model_picker_open);
         assert!(state.model_picker_search.is_empty());
+    }
+
+    #[test]
+    fn begin_new_session_draft_for_project_sets_project_and_workspace_without_group() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![Project {
+                id: "proj-1".into(),
+                name: "alpha".into(),
+                path: "/tmp/alpha".into(),
+                ..Project::default()
+            }],
+            ..WorkspaceSnapshot::default()
+        });
+        state.selected_project = Some("other".into());
+        state.selected_group_id = Some("grp-1".into());
+
+        state
+            .begin_new_session_draft_for_project("alpha")
+            .expect("draft for project should open");
+
+        let draft = state.new_session_draft.as_ref().expect("draft exists");
+        assert_eq!(draft.project_name, "alpha");
+        assert_eq!(draft.workspace_path, "/tmp/alpha");
+        assert_eq!(draft.group_id, None);
+        assert_eq!(draft.group_name, None);
+        assert_eq!(state.selected_project.as_deref(), Some("other"));
+        assert_eq!(state.selected_group_id.as_deref(), Some("grp-1"));
     }
 
     #[test]

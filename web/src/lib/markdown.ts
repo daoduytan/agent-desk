@@ -1,4 +1,27 @@
+import type { AgentType } from "../types.ts";
 import { parseSessionFileHref } from "./markdownFiles.ts";
+
+export type SkillPrefix = "/" | "$";
+
+export interface SkillTextSpan {
+  start: number;
+  end: number;
+  prefix: SkillPrefix;
+  name: string;
+  raw: string;
+}
+
+export interface AgentMentionTextSpan {
+  start: number;
+  end: number;
+  agentType: AgentType;
+  raw: string;
+}
+
+export interface MarkdownParseOptions {
+  highlightSkills?: boolean;
+  highlightAgentMentions?: boolean;
+}
 
 export type InlineNode =
   | { type: "text"; text: string }
@@ -14,7 +37,9 @@ export type InlineNode =
       line?: number;
       endLine?: number;
       kind: "markdown" | "code";
-    };
+    }
+  | { type: "skill_token"; prefix: SkillPrefix; name: string; raw: string }
+  | { type: "agent_mention"; agentType: AgentType; raw: string };
 
 export interface MarkdownListItem {
   task: boolean | null;
@@ -87,8 +112,36 @@ function parseOrderedItem(trimmed: string): { num: number; text: string } | null
 }
 
 function splitTableRow(line: string): string[] {
-  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
-  return trimmed.split("|").map((c) => c.trim());
+  const trimmed = line.trim();
+  const strippedStart = trimmed.startsWith("|") ? trimmed.slice(1) : trimmed;
+  const stripped =
+    strippedStart.endsWith("|") && !strippedStart.endsWith("\\|")
+      ? strippedStart.slice(0, -1)
+      : strippedStart;
+  const cells: string[] = [];
+  let cur = "";
+  let inCode = false;
+  for (let i = 0; i < stripped.length; i += 1) {
+    const ch = stripped[i];
+    if (ch === "\\" && !inCode && stripped[i + 1] === "|") {
+      cur += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (ch === "|" && !inCode) {
+      cells.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
 }
 
 function isTableSeparator(line: string): boolean {
@@ -308,7 +361,364 @@ function parseBlocks(lines: string[], depth: number): MarkdownBlock[] {
   return blocks;
 }
 
-export function parseMarkdownBlocks(input: string): MarkdownBlock[] {
+const BUILTIN_MENTION_ALIASES: ReadonlyArray<{ alias: string; agentType: AgentType }> = [
+  { alias: "antigravity", agentType: "antigravity" },
+  { alias: "grok-build", agentType: "cursor" },
+  { alias: "cursor-cli", agentType: "cursor" },
+  { alias: "devin-cli", agentType: "devin" },
+  { alias: "opencode", agentType: "opencode" },
+  { alias: "cursor", agentType: "cursor" },
+  { alias: "codex", agentType: "codex" },
+  { alias: "cline", agentType: "cline" },
+  { alias: "devin", agentType: "devin" },
+  { alias: "grok", agentType: "cursor" },
+  { alias: "agy", agentType: "antigravity" },
+  { alias: "oc", agentType: "opencode" },
+];
+
+const INLINE_DOLLAR_SKILL_RE = /(?:^|[\s([{"'])(\$[a-zA-Z][a-zA-Z0-9_:-]*)(?=$|[\s.,!?;:)\]}"'])/g;
+const LINE_START_SLASH_SKILL_RE = /(?:^|\n)([ \t]*)(\/[a-zA-Z][a-zA-Z0-9_:-]*)(?=$|\s)/g;
+const IDENT_CHAR_RE = /[\p{L}\p{N}_]/u;
+
+export function findSkillTokensInText(
+  text: string,
+  allowLeadingSlash = true
+): SkillTextSpan[] {
+  if (!text || (!text.includes("/") && !text.includes("$"))) {
+    return [];
+  }
+  const spans: SkillTextSpan[] = [];
+
+  if (text.includes("/")) {
+    LINE_START_SLASH_SKILL_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = LINE_START_SLASH_SKILL_RE.exec(text)) !== null) {
+      const token = m[2];
+      const tokenStart = m.index + (m[0].length - token.length);
+      if (!allowLeadingSlash && m.index === 0 && !m[0].startsWith("\n")) {
+        continue;
+      }
+      spans.push({
+        start: tokenStart,
+        end: tokenStart + token.length,
+        prefix: "/",
+        name: token.slice(1),
+        raw: token,
+      });
+    }
+  }
+
+  if (text.includes("$")) {
+    INLINE_DOLLAR_SKILL_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = INLINE_DOLLAR_SKILL_RE.exec(text)) !== null) {
+      const token = m[1];
+      const tokenStart = m.index + (m[0].length - token.length);
+      spans.push({
+        start: tokenStart,
+        end: tokenStart + token.length,
+        prefix: "$",
+        name: token.slice(1),
+        raw: token,
+      });
+    }
+  }
+
+  if (spans.length <= 1) return spans;
+  spans.sort((a, b) => a.start - b.start || b.end - a.end);
+  const merged: SkillTextSpan[] = [];
+  for (const span of spans) {
+    const prev = merged[merged.length - 1];
+    if (!prev || span.start >= prev.end) {
+      merged.push(span);
+    }
+  }
+  return merged;
+}
+
+export function findAgentMentionsInText(text: string): AgentMentionTextSpan[] {
+  if (!text || !text.includes("@")) return [];
+  const spans: AgentMentionTextSpan[] = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const atIdx = text.indexOf("@", cursor);
+    if (atIdx === -1) break;
+    const prevCh = atIdx > 0 ? text[atIdx - 1] : "";
+    const precedingOk =
+      atIdx === 0 || (!IDENT_CHAR_RE.test(prevCh) && prevCh !== ".");
+    if (precedingOk) {
+      const tailLower = text.slice(atIdx + 1).toLowerCase();
+      let matched: { end: number; agentType: AgentType } | null = null;
+      for (const spec of BUILTIN_MENTION_ALIASES) {
+        if (tailLower.startsWith(spec.alias)) {
+          const end = atIdx + 1 + spec.alias.length;
+          const nextCh = end < text.length ? text[end] : "";
+          if (!nextCh || !IDENT_CHAR_RE.test(nextCh)) {
+            matched = { end, agentType: spec.agentType };
+            break;
+          }
+        }
+      }
+      if (matched) {
+        spans.push({
+          start: atIdx,
+          end: matched.end,
+          agentType: matched.agentType,
+          raw: text.slice(atIdx, matched.end),
+        });
+        cursor = matched.end;
+        continue;
+      }
+    }
+    cursor = atIdx + 1;
+  }
+  return spans;
+}
+
+function splitInlinesForAgentMentions(nodes: InlineNode[]): InlineNode[] {
+  const out: InlineNode[] = [];
+  for (const node of nodes) {
+    if (node.type === "text" && node.text.includes("@")) {
+      const spans = findAgentMentionsInText(node.text);
+      if (spans.length === 0) {
+        out.push(node);
+        continue;
+      }
+      let cursor = 0;
+      for (const span of spans) {
+        if (span.start > cursor) {
+          out.push({ type: "text", text: node.text.slice(cursor, span.start) });
+        }
+        out.push({
+          type: "agent_mention",
+          agentType: span.agentType,
+          raw: span.raw,
+        });
+        cursor = span.end;
+      }
+      if (cursor < node.text.length) {
+        out.push({ type: "text", text: node.text.slice(cursor) });
+      }
+      continue;
+    }
+    if (node.type === "bold" || node.type === "italic" || node.type === "strike") {
+      out.push({ ...node, children: splitInlinesForAgentMentions(node.children) });
+      continue;
+    }
+    out.push(node);
+  }
+  return out;
+}
+
+function splitInlinesForSkills(
+  nodes: InlineNode[],
+  atBlockStart: boolean
+): InlineNode[] {
+  const out: InlineNode[] = [];
+  for (let idx = 0; idx < nodes.length; idx += 1) {
+    const node = nodes[idx];
+    const isLeading = atBlockStart && idx === 0;
+    if (node.type === "text" && (node.text.includes("$") || node.text.includes("/"))) {
+      const spans = findSkillTokensInText(node.text, isLeading);
+      if (spans.length === 0) {
+        out.push(node);
+        continue;
+      }
+      let cursor = 0;
+      for (const span of spans) {
+        if (span.start > cursor) {
+          out.push({ type: "text", text: node.text.slice(cursor, span.start) });
+        }
+        out.push({
+          type: "skill_token",
+          prefix: span.prefix,
+          name: span.name,
+          raw: span.raw,
+        });
+        cursor = span.end;
+      }
+      if (cursor < node.text.length) {
+        out.push({ type: "text", text: node.text.slice(cursor) });
+      }
+      continue;
+    }
+    if (node.type === "bold" || node.type === "italic" || node.type === "strike") {
+      out.push({
+        ...node,
+        children: splitInlinesForSkills(node.children, isLeading),
+      });
+      continue;
+    }
+    out.push(node);
+  }
+  return out;
+}
+
+function applyOptionsToInlines(
+  nodes: InlineNode[],
+  options: MarkdownParseOptions,
+  atBlockStart: boolean
+): InlineNode[] {
+  let next = nodes;
+  if (options.highlightAgentMentions) {
+    next = splitInlinesForAgentMentions(next);
+  }
+  if (options.highlightSkills) {
+    next = splitInlinesForSkills(next, atBlockStart);
+  }
+  return next;
+}
+
+function applyOptionsToBlocks(
+  blocks: MarkdownBlock[],
+  options: MarkdownParseOptions
+): MarkdownBlock[] {
+  return blocks.map((block) => {
+    switch (block.type) {
+      case "heading":
+      case "paragraph":
+        return {
+          ...block,
+          inlines: applyOptionsToInlines(block.inlines, options, true),
+        };
+      case "bullet_list":
+      case "ordered_list":
+        return {
+          ...block,
+          items: block.items.map((item) => ({
+            ...item,
+            inlines: applyOptionsToInlines(item.inlines, options, true),
+          })),
+        };
+      case "blockquote":
+        return {
+          ...block,
+          blocks: applyOptionsToBlocks(block.blocks, options),
+        };
+      case "table":
+        return {
+          ...block,
+          headers: block.headers.map((c) => applyOptionsToInlines(c, options, true)),
+          rows: block.rows.map((r) =>
+            r.map((c) => applyOptionsToInlines(c, options, true))
+          ),
+        };
+      case "code_block":
+      case "hr":
+        return block;
+    }
+  });
+}
+
+function plainInlineText(nodes: InlineNode[]): string {
+  let out = "";
+  for (const node of nodes) {
+    switch (node.type) {
+      case "text":
+      case "code":
+        out += node.text;
+        break;
+      case "skill_token":
+      case "agent_mention":
+        out += node.raw;
+        break;
+      case "bold":
+      case "italic":
+      case "strike":
+        out += plainInlineText(node.children);
+        break;
+      case "link":
+      case "file_link":
+        out += plainInlineText(node.label);
+        break;
+    }
+  }
+  return out;
+}
+
+function escapeMarkdownTableCell(raw: string): string {
+  return raw
+    .replace(/\r\n?/g, "\n")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/\|/g, "\\|");
+}
+
+export function serializeTableMarkdown(
+  headers: InlineNode[][],
+  rows: InlineNode[][][]
+): string {
+  const maxRowCols = rows.reduce((max, r) => Math.max(max, r.length), 0);
+  const colCount = Math.max(headers.length, maxRowCols);
+  if (colCount === 0) return "";
+  const formatRow = (cells: InlineNode[][]) => {
+    const padded = Array.from({ length: colCount }, (_, idx) =>
+      cells[idx] ? escapeMarkdownTableCell(plainInlineText(cells[idx])) : ""
+    );
+    return `| ${padded.join(" | ")} |`;
+  };
+  const sep = `| ${Array.from({ length: colCount }, () => "---").join(" | ")} |`;
+  return [formatRow(headers), sep, ...rows.map(formatRow)].join("\n");
+}
+
+export function serializeBlockquoteText(blocks: MarkdownBlock[]): string {
+  const sections: string[] = [];
+  for (const block of blocks) {
+    switch (block.type) {
+      case "heading":
+      case "paragraph": {
+        const text = plainInlineText(block.inlines).trim();
+        if (text) sections.push(text);
+        break;
+      }
+      case "bullet_list": {
+        const lines = block.items.map((item) => {
+          const prefix =
+            item.task === true ? "- [x] " : item.task === false ? "- [ ] " : "- ";
+          return `${prefix}${plainInlineText(item.inlines).trim()}`;
+        });
+        if (lines.length > 0) sections.push(lines.join("\n"));
+        break;
+      }
+      case "ordered_list": {
+        const lines = block.items.map(
+          (item, idx) =>
+            `${block.start + idx}. ${plainInlineText(item.inlines).trim()}`
+        );
+        if (lines.length > 0) sections.push(lines.join("\n"));
+        break;
+      }
+      case "blockquote": {
+        const inner = serializeBlockquoteText(block.blocks);
+        if (inner) sections.push(inner);
+        break;
+      }
+      case "code_block": {
+        const trimmed = block.code.replace(/\n+$/, "");
+        if (trimmed) sections.push(trimmed);
+        break;
+      }
+      case "table": {
+        const tableMd = serializeTableMarkdown(block.headers, block.rows);
+        if (tableMd) sections.push(tableMd);
+        break;
+      }
+      case "hr":
+        sections.push("---");
+        break;
+    }
+  }
+  return sections.join("\n\n");
+}
+
+export function parseMarkdownBlocks(
+  input: string,
+  options?: MarkdownParseOptions
+): MarkdownBlock[] {
   const normalized = input.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  return parseBlocks(normalized.split("\n"), 0);
+  const blocks = parseBlocks(normalized.split("\n"), 0);
+  if (options?.highlightAgentMentions || options?.highlightSkills) {
+    return applyOptionsToBlocks(blocks, options);
+  }
+  return blocks;
 }

@@ -15,6 +15,11 @@ import {
   mergeTailMessages,
 } from "../lib/format";
 import {
+  agentDisplayName,
+  formatModelShortLabel,
+} from "../lib/agents";
+import {
+  extractQuestionsFromMessage,
   extractQuestionsFromPermission,
   type QuestionWizardDraft,
 } from "../lib/questions";
@@ -34,10 +39,12 @@ import {
   type Session,
   type SubagentInfo,
 } from "../types";
+import { CodingAgentIcon } from "./CodingAgentIcon";
 import { CollapsibleBlock } from "./CollapsibleBlock";
 import { MarkdownContent } from "./MarkdownContent";
 import { MarkdownFileChips } from "./MarkdownFileChips";
 import { MarkdownPanel } from "./MarkdownPanel";
+import { MessageQuestionsList } from "./MessageQuestionsList";
 import { extractMarkdownToolFiles } from "../lib/markdownFiles";
 import { PermissionCard } from "./PermissionCard";
 import { QuestionWizardCard } from "./QuestionWizardCard";
@@ -772,11 +779,18 @@ export function SubagentDetail({
             }
 
             const showToolBlock = !isUser && msg.toolName.trim().length > 0;
+            const messageQuestions = !isUser
+              ? extractQuestionsFromMessage(msg)
+              : null;
             const showMessageContent = shouldRenderMessageContent(
               msg,
               isUser,
               showToolBlock
             );
+            const resolvedMsgAgent = !isUser
+              ? msg.agentType || parentSession.agentType
+              : undefined;
+            const resolvedModelShort = formatModelShortLabel(msg.model);
 
             return (
               <div
@@ -790,6 +804,16 @@ export function SubagentDetail({
                     isUser ? "msg-bubble--user" : "msg-bubble--assistant"
                   }`}
                 >
+                  {!isUser && resolvedMsgAgent && (
+                    <div className="msg-assistant-header">
+                      <span className="msg-assistant-dot" aria-hidden="true" />
+                      <CodingAgentIcon agentType={resolvedMsgAgent} size={13} />
+                      <span className="msg-model-label">
+                        {resolvedModelShort || agentDisplayName(resolvedMsgAgent)}
+                      </span>
+                    </div>
+                  )}
+
                   {!isUser && msg.thinking.trim().length > 0 && (
                     <CollapsibleBlock
                       label="💭 Suy nghĩ"
@@ -809,15 +833,25 @@ export function SubagentDetail({
                     />
                   )}
 
-                  {showMessageContent &&
+                  {messageQuestions && messageQuestions.length > 0 ? (
+                    <MessageQuestionsList questions={messageQuestions} />
+                  ) : (
+                    showMessageContent &&
                     (isUser ? (
-                      <div>{msg.content}</div>
+                      <MarkdownContent
+                        content={msg.content}
+                        preserveLineBreaks
+                        highlightSkills
+                        highlightAgentMentions
+                        onOpenFileLink={handleOpenSubagentFile}
+                      />
                     ) : (
                       <MarkdownContent
                         content={msg.content}
                         onOpenFileLink={handleOpenSubagentFile}
                       />
-                    ))}
+                    ))
+                  )}
 
                   {msg.attachments.length > 0 && (
                     <div
@@ -844,7 +878,7 @@ export function SubagentDetail({
                   )}
                 </div>
 
-                {(msg.model ||
+                {(resolvedModelShort ||
                   msg.createdAt > 0 ||
                   (!isUser &&
                     voice.voiceSettings.enabled &&
@@ -852,7 +886,7 @@ export function SubagentDetail({
                     sanitizeForSpeech(msg.content, { lang: voice.voiceSettings.lang }).length >
                       0)) && (
                   <div className="msg-meta">
-                    {!isUser && msg.model && <span>{msg.model}</span>}
+                    {!isUser && resolvedModelShort && <span>{resolvedModelShort}</span>}
                     {msg.createdAt > 0 && (
                       <span>{formatTime(msg.createdAt)}</span>
                     )}

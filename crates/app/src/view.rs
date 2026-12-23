@@ -2455,6 +2455,7 @@ impl AgentDeskView {
                 cx,
             );
             input.set_single_line(true);
+            input.set_borderless(true);
             input.set_allow_empty_submit(true);
             input.set_clear_on_submit(false);
             input.set_on_escape(move |window, cx| {
@@ -2478,6 +2479,7 @@ impl AgentDeskView {
                 cx,
             );
             input.set_single_line(true);
+            input.set_borderless(true);
             input.set_allow_empty_submit(true);
             input.set_clear_on_submit(false);
             input.set_on_escape(move |window, cx| {
@@ -2501,6 +2503,7 @@ impl AgentDeskView {
                 cx,
             );
             input.set_single_line(true);
+            input.set_borderless(true);
             input.set_allow_empty_submit(true);
             input.set_clear_on_submit(false);
             input.set_on_escape(move |window, cx| {
@@ -6978,6 +6981,39 @@ impl AgentDeskView {
         cx.notify();
     }
 
+    pub(crate) fn handle_begin_new_session_draft_for_project(
+        &mut self,
+        project_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .state
+            .new_session_draft
+            .as_ref()
+            .is_some_and(|draft| draft.submitting)
+        {
+            let focus_handle = self.composer.read(cx).focus_handle().clone();
+            window.focus(&focus_handle);
+            return;
+        }
+        self.flush_wizard_input_to_draft(cx);
+        match self.state.begin_new_session_draft_for_project(project_name) {
+            Ok(()) => {
+                self.state.load_error = None;
+                self.sync_composer_state(cx);
+                self.sync_wizard_input_to_active_step(cx);
+                self.handle_voice_target_changed(cx);
+                let focus_handle = self.composer.read(cx).focus_handle().clone();
+                window.focus(&focus_handle);
+            }
+            Err(msg) => {
+                self.state.load_error = Some(msg);
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn handle_begin_new_session_draft_for_group(
         &mut self,
         project_name: &str,
@@ -11235,17 +11271,11 @@ impl AgentDeskView {
     pub(crate) fn render_draft_empty_state(&self, draft: &NewSessionDraft) -> Div {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let subtitle = new_session_header_subtitle(draft);
-        let is_special_draft = draft.branch_source.is_some() || draft.parent_session_id.is_some();
-        if !is_special_draft {
+        let Some(branch) = draft.branch_source.as_ref() else {
             return div().flex_1().min_h(px(0.0));
-        }
-
-        let heading = if draft.branch_source.is_some() {
-            "Branch new conversation".to_string()
-        } else {
-            "New Antigravity sub-session".to_string()
         };
-        let mut card = div()
+
+        let card = div()
             .w_full()
             .max_w(px(560.0))
             .p(px(20.0))
@@ -11261,16 +11291,15 @@ impl AgentDeskView {
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_primary)
-                    .child(heading),
+                    .child("Branch new conversation"),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
                     .child(format!("Workspace: {subtitle}")),
-            );
-        if let Some(branch) = draft.branch_source.as_ref() {
-            card = card.child(
+            )
+            .child(
                 div()
                     .px(px(10.0))
                     .py(px(8.0))
@@ -11288,20 +11317,6 @@ impl AgentDeskView {
                         branch.preview_snippet
                     )),
             );
-        } else if let Some(parent_title) = draft.parent_session_title.as_deref() {
-            card = card.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .bg(p.bg_raised)
-                    .text_xs()
-                    .text_color(p.text_secondary)
-                    .child(format!("Sub-session of \"{parent_title}\"")),
-            );
-        }
         div()
             .flex_1()
             .min_h(px(0.0))
@@ -16103,38 +16118,20 @@ impl AgentDeskView {
             .gap(px(7.0));
 
         if let Some(draft) = self.state.new_session_draft.as_ref()
-            && (draft.branch_source.is_some() || draft.parent_session_id.is_some())
+            && let Some(branch) = draft.branch_source.as_ref()
         {
-            let (badge_text, detail_text, cancel_text, cancel_id) =
-                if let Some(branch) = draft.branch_source.as_ref() {
-                    (
-                        "Branch",
-                        format!(
-                            "From \"{}\" (step #{}, {} messages) — {}",
-                            branch.session_title,
-                            branch.step_index,
-                            branch.snapshot_count,
-                            branch.preview_snippet
-                        ),
-                        "Cancel branch",
-                        "composer-cancel-branch-btn",
-                    )
-                } else if let Some(parent_title) = draft.parent_session_title.as_deref() {
-                    (
-                        "Sub-session",
-                        format!("Sub-session of \"{parent_title}\""),
-                        "Cancel",
-                        "composer-cancel-subsession-btn",
-                    )
-                } else {
-                    let group_label = draft.group_name.as_deref().unwrap_or("Group");
-                    (
-                        "Group",
-                        format!("New session in group \"{group_label}\""),
-                        "Cancel",
-                        "composer-cancel-grouped-draft-btn",
-                    )
-                };
+            let (badge_text, detail_text, cancel_text, cancel_id) = (
+                "Branch",
+                format!(
+                    "From \"{}\" (step #{}, {} messages) — {}",
+                    branch.session_title,
+                    branch.step_index,
+                    branch.snapshot_count,
+                    branch.preview_snippet
+                ),
+                "Cancel branch",
+                "composer-cancel-branch-btn",
+            );
 
             let mut cancel_btn = div()
                 .id(cancel_id)

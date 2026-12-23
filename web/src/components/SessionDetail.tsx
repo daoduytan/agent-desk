@@ -52,6 +52,7 @@ import {
   isPromptCapableAgent,
   modelsForAgent,
   partitionDeviceFilesForAgent,
+  formatModelShortLabel,
   resolveSessionModelForTargetAgent,
   SUPPORTED_AGENT_OPTIONS,
   supportsImagesForAgent,
@@ -70,6 +71,7 @@ import { useComposerAttachments } from "../lib/useComposerAttachments";
 import { useFileMentionPicker } from "../lib/useFileMentionPicker";
 import { formatJsonPretty, formatTime, mergeMessages } from "../lib/format";
 import {
+  extractQuestionsFromMessage,
   extractQuestionsFromPermission,
   type QuestionWizardDraft,
 } from "../lib/questions";
@@ -141,6 +143,7 @@ import { LabelColorPicker } from "./LabelColorPicker";
 import { MarkdownContent } from "./MarkdownContent";
 import { MarkdownFileChips } from "./MarkdownFileChips";
 import { MarkdownPanel } from "./MarkdownPanel";
+import { MessageQuestionsList } from "./MessageQuestionsList";
 import { extractMarkdownToolFiles } from "../lib/markdownFiles";
 import { PermissionCard } from "./PermissionCard";
 import { QuestionWizardCard } from "./QuestionWizardCard";
@@ -2729,11 +2732,23 @@ export function SessionDetail({
                   !isUser &&
                   msg.toolName.trim().length > 0 &&
                   !shouldHideRedundantSubagentToolBlock(msg);
+                const messageQuestions = !isUser
+                  ? extractQuestionsFromMessage(msg)
+                  : null;
                 const showMessageContent = shouldRenderMessageContent(
                   msg,
                   isUser,
                   showToolBlock
                 );
+                const resolvedMsgAgent = !isUser
+                  ? msg.agentType || session.agentType
+                  : undefined;
+                const resolvedModelShort = resolvedMsgAgent
+                  ? formatModelShortLabel(
+                      msg.model,
+                      modelsForAgent(modelsCatalog, resolvedMsgAgent, availableModels)
+                    )
+                  : formatModelShortLabel(msg.model, availableModels);
                 const key = streamItem.key;
 
                 return (
@@ -2748,6 +2763,16 @@ export function SessionDetail({
                         isUser ? "msg-bubble--user" : "msg-bubble--assistant"
                       }`}
                     >
+                      {!isUser && resolvedMsgAgent && (
+                        <div className="msg-assistant-header">
+                          <span className="msg-assistant-dot" aria-hidden="true" />
+                          <CodingAgentIcon agentType={resolvedMsgAgent} size={13} />
+                          <span className="msg-model-label">
+                            {resolvedModelShort || agentDisplayName(resolvedMsgAgent)}
+                          </span>
+                        </div>
+                      )}
+
                       {!isUser && msg.thinking.trim().length > 0 && (
                         <CollapsibleBlock
                           label="💭 Suy nghĩ"
@@ -2767,15 +2792,25 @@ export function SessionDetail({
                         />
                       )}
 
-                      {showMessageContent &&
+                      {messageQuestions && messageQuestions.length > 0 ? (
+                        <MessageQuestionsList questions={messageQuestions} />
+                      ) : (
+                        showMessageContent &&
                         (isUser ? (
-                          <div>{msg.content}</div>
+                          <MarkdownContent
+                            content={msg.content}
+                            preserveLineBreaks
+                            highlightSkills
+                            highlightAgentMentions
+                            onOpenFileLink={openFileInSplit}
+                          />
                         ) : (
                           <MarkdownContent
                             content={msg.content}
                             onOpenFileLink={openFileInSplit}
                           />
-                        ))}
+                        ))
+                      )}
 
                       <MessageAttachments
                         attachments={msg.attachments}
@@ -2798,7 +2833,7 @@ export function SessionDetail({
                             <span>{agentDisplayName(msg.agentType)}</span>
                           </span>
                         )}
-                      {!isUser && msg.model && <span>{msg.model}</span>}
+                      {!isUser && resolvedModelShort && <span>{resolvedModelShort}</span>}
                       {msg.createdAt > 0 && <span>{formatTime(msg.createdAt)}</span>}
                       {canBranchFromSession && (
                         <button
@@ -2847,7 +2882,13 @@ export function SessionDetail({
                 {showStreamingUserPrompt && (
                   <div className="msg-row msg-row--user">
                     <div className="msg-bubble msg-bubble--user">
-                      {streamingTurn.userPrompt}
+                      <MarkdownContent
+                        content={streamingTurn.userPrompt}
+                        preserveLineBreaks
+                        highlightSkills
+                        highlightAgentMentions
+                        onOpenFileLink={openFileInSplit}
+                      />
                       <MessageAttachments
                         attachments={streamingTurn.attachments ?? []}
                         sessionId={session.id}
@@ -2861,6 +2902,11 @@ export function SessionDetail({
 
                 <StreamingTurnView
                   turn={streamingTurn}
+                  agentType={session.agentType}
+                  modelLabel={formatModelShortLabel(
+                    session.model,
+                    modelsForAgent(modelsCatalog, session.agentType, availableModels)
+                  )}
                   onOpenFileLink={openFileInSplit}
                 />
               </>
