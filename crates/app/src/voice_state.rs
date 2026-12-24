@@ -633,12 +633,31 @@ impl DesktopVoiceState {
         })
     }
 
+    #[cfg(test)]
     pub fn plan_snapshot_diff_speech(
         &mut self,
         sessions: &[Session],
         permissions: &[PendingPermissionInfo],
         session_errors: &HashMap<String, String>,
         active_target: Option<&VoiceTarget>,
+    ) -> Vec<PlannedSpeech> {
+        let empty = HashSet::new();
+        self.plan_snapshot_diff_speech_with_active_turns(
+            sessions,
+            permissions,
+            session_errors,
+            active_target,
+            &empty,
+        )
+    }
+
+    pub fn plan_snapshot_diff_speech_with_active_turns(
+        &mut self,
+        sessions: &[Session],
+        permissions: &[PendingPermissionInfo],
+        session_errors: &HashMap<String, String>,
+        active_target: Option<&VoiceTarget>,
+        active_turn_ids: &HashSet<String>,
     ) -> Vec<PlannedSpeech> {
         if !self.initialized {
             self.seed_from_snapshot(sessions, permissions);
@@ -654,7 +673,11 @@ impl DesktopVoiceState {
         for sess in sessions {
             current_sids.insert(sess.id.clone());
             let prev = self.prev_session_statuses.get(&sess.id).copied();
-            let next = sess.status;
+            let next = if active_turn_ids.contains(&sess.id) {
+                SessionStatus::Running
+            } else {
+                sess.status
+            };
 
             if self.realtime_handled_targets.contains(&sess.id) {
                 if !is_active_status(next) {
@@ -1029,6 +1052,54 @@ mod tests {
                 )
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn snapshot_idle_while_local_turn_is_streaming_does_not_announce_completion() {
+        let settings = VoiceSettings {
+            enabled: true,
+            completion_verbosity: VoiceCompletionVerbosity::Brief,
+            lang: VoiceLang::ViVn,
+            ..VoiceSettings::default()
+        };
+        let mut voice = DesktopVoiceState::new(settings);
+
+        let initial = vec![make_session("s1", SessionStatus::Idle, 100)];
+        voice.seed_from_snapshot(&initial, &[]);
+
+        // User sends a message -> TurnStarted runs before disk snapshot flips to Running.
+        voice.record_turn_started("s1");
+
+        let mut stale_idle = make_session("s1", SessionStatus::Idle, 100);
+        stale_idle.summary = "Tin nhắn người dùng vừa gửi".to_string();
+        let active_target = VoiceTarget::Session {
+            session_id: "s1".to_string(),
+        };
+        let active_turns = HashSet::from(["s1".to_string()]);
+
+        let planned = voice.plan_snapshot_diff_speech_with_active_turns(
+            &[stale_idle.clone()],
+            &[],
+            &HashMap::new(),
+            Some(&active_target),
+            &active_turns,
+        );
+        assert!(
+            planned.is_empty(),
+            "stale Idle snapshot must not announce completion while local turn is streaming"
+        );
+
+        // Once the turn genuinely completes on TurnCompleted, announcement fires once.
+        let completed = voice.plan_turn_completed_speech(
+            "s1",
+            false,
+            None,
+            Some("Agent đã trả lời xong."),
+            Some(&stale_idle),
+            Some(&active_target),
+        );
+        assert_eq!(completed.len(), 1);
+        assert!(completed[0].text.contains("Agent đã trả lời xong."));
     }
 
     #[test]

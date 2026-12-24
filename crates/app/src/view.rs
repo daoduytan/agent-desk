@@ -3889,12 +3889,18 @@ impl AgentDeskView {
                 let voice_target = resolve_active_voice_target(&self.state);
                 let voice_perms: Vec<PendingPermissionInfo> =
                     self.state.pending_permissions.values().cloned().collect();
-                let planned_voice = self.state.voice.plan_snapshot_diff_speech(
-                    &self.state.snapshot.sessions,
-                    &voice_perms,
-                    &self.state.session_errors,
-                    voice_target.as_ref(),
-                );
+                let active_turn_ids: HashSet<String> =
+                    self.state.streaming_turns.keys().cloned().collect();
+                let planned_voice = self
+                    .state
+                    .voice
+                    .plan_snapshot_diff_speech_with_active_turns(
+                        &self.state.snapshot.sessions,
+                        &voice_perms,
+                        &self.state.session_errors,
+                        voice_target.as_ref(),
+                        &active_turn_ids,
+                    );
                 self.dispatch_planned_voice_speech(planned_voice);
                 if let Some((loaded_sid, msg_res)) = loaded_messages
                     && self.state.selected_session_id.as_deref() == Some(loaded_sid.as_str())

@@ -135,3 +135,32 @@ test("snapshot diff detects external subagent completion and new permissions wit
   assert.equal(seen.mark("c"), true);
   assert.equal(seen.mark("a"), true);
 });
+
+test("stale idle snapshot arriving right after onTurnStarted does not emit false completion", () => {
+  const tracker = createVoiceEventTracker();
+  tracker.seedFromSnapshot([makeSession({ id: "s1", status: "idle", updatedAt: 1000 })], []);
+
+  // User sends a message -> WS delivers turn_started before an in-flight /api/state returns.
+  tracker.onTurnStarted("s1");
+
+  // Stale snapshot still says idle -> must NOT announce completion.
+  const staleEvents = tracker.onSnapshotLoaded(
+    [makeSession({ id: "s1", status: "idle", summary: "Prompt người dùng", updatedAt: 1000 })],
+    []
+  );
+  assert.deepEqual(staleEvents, []);
+
+  // Once a snapshot catches up to running, subsequent idle IS a real completion.
+  const runningSnap = tracker.onSnapshotLoaded(
+    [makeSession({ id: "s1", status: "running", updatedAt: 1100 })],
+    []
+  );
+  assert.deepEqual(runningSnap, []);
+
+  const doneSnap = tracker.onSnapshotLoaded(
+    [makeSession({ id: "s1", status: "idle", summary: "Đã xong", updatedAt: 1500 })],
+    []
+  );
+  assert.equal(doneSnap.length, 1);
+  assert.equal(doneSnap[0].kind, "completed");
+});

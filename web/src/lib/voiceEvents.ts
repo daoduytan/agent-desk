@@ -96,6 +96,7 @@ export function createVoiceEventTracker(): VoiceEventTracker {
   const prevSubagentStatuses = new Map<string, string>();
   const prevPermissionIds = new Set<string>();
   const realtimeHandledTargets = new Set<string>();
+  const realtimeActiveTurnIds = new Set<string>();
 
   function recordBaseline(sessions: Session[], permissions: PendingPermissionInfo[]): void {
     prevStatuses.clear();
@@ -116,6 +117,7 @@ export function createVoiceEventTracker(): VoiceEventTracker {
     seedFromSnapshot(sessions, permissions) {
       recordBaseline(sessions, permissions);
       realtimeHandledTargets.clear();
+      realtimeActiveTurnIds.clear();
       initialized = true;
     },
 
@@ -123,6 +125,7 @@ export function createVoiceEventTracker(): VoiceEventTracker {
       const sid = sessionId.trim();
       if (!sid) return;
       realtimeHandledTargets.delete(sid);
+      realtimeActiveTurnIds.add(sid);
       prevStatuses.set(sid, "running");
     },
 
@@ -130,6 +133,7 @@ export function createVoiceEventTracker(): VoiceEventTracker {
       const sid = sessionId.trim();
       if (!sid) return [];
       realtimeTurnSeq += 1;
+      realtimeActiveTurnIds.delete(sid);
       realtimeHandledTargets.add(sid);
       if (cancelled) {
         prevStatuses.set(sid, "idle");
@@ -202,6 +206,13 @@ export function createVoiceEventTracker(): VoiceEventTracker {
           } else {
             prevStatuses.set(s.id, next);
           }
+        } else if (realtimeActiveTurnIds.has(s.id)) {
+          if (isActiveStatus(next)) {
+            realtimeActiveTurnIds.delete(s.id);
+            prevStatuses.set(s.id, next);
+          } else {
+            prevStatuses.set(s.id, "running");
+          }
         } else {
           if (prev && isActiveStatus(prev) && !isActiveStatus(next)) {
             if (next === "error") {
@@ -260,6 +271,7 @@ export function createVoiceEventTracker(): VoiceEventTracker {
         if (!currentSessionIds.has(sid)) {
           prevStatuses.delete(sid);
           realtimeHandledTargets.delete(sid);
+          realtimeActiveTurnIds.delete(sid);
         }
       }
       for (const key of Array.from(prevSubagentStatuses.keys())) {
