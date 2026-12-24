@@ -1,5 +1,6 @@
 use std::collections::{HashSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -18,11 +19,14 @@ use crate::workspace::load_workspace_snapshot_with_store;
 use super::FeatureError;
 use super::compiler::{build_task_prompt, compile_feature_run, compile_single_task_run};
 use super::models::{
-    Feature, FeatureAdvanceMode, FeatureTask, FeatureTaskStatus, FeatureView,
+    Feature, FeatureAdvanceMode, FeatureStartMode, FeatureTask, FeatureTaskStatus, FeatureView,
     MAX_FEATURE_TITLE_CHARS, MAX_TASK_TITLE_CHARS, new_feature_id, new_task_id,
     normalize_task_orders,
 };
-use super::planner::{build_planning_prompt, parse_planned_tasks};
+use super::planner::{
+    build_brainstorm_kickoff_prompt, build_planning_prompt, build_planning_prompt_from_spec,
+    build_spec_draft_prompt, extract_spec_markdown, parse_planned_tasks,
+};
 use super::store::{
     delete_feature as store_delete_feature, get_feature, list_features, upsert_feature,
 };
@@ -52,6 +56,25 @@ pub struct CreateFeatureInput {
     pub auto_approve: bool,
     #[serde(default)]
     pub auto_plan: Option<bool>,
+    #[serde(default)]
+    pub start_mode: Option<FeatureStartMode>,
+}
+
+/// Launcher used by [`FeatureManager`] to open a normal interactive chat session
+/// for brainstorming before any task plan is generated.
+pub trait FeatureBrainstormLauncher: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    fn start_brainstorm_session(
+        &self,
+        workspace_path: &str,
+        title: &str,
+        group_id: &str,
+        agent_type: AgentType,
+        model: &str,
+        auto_approve: bool,
+        prompt: &str,
+        now_ms: i64,
+    ) -> Result<String, String>;
 }
 
 /// Request payload for updating an existing [`Feature`].
@@ -176,6 +199,7 @@ enum PlanningReconcileAction {
 pub struct FeatureManager {
     settings_store: Arc<SettingsStore>,
     workflow_engine: Arc<WorkflowEngine>,
+    brainstorm_launcher: RwLock<Option<Arc<dyn FeatureBrainstormLauncher>>>,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     mu: Mutex<ManagerState>,
 }
@@ -191,11 +215,28 @@ impl FeatureManager {
         let manager = Arc::new(Self {
             settings_store,
             workflow_engine: Arc::clone(&workflow_engine),
+            brainstorm_launcher: RwLock::new(None),
             on_change,
             mu: Mutex::new(ManagerState::default()),
         });
         workflow_engine.set_task_hook(manager.clone());
         manager
+    }
+
+    /// Installs the launcher used to open interactive brainstorm chat sessions.
+    pub fn set_brainstorm_launcher(&self, launcher: Arc<dyn FeatureBrainstormLauncher>) {
+        let mut slot = self
+            .brainstorm_launcher
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        *slot = Some(launcher);
+    }
+
+    fn brainstorm_launcher(&self) -> Option<Arc<dyn FeatureBrainstormLauncher>> {
+        self.brainstorm_launcher
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     fn lock_mu(&self) -> MutexGuard<'_, ManagerState> {
@@ -212,6 +253,10 @@ impl FeatureManager {
         let plan_id = feature.planning_run_id.trim();
         if !plan_id.is_empty() {
             return self.workflow_engine.get_run(plan_id).ok().map(|r| r.status);
+        }
+        let spec_id = feature.spec_draft_run_id.trim();
+        if !spec_id.is_empty() {
+            return self.workflow_engine.get_run(spec_id).ok().map(|r| r.status);
         }
         let active_id = feature.active_run_id.trim();
         if !active_id.is_empty() {
@@ -257,7 +302,7 @@ impl FeatureManager {
         id: &str,
     ) -> Result<(Feature, StartingGuard<'_>), FeatureError> {
         let fid = id.trim().to_string();
-        let (plan_id, active_id) = {
+        let (plan_id, spec_id, active_id) = {
             let guard = self.lock_mu();
             if guard.starting_features.contains(&fid) {
                 return Err(feature_busy_error());
@@ -265,11 +310,15 @@ impl FeatureManager {
             let feature = self.load_feature_or_err(&fid)?;
             (
                 feature.planning_run_id.trim().to_string(),
+                feature.spec_draft_run_id.trim().to_string(),
                 feature.active_run_id.trim().to_string(),
             )
         };
 
-        if self.is_run_active(&plan_id) || self.is_run_active(&active_id) {
+        if self.is_run_active(&plan_id)
+            || self.is_run_active(&spec_id)
+            || self.is_run_active(&active_id)
+        {
             return Err(feature_busy_error());
         }
 
@@ -278,7 +327,10 @@ impl FeatureManager {
             return Err(feature_busy_error());
         }
         let feature = self.load_feature_or_err(&fid)?;
-        if feature.planning_run_id.trim() != plan_id || feature.active_run_id.trim() != active_id {
+        if feature.planning_run_id.trim() != plan_id
+            || feature.spec_draft_run_id.trim() != spec_id
+            || feature.active_run_id.trim() != active_id
+        {
             return Err(feature_busy_error());
         }
         guard.starting_features.insert(fid.clone());
@@ -456,8 +508,25 @@ impl FeatureManager {
         }
         self.notify_changed();
 
-        if input.auto_plan.unwrap_or(true) {
-            match self.trigger_plan(&fid, None, now_ms) {
+        let start_mode = resolve_start_mode(input.start_mode, input.auto_plan);
+        match start_mode {
+            FeatureStartMode::Brainstorm => match self.start_brainstorm(&fid, now_ms) {
+                Ok(view) => return Ok(view),
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    let updated = {
+                        let _guard = self.lock_mu();
+                        let mut current = self.load_feature_or_err(&fid)?;
+                        current.spec_error = err_msg;
+                        current.updated_at_ms = now_ms;
+                        upsert_feature(&self.settings_store, &current)?;
+                        current
+                    };
+                    self.notify_changed();
+                    return Ok(self.build_view(updated));
+                }
+            },
+            FeatureStartMode::QuickPlan => match self.trigger_plan(&fid, None, now_ms) {
                 Ok(view) => return Ok(view),
                 Err(err) => {
                     let err_msg = err.to_string();
@@ -472,7 +541,8 @@ impl FeatureManager {
                     self.notify_changed();
                     return Ok(self.build_view(updated));
                 }
-            }
+            },
+            FeatureStartMode::Manual => {}
         }
 
         Ok(self.build_view(feature))
@@ -599,10 +669,357 @@ impl FeatureManager {
     /// on parse failure or step error existing `Draft` tasks are preserved and `plan_error` is
     /// recorded. The feature title is only updated from the plan draft when blank or still equal
     /// to the auto-derived requirement placeholder.
+    /// Opens a normal interactive chat session for brainstorming this feature.
+    ///
+    /// Preserves any existing `spec_markdown` draft while resetting `spec_approved` to `false`.
+    pub fn start_brainstorm(&self, id: &str, now_ms: i64) -> Result<FeatureView, FeatureError> {
+        let fid = id.trim().to_string();
+        let (mut feature, guard) = self.ensure_not_busy_and_reserve(&fid)?;
+        if feature.confirmed {
+            drop(guard);
+            return Err(FeatureError::InvalidTransition {
+                code: "feature_already_confirmed",
+                message: "Cannot start brainstorming for a confirmed feature".to_string(),
+            });
+        }
+
+        let Some(launcher) = self.brainstorm_launcher() else {
+            drop(guard);
+            return Err(FeatureError::Conflict {
+                code: "brainstorm_unavailable",
+                message: "Brainstorm launcher is not configured".to_string(),
+            });
+        };
+
+        let group_id = self
+            .ensure_feature_group(&feature, now_ms)
+            .unwrap_or_else(|| feature.group_id.clone());
+        let prompt = build_brainstorm_kickoff_prompt(&feature.requirement, &feature.title);
+        let session_title = truncate_chars(
+            &format!("Brainstorm: {}", feature.title.trim()),
+            MAX_WORKFLOW_NAME_CHARS,
+        )
+        .trim_end()
+        .to_string();
+
+        let session_id = match launcher.start_brainstorm_session(
+            &feature.workspace_path,
+            &session_title,
+            &group_id,
+            feature.default_agent.clone(),
+            &feature.default_model,
+            feature.auto_approve,
+            &prompt,
+            now_ms,
+        ) {
+            Ok(sid) if !sid.trim().is_empty() => sid.trim().to_string(),
+            Ok(_) => {
+                drop(guard);
+                return Err(FeatureError::Conflict {
+                    code: "brainstorm_failed",
+                    message: "Brainstorm launcher returned an empty session ID".to_string(),
+                });
+            }
+            Err(err) => {
+                drop(guard);
+                return Err(FeatureError::Conflict {
+                    code: "brainstorm_failed",
+                    message: err,
+                });
+            }
+        };
+
+        {
+            let _mu = self.lock_mu();
+            feature = self.load_feature_or_err(&fid)?;
+            feature.brainstorm_session_id = session_id;
+            if !group_id.trim().is_empty() {
+                feature.group_id = group_id;
+            }
+            feature.spec_approved = false;
+            feature.spec_approved_at_ms = None;
+            feature.spec_error.clear();
+            feature.updated_at_ms = now_ms;
+            upsert_feature(&self.settings_store, &feature)?;
+        }
+        drop(guard);
+
+        self.notify_changed();
+        self.get_view(&fid)
+    }
+
+    /// Triggers a single-step workflow run that continues `brainstorm_session_id` to
+    /// summarize the discussion into `spec_markdown`.
+    pub fn draft_spec(
+        &self,
+        id: &str,
+        note: Option<&str>,
+        now_ms: i64,
+    ) -> Result<FeatureView, FeatureError> {
+        let note_str = note.unwrap_or("");
+        if note_str.contains('\0') {
+            return Err(invalid_input_nul("Spec draft note"));
+        }
+
+        let fid = id.trim().to_string();
+        let (mut feature, guard) = self.ensure_not_busy_and_reserve(&fid)?;
+        if feature.confirmed {
+            drop(guard);
+            return Err(FeatureError::InvalidTransition {
+                code: "feature_already_confirmed",
+                message: "Cannot draft spec for a confirmed feature".to_string(),
+            });
+        }
+
+        let brainstorm_sid = feature.brainstorm_session_id.trim().to_string();
+        if brainstorm_sid.is_empty() {
+            drop(guard);
+            return Err(FeatureError::InvalidTransition {
+                code: "missing_brainstorm_session",
+                message: "Start a brainstorm chat session before drafting a spec".to_string(),
+            });
+        }
+
+        let prev_spec_error = feature.spec_error.clone();
+        let prev_spec_run_id = feature.spec_draft_run_id.clone();
+        {
+            let _mu = self.lock_mu();
+            feature.spec_error.clear();
+            feature.spec_draft_run_id.clear();
+            feature.updated_at_ms = now_ms;
+            upsert_feature(&self.settings_store, &feature)?;
+        }
+
+        let prompt = build_spec_draft_prompt(&feature.requirement, &feature.title, note_str);
+        let run_name = truncate_chars(
+            &format!("Spec: {}", feature.title.trim()),
+            MAX_WORKFLOW_NAME_CHARS,
+        )
+        .trim_end()
+        .to_string();
+
+        let start_input = StartRunInput {
+            name: run_name,
+            workspace_path: feature.workspace_path.clone(),
+            project_name: feature.project_name.clone(),
+            feature_id: feature.id.clone(),
+            is_feature_spec_draft: true,
+            default_agent: Some(feature.default_agent.clone()),
+            auto_approve: Some(feature.auto_approve),
+            input_title: feature.title.clone(),
+            input_description: feature.requirement.clone(),
+            steps: vec![WorkflowStepSpec {
+                title: "Draft design spec".to_string(),
+                kind: WorkflowStepKind::AgentPrompt,
+                prompt,
+                session_mode: Some(WorkflowSessionMode::Existing),
+                target_session_id: brainstorm_sid,
+                agent_type: Some(feature.default_agent.clone()),
+                model: feature.default_model.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let run = match self.workflow_engine.start_run(start_input, now_ms) {
+            Ok(run) => run,
+            Err(err) => {
+                {
+                    let _mu = self.lock_mu();
+                    if let Ok(mut current) = self.load_feature_or_err(&fid) {
+                        current.spec_error = prev_spec_error;
+                        current.spec_draft_run_id = prev_spec_run_id;
+                        let _ = upsert_feature(&self.settings_store, &current);
+                    }
+                }
+                drop(guard);
+                return Err(err.into());
+            }
+        };
+
+        {
+            let mu = self.lock_mu();
+            if run.status.is_active()
+                && !mu.terminal_runs.contains(&run.id)
+                && let Ok(mut current) = self.load_feature_or_err(&fid)
+            {
+                current.spec_draft_run_id = run.id.clone();
+                current.updated_at_ms = now_ms;
+                upsert_feature(&self.settings_store, &current)?;
+            }
+        }
+        drop(guard);
+
+        self.notify_changed();
+        self.get_view(&fid)
+    }
+
+    /// Saves manual edits to `spec_markdown`. Editing after approval resets `spec_approved`.
+    pub fn update_spec(
+        &self,
+        id: &str,
+        spec_markdown: &str,
+        now_ms: i64,
+    ) -> Result<FeatureView, FeatureError> {
+        if spec_markdown.contains('\0') {
+            return Err(invalid_input_nul("Spec markdown"));
+        }
+
+        let fid = id.trim();
+        let updated = {
+            let _guard = self.lock_mu();
+            let mut feature = self.load_feature_or_err(fid)?;
+            if feature.confirmed {
+                return Err(FeatureError::InvalidTransition {
+                    code: "feature_already_confirmed",
+                    message: "Cannot edit spec for a confirmed feature".to_string(),
+                });
+            }
+            let next = spec_markdown.trim().to_string();
+            if next != feature.spec_markdown.trim() {
+                feature.spec_markdown = next;
+                feature.spec_approved = false;
+                feature.spec_approved_at_ms = None;
+                feature.spec_error.clear();
+                feature.updated_at_ms = now_ms;
+                upsert_feature(&self.settings_store, &feature)?;
+            }
+            feature
+        };
+
+        self.notify_changed();
+        Ok(self.build_view(updated))
+    }
+
+    /// Approves the current non-empty `spec_markdown`, unlocking spec-driven task generation.
+    pub fn approve_spec(&self, id: &str, now_ms: i64) -> Result<FeatureView, FeatureError> {
+        let fid = id.trim().to_string();
+        let (mut feature, guard) = self.ensure_not_busy_and_reserve(&fid)?;
+        if feature.confirmed {
+            drop(guard);
+            return Err(FeatureError::InvalidTransition {
+                code: "feature_already_confirmed",
+                message: "Cannot approve spec for a confirmed feature".to_string(),
+            });
+        }
+        if feature.spec_markdown.trim().is_empty() {
+            drop(guard);
+            return Err(FeatureError::InvalidInput {
+                code: "empty_spec",
+                message: "Draft a design spec before approving".to_string(),
+            });
+        }
+
+        {
+            let _mu = self.lock_mu();
+            feature.spec_approved = true;
+            feature.spec_approved_at_ms = Some(now_ms);
+            feature.spec_error.clear();
+            feature.updated_at_ms = now_ms;
+            upsert_feature(&self.settings_store, &feature)?;
+        }
+        drop(guard);
+
+        self.notify_changed();
+        self.get_view(&fid)
+    }
+
+    /// Writes `spec_markdown` to `<workspace>/docs/superpowers/specs/YYYY-MM-DD-<slug>-design.md`
+    /// and returns `(updated_view, relative_exported_path)`.
+    pub fn export_spec_to_repo(
+        &self,
+        id: &str,
+        now_ms: i64,
+    ) -> Result<(FeatureView, String), FeatureError> {
+        let fid = id.trim();
+        let feature = {
+            let _guard = self.lock_mu();
+            self.load_feature_or_err(fid)?
+        };
+        if feature.spec_markdown.trim().is_empty() {
+            return Err(FeatureError::InvalidInput {
+                code: "empty_spec",
+                message: "Cannot export an empty spec".to_string(),
+            });
+        }
+
+        let workspace_dir = PathBuf::from(feature.workspace_path.trim());
+        if feature.workspace_path.trim().is_empty() || !workspace_dir.is_dir() {
+            return Err(FeatureError::InvalidInput {
+                code: "invalid_workspace",
+                message: "Workspace directory does not exist".to_string(),
+            });
+        }
+
+        let specs_dir = workspace_dir.join("docs").join("superpowers").join("specs");
+        std::fs::create_dir_all(&specs_dir).map_err(|err| FeatureError::InvalidInput {
+            code: "export_failed",
+            message: format!("Failed to create specs directory: {err}"),
+        })?;
+        let canonical_specs_dir =
+            std::fs::canonicalize(&specs_dir).map_err(|err| FeatureError::InvalidInput {
+                code: "export_failed",
+                message: format!("Failed to resolve specs directory: {err}"),
+            })?;
+
+        let rel_path = resolve_export_rel_path(
+            &canonical_specs_dir,
+            &feature.title,
+            &feature.spec_exported_path,
+            now_ms,
+        )?;
+        let target_file = workspace_dir.join(&rel_path);
+        let file_name = target_file
+            .file_name()
+            .ok_or_else(|| FeatureError::InvalidInput {
+                code: "invalid_export_path",
+                message: "Export path must have a valid filename".to_string(),
+            })?;
+        let safe_target = canonical_specs_dir.join(file_name);
+        if !safe_target.starts_with(&canonical_specs_dir) {
+            return Err(FeatureError::InvalidInput {
+                code: "invalid_export_path",
+                message: "Export path escapes docs/superpowers/specs/".to_string(),
+            });
+        }
+
+        let mut content = feature.spec_markdown.trim().to_string();
+        content.push('\n');
+        std::fs::write(&safe_target, content).map_err(|err| FeatureError::InvalidInput {
+            code: "export_failed",
+            message: format!("Failed to write spec file: {err}"),
+        })?;
+
+        let updated = {
+            let _guard = self.lock_mu();
+            let mut current = self.load_feature_or_err(fid)?;
+            current.spec_exported_path = rel_path.clone();
+            current.updated_at_ms = now_ms;
+            upsert_feature(&self.settings_store, &current)?;
+            current
+        };
+        self.notify_changed();
+        Ok((self.build_view(updated), rel_path))
+    }
+
     pub fn trigger_plan(
         &self,
         id: &str,
         note: Option<&str>,
+        now_ms: i64,
+    ) -> Result<FeatureView, FeatureError> {
+        self.trigger_plan_with_options(id, note, false, now_ms)
+    }
+
+    /// Triggers AI task breakdown for an unconfirmed feature.
+    ///
+    /// When the feature has a `brainstorm_session_id` and `!spec_approved`, this returns
+    /// `InvalidTransition("spec_not_approved")` unless `skip_spec_check` is `true`.
+    pub fn trigger_plan_with_options(
+        &self,
+        id: &str,
+        note: Option<&str>,
+        skip_spec_check: bool,
         now_ms: i64,
     ) -> Result<FeatureView, FeatureError> {
         let note_str = note.unwrap_or("");
@@ -619,6 +1036,17 @@ impl FeatureManager {
                 message: "Cannot re-analyze a confirmed feature".to_string(),
             });
         }
+        if !skip_spec_check
+            && !feature.brainstorm_session_id.trim().is_empty()
+            && !feature.spec_approved
+        {
+            drop(guard);
+            return Err(FeatureError::InvalidTransition {
+                code: "spec_not_approved",
+                message: "Approve the design spec before generating tasks, or skip to Quick Plan"
+                    .to_string(),
+            });
+        }
 
         let prev_plan_error = feature.plan_error.clone();
         let prev_planning_run_id = feature.planning_run_id.clone();
@@ -630,7 +1058,19 @@ impl FeatureManager {
             upsert_feature(&self.settings_store, &feature)?;
         }
 
-        let prompt = build_planning_prompt(&feature.requirement, &feature.title, note_str);
+        let prompt = if !skip_spec_check
+            && feature.spec_approved
+            && !feature.spec_markdown.trim().is_empty()
+        {
+            build_planning_prompt_from_spec(
+                &feature.requirement,
+                &feature.title,
+                &feature.spec_markdown,
+                note_str,
+            )
+        } else {
+            build_planning_prompt(&feature.requirement, &feature.title, note_str)
+        };
         let plan_name = truncate_chars(
             &format!("Plan: {}", feature.title.trim()),
             MAX_WORKFLOW_NAME_CHARS,
@@ -1294,6 +1734,7 @@ impl FeatureManager {
         };
 
         let mut plan_actions: Vec<(String, String, PlanningReconcileAction)> = Vec::new();
+        let mut spec_actions: Vec<(String, String, PlanningReconcileAction)> = Vec::new();
         let mut exec_clears: Vec<(String, String)> = Vec::new();
 
         for feature in features {
@@ -1327,6 +1768,36 @@ impl FeatureManager {
                 }
             }
 
+            let spec_id = feature.spec_draft_run_id.trim().to_string();
+            if !spec_id.is_empty() {
+                let action = match self.workflow_engine.get_run(&spec_id) {
+                    Ok(run) => match run.status {
+                        WorkflowRunStatus::Running | WorkflowRunStatus::WaitingCheckpoint => {
+                            PlanningReconcileAction::Keep
+                        }
+                        WorkflowRunStatus::Paused => PlanningReconcileAction::CancelAndSetError {
+                            run_id: spec_id.clone(),
+                            error: ERR_INTERRUPTED_ON_RESTART.to_string(),
+                        },
+                        WorkflowRunStatus::Completed => PlanningReconcileAction::ClearOnly,
+                        WorkflowRunStatus::Failed | WorkflowRunStatus::Cancelled => {
+                            let err = if !run.error_message.trim().is_empty() {
+                                run.error_message.trim().to_string()
+                            } else {
+                                ERR_INTERRUPTED_ON_RESTART.to_string()
+                            };
+                            PlanningReconcileAction::SetError { error: err }
+                        }
+                    },
+                    Err(_) => PlanningReconcileAction::SetError {
+                        error: ERR_INTERRUPTED_ON_RESTART.to_string(),
+                    },
+                };
+                if !matches!(action, PlanningReconcileAction::Keep) {
+                    spec_actions.push((feature.id.clone(), spec_id, action));
+                }
+            }
+
             let active_id = feature.active_run_id.trim().to_string();
             if !active_id.is_empty() {
                 let still_active = self
@@ -1339,8 +1810,8 @@ impl FeatureManager {
             }
         }
 
-        // Cancel paused planning runs outside `self.mu`.
-        for (_, _, action) in &plan_actions {
+        // Cancel paused planning/spec-draft runs outside `self.mu`.
+        for (_, _, action) in plan_actions.iter().chain(spec_actions.iter()) {
             if let PlanningReconcileAction::CancelAndSetError { run_id, .. } = action {
                 let _ = self.workflow_engine.cancel_run(
                     run_id,
@@ -1370,6 +1841,33 @@ impl FeatureManager {
                     | PlanningReconcileAction::SetError { error } => {
                         if feature.plan_error.trim().is_empty() {
                             feature.plan_error = error;
+                            row_changed = true;
+                        }
+                    }
+                }
+                if row_changed {
+                    feature.updated_at_ms = now_ms;
+                    if upsert_feature(&self.settings_store, &feature).is_ok() {
+                        changed = true;
+                    }
+                }
+            }
+
+            for (fid, expected_spec_id, action) in spec_actions {
+                let Ok(Some(mut feature)) = get_feature(&self.settings_store, &fid) else {
+                    continue;
+                };
+                let mut row_changed = false;
+                if feature.spec_draft_run_id.trim() == expected_spec_id {
+                    feature.spec_draft_run_id.clear();
+                    row_changed = true;
+                }
+                match action {
+                    PlanningReconcileAction::Keep | PlanningReconcileAction::ClearOnly => {}
+                    PlanningReconcileAction::CancelAndSetError { error, .. }
+                    | PlanningReconcileAction::SetError { error } => {
+                        if feature.spec_error.trim().is_empty() {
+                            feature.spec_error = error;
                             row_changed = true;
                         }
                     }
@@ -1757,6 +2255,211 @@ impl WorkflowTaskHook for FeatureManager {
             self.notify_changed();
         }
     }
+
+    fn on_spec_draft_completed(
+        &self,
+        feature_id: &str,
+        run_id: &str,
+        output_summary: &str,
+        now_ms: i64,
+    ) {
+        let fid = feature_id.trim();
+        let rid = run_id.trim();
+        if fid.is_empty() {
+            return;
+        }
+
+        let changed = {
+            let _guard = self.lock_mu();
+            let Ok(Some(mut feature)) = get_feature(&self.settings_store, fid) else {
+                return;
+            };
+            if feature.confirmed || is_stale_run(&feature.spec_draft_run_id, rid) {
+                return;
+            }
+            match extract_spec_markdown(output_summary) {
+                Ok(spec_md) => {
+                    feature.spec_markdown = spec_md;
+                    feature.spec_approved = false;
+                    feature.spec_approved_at_ms = None;
+                    feature.spec_error.clear();
+                }
+                Err(err_msg) => {
+                    // Preserve previous spec_markdown when draft extraction fails.
+                    feature.spec_error = err_msg;
+                }
+            }
+            feature.updated_at_ms = now_ms;
+            upsert_feature(&self.settings_store, &feature).is_ok()
+        };
+
+        if changed {
+            self.notify_changed();
+        }
+    }
+
+    fn on_spec_draft_failed(
+        &self,
+        feature_id: &str,
+        run_id: &str,
+        error_message: &str,
+        now_ms: i64,
+    ) {
+        let fid = feature_id.trim();
+        let rid = run_id.trim();
+        if fid.is_empty() {
+            return;
+        }
+
+        let changed = {
+            let _guard = self.lock_mu();
+            let Ok(Some(mut feature)) = get_feature(&self.settings_store, fid) else {
+                return;
+            };
+            if feature.confirmed || is_stale_run(&feature.spec_draft_run_id, rid) {
+                return;
+            }
+            feature.spec_error = error_message.trim().to_string();
+            feature.updated_at_ms = now_ms;
+            upsert_feature(&self.settings_store, &feature).is_ok()
+        };
+
+        if changed {
+            self.notify_changed();
+        }
+    }
+
+    fn on_spec_draft_terminal(
+        &self,
+        feature_id: &str,
+        run_id: &str,
+        _status: WorkflowRunStatus,
+        now_ms: i64,
+    ) {
+        let fid = feature_id.trim();
+        let rid = run_id.trim();
+
+        let changed = {
+            let mut mu = self.lock_mu();
+            mu.terminal_runs.insert(rid);
+            if fid.is_empty() {
+                false
+            } else if let Ok(Some(mut feature)) = get_feature(&self.settings_store, fid) {
+                if !feature.spec_draft_run_id.trim().is_empty()
+                    && feature.spec_draft_run_id.trim() == rid
+                {
+                    feature.spec_draft_run_id.clear();
+                    feature.updated_at_ms = now_ms;
+                    upsert_feature(&self.settings_store, &feature).is_ok()
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+
+        if changed {
+            self.notify_changed();
+        }
+    }
+}
+
+fn resolve_start_mode(
+    explicit: Option<FeatureStartMode>,
+    legacy_auto_plan: Option<bool>,
+) -> FeatureStartMode {
+    if let Some(mode) = explicit {
+        return mode;
+    }
+    match legacy_auto_plan {
+        Some(true) => FeatureStartMode::QuickPlan,
+        Some(false) => FeatureStartMode::Manual,
+        None => FeatureStartMode::Brainstorm,
+    }
+}
+
+fn resolve_export_rel_path(
+    canonical_specs_dir: &Path,
+    title: &str,
+    existing_rel_path: &str,
+    now_ms: i64,
+) -> Result<String, FeatureError> {
+    let existing = existing_rel_path.trim();
+    if !existing.is_empty() {
+        let rel = Path::new(existing);
+        let has_parent_dir = rel.components().any(|c| matches!(c, Component::ParentDir));
+        let prefix = Path::new("docs").join("superpowers").join("specs");
+        if existing.contains('\0')
+            || rel.is_absolute()
+            || has_parent_dir
+            || !rel.starts_with(&prefix)
+            || rel.extension().and_then(|e| e.to_str()) != Some("md")
+        {
+            return Err(FeatureError::InvalidInput {
+                code: "invalid_export_path",
+                message: "Existing export path escapes docs/superpowers/specs/".to_string(),
+            });
+        }
+        return Ok(existing.to_string());
+    }
+
+    let date = format_utc_date_from_ms(now_ms);
+    let slug = slugify_spec_name(title);
+    for idx in 1u32..=999 {
+        let fname = if idx == 1 {
+            format!("{date}-{slug}-design.md")
+        } else {
+            format!("{date}-{slug}-{idx}-design.md")
+        };
+        if !canonical_specs_dir.join(&fname).exists() {
+            return Ok(format!("docs/superpowers/specs/{fname}"));
+        }
+    }
+
+    Err(FeatureError::Conflict {
+        code: "export_failed",
+        message: "Too many spec files with the same slug".to_string(),
+    })
+}
+
+fn slugify_spec_name(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "feature".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn format_utc_date_from_ms(ms: i64) -> String {
+    let days = ms.div_euclid(86_400_000);
+    // Howard Hinnant's civil-from-days algorithm (UTC, zero external deps).
+    let z = days.saturating_add(719_468);
+    let era = if z >= 0 { z } else { z.saturating_sub(146_096) } / 146_097;
+    let doe = z.saturating_sub(era.saturating_mul(146_097));
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe.saturating_add(era.saturating_mul(400));
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y.saturating_add(1) } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
 }
 
 fn feature_busy_error() -> FeatureError {
@@ -1928,6 +2631,14 @@ mod tests {
     }
 
     impl FakeRunner {
+        fn seed_session(&self, sess: WorkflowSessionRef) {
+            self.mu
+                .lock()
+                .unwrap()
+                .sessions
+                .insert(sess.id.clone(), sess);
+        }
+
         fn set_truncate_standard_output(&self, truncate: bool) {
             self.mu.lock().unwrap().truncate_standard_output = truncate;
         }
@@ -2028,7 +2739,12 @@ mod tests {
             Ok(sid)
         }
 
-        fn send_prompt(&self, _params: WorkflowSendPromptParams) -> Result<(), WorkflowError> {
+        fn send_prompt(&self, params: WorkflowSendPromptParams) -> Result<(), WorkflowError> {
+            let mut st = self.mu.lock().unwrap();
+            if let Some(sess) = st.sessions.get_mut(&params.session_id) {
+                sess.status = SessionStatus::Running;
+                sess.is_local_busy = true;
+            }
             Ok(())
         }
 
@@ -2986,13 +3702,14 @@ mod tests {
         );
         *manager_slot.lock().unwrap() = Some(Arc::clone(&manager));
 
-        // auto_plan defaults to true when omitted (None).
+        // Legacy auto_plan = Some(true) keeps QuickPlan behavior.
         let created = manager
             .create_feature(
                 CreateFeatureInput {
                     workspace_path: ws,
                     title: "Reenter".to_string(),
                     requirement: "Verify lock-free on_change".to_string(),
+                    auto_plan: Some(true),
                     ..Default::default()
                 },
                 BASE_TS,
@@ -3518,5 +4235,271 @@ mod tests {
         let after = env.manager.get_view(&fid).unwrap();
         assert_eq!(after.feature.tasks[1].status, FeatureTaskStatus::Todo);
         assert!(after.feature.active_run_id.is_empty());
+    }
+
+    struct MockBrainstormLauncher {
+        result: Mutex<Result<String, String>>,
+        prompts: Mutex<Vec<String>>,
+    }
+
+    impl MockBrainstormLauncher {
+        fn ok(session_id: &str) -> Arc<Self> {
+            Arc::new(Self {
+                result: Mutex::new(Ok(session_id.to_string())),
+                prompts: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn err(msg: &str) -> Arc<Self> {
+            Arc::new(Self {
+                result: Mutex::new(Err(msg.to_string())),
+                prompts: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn prompts(&self) -> Vec<String> {
+            self.prompts.lock().unwrap().clone()
+        }
+    }
+
+    impl FeatureBrainstormLauncher for MockBrainstormLauncher {
+        fn start_brainstorm_session(
+            &self,
+            _workspace_path: &str,
+            _title: &str,
+            _group_id: &str,
+            _agent_type: AgentType,
+            _model: &str,
+            _auto_approve: bool,
+            prompt: &str,
+            _now_ms: i64,
+        ) -> Result<String, String> {
+            self.prompts.lock().unwrap().push(prompt.to_string());
+            self.result.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn create_feature_defaults_to_brainstorm_and_handles_launch_failure() {
+        let env = TestEnv::new("brainstorm-default");
+        let launcher = MockBrainstormLauncher::ok("sess-bs-1");
+        env.manager.set_brainstorm_launcher(launcher.clone());
+
+        let view = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: env.dir.join("repo").to_string_lossy().to_string(),
+                    title: "New Brainstorm".to_string(),
+                    requirement: "Build interactive brainstorm".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        assert_eq!(view.feature.brainstorm_session_id, "sess-bs-1");
+        assert!(view.feature.planning_run_id.is_empty());
+        assert_eq!(view.progress.status, FeatureStatus::Brainstorming);
+        assert_eq!(launcher.prompts().len(), 1);
+        assert!(launcher.prompts()[0].contains("Read-only inspection ONLY"));
+
+        // Failure case persists feature and records spec_error.
+        let fail_launcher = MockBrainstormLauncher::err("agent offline");
+        env.manager.set_brainstorm_launcher(fail_launcher);
+        let failed = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: env.dir.join("repo").to_string_lossy().to_string(),
+                    title: "Offline Agent".to_string(),
+                    requirement: "Try brainstorm".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS + 1,
+            )
+            .unwrap();
+        assert!(failed.feature.brainstorm_session_id.is_empty());
+        assert!(failed.feature.spec_error.contains("agent offline"));
+    }
+
+    #[test]
+    fn brainstorm_spec_draft_approve_and_plan_gating() {
+        let env = TestEnv::new("brainstorm-spec-flow");
+        let launcher = MockBrainstormLauncher::ok("sess-bs-2");
+        env.manager.set_brainstorm_launcher(launcher);
+
+        let created = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: env.dir.join("repo").to_string_lossy().to_string(),
+                    title: "Spec Gated".to_string(),
+                    requirement: "Add feature".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = created.feature.id.clone();
+
+        // Cannot generate tasks before spec approval without skip_spec_check.
+        let err = env.manager.trigger_plan(&fid, None, BASE_TS + 1).unwrap_err();
+        assert_eq!(err.code(), Some("spec_not_approved"));
+
+        // Seed brainstorm session for WorkflowSessionMode::Existing.
+        env.runner.seed_session(WorkflowSessionRef {
+            id: "sess-bs-2".to_string(),
+            workspace_path: env.dir.join("repo").to_string_lossy().to_string(),
+            status: SessionStatus::Idle,
+            ..Default::default()
+        });
+
+        let drafting = env
+            .manager
+            .draft_spec(&fid, Some("Keep it concise"), BASE_TS + 2)
+            .unwrap();
+        assert!(!drafting.feature.spec_draft_run_id.is_empty());
+        assert_eq!(drafting.progress.status, FeatureStatus::Planning);
+        env.engine.wait_dispatches_for_test();
+
+        let spec_md = "# Spec Gated\n\n## Goal\nTest spec flow.";
+        env.runner.set_output("sess-bs-2", spec_md);
+        env.engine
+            .handle_session_completed("sess-bs-2", BASE_TS + 3);
+        env.engine.wait_dispatches_for_test();
+
+        let review = env.manager.get_view(&fid).unwrap();
+        assert_eq!(
+            review.feature.spec_markdown,
+            spec_md,
+            "spec_error={:?}, spec_draft_run_id={:?}, run={:?}",
+            review.feature.spec_error,
+            review.feature.spec_draft_run_id,
+            env.engine.get_run(&drafting.feature.spec_draft_run_id).ok().map(|r| (r.status, r.error_message, r.steps[0].output_summary.clone()))
+        );
+        assert!(review.feature.spec_draft_run_id.is_empty());
+        assert!(!review.feature.spec_approved);
+        assert_eq!(review.progress.status, FeatureStatus::SpecReview);
+
+        // Approve spec.
+        let approved = env.manager.approve_spec(&fid, BASE_TS + 4).unwrap();
+        assert!(approved.feature.spec_approved);
+        assert_eq!(approved.feature.spec_approved_at_ms, Some(BASE_TS + 4));
+        assert_eq!(approved.progress.status, FeatureStatus::Draft);
+
+        // Editing spec after approval resets spec_approved.
+        let edited = env
+            .manager
+            .update_spec(&fid, "# Spec Gated\n\nUpdated.", BASE_TS + 5)
+            .unwrap();
+        assert!(!edited.feature.spec_approved);
+        assert_eq!(edited.feature.spec_approved_at_ms, None);
+
+        // Skip to Quick Plan works and ignores unapproved spec_markdown.
+        let _skipped = env
+            .manager
+            .trigger_plan_with_options(&fid, None, true, BASE_TS + 6)
+            .unwrap();
+        env.engine.wait_dispatches_for_test();
+        assert!(!env.runner.last_started().prompt.contains("Updated."));
+    }
+
+    #[test]
+    fn start_brainstorm_preserves_existing_spec_and_resets_approval() {
+        let env = TestEnv::new("restart-brainstorm");
+        let created = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: env.dir.join("repo").to_string_lossy().to_string(),
+                    title: "Manual".to_string(),
+                    requirement: "Req".to_string(),
+                    start_mode: Some(FeatureStartMode::Manual),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = created.feature.id.clone();
+        env.manager.update_spec(&fid, "# Old Spec", BASE_TS + 1).unwrap();
+        env.manager.approve_spec(&fid, BASE_TS + 2).unwrap();
+
+        env.manager
+            .set_brainstorm_launcher(MockBrainstormLauncher::ok("sess-new-bs"));
+        let restarted = env.manager.start_brainstorm(&fid, BASE_TS + 3).unwrap();
+        assert_eq!(restarted.feature.brainstorm_session_id, "sess-new-bs");
+        assert_eq!(restarted.feature.spec_markdown, "# Old Spec");
+        assert!(!restarted.feature.spec_approved);
+    }
+
+    #[test]
+    fn export_spec_to_repo_writes_safe_file_and_blocks_traversal() {
+        let env = TestEnv::new("export-spec");
+        let ws = env.dir.join("repo");
+        let created = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: ws.to_string_lossy().to_string(),
+                    title: "My Cool Feature!".to_string(),
+                    requirement: "Req".to_string(),
+                    start_mode: Some(FeatureStartMode::Manual),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = created.feature.id.clone();
+        env.manager
+            .update_spec(&fid, "# Exported Spec\n\nBody.", BASE_TS + 1)
+            .unwrap();
+
+        let (updated, rel_path) = env.manager.export_spec_to_repo(&fid, BASE_TS + 2).unwrap();
+        assert!(rel_path.starts_with("docs/superpowers/specs/"));
+        assert!(rel_path.ends_with("-my-cool-feature-design.md"));
+        assert_eq!(updated.feature.spec_exported_path, rel_path);
+        assert_eq!(
+            std::fs::read_to_string(ws.join(&rel_path)).unwrap(),
+            "# Exported Spec\n\nBody.\n"
+        );
+
+        // Tamper spec_exported_path with traversal and verify rejection.
+        let mut bad = updated.feature;
+        bad.spec_exported_path = "../../outside.md".to_string();
+        upsert_feature(&env.store, &bad).unwrap();
+        let err = env.manager.export_spec_to_repo(&fid, BASE_TS + 3).unwrap_err();
+        assert_eq!(err.code(), Some("invalid_export_path"));
+    }
+
+    #[test]
+    fn reconcile_on_startup_clears_interrupted_spec_draft_run_id() {
+        let env = TestEnv::new("reconcile-spec-draft");
+        let created = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: env.dir.join("repo").to_string_lossy().to_string(),
+                    title: "Interrupted".to_string(),
+                    requirement: "Req".to_string(),
+                    start_mode: Some(FeatureStartMode::Manual),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = created.feature.id.clone();
+        let mut f = created.feature;
+        f.brainstorm_session_id = "sess-bs".to_string();
+        f.spec_markdown = "# Keep Me".to_string();
+        f.spec_draft_run_id = "run-missing".to_string();
+        upsert_feature(&env.store, &f).unwrap();
+
+        env.manager.reconcile_on_startup(BASE_TS + 10);
+
+        let after = env.manager.get_view(&fid).unwrap();
+        assert!(after.feature.spec_draft_run_id.is_empty());
+        assert_eq!(after.feature.spec_markdown, "# Keep Me");
+        assert_eq!(after.feature.brainstorm_session_id, "sess-bs");
+        assert_eq!(after.feature.spec_error, ERR_INTERRUPTED_ON_RESTART);
     }
 }

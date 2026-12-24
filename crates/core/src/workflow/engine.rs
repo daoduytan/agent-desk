@@ -1603,7 +1603,7 @@ impl WorkflowEngine {
                                 missing,
                                 include_raw_output: false,
                             }
-                        } else if run.is_feature_planning
+                        } else if (run.is_feature_planning || run.is_feature_spec_draft)
                             && !cache.has_entry_with_raw(sid, true, true)
                         {
                             CompletedStep::RetryMissing {
@@ -1778,7 +1778,9 @@ impl WorkflowEngine {
                 && run.steps[idx].status == WorkflowStepStatus::Running
                 && run.steps[idx].session_id.trim() == sid
             {
-                if run.is_feature_planning && !cache.has_entry_with_raw(sid, true, true) {
+                if (run.is_feature_planning || run.is_feature_spec_draft)
+                    && !cache.has_entry_with_raw(sid, true, true)
+                {
                     return CompletedStep::RetryMissing {
                         missing: vec![sid.to_string()],
                         include_raw_output: true,
@@ -1825,7 +1827,9 @@ impl WorkflowEngine {
                 handled_primary = true;
                 consumed_event = true;
             } else if let Some(idx) = valid_step_index(&paused_run) {
-                if paused_run.is_feature_planning && !cache.has_entry_with_raw(sid, true, true) {
+                if (paused_run.is_feature_planning || paused_run.is_feature_spec_draft)
+                    && !cache.has_entry_with_raw(sid, true, true)
+                {
                     return CompletedStep::RetryMissing {
                         missing: vec![sid.to_string()],
                         include_raw_output: true,
@@ -2287,7 +2291,7 @@ impl WorkflowEngine {
             .ok()
             .is_some_and(|runs| {
                 runs.iter().any(|r| {
-                    r.is_feature_planning
+                    (r.is_feature_planning || r.is_feature_spec_draft)
                         && r.status.is_active()
                         && workflow_run_references_session(r, sid)
                 })
