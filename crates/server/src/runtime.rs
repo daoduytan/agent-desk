@@ -1228,11 +1228,13 @@ fn start_inner(
         let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             emit_metadata_resync_parts(&on_change_ws_tx, &on_change_ui_tx);
         });
-        FeatureManager::new(
+        let fm = FeatureManager::new(
             Arc::clone(store),
             Arc::clone(&workflow_engine),
             Some(on_change),
-        )
+        );
+        fm.set_brainstorm_launcher(session_runner.clone());
+        fm
     });
     let handle_feature_manager = feature_manager.clone();
     let mut automation_cfg = AutomationEngineConfig::new(paths.clone());

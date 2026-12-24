@@ -13,6 +13,7 @@ use agent_desk_core::attachments::{
     record_message_attachment_binding, remove_message_attachment_binding,
 };
 use agent_desk_core::auto_approve::AutoApproveManager;
+use agent_desk_core::feature::FeatureBrainstormLauncher;
 use agent_desk_core::metadata::{
     link_new_session_group_raw, link_new_session_parent_raw, set_session_title,
 };
@@ -928,6 +929,46 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
 
 /// [`WorkflowNotifier`] implementation forwarding state changes to WS/UI resync, push alerts to
 /// `PushService`, and per-run auto-approve sweeps across ACP + Hook permissions.
+impl FeatureBrainstormLauncher for ServerWorkflowRunner {
+    fn start_brainstorm_session(
+        &self,
+        workspace_path: &str,
+        title: &str,
+        group_id: &str,
+        agent_type: AgentType,
+        model: &str,
+        _auto_approve: bool,
+        prompt: &str,
+        _now_ms: i64,
+    ) -> Result<String, String> {
+        let model_opt = {
+            let trimmed = model.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let title_opt = {
+            let trimmed = title.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let group_opt = {
+            let trimmed = group_id.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        self.start_new_session(WorkflowStartSessionParams {
+            workflow_run_id: String::new(),
+            agent_type,
+            workspace_path: workspace_path.to_string(),
+            prompt: prompt.to_string(),
+            attachments: Vec::new(),
+            model: model_opt,
+            hidden_context: None,
+            session_title: title_opt,
+            parent_session_id: None,
+            group_id: group_opt,
+        })
+        .map_err(|err| err.to_string())
+    }
+}
+
 pub(crate) struct ServerWorkflowNotifier {
     pub(crate) paths: WorkspacePaths,
     pub(crate) settings_store: Option<Arc<SettingsStore>>,

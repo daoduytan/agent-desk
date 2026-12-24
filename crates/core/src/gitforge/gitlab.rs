@@ -10,16 +10,18 @@ use url::Url;
 use crate::gitdiff::{DiffFileStatus, DiffFileSummary, SessionFileDiff};
 use crate::gitforge::lineage::{extract_cherry_pick_parent_number, parse_pr_unified_patch};
 use crate::gitforge::models::{
-    GitAccountRecord, GitProvider, OpenPRsResult, PRCherryPickInput, PRCherryPickResult,
-    PRDetailBundle, PRMergeInput, PRMergeResult, PRReviewInput, PullRequestCheck,
-    PullRequestComment, PullRequestCommit, PullRequestDetail, PullRequestStage, PullRequestSummary,
-    RemoteRepoCandidate, RepoBranch, WatchedRepo, now_epoch_ms, redact_token,
-    resolve_same_origin_url, url_encode_path_segment, url_encode_query_value,
+    CreateRemoteRepoInput, CreatedRemoteRepo, GitAccountRecord, GitNamespace, GitProvider,
+    OpenPRsResult, PRCherryPickInput, PRCherryPickResult, PRDetailBundle, PRMergeInput,
+    PRMergeResult, PRReviewInput, PullRequestCheck, PullRequestComment, PullRequestCommit,
+    PullRequestDetail, PullRequestStage, PullRequestSummary, RemoteRepoCandidate, RepoBranch,
+    WatchedRepo, now_epoch_ms, redact_token, resolve_same_origin_url, url_encode_path_segment,
+    url_encode_query_value,
 };
 use crate::gitforge::transport::{
     ACTION_TIMEOUT, GitForgeError, GitForgeHttpRequest, GitForgeHttpResponse,
     GitForgeHttpTransport, LIST_TIMEOUT, MAX_ERROR_BODY_BYTES,
 };
+use crate::models::deserialize_null_default;
 use crate::time_parse::parse_flexible_timestamp_ms;
 
 const DEFAULT_GITLAB_BASE_URL: &str = "https://gitlab.com";
@@ -84,6 +86,88 @@ impl GitLabProvider {
                 .map_err(|e| GitForgeError::Upstream(redact_token(&e, &acc.token)))?;
         }
         Ok(candidates)
+    }
+
+    pub fn list_namespaces(
+        &self,
+        acc: &GitAccountRecord,
+    ) -> Result<Vec<GitNamespace>, GitForgeError> {
+        let (namespaces, _, _): (Vec<GlNamespace>, _, _) = self.do_json(
+            acc,
+            "GET",
+            "/namespaces?per_page=100",
+            "",
+            None,
+            LIST_TIMEOUT,
+        )?;
+        let out = namespaces
+            .into_iter()
+            .filter(|ns| ns.id > 0 && !ns.full_path.trim().is_empty())
+            .map(|ns| {
+                let kind = if ns.kind.eq_ignore_ascii_case("group") {
+                    "group".to_string()
+                } else {
+                    "user".to_string()
+                };
+                GitNamespace {
+                    id: ns.id.to_string(),
+                    name: if ns.name.trim().is_empty() {
+                        ns.full_path.clone()
+                    } else {
+                        ns.name
+                    },
+                    full_path: ns.full_path,
+                    kind,
+                }
+            })
+            .collect();
+        Ok(out)
+    }
+
+    pub fn create_repo(
+        &self,
+        acc: &GitAccountRecord,
+        input: &CreateRemoteRepoInput,
+    ) -> Result<CreatedRemoteRepo, GitForgeError> {
+        let mut payload_map = serde_json::Map::new();
+        payload_map.insert(
+            "name".to_string(),
+            Value::String(input.name.trim().to_string()),
+        );
+        if !input.description.trim().is_empty() {
+            payload_map.insert(
+                "description".to_string(),
+                Value::String(input.description.trim().to_string()),
+            );
+        }
+        payload_map.insert(
+            "visibility".to_string(),
+            Value::String(if input.private { "private" } else { "public" }.to_string()),
+        );
+        payload_map.insert(
+            "initialize_with_readme".to_string(),
+            Value::Bool(input.auto_init),
+        );
+        let ns = input.namespace.trim();
+        if !ns.is_empty() {
+            let ns_id = ns.parse::<i64>().map_err(|_| {
+                GitForgeError::InvalidInput(format!("invalid GitLab namespace_id '{ns}'"))
+            })?;
+            payload_map.insert("namespace_id".to_string(), Value::Number(ns_id.into()));
+        }
+        let payload = serde_json::to_vec(&Value::Object(payload_map))
+            .map_err(|e| GitForgeError::InvalidInput(e.to_string()))?;
+
+        let (proj, _, _): (GlProject, _, _) =
+            self.do_json(acc, "POST", "/projects", "", Some(payload), ACTION_TIMEOUT)?;
+        Ok(CreatedRemoteRepo {
+            full_name: proj.path_with_namespace,
+            default_branch: proj.default_branch,
+            web_url: proj.web_url,
+            clone_url: proj.http_url_to_repo,
+            private: proj.visibility == "private" || proj.visibility == "internal",
+            watched_repo: None,
+        })
     }
 
     pub fn list_open_prs(
@@ -1276,189 +1360,203 @@ fn parse_ts(raw: &str) -> Option<i64> {
 
 #[derive(Debug, Default, Deserialize)]
 struct GlUser {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     username: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     avatar_url: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct GlNamespace {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    id: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    full_path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    kind: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct GlProject {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     path_with_namespace: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     default_branch: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     web_url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    http_url_to_repo: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     visibility: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct GlDiffRefs {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     head_sha: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct GlPipeline {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     sha: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     web_url: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct GlPipelineJob {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     stage: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     web_url: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct GlMergeRequest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     iid: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     description: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     state: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     draft: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     work_in_progress: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     source_branch: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     target_branch: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     source_project_id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     target_project_id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     sha: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     merge_commit_sha: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     squash_commit_sha: String,
     #[serde(default)]
     diff_refs: Option<GlDiffRefs>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     web_url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     has_conflicts: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     merge_status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     detailed_merge_status: String,
     #[serde(default)]
     head_pipeline: Option<GlPipeline>,
     #[serde(default)]
     pipeline: Option<GlPipeline>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     created_at: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     updated_at: String,
     #[serde(default)]
     merged_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     author: GlUser,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct GlCommit {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     short_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     message: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     author_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     committer_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     authored_date: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     committed_date: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     created_at: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct GlDiffFile {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     old_path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     new_path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     new_file: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     renamed_file: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     deleted_file: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     collapsed: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     too_large: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     diff: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct GlNote {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     body: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     system: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     created_at: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     author: GlUser,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct GlApprovalsResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     approved_by: Vec<GlApprovalUserWrap>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct GlApprovalUserWrap {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     user: GlUser,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct GlBranch {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     default: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     protected: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct GlCherryPickCommitResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     web_url: String,
 }
 
@@ -1629,5 +1727,134 @@ mod tests {
         assert!(res.cherry_picked);
         assert_eq!(res.merge_request_number, 25);
         assert_eq!(res.branch_name, "cherry-pick-deadbeef");
+    }
+
+    #[test]
+    fn gitlab_list_open_prs_and_detail_handle_null_fields() {
+        let transport = MockTransport::new(|req| {
+            if req.url.contains("/merge_requests?state=opened") {
+                return Ok(json_response(
+                    200,
+                    r#"[{"iid":3,"title":"Null MR","description":null,"state":"opened","draft":null,"work_in_progress":null,"source_branch":"feat/n","target_branch":"main","sha":"aaa111","merge_commit_sha":null,"squash_commit_sha":null,"web_url":"https://gitlab.corp.local/org/sub/service/-/merge_requests/3","has_conflicts":null,"merge_status":null,"detailed_merge_status":null,"created_at":"2026-12-10T01:00:00Z","updated_at":"2026-12-10T02:00:00Z","merged_at":null,"author":{"username":"dev","avatar_url":null}}]"#,
+                ));
+            }
+            if req.url.contains("/pipelines?per_page=50") {
+                return Ok(json_response(200, "[]"));
+            }
+            if req.url.ends_with("/merge_requests/3") {
+                return Ok(json_response(
+                    200,
+                    r#"{"iid":3,"title":"Null MR","description":null,"state":"opened","draft":null,"work_in_progress":null,"source_branch":"feat/n","target_branch":"main","sha":"aaa111","merge_commit_sha":null,"squash_commit_sha":null,"web_url":"https://gitlab.corp.local/org/sub/service/-/merge_requests/3","has_conflicts":null,"merge_status":null,"detailed_merge_status":null,"created_at":"2026-12-10T01:00:00Z","updated_at":"2026-12-10T02:00:00Z","merged_at":null,"author":{"username":"dev","avatar_url":null}}"#,
+                ));
+            }
+            if req.url.contains("/merge_requests/3/commits") {
+                return Ok(json_response(
+                    200,
+                    r#"[{"id":"aaa111","short_id":null,"title":"init","message":null,"author_name":null,"committer_name":null,"authored_date":null,"committed_date":null,"created_at":"2026-12-10T01:00:00Z"}]"#,
+                ));
+            }
+            if req.url.contains("/merge_requests/3/diffs") {
+                return Ok(json_response(
+                    200,
+                    r#"[{"old_path":"a.rs","new_path":"a.rs","new_file":null,"renamed_file":null,"deleted_file":null,"collapsed":null,"too_large":null,"diff":null}]"#,
+                ));
+            }
+            if req.url.contains("/merge_requests/3/notes") {
+                return Ok(json_response(
+                    200,
+                    r#"[{"id":1,"body":null,"system":null,"created_at":"2026-12-10T01:00:00Z","author":{"username":"dev","avatar_url":null}}]"#,
+                ));
+            }
+            if req.url.contains("/merge_requests/3/approvals") {
+                return Ok(json_response(200, r#"{"approved_by":null}"#));
+            }
+            Ok(json_response(404, r#"{"message":"not found"}"#))
+        });
+
+        let provider = GitLabProvider::new(transport);
+        let open = provider
+            .list_open_prs(&sample_gitlab_account(), &sample_gitlab_repo(), "")
+            .unwrap();
+        assert_eq!(open.prs.len(), 1);
+        assert_eq!(open.prs[0].merge_commit_sha, "");
+        assert_eq!(open.prs[0].author_avatar, "");
+
+        let bundle = provider
+            .get_pr_detail(&sample_gitlab_account(), &sample_gitlab_repo(), 3)
+            .unwrap();
+        assert_eq!(bundle.detail.body, "");
+        assert_eq!(bundle.detail.commits.len(), 1);
+        assert_eq!(bundle.detail.files.len(), 1);
+    }
+
+    #[test]
+    fn gitlab_list_namespaces_and_create_repo_personal_and_group() {
+        let transport = MockTransport::new(|req| {
+            if req.method == "GET" && req.url.contains("/namespaces") {
+                return Ok(json_response(
+                    200,
+                    r#"[{"id":1,"name":"Dev","full_path":"dev","kind":"user"},{"id":42,"name":"Platform","full_path":"org/platform","kind":"group"}]"#,
+                ));
+            }
+            if req.method == "POST" && req.url.ends_with("/projects") {
+                let body = String::from_utf8_lossy(req.body.as_deref().unwrap_or_default());
+                if body.contains("\"namespace_id\":42") {
+                    return Ok(json_response(
+                        201,
+                        r#"{"path_with_namespace":"org/platform/svc","default_branch":"main","web_url":"https://gitlab.corp.local/org/platform/svc","http_url_to_repo":"https://gitlab.corp.local/org/platform/svc.git","visibility":"private"}"#,
+                    ));
+                }
+                return Ok(json_response(
+                    201,
+                    r#"{"path_with_namespace":"dev/my-app","default_branch":"main","web_url":"https://gitlab.corp.local/dev/my-app","http_url_to_repo":"https://gitlab.corp.local/dev/my-app.git","visibility":"public"}"#,
+                ));
+            }
+            Ok(json_response(404, r#"{"message":"not found"}"#))
+        });
+
+        let provider = GitLabProvider::new(transport);
+        let acc = sample_gitlab_account();
+
+        let ns = provider.list_namespaces(&acc).unwrap();
+        assert_eq!(ns.len(), 2);
+        assert_eq!(ns[0].id, "1");
+        assert_eq!(ns[1].kind, "group");
+        assert_eq!(ns[1].full_path, "org/platform");
+
+        let personal = provider
+            .create_repo(
+                &acc,
+                &CreateRemoteRepoInput {
+                    name: "my-app".to_string(),
+                    description: "Personal".to_string(),
+                    private: false,
+                    namespace: String::new(),
+                    auto_init: true,
+                    watch: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(personal.full_name, "dev/my-app");
+        assert!(!personal.private);
+        assert_eq!(
+            personal.clone_url,
+            "https://gitlab.corp.local/dev/my-app.git"
+        );
+
+        let group_repo = provider
+            .create_repo(
+                &acc,
+                &CreateRemoteRepoInput {
+                    name: "svc".to_string(),
+                    description: String::new(),
+                    private: true,
+                    namespace: "42".to_string(),
+                    auto_init: false,
+                    watch: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(group_repo.full_name, "org/platform/svc");
+        assert!(group_repo.private);
     }
 }

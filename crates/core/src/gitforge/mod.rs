@@ -17,10 +17,11 @@ pub use manager::{
     NoopGitForgeNotifier,
 };
 pub use models::{
-    GitAccountPublic, GitAccountRecord, GitForgePushAlert, GitForgeStateSnapshot, GitProvider,
-    LocalRemote, OpenPRsResult, PRCherryPickInput, PRCherryPickLink, PRCherryPickResult,
-    PRDetailBundle, PRMergeInput, PRMergeResult, PRReviewInput, PullRequestCheck,
-    PullRequestComment, PullRequestCommit, PullRequestDetail, PullRequestStage, PullRequestSummary,
+    CreateRemoteRepoInput, CreatedRemoteRepo, GitAccountPublic, GitAccountRecord,
+    GitForgePushAlert, GitForgeStateSnapshot, GitNamespace, GitProvider, LocalRemote,
+    OpenPRsResult, PRCherryPickInput, PRCherryPickLink, PRCherryPickResult, PRDetailBundle,
+    PRMergeInput, PRMergeResult, PRReviewInput, PullRequestCheck, PullRequestComment,
+    PullRequestCommit, PullRequestDetail, PullRequestStage, PullRequestSummary,
     RemoteRepoCandidate, RepoBranch, SeenPRState, WatchedRepo, detect_local_git_remotes,
     normalize_git_base_url, parse_git_remote_repo, redact_token, resolve_same_origin_url,
     same_origin, split_github_repo_full_name,

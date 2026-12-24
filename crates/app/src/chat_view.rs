@@ -1242,6 +1242,116 @@ impl AgentDeskView {
             .flex_col()
             .child(self.render_chat_header(draft, active_session, p, mode, cx));
 
+        if draft.is_none()
+            && let Some(sess) = active_session
+            && let Some(bf) = crate::feature_state::active_brainstorm_feature_for_session(
+                &self.state.features.features,
+                &sess.id,
+            )
+        {
+            let fid = bf.feature.id.clone();
+            let draft_fid = fid.clone();
+            let ftitle = bf.feature.title.clone();
+            let status_text = crate::feature_state::feature_status_label(bf.progress.status);
+            let is_busy = self.state.features.action_pending
+                || bf.progress.status == agent_desk_core::feature::FeatureStatus::Planning;
+            col = col.child(
+                div()
+                    .px(px(14.0))
+                    .py(px(7.0))
+                    .border_b_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .truncate()
+                                    .child(format!("Feature: {ftitle}")),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(p.bg_card)
+                                    .border_1()
+                                    .border_color(p.border_hairline)
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_secondary)
+                                    .child(status_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("chat-brainstorm-back-btn")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(p.border_hairline)
+                                    .bg(p.bg_card)
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_primary)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.features.selected_feature_id = Some(fid.clone());
+                                        this.state.chat_view_mode = ChatViewMode::Features;
+                                        cx.notify();
+                                    }))
+                                    .child("Back to Feature"),
+                            )
+                            .child(
+                                div()
+                                    .id("chat-brainstorm-draft-spec-btn")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .bg(if is_busy { p.bg_card } else { p.btn_primary_bg })
+                                    .text_size(px(11.5))
+                                    .text_color(if is_busy {
+                                        p.text_muted
+                                    } else {
+                                        p.btn_primary_ink
+                                    })
+                                    .when(!is_busy, |el| {
+                                        el.cursor_pointer().on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                let id = draft_fid.clone();
+                                                this.run_feature_manager_action(
+                                                    move |fm, now_ms| {
+                                                        fm.draft_spec(&id, None, now_ms)
+                                                            .map(|v| Some(v.feature.id))
+                                                    },
+                                                    |_, _, _| {},
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                    })
+                                    .child("Draft Spec"),
+                            ),
+                    ),
+            );
+        }
+
         if let Some(banner) = self.render_status_banners(cx) {
             col = col.child(banner);
         }

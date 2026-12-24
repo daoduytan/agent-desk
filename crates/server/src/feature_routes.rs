@@ -35,6 +35,26 @@ pub(crate) fn build_feature_router() -> Router<Arc<AppServerState>> {
                 .patch(update_feature_handler)
                 .delete(delete_feature_handler),
         )
+        .route(
+            "/api/features/{id}/brainstorm",
+            post(start_feature_brainstorm_handler),
+        )
+        .route(
+            "/api/features/{id}/spec",
+            patch(update_feature_spec_handler),
+        )
+        .route(
+            "/api/features/{id}/spec/draft",
+            post(draft_feature_spec_handler),
+        )
+        .route(
+            "/api/features/{id}/spec/approve",
+            post(approve_feature_spec_handler),
+        )
+        .route(
+            "/api/features/{id}/spec/export",
+            post(export_feature_spec_handler),
+        )
         .route("/api/features/{id}/plan", post(plan_feature_handler))
         .route("/api/features/{id}/confirm", post(confirm_feature_handler))
         .route("/api/features/{id}/tasks", post(add_feature_task_handler))
@@ -182,6 +202,29 @@ struct FeaturesResponse {
 struct PlanFeatureRequest {
     #[serde(default)]
     note: Option<String>,
+    #[serde(default)]
+    skip_spec_check: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DraftSpecRequest {
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateSpecRequest {
+    #[serde(default)]
+    spec_markdown: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportSpecResponse {
+    feature: FeatureView,
+    exported_path: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -277,6 +320,85 @@ async fn delete_feature_handler(
     Ok(Json(json!({ "ok": true })))
 }
 
+async fn start_feature_brainstorm_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<FeatureView>, ApiError> {
+    let fm = require_feature_manager(&state)?;
+    let _: Value = parse_optional_workflow_json(body)?;
+    let now_ms = now_epoch_ms();
+    let view = tokio::task::spawn_blocking(move || fm.start_brainstorm(&id, now_ms))
+        .await
+        .map_err(|err| ApiError::internal(format!("start brainstorm task failed: {err}")))?
+        .map_err(map_feature_error)?;
+    Ok(Json(view))
+}
+
+async fn draft_feature_spec_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<FeatureView>, ApiError> {
+    let fm = require_feature_manager(&state)?;
+    let req: DraftSpecRequest = parse_optional_workflow_json(body)?;
+    let now_ms = now_epoch_ms();
+    let view = tokio::task::spawn_blocking(move || fm.draft_spec(&id, req.note.as_deref(), now_ms))
+        .await
+        .map_err(|err| ApiError::internal(format!("draft spec task failed: {err}")))?
+        .map_err(map_feature_error)?;
+    Ok(Json(view))
+}
+
+async fn update_feature_spec_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<FeatureView>, ApiError> {
+    let fm = require_feature_manager(&state)?;
+    let req: UpdateSpecRequest = parse_workflow_json(body)?;
+    let now_ms = now_epoch_ms();
+    let view = tokio::task::spawn_blocking(move || fm.update_spec(&id, &req.spec_markdown, now_ms))
+        .await
+        .map_err(|err| ApiError::internal(format!("update spec task failed: {err}")))?
+        .map_err(map_feature_error)?;
+    Ok(Json(view))
+}
+
+async fn approve_feature_spec_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<FeatureView>, ApiError> {
+    let fm = require_feature_manager(&state)?;
+    let _: Value = parse_optional_workflow_json(body)?;
+    let now_ms = now_epoch_ms();
+    let view = tokio::task::spawn_blocking(move || fm.approve_spec(&id, now_ms))
+        .await
+        .map_err(|err| ApiError::internal(format!("approve spec task failed: {err}")))?
+        .map_err(map_feature_error)?;
+    Ok(Json(view))
+}
+
+async fn export_feature_spec_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<ExportSpecResponse>, ApiError> {
+    let fm = require_feature_manager(&state)?;
+    let _: Value = parse_optional_workflow_json(body)?;
+    let now_ms = now_epoch_ms();
+    let (feature, exported_path) =
+        tokio::task::spawn_blocking(move || fm.export_spec_to_repo(&id, now_ms))
+            .await
+            .map_err(|err| ApiError::internal(format!("export spec task failed: {err}")))?
+            .map_err(map_feature_error)?;
+    Ok(Json(ExportSpecResponse {
+        feature,
+        exported_path,
+    }))
+}
+
 async fn plan_feature_handler(
     State(state): State<Arc<AppServerState>>,
     AxumPath(id): AxumPath<String>,
@@ -285,11 +407,12 @@ async fn plan_feature_handler(
     let fm = require_feature_manager(&state)?;
     let req: PlanFeatureRequest = parse_optional_workflow_json(body)?;
     let now_ms = now_epoch_ms();
-    let view =
-        tokio::task::spawn_blocking(move || fm.trigger_plan(&id, req.note.as_deref(), now_ms))
-            .await
-            .map_err(|err| ApiError::internal(format!("plan feature task failed: {err}")))?
-            .map_err(map_feature_error)?;
+    let view = tokio::task::spawn_blocking(move || {
+        fm.trigger_plan_with_options(&id, req.note.as_deref(), req.skip_spec_check, now_ms)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("plan feature task failed: {err}")))?
+    .map_err(map_feature_error)?;
     Ok(Json(view))
 }
 
@@ -1576,6 +1699,179 @@ mod tests {
         assert_eq!(cancel_mismatch.status, StatusCode::CONFLICT);
         assert_eq!(cancel_mismatch.code, Some("run_feature_mismatch"));
 
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn feature_spec_edit_approve_export_and_plan_gating_endpoints() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-desk-feature-spec-api-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("demo-proj");
+        let home = root.join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let paths = WorkspacePaths::from_home(&home);
+        let store =
+            Arc::new(SettingsStore::open(home.join(".agent-desk").join("state.db")).unwrap());
+        let (acp, _rx) = AgentRuntime::new(AcpConfig::default_antigravity(Some(&home)));
+        let keep_awake = Arc::new(KeepAwakeManager::with_inhibitor(Arc::new(NoopInhibitor)));
+        let auto_approve = Arc::new(AutoApproveManager::new(AutoApproveConfig::default()));
+        let runner = Arc::new(MockFeatureRunner::new(ws.clone()));
+        let engine = Arc::new(WorkflowEngine::new(WorkflowEngineConfig {
+            paths: paths.clone(),
+            settings_store: Some(Arc::clone(&store)),
+            runner: Some(Arc::clone(&runner) as Arc<dyn WorkflowSessionRunner>),
+            notifier: None,
+            node_id: "test-node".to_string(),
+        }));
+        let fm = FeatureManager::new(Arc::clone(&store), Arc::clone(&engine), None);
+
+        let cfg = ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            access_token: Some("spec-pin".to_string()),
+            home_dir: Some(home.clone()),
+            allowed_roots: Some(vec![root.clone()]),
+            ..Default::default()
+        };
+        let (ws_tx, _) = broadcast::channel(16);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let project_fs = Arc::new(ProjectFsService::new(home));
+        let project_cloner = Arc::new(ProjectCloneManager::new(CloneManagerConfig {
+            fs: Arc::clone(&project_fs),
+            runner: None,
+            timeout: None,
+            on_complete: None,
+            on_change: None,
+        }));
+        let editors = Arc::new(EditorManager::new(Arc::new(EmptyEditorEnv)));
+        let state = Arc::new(AppServerState {
+            live_settings: Arc::new(RwLock::new(LiveServerSettings::from_config(&cfg, None))),
+            config: cfg,
+            paths,
+            acp: Arc::new(acp),
+            app_info: AppInfo::default(),
+            live: Arc::new(RwLock::new(ServerLiveState::default())),
+            ws_tx,
+            shutdown_rx,
+            keep_awake,
+            settings_store: Some(Arc::clone(&store)),
+            access_urls: Arc::new(RwLock::new(Vec::new())),
+            ui_event_tx: Arc::new(Mutex::new(Vec::new())),
+            push: None,
+            push_tx: None,
+            hook_bridge: Arc::new(HookBridge::new(false)),
+            auto_approve,
+            queued_sessions: Arc::new(RwLock::new(HashSet::new())),
+            workflow_engine: Some(Arc::clone(&engine)),
+            automation_engine: None,
+            feature_manager: Some(Arc::clone(&fm)),
+            workspace_file_cache: Arc::new(WorkspaceFileCache::new()),
+            protected_attachment_ids: Arc::new(RwLock::new(HashSet::new())),
+            ls_permissions: Arc::new(LsPermissionManager::new()),
+            project_fs,
+            project_cloner,
+            editors,
+            git_forge: None,
+            extensions: None,
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(state);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = http_client();
+        let base = format!("http://{addr}");
+        let auth = "Bearer spec-pin";
+
+        let (st, created) = req_json(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/api/features"),
+            auth,
+            Some(json!({
+                "workspacePath": ws.to_string_lossy(),
+                "title": "Brainstorm Spec API",
+                "requirement": "Add spec endpoints",
+                "startMode": "manual",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let fid = created["id"].as_str().unwrap().to_string();
+
+        // Simulate brainstorm session linked to this feature.
+        let mut raw = agent_desk_core::feature::get_feature(&store, &fid)
+            .unwrap()
+            .unwrap();
+        raw.brainstorm_session_id = "sess-bs-http".to_string();
+        agent_desk_core::feature::upsert_feature(&store, &raw).unwrap();
+
+        // /plan without spec approval -> 409 spec_not_approved.
+        let (st, blocked_body) = req_json(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/api/features/{fid}/plan"),
+            auth,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(blocked_body["code"], "spec_not_approved");
+
+        // Update spec via PATCH /api/features/{id}/spec.
+        let spec_md = "# Brainstorm Spec API\n\n## Goal\nVerify endpoints.";
+        let (st, patched_body) = req_json(
+            &client,
+            reqwest::Method::PATCH,
+            format!("{base}/api/features/{fid}/spec"),
+            auth,
+            Some(json!({ "specMarkdown": spec_md })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(patched_body["specMarkdown"], spec_md);
+        assert_eq!(patched_body["progress"]["status"], "spec_review");
+
+        // Approve spec via POST /api/features/{id}/spec/approve.
+        let (st, approved_body) = req_json(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/api/features/{fid}/spec/approve"),
+            auth,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(approved_body["specApproved"], true);
+
+        // Export spec via POST /api/features/{id}/spec/export.
+        let (st, exported_body) = req_json(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/api/features/{fid}/spec/export"),
+            auth,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let rel = exported_body["exportedPath"].as_str().unwrap();
+        assert!(rel.starts_with("docs/superpowers/specs/"));
+        assert!(ws.join(rel).is_file());
+
+        server_task.abort();
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

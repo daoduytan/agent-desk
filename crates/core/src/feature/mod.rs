@@ -10,12 +10,14 @@ pub use compiler::{
     build_task_prompt, build_task_retry_prompt, compile_feature_run, compile_single_task_run,
 };
 pub use manager::{
-    CreateFeatureInput, CreateTaskInput, FeatureManager, UpdateFeatureInput, UpdateTaskInput,
+    CreateFeatureInput, CreateTaskInput, FeatureBrainstormLauncher, FeatureManager,
+    UpdateFeatureInput, UpdateTaskInput,
 };
 pub use models::*;
 pub use planner::{
-    MAX_PLANNED_TASKS, PlannedFeatureDraft, PlannedTaskDraft, build_planning_prompt,
-    parse_planned_tasks,
+    MAX_PLANNED_TASKS, PlannedFeatureDraft, PlannedTaskDraft, build_brainstorm_kickoff_prompt,
+    build_planning_prompt, build_planning_prompt_from_spec, build_spec_draft_prompt,
+    extract_spec_markdown, parse_planned_tasks,
 };
 pub use store::*;
 

@@ -74,6 +74,152 @@ pub fn build_planning_prompt(requirement: &str, existing_title: &str, note: &str
     prompt
 }
 
+/// Builds a read-only brainstorming kickoff prompt following the interactive
+/// `/brainstorming` rhythm (one clarifying question per turn, no task JSON yet).
+pub fn build_brainstorm_kickoff_prompt(requirement: &str, existing_title: &str) -> String {
+    let req = requirement.trim();
+    let title = existing_title.trim();
+
+    let mut prompt = String::from(
+        "You are helping the user brainstorm and design a new feature before any tasks are created.\n\n\
+         CRITICAL RULES:\n\
+         - Read-only inspection ONLY: do NOT modify, create, or delete any files, and do NOT run commands that alter repository state.\n\
+         - First inspect relevant codebase files so your observations and questions are grounded in the real project.\n\
+         - Reflect back what you understand and what you found in the codebase briefly.\n\
+         - Ask EXACTLY ONE concise clarifying question per turn in the user's language to settle the most important open point (intent, scope, constraints, UX flow, edge cases).\n\
+         - do NOT output a task JSON block or jump straight to creating tasks during this phase.\n\
+         - Once you understand enough, present 2-3 concrete approaches with trade-offs and a recommendation, then wait for the user's choice before summarizing a concise spec.\n",
+    );
+
+    if !title.is_empty() {
+        prompt.push_str("\nCurrent Title:\n");
+        prompt.push_str(title);
+        prompt.push('\n');
+    }
+
+    prompt.push_str("\nFeature Requirement:\n");
+    prompt.push_str(req);
+    prompt.push('\n');
+
+    prompt
+}
+
+/// Builds a read-only prompt asking the agent to summarize the brainstorming
+/// conversation into a concise Markdown specification.
+pub fn build_spec_draft_prompt(requirement: &str, existing_title: &str, note: &str) -> String {
+    let req = requirement.trim();
+    let title = existing_title.trim();
+    let note = note.trim();
+
+    let mut prompt = String::from(
+        "Summarize everything agreed in this brainstorming conversation into a short, concrete design specification in Markdown.\n\n\
+         CRITICAL RULES:\n\
+         - Read-only inspection ONLY: do NOT modify, create, or delete any files, and do NOT run commands that alter repository state.\n\
+         - Output ONLY the concise Markdown spec (no conversational preamble or epilogue).\n\
+         - Include these sections:\n\
+           1. Goal & Why\n\
+           2. Scope (In Scope / Out of Scope)\n\
+           3. Chosen Approach & Why\n\
+           4. Design & Key Decisions\n\
+           5. Open Questions (if any)\n",
+    );
+
+    if !title.is_empty() {
+        prompt.push_str("\nFeature Title:\n");
+        prompt.push_str(title);
+        prompt.push('\n');
+    }
+
+    if !req.is_empty() {
+        prompt.push_str("\nOriginal Requirement:\n");
+        prompt.push_str(req);
+        prompt.push('\n');
+    }
+
+    if !note.is_empty() {
+        prompt.push_str("\nReviewer Note:\n");
+        prompt.push_str(note);
+        prompt.push('\n');
+    }
+
+    prompt
+}
+
+/// Extracts and normalizes a drafted Markdown specification from raw agent output.
+///
+/// If the entire trimmed output is wrapped in a single outer `markdown`/`md` fenced block,
+/// that single wrapper fence is stripped. Multiple fenced blocks are kept verbatim.
+pub fn extract_spec_markdown(raw_output: &str) -> Result<String, String> {
+    let trimmed = raw_output.trim();
+    if trimmed.is_empty() {
+        return Err("Drafted spec output is empty".to_string());
+    }
+
+    if let Some(unwrapped) = unwrap_single_outer_markdown_fence(trimmed) {
+        let cleaned = unwrapped.trim();
+        if cleaned.is_empty() {
+            return Err("Drafted spec output is empty".to_string());
+        }
+        return Ok(cleaned.to_string());
+    }
+
+    Ok(trimmed.to_string())
+}
+
+fn unwrap_single_outer_markdown_fence(input: &str) -> Option<&str> {
+    let mut lines = input.lines();
+    let first_line = lines.next()?.trim();
+    let open_ticks = first_line.bytes().take_while(|&b| b == b'`').count();
+    if open_ticks < 3 {
+        return None;
+    }
+    let tag = first_line[open_ticks..].trim().to_ascii_lowercase();
+    if !matches!(tag.as_str(), "markdown" | "md") {
+        return None;
+    }
+
+    let first_end = input.find('\n')?;
+    let rest = &input[first_end + 1..];
+
+    let last_newline = rest.rfind('\n')?;
+    let last_line = rest[last_newline + 1..].trim();
+    let close_ticks = last_line.bytes().take_while(|&b| b == b'`').count();
+    if close_ticks < open_ticks || !last_line[close_ticks..].trim().is_empty() {
+        return None;
+    }
+
+    let inner = &rest[..last_newline];
+    // Reject if an earlier closing fence terminates the opening block before the final line.
+    for line in inner.lines() {
+        let t = line.trim();
+        let ticks = t.bytes().take_while(|&b| b == b'`').count();
+        if ticks >= open_ticks && t[ticks..].trim().is_empty() {
+            return None;
+        }
+    }
+
+    Some(inner)
+}
+
+/// Builds a planning prompt that embeds an approved Markdown specification when present.
+pub fn build_planning_prompt_from_spec(
+    requirement: &str,
+    existing_title: &str,
+    spec_markdown: &str,
+    note: &str,
+) -> String {
+    let spec = spec_markdown.trim();
+    if spec.is_empty() {
+        return build_planning_prompt(requirement, existing_title, note);
+    }
+
+    let mut prompt = build_planning_prompt(requirement, existing_title, note);
+    prompt.push_str("\nApproved Design Spec (follow this closely when splitting tasks):\n");
+    prompt.push_str(spec);
+    prompt.push('\n');
+    prompt
+}
+
 /// Resiliently extracts and normalizes planned tasks from an agent's raw response.
 pub fn parse_planned_tasks(raw_output: &str) -> Result<PlannedFeatureDraft, String> {
     let trimmed = raw_output.trim();
@@ -569,6 +715,78 @@ Here are the tasks without any fences:
                 "```json\n{\"title\": \"Empty\", \"tasks\": [{\"title\": \"  \"}]}\n```"
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn brainstorm_kickoff_prompt_enforces_readonly_and_single_question_turn() {
+        let prompt = build_brainstorm_kickoff_prompt(
+            "Add interactive brainstorming before task generation",
+            "Feature Brainstorming",
+        );
+        assert!(prompt.contains("Read-only inspection ONLY"));
+        assert!(prompt.contains("EXACTLY ONE"));
+        assert!(prompt.contains("do NOT output a task JSON"));
+        assert!(prompt.contains("Feature Brainstorming"));
+        assert!(prompt.contains("Add interactive brainstorming before task generation"));
+    }
+
+    #[test]
+    fn spec_draft_prompt_requests_concise_markdown_only() {
+        let prompt = build_spec_draft_prompt(
+            "Add brainstorm phase",
+            "Feature Brainstorming",
+            "Keep phase 1 desktop only",
+        );
+        assert!(prompt.contains("Read-only inspection ONLY"));
+        assert!(prompt.contains("Goal"));
+        assert!(prompt.contains("Scope"));
+        assert!(prompt.contains("Chosen Approach"));
+        assert!(prompt.contains("Design"));
+        assert!(prompt.contains("Open Questions"));
+        assert!(prompt.contains("Keep phase 1 desktop only"));
+        assert!(prompt.contains("ONLY the concise Markdown spec"));
+    }
+
+    #[test]
+    fn extract_spec_markdown_trims_and_unwraps_single_markdown_fence() {
+        let plain = "  \n# Spec Title\n\nBody text.\n  ";
+        assert_eq!(
+            extract_spec_markdown(plain).unwrap(),
+            "# Spec Title\n\nBody text."
+        );
+
+        let fenced_md = "```markdown\n# Spec Title\n\n- Item 1\n```\n";
+        assert_eq!(
+            extract_spec_markdown(fenced_md).unwrap(),
+            "# Spec Title\n\n- Item 1"
+        );
+
+        let fenced_short = "```md\n# Short\n```";
+        assert_eq!(extract_spec_markdown(fenced_short).unwrap(), "# Short");
+
+        let multiple = "```markdown\n# A\n```\n\nMiddle\n\n```rust\nfn x() {}\n```";
+        assert_eq!(extract_spec_markdown(multiple).unwrap(), multiple);
+
+        assert!(extract_spec_markdown("   \n  ").is_err());
+    }
+
+    #[test]
+    fn planning_prompt_from_spec_embeds_approved_spec() {
+        let with_spec = build_planning_prompt_from_spec(
+            "Req text",
+            "Feature Title",
+            "# Approved Spec\n\n- Must use WorkflowEngine",
+            "Split cleanly",
+        );
+        assert!(with_spec.contains("# Approved Spec"));
+        assert!(with_spec.contains("Must use WorkflowEngine"));
+        assert!(with_spec.contains("Split cleanly"));
+
+        let empty_spec = build_planning_prompt_from_spec("Req text", "Feature Title", "   ", "");
+        assert_eq!(
+            empty_spec,
+            build_planning_prompt("Req text", "Feature Title", "")
         );
     }
 }

@@ -2,8 +2,8 @@
 //! helpers for the Desktop `Features` screen (`ChatViewMode::Features`).
 
 use agent_desk_core::feature::{
-    CreateFeatureInput, FeatureAdvanceMode, FeatureError, FeatureStatus, FeatureTask,
-    FeatureTaskStatus, FeatureView,
+    CreateFeatureInput, FeatureAdvanceMode, FeatureError, FeatureStartMode, FeatureStatus,
+    FeatureTask, FeatureTaskStatus, FeatureView,
 };
 use agent_desk_core::models::AgentType;
 
@@ -50,7 +50,13 @@ impl FeatureStatusFilter {
         match self {
             Self::All => true,
             Self::Active => status.is_active(),
-            Self::Draft => matches!(status, FeatureStatus::Draft | FeatureStatus::PlanFailed),
+            Self::Draft => matches!(
+                status,
+                FeatureStatus::Brainstorming
+                    | FeatureStatus::SpecReview
+                    | FeatureStatus::Draft
+                    | FeatureStatus::PlanFailed
+            ),
             Self::Done => status == FeatureStatus::Done,
         }
     }
@@ -85,6 +91,7 @@ pub struct NewFeatureDraft {
     pub default_model: String,
     pub advance_mode: FeatureAdvanceMode,
     pub auto_approve: bool,
+    pub start_mode: FeatureStartMode,
 }
 
 impl Default for NewFeatureDraft {
@@ -98,6 +105,7 @@ impl Default for NewFeatureDraft {
             default_model: String::new(),
             advance_mode: FeatureAdvanceMode::Confirm,
             auto_approve: false,
+            start_mode: FeatureStartMode::Brainstorm,
         }
     }
 }
@@ -141,6 +149,23 @@ impl NewFeatureDraft {
             advance_mode: Some(self.advance_mode),
             auto_approve: self.auto_approve,
             auto_plan: Some(auto_plan),
+            start_mode: None,
+        })
+    }
+
+    pub fn build_create_input_with_mode(&self) -> Result<CreateFeatureInput, String> {
+        self.validate()?;
+        Ok(CreateFeatureInput {
+            workspace_path: normalize_path(&self.workspace_path),
+            project_name: self.project_name.trim().to_string(),
+            title: self.title.trim().to_string(),
+            requirement: self.requirement.trim().to_string(),
+            default_agent: Some(self.default_agent.clone()),
+            default_model: self.default_model.trim().to_string(),
+            advance_mode: Some(self.advance_mode),
+            auto_approve: self.auto_approve,
+            auto_plan: None,
+            start_mode: Some(self.start_mode),
         })
     }
 }
@@ -581,6 +606,8 @@ pub fn feature_offline_banner_text() -> &'static str {
 /// English display label for a [`FeatureStatus`].
 pub fn feature_status_label(status: FeatureStatus) -> &'static str {
     match status {
+        FeatureStatus::Brainstorming => "Brainstorming",
+        FeatureStatus::SpecReview => "Spec Review",
         FeatureStatus::Planning => "Planning",
         FeatureStatus::PlanFailed => "Plan Failed",
         FeatureStatus::Draft => "Draft",
@@ -590,6 +617,37 @@ pub fn feature_status_label(status: FeatureStatus) -> &'static str {
         FeatureStatus::Done => "Done",
         FeatureStatus::Ready => "Ready",
     }
+}
+
+/// Returns the active pre-confirmation step number (`1` Brainstorm, `2` Spec,
+/// `3` Draft Tasks, `4` Confirm) for the 4-step workflow header.
+pub fn feature_pre_confirm_step(view: &FeatureView) -> u8 {
+    if !view.feature.tasks.is_empty() {
+        return 4;
+    }
+    if view.feature.spec_approved {
+        return 3;
+    }
+    if !view.feature.spec_markdown.trim().is_empty()
+        || !view.feature.spec_draft_run_id.trim().is_empty()
+    {
+        return 2;
+    }
+    1
+}
+
+/// Finds an unconfirmed feature whose `brainstorm_session_id` matches `session_id`.
+pub fn active_brainstorm_feature_for_session<'a>(
+    features: &'a [FeatureView],
+    session_id: &str,
+) -> Option<&'a FeatureView> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    features
+        .iter()
+        .find(|view| !view.feature.confirmed && view.feature.brainstorm_session_id.trim() == sid)
 }
 
 /// English display label for a [`FeatureTaskStatus`].
@@ -1055,5 +1113,77 @@ mod tests {
         assert_eq!(format_model_label("openai/gpt-5", "GPT-5"), "GPT-5");
         assert_eq!(format_model_label("openai/gpt-5", "  "), "gpt-5");
         assert_eq!(format_model_label("claude-sonnet-4", ""), "claude-sonnet-4");
+    }
+
+    #[test]
+    fn feature_draft_defaults_to_brainstorm_start_mode() {
+        let mut draft = NewFeatureDraft::default();
+        assert_eq!(draft.start_mode, FeatureStartMode::Brainstorm);
+        draft.workspace_path = "/ws/demo".to_string();
+        draft.requirement = "Add brainstorming".to_string();
+        let input = draft.build_create_input_with_mode().unwrap();
+        assert_eq!(input.start_mode, Some(FeatureStartMode::Brainstorm));
+        assert_eq!(input.auto_plan, None);
+    }
+
+    #[test]
+    fn feature_status_labels_cover_brainstorming_and_spec_review() {
+        assert_eq!(
+            feature_status_label(FeatureStatus::Brainstorming),
+            "Brainstorming"
+        );
+        assert_eq!(
+            feature_status_label(FeatureStatus::SpecReview),
+            "Spec Review"
+        );
+        assert!(FeatureStatusFilter::Draft.matches(FeatureStatus::Brainstorming));
+        assert!(FeatureStatusFilter::Draft.matches(FeatureStatus::SpecReview));
+    }
+
+    #[test]
+    fn feature_pre_confirm_step_progression() {
+        let mut f = Feature {
+            id: "feat-1".to_string(),
+            brainstorm_session_id: "sess-1".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(feature_pre_confirm_step(&f.clone().into_view(None)), 1);
+
+        f.spec_markdown = "# Spec".to_string();
+        assert_eq!(feature_pre_confirm_step(&f.clone().into_view(None)), 2);
+
+        f.spec_approved = true;
+        assert_eq!(feature_pre_confirm_step(&f.clone().into_view(None)), 3);
+
+        f.tasks
+            .push(make_task("t1", "Task 1", FeatureTaskStatus::Draft, 0, ""));
+        assert_eq!(feature_pre_confirm_step(&f.into_view(None)), 4);
+    }
+
+    #[test]
+    fn active_brainstorm_feature_for_session_matches_only_unconfirmed_features() {
+        let unconfirmed = Feature {
+            id: "feat-open".to_string(),
+            brainstorm_session_id: "sess-bs-1".to_string(),
+            confirmed: false,
+            ..Default::default()
+        }
+        .into_view(None);
+        let confirmed = Feature {
+            id: "feat-done".to_string(),
+            brainstorm_session_id: "sess-bs-2".to_string(),
+            confirmed: true,
+            ..Default::default()
+        }
+        .into_view(None);
+        let list = vec![unconfirmed, confirmed];
+
+        assert_eq!(
+            active_brainstorm_feature_for_session(&list, "sess-bs-1")
+                .map(|v| v.feature.id.as_str()),
+            Some("feat-open")
+        );
+        assert!(active_brainstorm_feature_for_session(&list, "sess-bs-2").is_none());
+        assert!(active_brainstorm_feature_for_session(&list, "").is_none());
     }
 }

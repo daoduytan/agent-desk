@@ -2069,6 +2069,8 @@ pub struct AgentDeskView {
     pub(crate) gf_account_base_url_input: Entity<ComposerView>,
     pub(crate) gf_account_token_input: Entity<ComposerView>,
     pub(crate) gf_remote_query_input: Entity<ComposerView>,
+    pub(crate) gf_create_repo_name_input: Entity<ComposerView>,
+    pub(crate) gf_create_repo_desc_input: Entity<ComposerView>,
     pub(crate) ext_search_input: Entity<ComposerView>,
     pub(crate) ext_name_input: Entity<ComposerView>,
     pub(crate) ext_title_input: Entity<ComposerView>,
@@ -2860,6 +2862,9 @@ impl AgentDeskView {
             cx,
         );
         let gf_remote_query_input = make_wf_modal_input("Lọc tên repo...", true, cx);
+        let gf_create_repo_name_input =
+            make_wf_modal_input("Tên repository mới (VD: my-service)...", true, cx);
+        let gf_create_repo_desc_input = make_wf_modal_input("Mô tả ngắn (tuỳ chọn)...", true, cx);
         let ext_search_input = make_wf_modal_input("Tìm kiếm Extensions...", true, cx);
         let ext_name_input = make_wf_modal_input("Handle / Slug / Tên...", true, cx);
         let ext_title_input = make_wf_modal_input("Tên hiển thị / Command / URL...", true, cx);
@@ -3080,6 +3085,32 @@ impl AgentDeskView {
                 let text = input.read(cx).content().to_string();
                 if this.state.gitforge.remote_repo_query_draft != text {
                     this.state.gitforge.remote_repo_query_draft = text;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&gf_create_repo_name_input, |this, input, cx| {
+                if !matches!(
+                    this.state.active_modal,
+                    ActiveModal::GitForgeAccounts | ActiveModal::Settings
+                ) {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.gitforge.create_repo_name_draft != text {
+                    this.state.gitforge.create_repo_name_draft = text;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&gf_create_repo_desc_input, |this, input, cx| {
+                if !matches!(
+                    this.state.active_modal,
+                    ActiveModal::GitForgeAccounts | ActiveModal::Settings
+                ) {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.gitforge.create_repo_desc_draft != text {
+                    this.state.gitforge.create_repo_desc_draft = text;
                     cx.notify();
                 }
             }),
@@ -3597,6 +3628,8 @@ impl AgentDeskView {
             gf_account_base_url_input,
             gf_account_token_input,
             gf_remote_query_input,
+            gf_create_repo_name_input,
+            gf_create_repo_desc_input,
             ext_search_input,
             ext_name_input,
             ext_title_input,

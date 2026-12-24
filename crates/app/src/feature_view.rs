@@ -4,8 +4,9 @@
 use agent_desk_core::acp::AgentModelInfo;
 use agent_desk_core::coding_agents::INTEGRATED_CODING_AGENTS;
 use agent_desk_core::feature::{
-    CreateTaskInput, FeatureAdvanceMode, FeatureError, FeatureManager, FeatureStatus, FeatureTask,
-    FeatureTaskStatus, FeatureView, UpdateFeatureInput, UpdateTaskInput,
+    CreateTaskInput, FeatureAdvanceMode, FeatureError, FeatureManager, FeatureStartMode,
+    FeatureStatus, FeatureTask, FeatureTaskStatus, FeatureView, UpdateFeatureInput,
+    UpdateTaskInput,
 };
 use agent_desk_core::models::AgentType;
 use agent_desk_core::workflow::{
@@ -20,9 +21,10 @@ use gpui::{
 use crate::feature_state::{
     FeatureBannerEntry, FeatureMenuState, FeatureProjectFilter, FeatureStatusFilter,
     active_checkpoint_review_task_id, can_edit_task_status_row, can_run_task_row,
-    effective_task_editor_agent, feature_offline_banner_text, feature_status_label,
-    feature_task_status_label, format_feature_error, format_model_label, format_progress_summary,
-    swap_task_order, task_row_primary_run_label, top_bar_feature_indicators,
+    effective_task_editor_agent, feature_offline_banner_text, feature_pre_confirm_step,
+    feature_status_label, feature_task_status_label, format_feature_error, format_model_label,
+    format_progress_summary, swap_task_order, task_row_primary_run_label,
+    top_bar_feature_indicators,
 };
 use crate::icons::{IconName, agent_logo, icon};
 use crate::state::ChatViewMode;
@@ -43,10 +45,12 @@ enum FeatureTone {
 
 fn feature_status_tone(status: FeatureStatus) -> FeatureTone {
     match status {
-        FeatureStatus::WaitingConfirm | FeatureStatus::Paused => FeatureTone::Amber,
+        FeatureStatus::WaitingConfirm | FeatureStatus::Paused | FeatureStatus::SpecReview => {
+            FeatureTone::Amber
+        }
         FeatureStatus::Running | FeatureStatus::Done => FeatureTone::Positive,
         FeatureStatus::PlanFailed => FeatureTone::Negative,
-        FeatureStatus::Planning => FeatureTone::Accent,
+        FeatureStatus::Planning | FeatureStatus::Brainstorming => FeatureTone::Accent,
         FeatureStatus::Draft | FeatureStatus::Ready => FeatureTone::Neutral,
     }
 }
@@ -547,8 +551,12 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn run_feature_manager_action<F, S>(&mut self, action: F, on_success: S, cx: &mut Context<Self>)
-    where
+    pub(crate) fn run_feature_manager_action<F, S>(
+        &mut self,
+        action: F,
+        on_success: S,
+        cx: &mut Context<Self>,
+    ) where
         F: FnOnce(&FeatureManager, i64) -> Result<Option<String>, FeatureError> + Send + 'static,
         S: FnOnce(&mut Self, Option<String>, &mut Context<Self>) + 'static,
     {
@@ -687,6 +695,32 @@ impl AgentDeskView {
         self.feat_req_input
             .update(cx, |input, cx| input.restore_text(String::new(), cx));
         cx.notify();
+    }
+
+    fn submit_new_feature_with_mode(&mut self, cx: &mut Context<Self>) {
+        self.state.features.new_draft.title = self.feat_title_input.read(cx).content().to_string();
+        self.state.features.new_draft.requirement =
+            self.feat_req_input.read(cx).content().to_string();
+        let input = match self.state.features.new_draft.build_create_input_with_mode() {
+            Ok(inp) => inp,
+            Err(msg) => {
+                self.state.features.action_error = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
+        self.run_feature_manager_action(
+            move |fm, now_ms| fm.create_feature(input, now_ms).map(|v| Some(v.feature.id)),
+            |view, _id, cx| {
+                view.state.features.new_modal_open = false;
+                view.state.features.requirement_expanded = true;
+                view.feat_title_input
+                    .update(cx, |input, cx| input.restore_text(String::new(), cx));
+                view.feat_req_input
+                    .update(cx, |input, cx| input.restore_text(String::new(), cx));
+            },
+            cx,
+        );
     }
 
     fn submit_new_feature(&mut self, auto_plan: bool, cx: &mut Context<Self>) {
@@ -1795,8 +1829,66 @@ impl AgentDeskView {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(14.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_muted)
+                                            .child("Start:"),
+                                    )
+                                    .child(
+                                        segment_chip(
+                                            "feat-new-start-brainstorm",
+                                            "Brainstorm",
+                                            draft.start_mode == FeatureStartMode::Brainstorm,
+                                            p,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.state.features.new_draft.start_mode =
+                                                    FeatureStartMode::Brainstorm;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segment_chip(
+                                            "feat-new-start-quick",
+                                            "Quick Plan",
+                                            draft.start_mode == FeatureStartMode::QuickPlan,
+                                            p,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.state.features.new_draft.start_mode =
+                                                    FeatureStartMode::QuickPlan;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segment_chip(
+                                            "feat-new-start-manual",
+                                            "Manual",
+                                            draft.start_mode == FeatureStartMode::Manual,
+                                            p,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.state.features.new_draft.start_mode =
+                                                    FeatureStartMode::Manual;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -1906,7 +1998,11 @@ impl AgentDeskView {
                             .child(
                                 compact_button(
                                     "feat-new-analyze-btn",
-                                    "Create & Analyze",
+                                    match draft.start_mode {
+                                        FeatureStartMode::Brainstorm => "Start Brainstorm",
+                                        FeatureStartMode::QuickPlan => "Create & Analyze",
+                                        FeatureStartMode::Manual => "Create Feature",
+                                    },
                                     true,
                                     false,
                                     disabled,
@@ -1914,7 +2010,7 @@ impl AgentDeskView {
                                 )
                                 .when(!disabled, |btn| {
                                     btn.on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_new_feature(true, cx);
+                                        this.submit_new_feature_with_mode(cx);
                                     }))
                                 }),
                             ),
@@ -2666,8 +2762,270 @@ impl AgentDeskView {
             })
             .child(settings_card)
             .child(req_section)
+            .when(!feature.confirmed, |el| {
+                el.child(self.render_brainstorm_spec_section(view, busy, p, cx))
+            })
             .child(tasks_section)
             .into_any_element()
+    }
+
+    fn render_brainstorm_spec_section(
+        &self,
+        view: &FeatureView,
+        busy: bool,
+        p: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let feature = &view.feature;
+        let fid = feature.id.clone();
+        let is_planning = view.progress.status == FeatureStatus::Planning;
+        let active_step = feature_pre_confirm_step(view);
+        let has_brainstorm_session = !feature.brainstorm_session_id.trim().is_empty();
+        let has_spec = !feature.spec_markdown.trim().is_empty();
+
+        let step_items = [
+            (1u8, "1. Brainstorm"),
+            (2u8, "2. Spec"),
+            (3u8, "3. Draft Tasks"),
+            (4u8, "4. Confirm"),
+        ];
+        let mut stepper = div().flex().flex_wrap().items_center().gap(px(6.0));
+        for (idx, label) in step_items {
+            let tone = if idx < active_step {
+                FeatureTone::Positive
+            } else if idx == active_step {
+                FeatureTone::Accent
+            } else {
+                FeatureTone::Neutral
+            };
+            stepper = stepper.child(status_badge(label, tone, p));
+        }
+
+        let mut actions = div().flex().flex_wrap().items_center().gap(px(6.0));
+        if has_brainstorm_session {
+            let sid = feature.brainstorm_session_id.clone();
+            actions = actions.child(
+                compact_button(
+                    "feat-open-brainstorm-btn",
+                    "Open Brainstorm Chat",
+                    active_step == 1,
+                    false,
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.handle_open_feature_session(&sid, false, window, cx);
+                })),
+            );
+            if !is_planning {
+                let draft_fid = fid.clone();
+                actions = actions.child(
+                    compact_button("feat-draft-spec-btn", "Draft Spec", false, false, busy, p)
+                        .when(!busy, |btn| {
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                let id = draft_fid.clone();
+                                this.run_feature_manager_action(
+                                    move |fm, now_ms| {
+                                        fm.draft_spec(&id, None, now_ms).map(|v| Some(v.feature.id))
+                                    },
+                                    |_, _, _| {},
+                                    cx,
+                                );
+                            }))
+                        }),
+                );
+            }
+        } else if !is_planning {
+            let start_fid = fid.clone();
+            actions = actions.child(
+                compact_button(
+                    "feat-start-brainstorm-btn",
+                    "Start Brainstorm",
+                    false,
+                    false,
+                    busy,
+                    p,
+                )
+                .when(!busy, |btn| {
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        let id = start_fid.clone();
+                        this.run_feature_manager_action(
+                            move |fm, now_ms| {
+                                fm.start_brainstorm(&id, now_ms).map(|v| Some(v.feature.id))
+                            },
+                            |_, _, _| {},
+                            cx,
+                        );
+                    }))
+                }),
+            );
+        }
+
+        if has_spec && !feature.spec_approved && !is_planning {
+            let approve_fid = fid.clone();
+            actions = actions.child(
+                compact_button(
+                    "feat-approve-spec-btn",
+                    "Approve Spec",
+                    true,
+                    false,
+                    busy,
+                    p,
+                )
+                .when(!busy, |btn| {
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        let id = approve_fid.clone();
+                        this.run_feature_manager_action(
+                            move |fm, now_ms| {
+                                fm.approve_spec(&id, now_ms).map(|v| Some(v.feature.id))
+                            },
+                            |_, _, _| {},
+                            cx,
+                        );
+                    }))
+                }),
+            );
+        }
+
+        if has_spec && !is_planning {
+            let export_fid = fid.clone();
+            actions = actions.child(
+                compact_button(
+                    "feat-export-spec-btn",
+                    "Export to repo",
+                    false,
+                    false,
+                    busy,
+                    p,
+                )
+                .when(!busy, |btn| {
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        let id = export_fid.clone();
+                        this.run_feature_manager_action(
+                            move |fm, now_ms| {
+                                fm.export_spec_to_repo(&id, now_ms)
+                                    .map(|(v, _)| Some(v.feature.id))
+                            },
+                            |_, _, _| {},
+                            cx,
+                        );
+                    }))
+                }),
+            );
+        }
+
+        if feature.spec_approved && !is_planning {
+            let gen_fid = fid.clone();
+            actions = actions.child(
+                compact_button(
+                    "feat-generate-tasks-btn",
+                    "Generate Tasks",
+                    feature.tasks.is_empty(),
+                    false,
+                    busy,
+                    p,
+                )
+                .when(!busy, |btn| {
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        let id = gen_fid.clone();
+                        this.run_feature_manager_action(
+                            move |fm, now_ms| {
+                                fm.trigger_plan(&id, None, now_ms)
+                                    .map(|v| Some(v.feature.id))
+                            },
+                            |_, _, _| {},
+                            cx,
+                        );
+                    }))
+                }),
+            );
+        }
+
+        if has_brainstorm_session && !feature.spec_approved && !is_planning {
+            let skip_fid = fid;
+            actions = actions.child(
+                compact_button(
+                    "feat-skip-quick-plan-btn",
+                    "Skip to Quick Plan",
+                    false,
+                    false,
+                    busy,
+                    p,
+                )
+                .when(!busy, |btn| {
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        let id = skip_fid.clone();
+                        this.run_feature_manager_action(
+                            move |fm, now_ms| {
+                                fm.trigger_plan_with_options(&id, None, true, now_ms)
+                                    .map(|v| Some(v.feature.id))
+                            },
+                            |_, _, _| {},
+                            cx,
+                        );
+                    }))
+                }),
+            );
+        }
+
+        div()
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(stepper)
+                    .when(feature.spec_approved, |el| {
+                        el.child(status_badge("Spec Approved", FeatureTone::Positive, p))
+                    }),
+            )
+            .when(!feature.spec_error.trim().is_empty(), |el| {
+                el.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(p.status_negative_border)
+                        .bg(p.status_negative_surface)
+                        .text_size(px(11.5))
+                        .text_color(p.status_negative_ink)
+                        .child(format!("Spec error: {}", feature.spec_error)),
+                )
+            })
+            .when(has_spec, |el| {
+                el.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_raised)
+                        .text_size(px(12.0))
+                        .text_color(p.text_primary)
+                        .child(feature.spec_markdown.clone()),
+                )
+            })
+            .when(!feature.spec_exported_path.trim().is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(p.text_muted)
+                        .child(format!("Exported: {}", feature.spec_exported_path)),
+                )
+            })
+            .child(actions)
     }
 
     fn render_requirement_section(

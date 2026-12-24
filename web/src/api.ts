@@ -36,7 +36,10 @@ import {
   type ExtensionSkillRecord,
   type ExtensionSyncTargets,
   type ExtensionsSnapshot,
+  type CreateRemoteRepoInput,
+  type CreatedRemoteRepo,
   type GitAccountPublic,
+  type GitNamespace,
   type GitProvider,
   type GroupsResponse,
   type HealthResponse,
@@ -1462,6 +1465,28 @@ export async function listRemoteRepos(
     `/api/git/accounts/${encodeURIComponent(accountId)}/remote-repos${qs ? `?${qs}` : ""}`
   );
   return res.repos ?? [];
+}
+
+export async function listGitNamespaces(
+  accountId: string
+): Promise<GitNamespace[]> {
+  const res = await requestJson<{ namespaces: GitNamespace[] }>(
+    `/api/git/accounts/${encodeURIComponent(accountId)}/namespaces`
+  );
+  return res.namespaces ?? [];
+}
+
+export async function createRemoteRepo(
+  accountId: string,
+  input: CreateRemoteRepoInput
+): Promise<CreatedRemoteRepo> {
+  return requestJson<CreatedRemoteRepo>(
+    `/api/git/accounts/${encodeURIComponent(accountId)}/repos`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
 }
 
 export async function listWatchedRepos(): Promise<WatchedRepo[]> {

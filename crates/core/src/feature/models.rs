@@ -65,10 +65,33 @@ impl FeatureTaskStatus {
     }
 }
 
+/// Initial workflow mode chosen when creating a new [`Feature`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureStartMode {
+    #[default]
+    Brainstorm,
+    QuickPlan,
+    Manual,
+}
+
+impl FeatureStartMode {
+    /// Returns the wire-format identifier for this start mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Brainstorm => "brainstorm",
+            Self::QuickPlan => "quick_plan",
+            Self::Manual => "manual",
+        }
+    }
+}
+
 /// Derived aggregate status for a [`Feature`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FeatureStatus {
+    Brainstorming,
+    SpecReview,
     Planning,
     PlanFailed,
     #[default]
@@ -84,6 +107,8 @@ impl FeatureStatus {
     /// Returns the wire-format identifier for this feature status.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Brainstorming => "brainstorming",
+            Self::SpecReview => "spec_review",
             Self::Planning => "planning",
             Self::PlanFailed => "plan_failed",
             Self::Draft => "draft",
@@ -228,6 +253,47 @@ pub struct Feature {
         skip_serializing_if = "String::is_empty",
         deserialize_with = "deserialize_null_default"
     )]
+    pub brainstorm_session_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub spec_markdown: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub spec_approved: bool,
+    #[serde(
+        default,
+        rename = "specApprovedAt",
+        alias = "specApprovedAtMs",
+        alias = "spec_approved_at_ms",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_timestamp_ms"
+    )]
+    pub spec_approved_at_ms: Option<i64>,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub spec_exported_path: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub spec_draft_run_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub spec_error: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub planning_run_id: String,
     #[serde(
         default,
@@ -347,7 +413,8 @@ impl Feature {
                     .find(|t| t.status == FeatureTaskStatus::Failed)
             });
 
-        let has_planning_run = !self.planning_run_id.trim().is_empty();
+        let has_planning_run =
+            !self.planning_run_id.trim().is_empty() || !self.spec_draft_run_id.trim().is_empty();
         let planning_active =
             has_planning_run && active_run_status.is_none_or(WorkflowRunStatus::is_active);
 
@@ -356,6 +423,16 @@ impl Feature {
         } else if !self.confirmed {
             if self.tasks.is_empty() && !self.plan_error.trim().is_empty() {
                 FeatureStatus::PlanFailed
+            } else if self.tasks.is_empty()
+                && !self.spec_approved
+                && !self.spec_markdown.trim().is_empty()
+            {
+                FeatureStatus::SpecReview
+            } else if self.tasks.is_empty()
+                && !self.spec_approved
+                && !self.brainstorm_session_id.trim().is_empty()
+            {
+                FeatureStatus::Brainstorming
             } else {
                 FeatureStatus::Draft
             }
@@ -763,5 +840,109 @@ mod tests {
             Some(view.feature.created_at_ms)
         );
         assert!(value["tasks"][0].get("agentType").is_none());
+    }
+
+    #[test]
+    fn legacy_feature_json_without_brainstorm_fields_deserializes_cleanly() {
+        let raw = r#"{
+            "id": "feat-legacy",
+            "projectName": "agent-desk",
+            "workspacePath": "/ws/agent-desk",
+            "title": "Legacy",
+            "requirement": "Old feature record",
+            "confirmed": false,
+            "createdAt": 1700000000000,
+            "updatedAt": 1700000000000
+        }"#;
+
+        let parsed: Feature = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.brainstorm_session_id, "");
+        assert_eq!(parsed.spec_markdown, "");
+        assert!(!parsed.spec_approved);
+        assert_eq!(parsed.spec_approved_at_ms, None);
+        assert_eq!(parsed.spec_exported_path, "");
+        assert_eq!(parsed.spec_draft_run_id, "");
+        assert_eq!(parsed.spec_error, "");
+        assert_eq!(parsed.progress(None).status, FeatureStatus::Draft);
+    }
+
+    #[test]
+    fn feature_progress_status_priority_brainstorming_and_spec_review() {
+        let base = Feature {
+            id: "feat-b".to_string(),
+            title: "Brainstorm".to_string(),
+            requirement: "Add feature".to_string(),
+            confirmed: false,
+            ..Default::default()
+        };
+
+        // 1. Active spec draft run -> Planning
+        let mut f = base.clone();
+        f.spec_draft_run_id = "run-spec-1".to_string();
+        assert_eq!(
+            f.progress(Some(WorkflowRunStatus::Running)).status,
+            FeatureStatus::Planning
+        );
+
+        // 2. Plan error with no tasks -> PlanFailed
+        let mut f = base.clone();
+        f.brainstorm_session_id = "sess-b1".to_string();
+        f.spec_markdown = "# Spec".to_string();
+        f.plan_error = "bad json".to_string();
+        assert_eq!(f.progress(None).status, FeatureStatus::PlanFailed);
+
+        // 3. Unapproved spec markdown with no tasks -> SpecReview
+        let mut f = base.clone();
+        f.brainstorm_session_id = "sess-b1".to_string();
+        f.spec_markdown = "# Spec\nDetails".to_string();
+        assert_eq!(f.progress(None).status, FeatureStatus::SpecReview);
+
+        // 4. Brainstorm session active with no spec and no tasks -> Brainstorming
+        let mut f = base.clone();
+        f.brainstorm_session_id = "sess-b1".to_string();
+        assert_eq!(f.progress(None).status, FeatureStatus::Brainstorming);
+
+        // 5. Spec approved with no tasks -> Draft
+        let mut f = base.clone();
+        f.brainstorm_session_id = "sess-b1".to_string();
+        f.spec_markdown = "# Spec".to_string();
+        f.spec_approved = true;
+        assert_eq!(f.progress(None).status, FeatureStatus::Draft);
+
+        // 6. Tasks present -> Draft even if brainstorm session exists
+        let mut f = base;
+        f.brainstorm_session_id = "sess-b1".to_string();
+        f.tasks.push(FeatureTask {
+            id: "ftask-1".to_string(),
+            title: "Task 1".to_string(),
+            status: FeatureTaskStatus::Draft,
+            ..Default::default()
+        });
+        assert_eq!(f.progress(None).status, FeatureStatus::Draft);
+
+        assert_eq!(FeatureStatus::Brainstorming.as_str(), "brainstorming");
+        assert_eq!(FeatureStatus::SpecReview.as_str(), "spec_review");
+        assert!(!FeatureStatus::Brainstorming.is_active());
+        assert!(!FeatureStatus::SpecReview.is_active());
+    }
+
+    #[test]
+    fn feature_start_mode_serde_round_trip() {
+        assert_eq!(FeatureStartMode::default(), FeatureStartMode::Brainstorm);
+        assert_eq!(FeatureStartMode::Brainstorm.as_str(), "brainstorm");
+        assert_eq!(FeatureStartMode::QuickPlan.as_str(), "quick_plan");
+        assert_eq!(FeatureStartMode::Manual.as_str(), "manual");
+        assert_eq!(
+            serde_json::to_string(&FeatureStartMode::QuickPlan).unwrap(),
+            "\"quick_plan\""
+        );
+        assert_eq!(
+            serde_json::from_str::<FeatureStartMode>("\"brainstorm\"").unwrap(),
+            FeatureStartMode::Brainstorm
+        );
+        assert_eq!(
+            serde_json::from_str::<FeatureStartMode>("\"manual\"").unwrap(),
+            FeatureStartMode::Manual
+        );
     }
 }

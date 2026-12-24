@@ -924,6 +924,31 @@ export interface RemoteRepoCandidate {
   localProjectName?: string;
 }
 
+export interface GitNamespace {
+  id: string;
+  name: string;
+  fullPath: string;
+  kind: string;
+}
+
+export interface CreateRemoteRepoInput {
+  name: string;
+  description?: string;
+  private?: boolean;
+  namespace?: string;
+  autoInit?: boolean;
+  watch?: boolean;
+}
+
+export interface CreatedRemoteRepo {
+  fullName: string;
+  defaultBranch?: string;
+  webUrl?: string;
+  cloneUrl?: string;
+  private: boolean;
+  watchedRepo?: WatchedRepo;
+}
+
 export interface PullRequestStage {
   stage: string;
   status: string;

@@ -6520,13 +6520,14 @@ pub fn build_spotlight_preview(state: &WorkspaceState, item: &SpotlightItem) -> 
         } => {
             let status_dot = match status {
                 FeatureStatus::Running | FeatureStatus::Planning => Some(SpotlightStatusDot::Run),
-                FeatureStatus::WaitingConfirm | FeatureStatus::Paused => {
-                    Some(SpotlightStatusDot::Warn)
-                }
+                FeatureStatus::WaitingConfirm
+                | FeatureStatus::Paused
+                | FeatureStatus::SpecReview => Some(SpotlightStatusDot::Warn),
                 FeatureStatus::PlanFailed => Some(SpotlightStatusDot::Error),
-                FeatureStatus::Draft | FeatureStatus::Done | FeatureStatus::Ready => {
-                    Some(SpotlightStatusDot::Idle)
-                }
+                FeatureStatus::Brainstorming
+                | FeatureStatus::Draft
+                | FeatureStatus::Done
+                | FeatureStatus::Ready => Some(SpotlightStatusDot::Idle),
             };
             SpotlightPreview {
                 kind_label: "Feature",
@@ -6540,13 +6541,14 @@ pub fn build_spotlight_preview(state: &WorkspaceState, item: &SpotlightItem) -> 
                         FeatureStatus::Running | FeatureStatus::Done => {
                             SpotlightBadgeTone::Positive
                         }
-                        FeatureStatus::WaitingConfirm | FeatureStatus::Paused => {
-                            SpotlightBadgeTone::Warn
-                        }
+                        FeatureStatus::WaitingConfirm
+                        | FeatureStatus::Paused
+                        | FeatureStatus::SpecReview => SpotlightBadgeTone::Warn,
                         FeatureStatus::PlanFailed => SpotlightBadgeTone::Warn,
-                        FeatureStatus::Planning | FeatureStatus::Draft | FeatureStatus::Ready => {
-                            SpotlightBadgeTone::Default
-                        }
+                        FeatureStatus::Brainstorming
+                        | FeatureStatus::Planning
+                        | FeatureStatus::Draft
+                        | FeatureStatus::Ready => SpotlightBadgeTone::Default,
                     },
                 }],
                 label_ids: Vec::new(),
