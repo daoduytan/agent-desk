@@ -54,6 +54,46 @@ pub const SCROLL_TO_BOTTOM_THRESHOLD_PX: f32 = 120.0;
 /// Distance in pixels from the top of the stream that triggers smooth auto-loading of older messages.
 pub const LOAD_MORE_SCROLL_THRESHOLD_PX: f32 = 180.0;
 
+/// Visibility flags for Column 3 sub-surfaces in `render_chat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChatPaneVisibility {
+    pub is_markdown_panel_fullscreen: bool,
+    pub is_chat_visible: bool,
+    pub show_stream_overlays: bool,
+    pub show_composer: bool,
+}
+
+/// Computes which chat overlays and composer elements should render given the
+/// current view mode and split-pane state.
+///
+/// When the file/markdown panel occupies the full Column 3 width (narrow window,
+/// `is_diff_split == false`), chat-only overlays (TOC rail, scroll-to-bottom,
+/// workflow strip, branch banner, checkpoint card) and the composer input must
+/// be hidden so they do not bleed over the file viewer.
+pub(crate) fn compute_chat_pane_visibility(
+    chat_view_mode: &ChatViewMode,
+    is_markdown_panel_open: bool,
+    is_diff_mode: bool,
+    is_diff_split: bool,
+    has_draft: bool,
+    has_active_session: bool,
+) -> ChatPaneVisibility {
+    let is_markdown_panel_fullscreen = is_markdown_panel_open && !is_diff_split;
+    let is_diff_fullscreen = is_diff_mode && !is_diff_split;
+    let is_chat_visible =
+        (*chat_view_mode == ChatViewMode::Chat && !is_markdown_panel_fullscreen) || is_diff_split;
+    let show_stream_overlays =
+        !has_draft && has_active_session && !is_markdown_panel_fullscreen && !is_diff_fullscreen;
+    let show_composer =
+        !matches!(chat_view_mode, ChatViewMode::Subagent { .. }) && !is_markdown_panel_fullscreen;
+    ChatPaneVisibility {
+        is_markdown_panel_fullscreen,
+        is_chat_visible,
+        show_stream_overlays,
+        show_composer,
+    }
+}
+
 /// Wraps a chat stream row in a block container with an `mx_auto` centered
 /// `860px` column.
 ///
@@ -860,7 +900,15 @@ impl AgentDeskView {
             None
         };
         let is_diff_split = diff_split_widths.is_some();
-        let is_chat_visible = self.state.chat_view_mode == ChatViewMode::Chat || is_diff_split;
+        let vis = compute_chat_pane_visibility(
+            &self.state.chat_view_mode,
+            is_markdown_panel_open,
+            is_diff_mode,
+            is_diff_split,
+            draft.is_some(),
+            active_session.is_some(),
+        );
+        let is_chat_visible = vis.is_chat_visible;
 
         let body: AnyElement = if let Some(draft) = draft {
             if draft.optimistic_streaming_turn().is_some() {
@@ -914,7 +962,7 @@ impl AgentDeskView {
                 .p(px(16.0))
                 .child(themed_empty_card(empty_text, p))
                 .into_any_element()
-        } else if is_markdown_panel_open && !is_diff_split {
+        } else if vis.is_markdown_panel_fullscreen {
             self.render_markdown_panel(p, cx).into_any_element()
         } else if is_diff_mode && !is_diff_split {
             let sid = active_session.map(|s| s.id.as_str()).unwrap_or_default();
@@ -1306,8 +1354,7 @@ impl AgentDeskView {
             )
             .child(body);
 
-        let show_stream_overlays =
-            draft.is_none() && active_session.is_some() && (!is_diff_mode || is_diff_split);
+        let show_stream_overlays = vis.show_stream_overlays;
         if show_stream_overlays && !self.chat_rows.is_empty() {
             let max_scroll_y = f32::from(self.chat_list.max_offset_for_scrollbar().height);
             let scroll_y = -f32::from(self.chat_list.scroll_px_offset_for_scrollbar().y);
@@ -1387,6 +1434,13 @@ impl AgentDeskView {
 
         let chat_col = if matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. }) {
             col.child(self.render_subagent_readonly_footer(p, cx))
+        } else if !vis.show_composer {
+            if draft.is_none()
+                && let Some(sess) = active_session
+            {
+                col = col.child(self.render_chat_bottom_bar(sess, p, cx));
+            }
+            col
         } else {
             if let Some(queue_strip) = self.render_composer_queue_strip(cx) {
                 col = col.child(queue_strip);
@@ -5737,5 +5791,54 @@ mod tests {
         assert_eq!(cross.agent, Some(AgentType::Codex));
         assert!(cross.show_agent_badge);
         assert_eq!(cross.model_short_label, "gpt-5.2-codex");
+    }
+
+    #[test]
+    fn compute_chat_pane_visibility_hides_composer_and_overlays_in_fullscreen_file_view() {
+        // Normal chat mode: chat, overlays, and composer are visible.
+        let normal =
+            compute_chat_pane_visibility(&ChatViewMode::Chat, false, false, false, false, true);
+        assert!(!normal.is_markdown_panel_fullscreen);
+        assert!(normal.is_chat_visible);
+        assert!(normal.show_stream_overlays);
+        assert!(normal.show_composer);
+
+        // Fullscreen file view (narrow window, no split): hide chat overlays and composer.
+        let file_full =
+            compute_chat_pane_visibility(&ChatViewMode::Chat, true, false, false, false, true);
+        assert!(file_full.is_markdown_panel_fullscreen);
+        assert!(!file_full.is_chat_visible);
+        assert!(!file_full.show_stream_overlays);
+        assert!(!file_full.show_composer);
+
+        // Split file view (wide window): keep chat, overlays, and composer visible beside the panel.
+        let file_split =
+            compute_chat_pane_visibility(&ChatViewMode::Chat, true, false, true, false, true);
+        assert!(!file_split.is_markdown_panel_fullscreen);
+        assert!(file_split.is_chat_visible);
+        assert!(file_split.show_stream_overlays);
+        assert!(file_split.show_composer);
+
+        // Fullscreen diff mode: keep existing behavior (chat/overlays hidden, composer visible).
+        let diff_full =
+            compute_chat_pane_visibility(&ChatViewMode::Diff, false, true, false, false, true);
+        assert!(!diff_full.is_markdown_panel_fullscreen);
+        assert!(!diff_full.is_chat_visible);
+        assert!(!diff_full.show_stream_overlays);
+        assert!(diff_full.show_composer);
+
+        // Subagent mode: composer is always hidden.
+        let subagent = compute_chat_pane_visibility(
+            &ChatViewMode::Subagent {
+                parent_session_id: "s1".into(),
+                subagent_id: "sub1".into(),
+            },
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(!subagent.show_composer);
     }
 }
