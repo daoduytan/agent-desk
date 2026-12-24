@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 
 use crate::gitdiff::parse::{
     BINARY_SNIFF_BYTES, DiffCommitRange, DiffFileStatus, DiffFileSummary, DiffHunk, DiffLine,
-    DiffLineType, DiffSource, GIT_EMPTY_TREE_HASH, GitStatusEntry, MAX_DIFF_FILE_BYTES,
-    MAX_DIFF_FILE_LINES, MAX_DIFF_SUMMARY_FILES, ParsedUnifiedDiff, SessionDiffSummary,
-    SessionFileDiff, TaskDiffScope, parse_git_status_z, parse_name_status_z, parse_numstat_z,
-    parse_unified_diff_stream,
+    DiffLineType, DiffSource, FileLineChanges, GIT_EMPTY_TREE_HASH, GitStatusEntry,
+    MAX_DIFF_FILE_BYTES, MAX_DIFF_FILE_LINES, MAX_DIFF_SUMMARY_FILES, ParsedUnifiedDiff,
+    SessionDiffSummary, SessionFileDiff, TaskDiffScope, map_diff_to_line_changes,
+    parse_git_status_z, parse_name_status_z, parse_numstat_z, parse_unified_diff_stream,
 };
 use crate::models::CoreError;
 
@@ -422,6 +422,44 @@ pub fn compute_workspace_file_diff(
         deletions: parsed.deletions,
         hunks: parsed.hunks,
     })
+}
+
+/// Computes working-tree line changes for one repository-relative file.
+///
+/// Returns `Ok(None)` for non-Git workspaces, clean or out-of-scope files, and binary files.
+pub fn compute_workspace_file_line_changes(
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    rel_path: &str,
+) -> Result<Option<FileLineChanges>, CoreError> {
+    let repo_root = resolve_git_repo_root(workspace_path, allowed_roots)?;
+    let Some(repo_root) = repo_root else {
+        let _ = validate_repo_file_path(workspace_path, rel_path)?;
+        return Ok(None);
+    };
+
+    let (clean_rel, _) = validate_repo_file_path(&repo_root, rel_path)?;
+    if !workspace_file_has_status(&repo_root, &clean_rel)? {
+        return Ok(None);
+    }
+
+    let diff = compute_workspace_file_diff(workspace_path, allowed_roots, &clean_rel, None, None)?;
+    if diff.is_binary {
+        return Ok(None);
+    }
+
+    Ok(Some(map_diff_to_line_changes(&diff)))
+}
+
+fn workspace_file_has_status(repo_root: &Path, rel_path: &str) -> Result<bool, CoreError> {
+    let out = run_git_with_timeout(
+        repo_root,
+        &["status", "--porcelain=v1", "-z", "-uall", "--", rel_path],
+        GIT_COMMAND_TIMEOUT,
+    )?;
+    Ok(parse_git_status_z(&out)
+        .iter()
+        .any(|entry| entry.path == rel_path))
 }
 
 fn is_blank_or_nul_path(path: &Path) -> bool {
@@ -1302,8 +1340,9 @@ mod tests {
     use super::*;
     use crate::gitdiff::parse::{
         DiffCommitRange, DiffFileStatus, DiffLineType, DiffSource, GIT_EMPTY_TREE_HASH,
-        MAX_DIFF_FILE_LINES, TaskDiffScope,
+        LineChangeKind, MAX_DIFF_FILE_LINES, TaskDiffScope,
     };
+    use crate::models::CoreError;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1872,5 +1911,108 @@ mod tests {
                 .expect("committed deleted diff");
         assert_eq!(committed_del.status, DiffFileStatus::Deleted);
         assert_eq!(committed_del.deletions, 1);
+    }
+
+    #[test]
+    fn compute_workspace_file_line_changes_maps_working_tree_file_statuses() {
+        let outer = TempDirGuard::new("line-changes");
+        let repo_dir = outer.path().join("repo");
+        init_repo(&repo_dir);
+
+        write_file_rel(&repo_dir, "modified.txt", b"one\ntwo\nthree\nfour\n");
+        write_file_rel(&repo_dir, "clean.txt", b"unchanged\n");
+        write_file_rel(&repo_dir, "deleted.txt", b"gone\n");
+        write_file_rel(&repo_dir, "binary.bin", &[0x00, 0x01, 0x02, 0x03]);
+        git_in(&repo_dir, &["add", "."]);
+        git_in(&repo_dir, &["commit", "-m", "initial"]);
+
+        write_file_rel(&repo_dir, "modified.txt", b"one\nTWO\nthree\nfour\nfive\n");
+        write_file_rel(&repo_dir, "added.txt", b"alpha\nbeta\n");
+        git_in(&repo_dir, &["add", "added.txt"]);
+        fs::remove_file(repo_dir.join("deleted.txt")).expect("delete tracked file");
+        write_file_rel(&repo_dir, "untracked.txt", b"new 1\nnew 2\n");
+        write_file_rel(&repo_dir, "binary.bin", &[0x00, 0x01, 0x02, 0x04]);
+
+        let modified = compute_workspace_file_line_changes(&repo_dir, None, "modified.txt")
+            .expect("modified line changes")
+            .expect("modified file has changes");
+        assert_eq!(modified.status, Some(DiffFileStatus::Modified));
+        assert_eq!(modified.additions, 2);
+        assert_eq!(modified.deletions, 1);
+        assert_eq!(modified.lines.get(&2), Some(&LineChangeKind::Modified));
+        assert_eq!(modified.lines.get(&5), Some(&LineChangeKind::Added));
+        assert!(modified.deleted_markers.is_empty());
+
+        let added = compute_workspace_file_line_changes(&repo_dir, None, "added.txt")
+            .expect("added line changes")
+            .expect("added file has changes");
+        assert_eq!(added.status, Some(DiffFileStatus::Added));
+        assert_eq!(added.additions, 2);
+        assert_eq!(
+            added.lines,
+            std::collections::BTreeMap::from([
+                (1, LineChangeKind::Added),
+                (2, LineChangeKind::Added),
+            ])
+        );
+
+        let deleted = compute_workspace_file_line_changes(&repo_dir, None, "deleted.txt")
+            .expect("deleted line changes")
+            .expect("deleted file has changes");
+        assert_eq!(deleted.status, Some(DiffFileStatus::Deleted));
+        assert_eq!(deleted.deletions, 1);
+        assert_eq!(deleted.deleted_markers, vec![1]);
+        assert_eq!(
+            deleted.lines,
+            std::collections::BTreeMap::from([(1, LineChangeKind::DeletedAbove)])
+        );
+
+        let untracked = compute_workspace_file_line_changes(&repo_dir, None, "untracked.txt")
+            .expect("untracked line changes")
+            .expect("untracked file has changes");
+        assert_eq!(untracked.status, Some(DiffFileStatus::Untracked));
+        assert_eq!(untracked.additions, 2);
+        assert_eq!(
+            untracked.lines,
+            std::collections::BTreeMap::from([
+                (1, LineChangeKind::Added),
+                (2, LineChangeKind::Added),
+            ])
+        );
+
+        assert!(
+            compute_workspace_file_line_changes(&repo_dir, None, "clean.txt")
+                .expect("clean file lookup")
+                .is_none()
+        );
+        assert!(
+            compute_workspace_file_line_changes(&repo_dir, None, "binary.bin")
+                .expect("binary file lookup")
+                .is_none()
+        );
+
+        let plain_dir = outer.path().join("plain");
+        fs::create_dir_all(&plain_dir).expect("create plain dir");
+        write_file_rel(&plain_dir, "file.txt", b"not git\n");
+        assert!(
+            compute_workspace_file_line_changes(&plain_dir, None, "file.txt")
+                .expect("non-git lookup")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn compute_workspace_file_line_changes_rejects_path_traversal() {
+        let outer = TempDirGuard::new("line-changes-traversal");
+        let repo_dir = outer.path().join("repo");
+        init_repo(&repo_dir);
+        write_file_rel(&repo_dir, "src/lib.rs", b"pub fn ok() {}\n");
+
+        for bad in ["../secret.txt", "src/../../secret.txt", "/etc/passwd"] {
+            match compute_workspace_file_line_changes(&repo_dir, None, bad) {
+                Err(CoreError::Git(_)) => {}
+                other => panic!("expected CoreError::Git for {bad:?}, got {other:?}"),
+            }
+        }
     }
 }

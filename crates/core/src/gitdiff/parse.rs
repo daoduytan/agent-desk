@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -142,6 +142,28 @@ pub struct SessionFileDiff {
     pub hunks: Vec<DiffHunk>,
 }
 
+/// Classification of a 1-based working-tree line affected by a Git diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LineChangeKind {
+    Added,
+    Modified,
+    DeletedAbove,
+    DeletedBelow,
+}
+
+/// Working-tree line-change summary mapped from a [`SessionFileDiff`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileLineChanges {
+    pub status: Option<DiffFileStatus>,
+    pub additions: usize,
+    pub deletions: usize,
+    pub lines: BTreeMap<usize, LineChangeKind>,
+    pub deleted_markers: Vec<usize>,
+    pub truncated: bool,
+}
+
 /// File paths mutated by a session together with optional edit/step timestamps in UTC epoch ms.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -165,6 +187,108 @@ pub struct GitNumstat {
     pub additions: usize,
     pub deletions: usize,
     pub is_binary: bool,
+}
+
+/// Maps a parsed [`SessionFileDiff`] from HEAD into 1-based working-tree line changes.
+///
+/// Contiguous delete+add runs are classified as [`LineChangeKind::Modified`], pure additions as
+/// [`LineChangeKind::Added`], and pure deletions are anchored as
+/// [`LineChangeKind::DeletedAbove`] on the following surviving line (or line `1` when deleted at
+/// the top or across the entire file) or [`LineChangeKind::DeletedBelow`] on the preceding
+/// surviving line when deleted at the end of a hunk/file.
+pub fn map_diff_to_line_changes(diff: &SessionFileDiff) -> FileLineChanges {
+    let mut lines: BTreeMap<usize, LineChangeKind> = BTreeMap::new();
+    let mut deleted_marker_set: BTreeSet<usize> = BTreeSet::new();
+
+    for hunk in &diff.hunks {
+        let hunk_new_start = parse_hunk_header(&hunk.header)
+            .map(|(_, new_start)| new_start as usize)
+            .unwrap_or(0);
+        let mut next_new_line = hunk_new_start;
+        let mut last_surviving_line: Option<usize> = None;
+
+        let mut i = 0;
+        while i < hunk.lines.len() {
+            let line = &hunk.lines[i];
+            if line.line_type == DiffLineType::Context {
+                let working_line = if line.new_line > 0 {
+                    line.new_line as usize
+                } else {
+                    next_new_line
+                };
+                if working_line > 0 {
+                    last_surviving_line = Some(working_line);
+                    next_new_line = working_line.saturating_add(1);
+                }
+                i += 1;
+                continue;
+            }
+
+            let mut had_del = false;
+            while i < hunk.lines.len() && hunk.lines[i].line_type == DiffLineType::Del {
+                had_del = true;
+                i += 1;
+            }
+
+            let mut add_lines = Vec::new();
+            while i < hunk.lines.len() && hunk.lines[i].line_type == DiffLineType::Add {
+                let add_line = &hunk.lines[i];
+                let working_line = if add_line.new_line > 0 {
+                    add_line.new_line as usize
+                } else {
+                    next_new_line
+                };
+                if working_line > 0 {
+                    add_lines.push(working_line);
+                    next_new_line = working_line.saturating_add(1);
+                }
+                i += 1;
+            }
+
+            if !add_lines.is_empty() {
+                let kind = if had_del {
+                    LineChangeKind::Modified
+                } else {
+                    LineChangeKind::Added
+                };
+                for &ln in &add_lines {
+                    lines.insert(ln, kind);
+                }
+                last_surviving_line = add_lines.last().copied();
+            } else if had_del {
+                let next_surviving = hunk.lines.get(i).and_then(|next_line| {
+                    let ln = if next_line.new_line > 0 {
+                        next_line.new_line as usize
+                    } else {
+                        next_new_line
+                    };
+                    (ln > 0).then_some(ln)
+                });
+
+                let (anchor, kind) = if let Some(next_ln) = next_surviving {
+                    (next_ln, LineChangeKind::DeletedAbove)
+                } else if let Some(prev_ln) = last_surviving_line {
+                    (prev_ln, LineChangeKind::DeletedBelow)
+                } else if hunk_new_start > 0 {
+                    (hunk_new_start, LineChangeKind::DeletedBelow)
+                } else {
+                    (1, LineChangeKind::DeletedAbove)
+                };
+
+                deleted_marker_set.insert(anchor);
+                lines.entry(anchor).or_insert(kind);
+            }
+        }
+    }
+
+    FileLineChanges {
+        status: Some(diff.status),
+        additions: diff.additions,
+        deletions: diff.deletions,
+        lines,
+        deleted_markers: deleted_marker_set.into_iter().collect(),
+        truncated: diff.truncated,
+    }
 }
 
 /// Output of streaming unified diff parsing via [`parse_unified_diff_stream`].
@@ -1659,5 +1783,424 @@ mod tests {
         assert_eq!(hub_scope.paths, vec!["/repo/from_hub.rs"]);
         assert_eq!(hub_scope.first_edit_ms, Some(1_797_214_300_000));
         assert_eq!(hub_scope.last_step_ms, Some(1_797_214_300_000));
+    }
+
+    fn sample_line(line_type: DiffLineType, old_line: u32, new_line: u32) -> DiffLine {
+        DiffLine {
+            line_type,
+            old_line,
+            new_line,
+            content: String::new(),
+        }
+    }
+
+    fn sample_diff(
+        status: DiffFileStatus,
+        additions: usize,
+        deletions: usize,
+        truncated: bool,
+        hunks: Vec<DiffHunk>,
+    ) -> SessionFileDiff {
+        SessionFileDiff {
+            path: "src/demo.rs".into(),
+            status,
+            additions,
+            deletions,
+            truncated,
+            hunks,
+            ..SessionFileDiff::default()
+        }
+    }
+
+    #[test]
+    fn map_diff_marks_pure_additions_on_working_tree_lines() {
+        // Break: classifying insertions as Modified, or keying them by old-file numbers.
+        let diff = sample_diff(
+            DiffFileStatus::Modified,
+            2,
+            0,
+            false,
+            vec![DiffHunk {
+                header: "@@ -10,3 +10,5 @@".into(),
+                lines: vec![
+                    sample_line(DiffLineType::Context, 10, 10),
+                    sample_line(DiffLineType::Add, 0, 11),
+                    sample_line(DiffLineType::Add, 0, 12),
+                    sample_line(DiffLineType::Context, 11, 13),
+                ],
+            }],
+        );
+
+        let changes = map_diff_to_line_changes(&diff);
+
+        assert_eq!(changes.status, Some(DiffFileStatus::Modified));
+        assert_eq!(changes.additions, 2);
+        assert_eq!(changes.deletions, 0);
+        assert!(!changes.truncated);
+        assert!(changes.deleted_markers.is_empty());
+        assert_eq!(
+            changes.lines,
+            BTreeMap::from([(11, LineChangeKind::Added), (12, LineChangeKind::Added),])
+        );
+    }
+
+    #[test]
+    fn map_diff_anchors_top_deletion_on_line_one() {
+        // Break: dropping a leading deletion, or anchoring it on the old line number.
+        let diff = sample_diff(
+            DiffFileStatus::Modified,
+            0,
+            1,
+            false,
+            vec![DiffHunk {
+                header: "@@ -1,3 +1,2 @@".into(),
+                lines: vec![
+                    sample_line(DiffLineType::Del, 1, 0),
+                    sample_line(DiffLineType::Context, 2, 1),
+                    sample_line(DiffLineType::Context, 3, 2),
+                ],
+            }],
+        );
+
+        let changes = map_diff_to_line_changes(&diff);
+
+        assert_eq!(changes.deleted_markers, vec![1]);
+        assert_eq!(
+            changes.lines,
+            BTreeMap::from([(1, LineChangeKind::DeletedAbove)])
+        );
+    }
+
+    #[test]
+    fn map_diff_anchors_middle_deletion_on_the_following_line() {
+        // Break: hanging a mid-file deletion on the previous line instead of the next survivor.
+        let diff = sample_diff(
+            DiffFileStatus::Modified,
+            0,
+            1,
+            false,
+            vec![DiffHunk {
+                header: "@@ -4,4 +4,3 @@".into(),
+                lines: vec![
+                    sample_line(DiffLineType::Context, 4, 4),
+                    sample_line(DiffLineType::Del, 5, 0),
+                    sample_line(DiffLineType::Context, 6, 5),
+                    sample_line(DiffLineType::Context, 7, 6),
+                ],
+            }],
+        );
+
+        let changes = map_diff_to_line_changes(&diff);
+
+        assert_eq!(changes.deleted_markers, vec![5]);
+        assert_eq!(
+            changes.lines,
+            BTreeMap::from([(5, LineChangeKind::DeletedAbove)])
+        );
+    }
+
+    #[test]
+    fn map_diff_anchors_eof_deletion_on_the_previous_line() {
+        // Break: inventing a line past EOF, or marking the last survivor DeletedAbove.
+        let with_context = sample_diff(
+            DiffFileStatus::Modified,
+            0,
+            1,
+            false,
+            vec![DiffHunk {
+                header: "@@ -8,3 +8,2 @@".into(),
+                lines: vec![
+                    sample_line(DiffLineType::Context, 8, 8),
+                    sample_line(DiffLineType::Context, 9, 9),
+                    sample_line(DiffLineType::Del, 10, 0),
+                ],
+            }],
+        );
+        let context_free = sample_diff(
+            DiffFileStatus::Modified,
+            0,
+            1,
+            false,
+            vec![DiffHunk {
+                header: "@@ -4 +3,0 @@".into(),
+                lines: vec![sample_line(DiffLineType::Del, 4, 0)],
+            }],
+        );
+
+        let with_context = map_diff_to_line_changes(&with_context);
+        let context_free = map_diff_to_line_changes(&context_free);
+
+        assert_eq!(with_context.deleted_markers, vec![9]);
+        assert_eq!(
+            with_context.lines,
+            BTreeMap::from([(9, LineChangeKind::DeletedBelow)])
+        );
+        assert_eq!(context_free.deleted_markers, vec![3]);
+        assert_eq!(
+            context_free.lines,
+            BTreeMap::from([(3, LineChangeKind::DeletedBelow)])
+        );
+    }
+
+    #[test]
+    fn map_diff_anchors_a_fully_deleted_file_on_line_one() {
+        // Break: emitting no marker when the working tree has no surviving lines.
+        let diff = sample_diff(
+            DiffFileStatus::Deleted,
+            0,
+            2,
+            false,
+            vec![DiffHunk {
+                header: "@@ -1,2 +0,0 @@".into(),
+                lines: vec![
+                    sample_line(DiffLineType::Del, 1, 0),
+                    sample_line(DiffLineType::Del, 2, 0),
+                ],
+            }],
+        );
+
+        let changes = map_diff_to_line_changes(&diff);
+
+        assert_eq!(changes.status, Some(DiffFileStatus::Deleted));
+        assert_eq!(changes.deletions, 2);
+        assert_eq!(changes.deleted_markers, vec![1]);
+        assert_eq!(
+            changes.lines,
+            BTreeMap::from([(1, LineChangeKind::DeletedAbove)])
+        );
+    }
+
+    #[test]
+    fn map_diff_keeps_separate_markers_for_deletions_at_both_ends() {
+        // Break: keeping only the first or last pure-deletion run in one hunk.
+        let diff = sample_diff(
+            DiffFileStatus::Modified,
+            0,
+            2,
+            false,
+            vec![DiffHunk {
+                header: "@@ -1,4 +1,2 @@".into(),
+                lines: vec![
+                    sample_line(DiffLineType::Del, 1, 0),
+                    sample_line(DiffLineType::Context, 2, 1),
+                    sample_line(DiffLineType::Context, 3, 2),
+                    sample_line(DiffLineType::Del, 4, 0),
+                ],
+            }],
+        );
+
+        let changes = map_diff_to_line_changes(&diff);
+
+        assert_eq!(changes.deleted_markers, vec![1, 2]);
+        assert_eq!(
+            changes.lines,
+            BTreeMap::from([
+                (1, LineChangeKind::DeletedAbove),
+                (2, LineChangeKind::DeletedBelow),
+            ])
+        );
+    }
+
+    #[test]
+    fn map_diff_classifies_contiguous_delete_and_add_as_modified() {
+        // Break: marking a replacement as Added and also emitting a deletion marker.
+        let diff = sample_diff(
+            DiffFileStatus::Modified,
+            3,
+            2,
+            false,
+            vec![DiffHunk {
+                header: "@@ -2,4 +2,5 @@".into(),
+                lines: vec![
+                    sample_line(DiffLineType::Context, 2, 2),
+                    sample_line(DiffLineType::Del, 3, 0),
+                    sample_line(DiffLineType::Del, 4, 0),
+                    sample_line(DiffLineType::Add, 0, 3),
+                    sample_line(DiffLineType::Add, 0, 4),
+                    sample_line(DiffLineType::Add, 0, 5),
+                    sample_line(DiffLineType::Context, 5, 6),
+                ],
+            }],
+        );
+
+        let changes = map_diff_to_line_changes(&diff);
+
+        assert!(changes.deleted_markers.is_empty());
+        assert_eq!(changes.additions, 3);
+        assert_eq!(changes.deletions, 2);
+        assert_eq!(
+            changes.lines,
+            BTreeMap::from([
+                (3, LineChangeKind::Modified),
+                (4, LineChangeKind::Modified),
+                (5, LineChangeKind::Modified),
+            ])
+        );
+    }
+
+    #[test]
+    fn map_diff_preserves_working_tree_offsets_across_hunks() {
+        // Break: numbering the second hunk from the old file, ignoring earlier insertions.
+        let diff = sample_diff(
+            DiffFileStatus::Modified,
+            2,
+            0,
+            false,
+            vec![
+                DiffHunk {
+                    header: "@@ -1,3 +1,4 @@".into(),
+                    lines: vec![
+                        sample_line(DiffLineType::Context, 1, 1),
+                        sample_line(DiffLineType::Add, 0, 2),
+                        sample_line(DiffLineType::Context, 2, 3),
+                        sample_line(DiffLineType::Context, 3, 4),
+                    ],
+                },
+                DiffHunk {
+                    header: "@@ -20,3 +21,4 @@".into(),
+                    lines: vec![
+                        sample_line(DiffLineType::Context, 20, 21),
+                        sample_line(DiffLineType::Add, 0, 22),
+                        sample_line(DiffLineType::Context, 21, 23),
+                        sample_line(DiffLineType::Context, 22, 24),
+                    ],
+                },
+            ],
+        );
+
+        let changes = map_diff_to_line_changes(&diff);
+
+        assert_eq!(
+            changes.lines,
+            BTreeMap::from([(2, LineChangeKind::Added), (22, LineChangeKind::Added)])
+        );
+    }
+
+    #[test]
+    fn map_diff_marks_every_line_added_for_untracked_and_added_files() {
+        // Break: leaving new-file lines unmarked, or classifying them as Modified.
+        let untracked = sample_diff(
+            DiffFileStatus::Untracked,
+            3,
+            0,
+            false,
+            vec![DiffHunk {
+                header: "@@ -0,0 +1,3 @@".into(),
+                lines: vec![
+                    sample_line(DiffLineType::Add, 0, 1),
+                    sample_line(DiffLineType::Add, 0, 2),
+                    sample_line(DiffLineType::Add, 0, 3),
+                ],
+            }],
+        );
+        let added = sample_diff(
+            DiffFileStatus::Added,
+            2,
+            0,
+            false,
+            vec![DiffHunk {
+                header: "@@ -0,0 +1,2 @@".into(),
+                lines: vec![
+                    sample_line(DiffLineType::Add, 0, 1),
+                    sample_line(DiffLineType::Add, 0, 2),
+                ],
+            }],
+        );
+
+        let untracked = map_diff_to_line_changes(&untracked);
+        let added = map_diff_to_line_changes(&added);
+
+        assert_eq!(untracked.status, Some(DiffFileStatus::Untracked));
+        assert_eq!(untracked.additions, 3);
+        assert_eq!(untracked.deletions, 0);
+        assert!(untracked.deleted_markers.is_empty());
+        assert_eq!(
+            untracked.lines,
+            BTreeMap::from([
+                (1, LineChangeKind::Added),
+                (2, LineChangeKind::Added),
+                (3, LineChangeKind::Added),
+            ])
+        );
+        assert_eq!(added.status, Some(DiffFileStatus::Added));
+        assert_eq!(
+            added.lines,
+            BTreeMap::from([(1, LineChangeKind::Added), (2, LineChangeKind::Added)])
+        );
+    }
+
+    #[test]
+    fn map_diff_returns_no_line_markers_for_an_empty_diff() {
+        // Break: synthesizing a marker or a count when the diff has no hunks.
+        let changes = map_diff_to_line_changes(&SessionFileDiff::default());
+
+        assert_eq!(changes.status, Some(DiffFileStatus::Modified));
+        assert_eq!(changes.additions, 0);
+        assert_eq!(changes.deletions, 0);
+        assert!(changes.lines.is_empty());
+        assert!(changes.deleted_markers.is_empty());
+        assert!(!changes.truncated);
+    }
+
+    #[test]
+    fn map_diff_copies_truncated_flag_and_summary_counts() {
+        // Break: clearing truncated, or recounting only the hunk lines that were parsed.
+        let diff = sample_diff(
+            DiffFileStatus::Modified,
+            40,
+            7,
+            true,
+            vec![DiffHunk {
+                header: "@@ -1,1 +1,2 @@".into(),
+                lines: vec![
+                    sample_line(DiffLineType::Context, 1, 1),
+                    sample_line(DiffLineType::Add, 0, 2),
+                ],
+            }],
+        );
+
+        let changes = map_diff_to_line_changes(&diff);
+
+        assert!(changes.truncated);
+        assert_eq!(changes.additions, 40);
+        assert_eq!(changes.deletions, 7);
+        assert_eq!(changes.lines, BTreeMap::from([(2, LineChangeKind::Added)]));
+    }
+
+    #[test]
+    fn file_line_changes_json_uses_camel_case() {
+        // Break: snake_case fields or variants, which would not match SessionFileDiff JSON.
+        let diff = sample_diff(
+            DiffFileStatus::Modified,
+            1,
+            2,
+            false,
+            vec![DiffHunk {
+                header: "@@ -1,4 +1,3 @@".into(),
+                lines: vec![
+                    sample_line(DiffLineType::Context, 1, 1),
+                    sample_line(DiffLineType::Del, 2, 0),
+                    sample_line(DiffLineType::Add, 0, 2),
+                    sample_line(DiffLineType::Context, 3, 3),
+                    sample_line(DiffLineType::Del, 4, 0),
+                ],
+            }],
+        );
+
+        let changes = map_diff_to_line_changes(&diff);
+        let value = serde_json::to_value(&changes).unwrap();
+
+        assert!(value.get("deleted_markers").is_none());
+        assert_eq!(value["status"], "modified");
+        assert_eq!(value["additions"], 1);
+        assert_eq!(value["deletions"], 2);
+        assert_eq!(value["truncated"], false);
+        assert_eq!(value["deletedMarkers"], serde_json::json!([3]));
+        assert_eq!(value["lines"]["2"], "modified");
+        assert_eq!(value["lines"]["3"], "deletedBelow");
+        assert!(value["lines"].get("1").is_none());
+
+        let restored: FileLineChanges = serde_json::from_value(value).unwrap();
+        assert_eq!(restored, changes);
     }
 }
