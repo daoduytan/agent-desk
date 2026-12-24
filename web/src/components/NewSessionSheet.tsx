@@ -212,13 +212,102 @@ export function NewSessionSheet({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  if (!open) return null;
-
-  const displayedError = localError ?? pendingCreateError;
   const isSubSession = Boolean(presetParentSession);
   const effectiveAgentType: SelectableAgentType = isSubSession
     ? "antigravity"
     : agentType;
+
+  const syncMentionFromTextarea = useCallback(() => {
+    const el = promptRef.current;
+    if (!el) return;
+    mention.syncCursor(prompt, el.selectionStart ?? prompt.length);
+  }, [mention, prompt]);
+
+  const handlePromptKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLTextAreaElement>) => {
+      if (!mention.handleKeyDown(e.key)) return;
+      e.preventDefault();
+      if (e.key === "Enter" || e.key === "Tab") {
+        const selection = mention.confirmSelection(prompt);
+        if (selection) {
+          mention.dismiss();
+          att.addWorkspaceFile(selection.entry);
+          setPrompt(selection.text);
+          window.requestAnimationFrame(() => {
+            const el = promptRef.current;
+            if (el) {
+              el.focus();
+              el.setSelectionRange(selection.cursor, selection.cursor);
+            }
+          });
+        }
+      }
+    },
+    [mention, prompt, att]
+  );
+
+  const addDeviceFilesForAgent = useCallback(
+    (files: File[]) => {
+      if (files.length === 0) return;
+      const { allowed, rejectedImageCount } = partitionDeviceFilesForAgent(
+        effectiveAgentType,
+        files
+      );
+      if (rejectedImageCount > 0) {
+        setLocalError(CLINE_IMAGE_UNSUPPORTED_MESSAGE);
+      }
+      if (allowed.length > 0) {
+        void att.addDeviceFiles(allowed);
+      }
+    },
+    [effectiveAgentType, att]
+  );
+
+  const handlePromptPaste = useCallback(
+    (e: ClipboardEvent<HTMLTextAreaElement>) => {
+      const files = extractClipboardFiles(e.clipboardData);
+      if (files.length === 0) return;
+      e.preventDefault();
+      addDeviceFilesForAgent(files);
+    },
+    [addDeviceFilesForAgent]
+  );
+
+  const handlePromptDragOver = useCallback((e: DragEvent) => {
+    if (hasTransferFiles(e.dataTransfer)) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+    }
+  }, []);
+
+  const handlePromptDrop = useCallback(
+    (e: DragEvent) => {
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      if (files.length === 0) return;
+      e.preventDefault();
+      addDeviceFilesForAgent(files);
+    },
+    [addDeviceFilesForAgent]
+  );
+
+  const insertAtTrigger = useCallback(() => {
+    const el = promptRef.current;
+    const pos = el?.selectionStart ?? prompt.length;
+    const nextText = `${prompt.slice(0, pos)}@${prompt.slice(pos)}`;
+    setPrompt(nextText);
+    window.requestAnimationFrame(() => {
+      const ta = promptRef.current;
+      if (ta) {
+        ta.focus();
+        ta.setSelectionRange(pos + 1, pos + 1);
+        mention.syncCursor(nextText, pos + 1);
+      }
+    });
+  }, [prompt, mention]);
+
+  if (!open) return null;
+
+  const displayedError = localError ?? pendingCreateError;
   const isClineAgent = !isSubSession && agentType === "cline";
   const agentModels = modelsForAgent(
     modelsCatalog,
@@ -318,94 +407,6 @@ export function NewSessionSheet({
       setLocalError(formatApiError(err, "Không thể tạo phiên mới."));
     }
   };
-
-  const syncMentionFromTextarea = useCallback(() => {
-    const el = promptRef.current;
-    if (!el) return;
-    mention.syncCursor(prompt, el.selectionStart ?? prompt.length);
-  }, [mention, prompt]);
-
-  const handlePromptKeyDown = useCallback(
-    (e: KeyboardEvent<HTMLTextAreaElement>) => {
-      if (!mention.handleKeyDown(e.key)) return;
-      e.preventDefault();
-      if (e.key === "Enter" || e.key === "Tab") {
-        const selection = mention.confirmSelection(prompt);
-        if (selection) {
-          mention.dismiss();
-          att.addWorkspaceFile(selection.entry);
-          setPrompt(selection.text);
-          window.requestAnimationFrame(() => {
-            const el = promptRef.current;
-            if (el) {
-              el.focus();
-              el.setSelectionRange(selection.cursor, selection.cursor);
-            }
-          });
-        }
-      }
-    },
-    [mention, prompt, att]
-  );
-
-  const addDeviceFilesForAgent = useCallback(
-    (files: File[]) => {
-      if (files.length === 0) return;
-      const { allowed, rejectedImageCount } = partitionDeviceFilesForAgent(
-        effectiveAgentType,
-        files
-      );
-      if (rejectedImageCount > 0) {
-        setLocalError(CLINE_IMAGE_UNSUPPORTED_MESSAGE);
-      }
-      if (allowed.length > 0) {
-        void att.addDeviceFiles(allowed);
-      }
-    },
-    [effectiveAgentType, att]
-  );
-
-  const handlePromptPaste = useCallback(
-    (e: ClipboardEvent<HTMLTextAreaElement>) => {
-      const files = extractClipboardFiles(e.clipboardData);
-      if (files.length === 0) return;
-      e.preventDefault();
-      addDeviceFilesForAgent(files);
-    },
-    [addDeviceFilesForAgent]
-  );
-
-  const handlePromptDragOver = useCallback((e: DragEvent) => {
-    if (hasTransferFiles(e.dataTransfer)) {
-      e.preventDefault();
-      e.dataTransfer.dropEffect = "copy";
-    }
-  }, []);
-
-  const handlePromptDrop = useCallback(
-    (e: DragEvent) => {
-      const files = Array.from(e.dataTransfer?.files ?? []);
-      if (files.length === 0) return;
-      e.preventDefault();
-      addDeviceFilesForAgent(files);
-    },
-    [addDeviceFilesForAgent]
-  );
-
-  const insertAtTrigger = useCallback(() => {
-    const el = promptRef.current;
-    const pos = el?.selectionStart ?? prompt.length;
-    const nextText = `${prompt.slice(0, pos)}@${prompt.slice(pos)}`;
-    setPrompt(nextText);
-    window.requestAnimationFrame(() => {
-      const ta = promptRef.current;
-      if (ta) {
-        ta.focus();
-        ta.setSelectionRange(pos + 1, pos + 1);
-        mention.syncCursor(nextText, pos + 1);
-      }
-    });
-  }, [prompt, mention]);
 
   return (
     <div
