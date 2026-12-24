@@ -1,11 +1,18 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { getSessionMarkdownFileGitChanges } from "../api";
 import type { MarkdownReviewComment } from "../lib/markdownReview";
+import { tokenizeLines } from "../lib/syntaxHighlight";
+import type { FileLineChanges, SessionFileScope } from "../types";
 
 const VIRTUALIZE_THRESHOLD = 250;
 const LINE_HEIGHT_PX = 20;
 const OVERSCAN = 40;
 
 export interface CodeReadViewProps {
+  sessionId?: string;
+  scope?: SessionFileScope;
+  language?: string;
+  refreshSignal?: number;
   filePath: string;
   content: string;
   activeLine: number | null;
@@ -19,6 +26,10 @@ export interface CodeReadViewProps {
 }
 
 export function CodeReadView({
+  sessionId,
+  scope,
+  language,
+  refreshSignal,
   filePath,
   content,
   activeLine,
@@ -34,6 +45,11 @@ export function CodeReadView({
     () => content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n"),
     [content]
   );
+  const highlightedLines = useMemo(
+    () => tokenizeLines(lines, language, filePath),
+    [lines, language, filePath]
+  );
+  const [gitChanges, setGitChanges] = useState<FileLineChanges | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(640);
@@ -49,6 +65,30 @@ export function CodeReadView({
     setEditingId(null);
     setAnchorLine(activeLine);
   }, [filePath]);
+
+  useEffect(() => {
+    if (!sessionId || (scope !== undefined && scope !== "workspace")) {
+      setGitChanges(null);
+      return;
+    }
+    let cancelled = false;
+    setGitChanges(null);
+    getSessionMarkdownFileGitChanges(sessionId, filePath)
+      .then((res) => {
+        if (!cancelled) setGitChanges(res);
+      })
+      .catch(() => {
+        if (!cancelled) setGitChanges(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, filePath, scope, refreshSignal]);
+
+  const deletedMarkerSet = useMemo(
+    () => new Set(gitChanges?.deletedMarkers ?? []),
+    [gitChanges]
+  );
 
   useEffect(() => {
     if (!activeLine || !scrollRef.current) return;
@@ -144,20 +184,45 @@ export function CodeReadView({
           <div style={{ height: startIdx * LINE_HEIGHT_PX }} aria-hidden="true" />
         )}
         {lines.slice(startIdx, endIdx).map((lineText, idx) => {
-          const lineNum = startIdx + idx + 1;
+          const lineIdx = startIdx + idx;
+          const lineNum = lineIdx + 1;
           const highlighted =
             selStart !== null && selEnd !== null && lineNum >= selStart && lineNum <= selEnd;
+          const changeKind = gitChanges?.lines[String(lineNum)];
+          const hasDeletedMarker = deletedMarkerSet.has(lineNum);
+          const rowClasses = ["code-read-row"];
+          if (highlighted) rowClasses.push("is-highlighted");
+          if (changeKind === "added") rowClasses.push("is-git-added");
+          else if (changeKind === "modified") rowClasses.push("is-git-modified");
+          if (changeKind === "deletedAbove" || (hasDeletedMarker && changeKind !== "deletedBelow")) {
+            rowClasses.push("is-git-del-above");
+          }
+          if (changeKind === "deletedBelow") rowClasses.push("is-git-del-below");
+          const tokens = highlightedLines[lineIdx];
           const lineComments = commentsByEndLine.get(lineNum) ?? [];
           const showComposer = composerRange !== null && composerRange.end === lineNum;
           return (
             <Fragment key={lineNum}>
               <div
                 data-line={lineNum}
-                className={`code-read-row${highlighted ? " is-highlighted" : ""}`}
+                className={rowClasses.join(" ")}
                 onClick={(e) => handleLineClick(lineNum, e.shiftKey)}
               >
+                <span className="code-read-git-marker" aria-hidden="true" />
                 <span className="code-read-gutter">{lineNum}</span>
-                <span className="code-read-text">{lineText || " "}</span>
+                <span className="code-read-text">
+                  {tokens && tokens.length > 0
+                    ? tokens.map((tok, tIdx) =>
+                        tok.kind === "plain" ? (
+                          tok.text
+                        ) : (
+                          <span key={tIdx} className={`tok tok-${tok.kind}`}>
+                            {tok.text}
+                          </span>
+                        )
+                      )
+                    : lineText || " "}
+                </span>
               </div>
               {showComposer && (
                 <div className="md-inline-comment-box">

@@ -41,6 +41,7 @@ use agent_desk_core::extensions::{ExtensionsManager, ExtensionsSummary};
 use agent_desk_core::feature::{FeatureManager, FeatureView};
 use agent_desk_core::gitdiff::{
     collect_session_diff_scope, compute_workspace_diff_summary, compute_workspace_file_diff,
+    compute_workspace_file_line_changes,
 };
 use agent_desk_core::gitforge::{GitAccountPublic, GitForgeManager, WatchedRepo};
 use agent_desk_core::handoff::{
@@ -406,6 +407,10 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
             get(get_session_markdown_file_handler)
                 .put(save_session_markdown_file_handler)
                 .layer(DefaultBodyLimit::max(MAX_SESSION_FILE_SAVE_BODY_BYTES)),
+        )
+        .route(
+            "/api/sessions/{id}/markdown/file/git-changes",
+            get(get_session_markdown_file_git_changes_handler),
         )
         .route("/api/permissions/{id}/decide", post(decide_permission))
         .route(
@@ -4110,6 +4115,39 @@ async fn get_session_markdown_file_handler(
         Ok(None) => Ok(StatusCode::NOT_MODIFIED.into_response()),
         Err(err) => Ok(map_session_file_error_response(err)),
     }
+}
+
+async fn get_session_markdown_file_git_changes_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(session_id): AxumPath<String>,
+    query: Result<Query<DiffFileQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(params) = query.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let raw_path = params
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad_request("path required"))?;
+    let clean_path = validate_fast_rel_path(raw_path)?;
+
+    let session = resolve_session(&state, &session_id).await?;
+    if session.workspace_path.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "session does not have a workspace path",
+        ));
+    }
+
+    let allowed_roots = state.live_allowed_roots();
+    let changes = tokio::task::spawn_blocking(move || {
+        let ws = Path::new(&session.workspace_path);
+        compute_workspace_file_line_changes(ws, allowed_roots.as_deref(), &clean_path)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("file git changes task failed: {err}")))?
+    .map_err(map_git_error)?;
+
+    Ok(Json(changes).into_response())
 }
 
 async fn save_session_markdown_file_handler(

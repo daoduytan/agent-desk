@@ -1,4 +1,4 @@
-const RAW_CACHE_VERSION = "vmy0zbios";
+const RAW_CACHE_VERSION = "vmy13xppm";
 const CACHE_VERSION = RAW_CACHE_VERSION.includes("__VITE_CACHE_VERSION__")
   ? "dev"
   : RAW_CACHE_VERSION;

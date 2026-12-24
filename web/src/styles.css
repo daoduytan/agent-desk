@@ -58,6 +58,26 @@
   --diff-hunk-ink: #93c5fd;
   --diff-renamed-ink: #fcd34d;
 
+  --syntax-plain: var(--text-primary);
+  --syntax-comment: var(--text-muted);
+  --syntax-keyword: var(--accent-primary);
+  --syntax-string: var(--status-positive-ink);
+  --syntax-number: var(--accent-amber-ink);
+  --syntax-function: #93c5fd;
+  --syntax-type: var(--diff-renamed-ink);
+  --syntax-constant: var(--status-negative-ink);
+  --syntax-property: var(--accent-cyan-ink);
+  --syntax-attribute: var(--accent-amber);
+  --syntax-operator: var(--text-secondary);
+  --syntax-punctuation: var(--text-muted);
+  --syntax-tag: var(--status-negative-ink);
+
+  --git-gutter-added: var(--diff-add-ink);
+  --git-gutter-added-bg: rgba(52, 211, 153, 0.08);
+  --git-gutter-modified: var(--accent-amber-ink);
+  --git-gutter-modified-bg: rgba(245, 158, 11, 0.09);
+  --git-gutter-deleted: var(--status-negative);
+
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
@@ -6771,6 +6791,26 @@ button:disabled {
   --diff-hunk-bg: rgba(37, 99, 235, 0.1);
   --diff-hunk-ink: #1d4ed8;
   --diff-renamed-ink: #b45309;
+
+  --syntax-plain: var(--text-primary);
+  --syntax-comment: var(--text-muted);
+  --syntax-keyword: var(--accent-primary);
+  --syntax-string: var(--status-positive-ink);
+  --syntax-number: var(--accent-amber-ink);
+  --syntax-function: #1d4ed8;
+  --syntax-type: var(--diff-renamed-ink);
+  --syntax-constant: var(--status-negative-ink);
+  --syntax-property: var(--accent-cyan-ink);
+  --syntax-attribute: var(--accent-amber);
+  --syntax-operator: var(--text-secondary);
+  --syntax-punctuation: var(--text-muted);
+  --syntax-tag: var(--status-negative-ink);
+
+  --git-gutter-added: var(--diff-add-ink);
+  --git-gutter-added-bg: rgba(16, 185, 129, 0.09);
+  --git-gutter-modified: var(--accent-amber-ink);
+  --git-gutter-modified-bg: rgba(217, 119, 6, 0.09);
+  --git-gutter-deleted: var(--status-negative);
 }
 
 .ca-agent-logo-img {
@@ -7929,9 +7969,11 @@ button:disabled {
 }
 
 .code-read-row {
+  position: relative;
   display: flex;
   align-items: flex-start;
-  padding: 0 10px;
+  height: 20px;
+  padding: 0 10px 0 0;
   cursor: pointer;
   white-space: pre;
 }
@@ -7940,8 +7982,51 @@ button:disabled {
   background: rgba(96, 165, 250, 0.08);
 }
 
+.code-read-row.is-git-added {
+  background: var(--git-gutter-added-bg);
+}
+
+.code-read-row.is-git-modified {
+  background: var(--git-gutter-modified-bg);
+}
+
 .code-read-row.is-highlighted {
   background: rgba(96, 165, 250, 0.2);
+}
+
+.code-read-git-marker {
+  position: relative;
+  width: 4px;
+  height: 20px;
+  flex-shrink: 0;
+  margin-right: 6px;
+}
+
+.code-read-row.is-git-added .code-read-git-marker {
+  background: var(--git-gutter-added);
+}
+
+.code-read-row.is-git-modified .code-read-git-marker {
+  background: var(--git-gutter-modified);
+}
+
+.code-read-row.is-git-del-above .code-read-git-marker::before,
+.code-read-row.is-git-del-below .code-read-git-marker::after {
+  content: "";
+  position: absolute;
+  left: -1px;
+  width: 8px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--git-gutter-deleted);
+}
+
+.code-read-row.is-git-del-above .code-read-git-marker::before {
+  top: 0;
+}
+
+.code-read-row.is-git-del-below .code-read-git-marker::after {
+  bottom: 0;
 }
 
 .code-read-gutter {
@@ -7953,9 +8038,70 @@ button:disabled {
   user-select: none;
 }
 
+.code-read-row.is-git-added .code-read-gutter {
+  color: var(--git-gutter-added);
+}
+
+.code-read-row.is-git-modified .code-read-gutter {
+  color: var(--git-gutter-modified);
+}
+
+.code-read-row.is-highlighted .code-read-gutter {
+  color: var(--accent-primary);
+}
+
 .code-read-text {
   flex: 1 1 auto;
-  color: var(--text-primary);
+  color: var(--syntax-plain);
+}
+
+.tok-comment {
+  color: var(--syntax-comment);
+  font-style: italic;
+}
+
+.tok-keyword {
+  color: var(--syntax-keyword);
+}
+
+.tok-string {
+  color: var(--syntax-string);
+}
+
+.tok-number {
+  color: var(--syntax-number);
+}
+
+.tok-function {
+  color: var(--syntax-function);
+}
+
+.tok-type {
+  color: var(--syntax-type);
+}
+
+.tok-constant {
+  color: var(--syntax-constant);
+}
+
+.tok-property {
+  color: var(--syntax-property);
+}
+
+.tok-attribute {
+  color: var(--syntax-attribute);
+}
+
+.tok-operator {
+  color: var(--syntax-operator);
+}
+
+.tok-punctuation {
+  color: var(--syntax-punctuation);
+}
+
+.tok-tag {
+  color: var(--syntax-tag);
 }
 
 .md-inline-comment-box,
