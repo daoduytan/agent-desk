@@ -6206,12 +6206,19 @@ async fn decide_workflow_checkpoint_handler(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<WorkflowRun>, ApiError> {
     let engine = require_workflow_engine(&state)?;
+    let fm = state.feature_manager.clone();
     let input: CheckpointDecisionInput = parse_workflow_json(body)?;
     let now_ms = now_epoch_ms();
-    let run = tokio::task::spawn_blocking(move || engine.decide_checkpoint(&id, input, now_ms))
-        .await
-        .map_err(|err| ApiError::internal(format!("decide checkpoint task failed: {err}")))?
-        .map_err(map_workflow_error)?;
+    let run = tokio::task::spawn_blocking(move || {
+        if let Some(fm) = fm {
+            fm.decide_checkpoint(&id, input, now_ms)
+        } else {
+            engine.decide_checkpoint(&id, input, now_ms)
+        }
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("decide checkpoint task failed: {err}")))?
+    .map_err(map_workflow_error)?;
     Ok(Json(run))
 }
 

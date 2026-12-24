@@ -2585,7 +2585,7 @@ impl AgentDeskView {
         let wf_cp_esc_weak = cx.entity().downgrade();
         let wf_checkpoint_note_input = cx.new(|cx| {
             let mut input = ComposerView::new(
-                "Nhập ghi chú duyệt / hướng dẫn bổ sung (Shift+Enter xuống dòng)...",
+                "Enter approval note / additional instructions (Shift+Enter for newline)...",
                 |_, _, _| {},
                 cx,
             );

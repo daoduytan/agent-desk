@@ -44,7 +44,7 @@ export function WorkflowCheckpointCard({
 
   const stepTitle = currentStep
     ? workflowStepDisplayTitle(currentStep, run.currentStepIndex)
-    : "Chờ duyệt Checkpoint";
+    : "Checkpoint Approval";
 
   const nextAgentStep = useMemo(() => {
     for (let i = run.currentStepIndex + 1; i < run.steps.length; i += 1) {
@@ -114,7 +114,7 @@ export function WorkflowCheckpointCard({
       }
     } catch (err) {
       setError(
-        formatApiError(err, "Không thể gửi quyết định duyệt Checkpoint.")
+        formatApiError(err, "Failed to submit checkpoint decision.")
       );
     } finally {
       submittingRef.current = false;
@@ -131,7 +131,7 @@ export function WorkflowCheckpointCard({
     >
       <div className="wf-checkpoint-meta">
         <span className="wf-pill wf-pill--waiting_checkpoint">
-          Chờ duyệt Checkpoint
+          Waiting for Approval
         </span>
         <span className="wf-checkpoint-progress">
           {workflowRunProgressLabel(run)}
@@ -152,7 +152,7 @@ export function WorkflowCheckpointCard({
           <button
             type="button"
             className="banner-dismiss"
-            aria-label="Đóng lỗi"
+            aria-label="Dismiss error"
             onClick={() => setError(null)}
           >
             ×
@@ -163,14 +163,14 @@ export function WorkflowCheckpointCard({
       {prevOutput.length > 0 && (
         <div className="wf-checkpoint-preview">
           <div className="wf-checkpoint-preview-head">
-            <span className="field-label">Tóm tắt bước trước</span>
+            <span className="field-label">Previous Step Summary</span>
             {previewTruncated && (
               <button
                 type="button"
                 className="inline-link-btn"
                 onClick={() => setShowFullPreview((prev) => !prev)}
               >
-                {showFullPreview ? "Thu gọn" : "Xem đầy đủ"}
+                {showFullPreview ? "Show less" : "Show full"}
               </button>
             )}
           </div>
@@ -183,20 +183,20 @@ export function WorkflowCheckpointCard({
           className="field-label"
           htmlFor={`wf-cp-note-${run.id}`}
         >
-          Ghi chú phản hồi / hướng dẫn thêm (tùy chọn)
+          Feedback / additional instructions (optional)
         </label>
         <textarea
           id={`wf-cp-note-${run.id}`}
           className="text-area wf-checkpoint-note"
           rows={compact ? 2 : 3}
-          placeholder="Nhập hướng dẫn cho bước sau hoặc góp ý nếu chạy lại..."
+          placeholder="Enter instructions for the next step or feedback if retrying..."
           value={note}
           disabled={submitting}
           onChange={(e) => setNote(e.target.value)}
         />
         {nextAgentStep && (
           <span className="detail-header-hint">
-            Khi bấm Duyệt tiếp, ghi chú sẽ được chuyển tới {nextAgentStep}.
+            When you click Approve & Continue, this note will be passed to {nextAgentStep}.
           </span>
         )}
       </div>
@@ -208,7 +208,7 @@ export function WorkflowCheckpointCard({
               className="field-label"
               htmlFor={`wf-cp-retry-step-${run.id}`}
             >
-              Chọn bước quay lại
+              Select step to retry
             </label>
             <select
               id={`wf-cp-retry-step-${run.id}`}
@@ -230,8 +230,8 @@ export function WorkflowCheckpointCard({
           </div>
 
           <div className="field-group">
-            <span className="field-label">Chế độ phiên khi chạy lại</span>
-            <div className="wf-mode-segmented" role="group" aria-label="Chế độ phiên">
+            <span className="field-label">Retry session mode</span>
+            <div className="wf-mode-segmented" role="group" aria-label="Session mode">
               <button
                 type="button"
                 className={`wf-mode-btn ${
@@ -241,7 +241,7 @@ export function WorkflowCheckpointCard({
                 disabled={submitting}
                 onClick={() => setRetrySessionMode("reuse")}
               >
-                Dùng lại phiên
+                Reuse Session
               </button>
               <button
                 type="button"
@@ -252,7 +252,7 @@ export function WorkflowCheckpointCard({
                 disabled={submitting}
                 onClick={() => setRetrySessionMode("new")}
               >
-                Phiên mới
+                New Session
               </button>
             </div>
           </div>
@@ -264,7 +264,7 @@ export function WorkflowCheckpointCard({
               disabled={submitting}
               onClick={() => setShowRetry(false)}
             >
-              Đóng
+              Close
             </button>
             <button
               type="button"
@@ -272,7 +272,7 @@ export function WorkflowCheckpointCard({
               disabled={submitting}
               onClick={() => void submitDecision("retry")}
             >
-              {submitting ? "Đang gửi..." : "↺ Xác nhận chạy lại"}
+              {submitting ? "Submitting..." : "↺ Confirm Retry"}
             </button>
           </div>
         </div>
@@ -282,10 +282,10 @@ export function WorkflowCheckpointCard({
         <div
           className="inline-confirm-box"
           role="alertdialog"
-          aria-label="Xác nhận hủy Workflow"
+          aria-label="Confirm Cancel Workflow"
         >
           <span className="inline-confirm-title">
-            Xác nhận hủy workflow "{run.name || run.id}" tại bước này?
+            Cancel workflow "{run.name || run.id}" at this step?
           </span>
           <div className="action-btn-row">
             <button
@@ -294,7 +294,7 @@ export function WorkflowCheckpointCard({
               disabled={submitting}
               onClick={() => setConfirmCancel(false)}
             >
-              Quay lại
+              Back
             </button>
             <button
               type="button"
@@ -302,7 +302,7 @@ export function WorkflowCheckpointCard({
               disabled={submitting}
               onClick={() => void submitDecision("cancel")}
             >
-              {submitting ? "Đang hủy..." : "Xác nhận hủy"}
+              {submitting ? "Cancelling..." : "Confirm Cancel"}
             </button>
           </div>
         </div>
@@ -315,7 +315,7 @@ export function WorkflowCheckpointCard({
           disabled={submitting}
           onClick={() => void submitDecision("continue")}
         >
-          {submitting ? "..." : "✓ Duyệt tiếp"}
+          {submitting ? "..." : "✓ Approve & Continue"}
         </button>
 
         {retryTargets.length > 0 && (
@@ -329,7 +329,7 @@ export function WorkflowCheckpointCard({
               setShowRetry((prev) => !prev);
             }}
           >
-            ↺ Chạy lại
+            ↺ Retry
           </button>
         )}
 
@@ -342,7 +342,7 @@ export function WorkflowCheckpointCard({
             setConfirmCancel(true);
           }}
         >
-          ■ Hủy
+          ■ Cancel
         </button>
 
         {onOpenSession && run.currentSessionId?.trim() && (
@@ -352,7 +352,7 @@ export function WorkflowCheckpointCard({
             disabled={submitting}
             onClick={() => onOpenSession(run.currentSessionId!)}
           >
-            Mở phiên →
+            Open Session →
           </button>
         )}
       </div>
