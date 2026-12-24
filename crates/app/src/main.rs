@@ -34,6 +34,7 @@ mod shortcuts;
 mod sidebar_view;
 mod split_layout;
 mod state;
+mod syntax;
 mod text_select;
 mod theme;
 mod top_bar;
