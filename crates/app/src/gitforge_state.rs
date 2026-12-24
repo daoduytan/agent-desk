@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use agent_desk_core::gitdiff::SessionFileDiff;
 use agent_desk_core::gitforge::{
-    GitAccountPublic, GitForgeStateSnapshot, GitProvider, PullRequestDetail, PullRequestSummary,
-    RemoteRepoCandidate, RepoBranch, WatchedRepo,
+    GitAccountPublic, GitForgeStateSnapshot, GitNamespace, GitProvider, PullRequestDetail,
+    PullRequestSummary, RemoteRepoCandidate, RepoBranch, WatchedRepo,
 };
 
 /// State tab filter on the Desktop PR / MR list.
@@ -122,10 +122,23 @@ pub struct GitForgeUiState {
     pub new_account_label_draft: String,
     pub new_account_base_url_draft: String,
     pub new_account_token_draft: String,
+    pub editing_account_id: Option<String>,
+    pub cli_token_loading: bool,
     pub picker_account_id: Option<String>,
     pub remote_repo_query_draft: String,
     pub remote_repos: Vec<RemoteRepoCandidate>,
     pub remote_repos_loading: bool,
+    // Create remote repository form state
+    pub show_create_repo: bool,
+    pub namespaces: Vec<GitNamespace>,
+    pub namespaces_loading: bool,
+    pub create_repo_namespace: String,
+    pub create_repo_name_draft: String,
+    pub create_repo_desc_draft: String,
+    pub create_repo_private: bool,
+    pub create_repo_auto_init: bool,
+    pub create_repo_watch: bool,
+    pub last_created_repo_url: Option<String>,
     pub modal_busy: bool,
     pub modal_error: Option<String>,
     pub modal_notice: Option<String>,
@@ -158,12 +171,25 @@ impl GitForgeUiState {
         self.new_account_token_draft.clear();
     }
 
+    /// Resets the Create Remote Repo form to sensible defaults (private=true, watch=true).
+    pub fn reset_create_repo_form(&mut self) {
+        self.create_repo_namespace.clear();
+        self.create_repo_name_draft.clear();
+        self.create_repo_desc_draft.clear();
+        self.create_repo_private = true;
+        self.create_repo_auto_init = false;
+        self.create_repo_watch = true;
+    }
+
     /// Resets transient modal messages/drafts when opening the Accounts & Repos modal.
     pub fn reset_accounts_modal(&mut self, tab: GitForgeAccountsTab) {
         self.accounts_tab = tab;
+        self.editing_account_id = None;
         self.clear_sensitive_drafts();
         self.modal_error = None;
         self.modal_notice = None;
+        self.last_created_repo_url = None;
+        self.reset_create_repo_form();
         if self.picker_account_id.is_none()
             && let Some(first) = self.accounts.first()
         {
@@ -266,6 +292,39 @@ pub fn can_quick_merge_pr(pr: &PullRequestSummary) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Builds the `(binary, args)` pair for explicitly importing a token from `gh` or `glab` CLI.
+/// Passes `--hostname <host>` when `base_url` points at a non-default Enterprise/self-hosted host.
+pub fn parse_cli_token_args(provider: GitProvider, base_url: &str) -> (&'static str, Vec<String>) {
+    let bin = match provider {
+        GitProvider::Github => "gh",
+        GitProvider::Gitlab => "glab",
+    };
+    let mut args = vec!["auth".to_string(), "token".to_string()];
+    let trimmed = base_url.trim();
+    if !trimmed.is_empty() {
+        let host = trimmed
+            .split("://")
+            .nth(1)
+            .unwrap_or(trimmed)
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let is_default = match provider {
+            GitProvider::Github => {
+                host.is_empty() || host == "github.com" || host == "api.github.com"
+            }
+            GitProvider::Gitlab => host.is_empty() || host == "gitlab.com",
+        };
+        if !is_default {
+            args.push("--hostname".to_string());
+            args.push(host);
+        }
+    }
+    (bin, args)
+}
+
 /// Returns `"!"` for GitLab MRs and `"#"` for GitHub PRs.
 pub fn pr_number_prefix(provider: GitProvider) -> &'static str {
     match provider {
@@ -361,5 +420,48 @@ mod tests {
 
         ui.reset_accounts_modal(GitForgeAccountsTab::Accounts);
         assert!(ui.new_account_token_draft.is_empty());
+        assert!(ui.create_repo_private);
+        assert!(ui.create_repo_watch);
+        assert!(!ui.create_repo_auto_init);
+    }
+
+    #[test]
+    fn parse_cli_token_args_handles_default_and_self_hosted_hosts() {
+        assert_eq!(
+            parse_cli_token_args(GitProvider::Github, ""),
+            ("gh", vec!["auth".to_string(), "token".to_string()])
+        );
+        assert_eq!(
+            parse_cli_token_args(GitProvider::Github, "https://github.com"),
+            ("gh", vec!["auth".to_string(), "token".to_string()])
+        );
+        assert_eq!(
+            parse_cli_token_args(GitProvider::Github, "https://git.corp.com/api/v3"),
+            (
+                "gh",
+                vec![
+                    "auth".to_string(),
+                    "token".to_string(),
+                    "--hostname".to_string(),
+                    "git.corp.com".to_string(),
+                ]
+            )
+        );
+        assert_eq!(
+            parse_cli_token_args(GitProvider::Gitlab, ""),
+            ("glab", vec!["auth".to_string(), "token".to_string()])
+        );
+        assert_eq!(
+            parse_cli_token_args(GitProvider::Gitlab, "https://gitlab.corp.local"),
+            (
+                "glab",
+                vec![
+                    "auth".to_string(),
+                    "token".to_string(),
+                    "--hostname".to_string(),
+                    "gitlab.corp.local".to_string(),
+                ]
+            )
+        );
     }
 }

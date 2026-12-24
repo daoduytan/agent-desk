@@ -578,6 +578,69 @@ pub struct GitForgePushAlert {
     pub kind: String,
 }
 
+/// Namespace (user, organization, or group) available for creating a new remote repository.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitNamespace {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub full_path: String,
+    /// `"user"` | `"org"` | `"group"`
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub kind: String,
+}
+
+/// Request payload for creating a new remote repository on GitHub or GitLab.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateRemoteRepoInput {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub description: String,
+    #[serde(default)]
+    pub private: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub namespace: String,
+    #[serde(default)]
+    pub auto_init: bool,
+    #[serde(default)]
+    pub watch: bool,
+}
+
+/// Outcome returned after creating a new remote repository on GitHub or GitLab.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedRemoteRepo {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub full_name: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub default_branch: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub web_url: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub clone_url: String,
+    #[serde(default)]
+    pub private: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watched_repo: Option<WatchedRepo>,
+}
+
 /// Snapshot of GitForge summary state embedded in `/api/state` and desktop UI.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

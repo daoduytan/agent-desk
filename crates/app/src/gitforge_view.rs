@@ -2,14 +2,14 @@ use std::process::{Command, Stdio};
 
 use agent_desk_core::gitdiff::DiffLineType;
 use agent_desk_core::gitforge::{
-    GitProvider, PRCherryPickInput, PRMergeInput, PRReviewInput, PullRequestDetail,
-    PullRequestSummary, redact_token,
+    CreateRemoteRepoInput, GitAccountPublic, GitProvider, PRCherryPickInput, PRMergeInput,
+    PRReviewInput, PullRequestDetail, PullRequestSummary, redact_token,
 };
 use gpui::{Context, Div, FontWeight, SharedString, Stateful, Window, div, prelude::*, px, rgb};
 
 use crate::gitforge_state::{
     GitForgeAccountsTab, GitForgeDetailTab, GitForgePrStateFilter, GitForgeReviewMode,
-    can_quick_merge_pr, pr_number_prefix,
+    can_quick_merge_pr, parse_cli_token_args, pr_number_prefix,
 };
 use crate::state::{ActiveModal, ChatViewMode};
 use crate::view::{AgentDeskView, rgb_alpha};
@@ -564,6 +564,69 @@ impl AgentDeskView {
     }
 
     pub(crate) fn submit_add_gitforge_account(&mut self, cx: &mut Context<Self>) {
+        if let Some(editing_id) = self.state.gitforge.editing_account_id.clone() {
+            let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
+                self.state.gitforge.modal_error = Some("Server nhúng chưa sẵn sàng.".to_string());
+                cx.notify();
+                return;
+            };
+            let label = self
+                .state
+                .gitforge
+                .new_account_label_draft
+                .trim()
+                .to_string();
+            let token = self
+                .state
+                .gitforge
+                .new_account_token_draft
+                .trim()
+                .to_string();
+            self.clear_gitforge_sensitive_inputs(cx);
+            self.state.gitforge.modal_busy = true;
+            self.state.gitforge.modal_error = None;
+            self.state.gitforge.modal_notice = None;
+            cx.notify();
+
+            let secret = token.clone();
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let label_opt = (!label.is_empty()).then_some(label.as_str());
+                        let token_opt = (!token.is_empty()).then_some(token.as_str());
+                        let updated = mgr
+                            .update_account(&editing_id, label_opt, token_opt)
+                            .map_err(|e| redact_token(&e.to_string(), &secret));
+                        let snap = mgr.state_snapshot();
+                        (updated, snap)
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.state.gitforge.modal_busy = false;
+                    view.state.gitforge.apply_snapshot(res.1);
+                    match res.0 {
+                        Ok(acc) => {
+                            view.state.gitforge.editing_account_id = None;
+                            view.state.gitforge.new_account_label_draft.clear();
+                            view.gf_account_label_input.update(cx, |input, cx| {
+                                input.restore_text(String::new(), cx);
+                            });
+                            view.state.gitforge.modal_notice = Some(format!(
+                                "Đã cập nhật {} (@{}).",
+                                acc.provider.display_name(),
+                                acc.username
+                            ));
+                        }
+                        Err(err) => view.state.gitforge.modal_error = Some(err),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
         let token = self
             .state
             .gitforge
@@ -639,6 +702,222 @@ impl AgentDeskView {
                     Err(err) => {
                         view.state.gitforge.modal_error = Some(err);
                     }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn start_edit_gitforge_account(
+        &mut self,
+        acc: GitAccountPublic,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_gitforge_sensitive_inputs(cx);
+        self.state.gitforge.editing_account_id = Some(acc.id);
+        self.state.gitforge.new_account_provider = acc.provider;
+        self.state.gitforge.new_account_label_draft = acc.label.clone();
+        self.gf_account_label_input.update(cx, |input, cx| {
+            input.restore_text(acc.label, cx);
+        });
+        self.state.gitforge.modal_error = None;
+        self.state.gitforge.modal_notice = None;
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_edit_gitforge_account(&mut self, cx: &mut Context<Self>) {
+        self.state.gitforge.editing_account_id = None;
+        self.state.gitforge.new_account_label_draft.clear();
+        self.clear_gitforge_sensitive_inputs(cx);
+        self.gf_account_label_input.update(cx, |input, cx| {
+            input.restore_text(String::new(), cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn reverify_gitforge_account(&mut self, account_id: String, cx: &mut Context<Self>) {
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
+            return;
+        };
+        self.state.gitforge.modal_busy = true;
+        self.state.gitforge.modal_error = None;
+        self.state.gitforge.modal_notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let verified = mgr.update_account(&account_id, None, None);
+                    let snap = mgr.state_snapshot();
+                    (verified, snap)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.gitforge.modal_busy = false;
+                view.state.gitforge.apply_snapshot(res.1);
+                match res.0 {
+                    Ok(acc) => {
+                        view.state.gitforge.modal_notice = Some(format!(
+                            "Kết nối hợp lệ: {} (@{}).",
+                            acc.provider.display_name(),
+                            acc.username
+                        ));
+                    }
+                    Err(err) => {
+                        view.state.gitforge.modal_error = Some(format!("Kiểm tra thất bại: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn import_cli_token_for_gitforge(&mut self, cx: &mut Context<Self>) {
+        let provider = self.state.gitforge.new_account_provider;
+        let base_url = self.state.gitforge.new_account_base_url_draft.clone();
+        let (bin, args) = parse_cli_token_args(provider, &base_url);
+        self.state.gitforge.cli_token_loading = true;
+        self.state.gitforge.modal_error = None;
+        self.state.gitforge.modal_notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let output = Command::new(bin)
+                        .args(&args)
+                        .stdin(Stdio::null())
+                        .output()
+                        .map_err(|_| {
+                            format!(
+                                "Chưa cài đặt '{bin}' CLI trên máy này. Hãy dán PAT thủ công."
+                            )
+                        })?;
+                    if !output.status.success() {
+                        return Err(format!(
+                            "Không đọc được token từ '{bin} auth token'. Hãy đăng nhập CLI trước hoặc dán PAT thủ công."
+                        ));
+                    }
+                    let tok = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if tok.is_empty() {
+                        return Err(format!("'{bin}' trả về token rỗng."));
+                    }
+                    Ok(tok)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.gitforge.cli_token_loading = false;
+                match res {
+                    Ok(tok) => {
+                        view.state.gitforge.new_account_token_draft = tok.clone();
+                        view.gf_account_token_input.update(cx, |input, cx| {
+                            input.restore_text(tok, cx);
+                        });
+                        view.state.gitforge.modal_notice = Some(format!(
+                            "Đã lấy token từ '{bin}' CLI. Bấm \"Kết nối tài khoản\" để lưu."
+                        ));
+                    }
+                    Err(err) => {
+                        view.state.gitforge.modal_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn load_gitforge_namespaces(&mut self, cx: &mut Context<Self>) {
+        let Some(account_id) = self.state.gitforge.picker_account_id.clone() else {
+            return;
+        };
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
+            return;
+        };
+        self.state.gitforge.namespaces_loading = true;
+        self.state.gitforge.modal_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { mgr.list_account_namespaces(&account_id) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.gitforge.namespaces_loading = false;
+                match res {
+                    Ok(list) => view.state.gitforge.namespaces = list,
+                    Err(err) => view.state.gitforge.modal_error = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn submit_create_remote_repo(&mut self, cx: &mut Context<Self>) {
+        let Some(account_id) = self.state.gitforge.picker_account_id.clone() else {
+            return;
+        };
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
+            return;
+        };
+        let input = CreateRemoteRepoInput {
+            name: self.state.gitforge.create_repo_name_draft.clone(),
+            description: self.state.gitforge.create_repo_desc_draft.clone(),
+            private: self.state.gitforge.create_repo_private,
+            namespace: self.state.gitforge.create_repo_namespace.clone(),
+            auto_init: self.state.gitforge.create_repo_auto_init,
+            watch: self.state.gitforge.create_repo_watch,
+        };
+        if input.name.trim().is_empty() {
+            self.state.gitforge.modal_error = Some("Vui lòng nhập tên repository.".to_string());
+            cx.notify();
+            return;
+        }
+        self.state.gitforge.modal_busy = true;
+        self.state.gitforge.modal_error = None;
+        self.state.gitforge.modal_notice = None;
+        self.state.gitforge.last_created_repo_url = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let created = mgr.create_remote_repo(&account_id, &input);
+                    let snap = mgr.state_snapshot();
+                    (created, snap)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.gitforge.modal_busy = false;
+                view.state.gitforge.apply_snapshot(res.1);
+                match res.0 {
+                    Ok(repo) => {
+                        view.state.gitforge.reset_create_repo_form();
+                        view.gf_create_repo_name_input.update(cx, |input, cx| {
+                            input.restore_text(String::new(), cx);
+                        });
+                        view.gf_create_repo_desc_input.update(cx, |input, cx| {
+                            input.restore_text(String::new(), cx);
+                        });
+                        view.state.gitforge.last_created_repo_url =
+                            (!repo.web_url.is_empty()).then_some(repo.web_url.clone());
+                        let watch_note = if repo.watched_repo.is_some() {
+                            " và đã tự theo dõi PR/MR"
+                        } else {
+                            ""
+                        };
+                        view.state.gitforge.modal_notice =
+                            Some(format!("Đã tạo repo {}{watch_note}.", repo.full_name));
+                        view.load_gitforge_prs(false, cx);
+                    }
+                    Err(err) => view.state.gitforge.modal_error = Some(err.to_string()),
                 }
                 cx.notify();
             });
@@ -2509,30 +2788,76 @@ impl AgentDeskView {
                             .child(self.gf_account_token_input.clone()),
                     )
                     .child(
-                        div().flex().child(
-                            div()
-                                .id("gf-add-account-submit")
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(p.btn_primary_bg)
-                                .text_size(px(12.0))
-                                .text_color(p.btn_primary_ink)
-                                .cursor_pointer()
-                                .child(if gf.modal_busy {
-                                    "Đang xác thực..."
-                                } else {
-                                    "Kết nối tài khoản"
-                                })
-                                .on_click(cx.listener(|this, _e, _w, cx| {
-                                    this.submit_add_gitforge_account(cx);
-                                })),
-                        ),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("gf-add-account-submit")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(p.btn_primary_bg)
+                                    .text_size(px(12.0))
+                                    .text_color(p.btn_primary_ink)
+                                    .cursor_pointer()
+                                    .child(if gf.modal_busy {
+                                        "Đang xác thực..."
+                                    } else if gf.editing_account_id.is_some() {
+                                        "Cập nhật tài khoản"
+                                    } else {
+                                        "Kết nối tài khoản"
+                                    })
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.submit_add_gitforge_account(cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("gf-import-cli-token")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(p.border_strong)
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_secondary)
+                                    .cursor_pointer()
+                                    .child(if gf.cli_token_loading {
+                                        "Đang đọc CLI..."
+                                    } else if gf.new_account_provider == GitProvider::Github {
+                                        "Lấy từ gh CLI"
+                                    } else {
+                                        "Lấy từ glab CLI"
+                                    })
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.import_cli_token_for_gitforge(cx);
+                                    })),
+                            )
+                            .when(gf.editing_account_id.is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .id("gf-cancel-edit-acc")
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_muted)
+                                        .cursor_pointer()
+                                        .child("Hủy sửa")
+                                        .on_click(cx.listener(|this, _e, _w, cx| {
+                                            this.cancel_edit_gitforge_account(cx);
+                                        })),
+                                )
+                            }),
                     ),
             );
 
             for acc in &gf.accounts {
                 let aid = acc.id.clone();
+                let aid_verify = acc.id.clone();
+                let acc_for_edit = acc.clone();
                 body = body.child(
                     div()
                         .p(px(10.0))
@@ -2565,23 +2890,74 @@ impl AgentDeskView {
                                         .text_size(px(11.0))
                                         .text_color(p.text_muted)
                                         .child(acc.web_url.clone()),
-                                ),
+                                )
+                                .when(!acc.last_error.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(crate::theme::status_ink_for_hex(
+                                                0xfca5a5, p,
+                                            ))
+                                            .child(format!("Lỗi: {}", acc.last_error)),
+                                    )
+                                }),
                         )
                         .child(
                             div()
-                                .id(SharedString::from(format!("gf-del-acc-{}", acc.id)))
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .border_1()
-                                .border_color(p.status_negative_border)
-                                .text_size(px(11.0))
-                                .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
-                                .cursor_pointer()
-                                .child("Xóa")
-                                .on_click(cx.listener(move |this, _e, _w, cx| {
-                                    this.delete_gitforge_account(aid.clone(), cx);
-                                })),
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("gf-verify-acc-{}", acc.id)))
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(5.0))
+                                        .border_1()
+                                        .border_color(p.border_strong)
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_secondary)
+                                        .cursor_pointer()
+                                        .child("Kiểm tra lại")
+                                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                                            this.reverify_gitforge_account(aid_verify.clone(), cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("gf-edit-acc-{}", acc.id)))
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(5.0))
+                                        .border_1()
+                                        .border_color(p.border_strong)
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_secondary)
+                                        .cursor_pointer()
+                                        .child("Sửa")
+                                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                                            this.start_edit_gitforge_account(
+                                                acc_for_edit.clone(),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("gf-del-acc-{}", acc.id)))
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(5.0))
+                                        .border_1()
+                                        .border_color(p.status_negative_border)
+                                        .text_size(px(11.0))
+                                        .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
+                                        .cursor_pointer()
+                                        .child("Xóa")
+                                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                                            this.delete_gitforge_account(aid.clone(), cx);
+                                        })),
+                                ),
                         ),
                 );
             }
@@ -2610,11 +2986,275 @@ impl AgentDeskView {
                             .on_click(cx.listener(move |this, _e, _w, cx| {
                                 this.state.gitforge.picker_account_id = Some(aid.clone());
                                 this.state.gitforge.remote_repos.clear();
+                                this.state.gitforge.namespaces.clear();
+                                this.state.gitforge.create_repo_namespace.clear();
+                                if this.state.gitforge.show_create_repo {
+                                    this.load_gitforge_namespaces(cx);
+                                }
                                 cx.notify();
                             })),
                     );
                 }
-                body = body.child(acc_row).child(
+                acc_row = acc_row.child(
+                    div()
+                        .id("gf-toggle-create-repo-btn")
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .text_size(px(11.0))
+                        .text_color(p.text_primary)
+                        .cursor_pointer()
+                        .child(if gf.show_create_repo {
+                            "Đóng form tạo repo"
+                        } else {
+                            "+ Tạo repo mới"
+                        })
+                        .on_click(cx.listener(|this, _e, _w, cx| {
+                            let next = !this.state.gitforge.show_create_repo;
+                            this.state.gitforge.show_create_repo = next;
+                            if next && this.state.gitforge.namespaces.is_empty() {
+                                this.load_gitforge_namespaces(cx);
+                            }
+                            cx.notify();
+                        })),
+                );
+                body = body.child(acc_row);
+
+                if gf.show_create_repo {
+                    let mut ns_row = div().flex().flex_wrap().gap(px(6.0)).items_center();
+                    ns_row = ns_row.child(
+                        div()
+                            .id("gf-ns-default")
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(if gf.create_repo_namespace.is_empty() {
+                                p.btn_primary_bg
+                            } else {
+                                p.bg_hover
+                            })
+                            .text_size(px(11.0))
+                            .text_color(if gf.create_repo_namespace.is_empty() {
+                                p.btn_primary_ink
+                            } else {
+                                p.text_secondary
+                            })
+                            .cursor_pointer()
+                            .child("Mặc định (Cá nhân)")
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                this.state.gitforge.create_repo_namespace.clear();
+                                cx.notify();
+                            })),
+                    );
+                    for ns in &gf.namespaces {
+                        let ns_id = ns.id.clone();
+                        let active = gf.create_repo_namespace == ns.id;
+                        ns_row = ns_row.child(
+                            div()
+                                .id(SharedString::from(format!("gf-ns-{}", ns.id)))
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(if active { p.btn_primary_bg } else { p.bg_hover })
+                                .text_size(px(11.0))
+                                .text_color(if active {
+                                    p.btn_primary_ink
+                                } else {
+                                    p.text_secondary
+                                })
+                                .cursor_pointer()
+                                .child(format!("{} ({})", ns.full_path, ns.kind))
+                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                    this.state.gitforge.create_repo_namespace = ns_id.clone();
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    let created_url_opt = gf.last_created_repo_url.clone();
+                    body = body.child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(p.border_strong)
+                            .bg(p.bg_card)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(if gf.namespaces_loading {
+                                        "Tạo repository mới (đang tải namespace...)"
+                                    } else {
+                                        "Tạo repository mới"
+                                    }),
+                            )
+                            .child(ns_row)
+                            .child(
+                                div()
+                                    .p(px(6.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(p.border_strong)
+                                    .bg(p.bg_session_detail)
+                                    .child(self.gf_create_repo_name_input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .p(px(6.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(p.border_strong)
+                                    .bg(p.bg_session_detail)
+                                    .child(self.gf_create_repo_desc_input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .id("gf-cr-private")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(if gf.create_repo_private {
+                                                p.btn_primary_bg
+                                            } else {
+                                                p.bg_hover
+                                            })
+                                            .text_size(px(11.0))
+                                            .text_color(if gf.create_repo_private {
+                                                p.btn_primary_ink
+                                            } else {
+                                                p.text_secondary
+                                            })
+                                            .cursor_pointer()
+                                            .child(if gf.create_repo_private {
+                                                "✓ Private"
+                                            } else {
+                                                "Public"
+                                            })
+                                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                                this.state.gitforge.create_repo_private =
+                                                    !this.state.gitforge.create_repo_private;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("gf-cr-readme")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(if gf.create_repo_auto_init {
+                                                p.btn_primary_bg
+                                            } else {
+                                                p.bg_hover
+                                            })
+                                            .text_size(px(11.0))
+                                            .text_color(if gf.create_repo_auto_init {
+                                                p.btn_primary_ink
+                                            } else {
+                                                p.text_secondary
+                                            })
+                                            .cursor_pointer()
+                                            .child(if gf.create_repo_auto_init {
+                                                "✓ Tạo README"
+                                            } else {
+                                                "Tạo README"
+                                            })
+                                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                                this.state.gitforge.create_repo_auto_init =
+                                                    !this.state.gitforge.create_repo_auto_init;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("gf-cr-watch")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(if gf.create_repo_watch {
+                                                p.btn_primary_bg
+                                            } else {
+                                                p.bg_hover
+                                            })
+                                            .text_size(px(11.0))
+                                            .text_color(if gf.create_repo_watch {
+                                                p.btn_primary_ink
+                                            } else {
+                                                p.text_secondary
+                                            })
+                                            .cursor_pointer()
+                                            .child(if gf.create_repo_watch {
+                                                "✓ Tự theo dõi PR/MR"
+                                            } else {
+                                                "Tự theo dõi PR/MR"
+                                            })
+                                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                                this.state.gitforge.create_repo_watch =
+                                                    !this.state.gitforge.create_repo_watch;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("gf-cr-submit")
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(6.0))
+                                            .bg(p.btn_primary_bg)
+                                            .text_size(px(12.0))
+                                            .text_color(p.btn_primary_ink)
+                                            .cursor_pointer()
+                                            .child(if gf.modal_busy {
+                                                "Đang tạo..."
+                                            } else {
+                                                "Tạo repository"
+                                            })
+                                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                                this.submit_create_remote_repo(cx);
+                                            })),
+                                    )
+                                    .when_some(created_url_opt, |el, url| {
+                                        el.child(
+                                            div()
+                                                .id("gf-cr-open-url")
+                                                .px(px(10.0))
+                                                .py(px(5.0))
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(p.border_strong)
+                                                .text_size(px(11.5))
+                                                .text_color(p.text_primary)
+                                                .cursor_pointer()
+                                                .child("Mở trên trình duyệt")
+                                                .on_click(cx.listener(
+                                                    move |_this, _e, _w, _cx| {
+                                                        open_external_url_safe(&url);
+                                                    },
+                                                )),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
+
+                body = body.child(
                     div()
                         .flex()
                         .gap(px(8.0))

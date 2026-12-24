@@ -10,11 +10,12 @@ use url::Url;
 use crate::gitdiff::{DiffFileStatus, DiffFileSummary, SessionFileDiff};
 use crate::gitforge::lineage::{extract_cherry_pick_parent_number, parse_pr_unified_patch};
 use crate::gitforge::models::{
-    GitAccountRecord, GitProvider, OpenPRsResult, PRCherryPickInput, PRCherryPickResult,
-    PRDetailBundle, PRMergeInput, PRMergeResult, PRReviewInput, PullRequestCheck,
-    PullRequestComment, PullRequestCommit, PullRequestDetail, PullRequestStage, PullRequestSummary,
-    RemoteRepoCandidate, RepoBranch, WatchedRepo, now_epoch_ms, redact_token,
-    resolve_same_origin_url, url_encode_path_segment, url_encode_query_value,
+    CreateRemoteRepoInput, CreatedRemoteRepo, GitAccountRecord, GitNamespace, GitProvider,
+    OpenPRsResult, PRCherryPickInput, PRCherryPickResult, PRDetailBundle, PRMergeInput,
+    PRMergeResult, PRReviewInput, PullRequestCheck, PullRequestComment, PullRequestCommit,
+    PullRequestDetail, PullRequestStage, PullRequestSummary, RemoteRepoCandidate, RepoBranch,
+    WatchedRepo, now_epoch_ms, redact_token, resolve_same_origin_url, url_encode_path_segment,
+    url_encode_query_value,
 };
 use crate::gitforge::transport::{
     ACTION_TIMEOUT, GitForgeError, GitForgeHttpRequest, GitForgeHttpResponse,
@@ -85,6 +86,88 @@ impl GitLabProvider {
                 .map_err(|e| GitForgeError::Upstream(redact_token(&e, &acc.token)))?;
         }
         Ok(candidates)
+    }
+
+    pub fn list_namespaces(
+        &self,
+        acc: &GitAccountRecord,
+    ) -> Result<Vec<GitNamespace>, GitForgeError> {
+        let (namespaces, _, _): (Vec<GlNamespace>, _, _) = self.do_json(
+            acc,
+            "GET",
+            "/namespaces?per_page=100",
+            "",
+            None,
+            LIST_TIMEOUT,
+        )?;
+        let out = namespaces
+            .into_iter()
+            .filter(|ns| ns.id > 0 && !ns.full_path.trim().is_empty())
+            .map(|ns| {
+                let kind = if ns.kind.eq_ignore_ascii_case("group") {
+                    "group".to_string()
+                } else {
+                    "user".to_string()
+                };
+                GitNamespace {
+                    id: ns.id.to_string(),
+                    name: if ns.name.trim().is_empty() {
+                        ns.full_path.clone()
+                    } else {
+                        ns.name
+                    },
+                    full_path: ns.full_path,
+                    kind,
+                }
+            })
+            .collect();
+        Ok(out)
+    }
+
+    pub fn create_repo(
+        &self,
+        acc: &GitAccountRecord,
+        input: &CreateRemoteRepoInput,
+    ) -> Result<CreatedRemoteRepo, GitForgeError> {
+        let mut payload_map = serde_json::Map::new();
+        payload_map.insert(
+            "name".to_string(),
+            Value::String(input.name.trim().to_string()),
+        );
+        if !input.description.trim().is_empty() {
+            payload_map.insert(
+                "description".to_string(),
+                Value::String(input.description.trim().to_string()),
+            );
+        }
+        payload_map.insert(
+            "visibility".to_string(),
+            Value::String(if input.private { "private" } else { "public" }.to_string()),
+        );
+        payload_map.insert(
+            "initialize_with_readme".to_string(),
+            Value::Bool(input.auto_init),
+        );
+        let ns = input.namespace.trim();
+        if !ns.is_empty() {
+            let ns_id = ns.parse::<i64>().map_err(|_| {
+                GitForgeError::InvalidInput(format!("invalid GitLab namespace_id '{ns}'"))
+            })?;
+            payload_map.insert("namespace_id".to_string(), Value::Number(ns_id.into()));
+        }
+        let payload = serde_json::to_vec(&Value::Object(payload_map))
+            .map_err(|e| GitForgeError::InvalidInput(e.to_string()))?;
+
+        let (proj, _, _): (GlProject, _, _) =
+            self.do_json(acc, "POST", "/projects", "", Some(payload), ACTION_TIMEOUT)?;
+        Ok(CreatedRemoteRepo {
+            full_name: proj.path_with_namespace,
+            default_branch: proj.default_branch,
+            web_url: proj.web_url,
+            clone_url: proj.http_url_to_repo,
+            private: proj.visibility == "private" || proj.visibility == "internal",
+            watched_repo: None,
+        })
     }
 
     pub fn list_open_prs(
@@ -1284,6 +1367,18 @@ struct GlUser {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct GlNamespace {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    id: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    full_path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    kind: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct GlProject {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     path_with_namespace: String,
@@ -1291,6 +1386,8 @@ struct GlProject {
     default_branch: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     web_url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    http_url_to_repo: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     visibility: String,
 }
@@ -1688,5 +1785,76 @@ mod tests {
         assert_eq!(bundle.detail.body, "");
         assert_eq!(bundle.detail.commits.len(), 1);
         assert_eq!(bundle.detail.files.len(), 1);
+    }
+
+    #[test]
+    fn gitlab_list_namespaces_and_create_repo_personal_and_group() {
+        let transport = MockTransport::new(|req| {
+            if req.method == "GET" && req.url.contains("/namespaces") {
+                return Ok(json_response(
+                    200,
+                    r#"[{"id":1,"name":"Dev","full_path":"dev","kind":"user"},{"id":42,"name":"Platform","full_path":"org/platform","kind":"group"}]"#,
+                ));
+            }
+            if req.method == "POST" && req.url.ends_with("/projects") {
+                let body = String::from_utf8_lossy(req.body.as_deref().unwrap_or_default());
+                if body.contains("\"namespace_id\":42") {
+                    return Ok(json_response(
+                        201,
+                        r#"{"path_with_namespace":"org/platform/svc","default_branch":"main","web_url":"https://gitlab.corp.local/org/platform/svc","http_url_to_repo":"https://gitlab.corp.local/org/platform/svc.git","visibility":"private"}"#,
+                    ));
+                }
+                return Ok(json_response(
+                    201,
+                    r#"{"path_with_namespace":"dev/my-app","default_branch":"main","web_url":"https://gitlab.corp.local/dev/my-app","http_url_to_repo":"https://gitlab.corp.local/dev/my-app.git","visibility":"public"}"#,
+                ));
+            }
+            Ok(json_response(404, r#"{"message":"not found"}"#))
+        });
+
+        let provider = GitLabProvider::new(transport);
+        let acc = sample_gitlab_account();
+
+        let ns = provider.list_namespaces(&acc).unwrap();
+        assert_eq!(ns.len(), 2);
+        assert_eq!(ns[0].id, "1");
+        assert_eq!(ns[1].kind, "group");
+        assert_eq!(ns[1].full_path, "org/platform");
+
+        let personal = provider
+            .create_repo(
+                &acc,
+                &CreateRemoteRepoInput {
+                    name: "my-app".to_string(),
+                    description: "Personal".to_string(),
+                    private: false,
+                    namespace: String::new(),
+                    auto_init: true,
+                    watch: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(personal.full_name, "dev/my-app");
+        assert!(!personal.private);
+        assert_eq!(
+            personal.clone_url,
+            "https://gitlab.corp.local/dev/my-app.git"
+        );
+
+        let group_repo = provider
+            .create_repo(
+                &acc,
+                &CreateRemoteRepoInput {
+                    name: "svc".to_string(),
+                    description: String::new(),
+                    private: true,
+                    namespace: "42".to_string(),
+                    auto_init: false,
+                    watch: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(group_repo.full_name, "org/platform/svc");
+        assert!(group_repo.private);
     }
 }

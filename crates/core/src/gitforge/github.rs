@@ -9,10 +9,11 @@ use serde_json::{Value, json};
 use crate::gitdiff::{DiffFileStatus, DiffFileSummary, SessionFileDiff};
 use crate::gitforge::lineage::{extract_cherry_pick_parent_number, parse_pr_unified_patch};
 use crate::gitforge::models::{
-    GitAccountRecord, GitProvider, OpenPRsResult, PRDetailBundle, PRMergeInput, PRMergeResult,
-    PRReviewInput, PullRequestCheck, PullRequestComment, PullRequestCommit, PullRequestDetail,
-    PullRequestStage, PullRequestSummary, RemoteRepoCandidate, WatchedRepo, now_epoch_ms,
-    redact_token, resolve_same_origin_url, split_github_repo_full_name, url_encode_path_segment,
+    CreateRemoteRepoInput, CreatedRemoteRepo, GitAccountRecord, GitNamespace, GitProvider,
+    OpenPRsResult, PRDetailBundle, PRMergeInput, PRMergeResult, PRReviewInput, PullRequestCheck,
+    PullRequestComment, PullRequestCommit, PullRequestDetail, PullRequestStage, PullRequestSummary,
+    RemoteRepoCandidate, WatchedRepo, now_epoch_ms, redact_token, resolve_same_origin_url,
+    split_github_repo_full_name, url_encode_path_segment,
 };
 use crate::gitforge::transport::{
     ACTION_TIMEOUT, GitForgeError, GitForgeHttpRequest, GitForgeHttpResponse,
@@ -83,6 +84,83 @@ impl GitHubProvider {
                 .unwrap_or_default();
         }
         Ok(candidates)
+    }
+
+    pub fn list_namespaces(
+        &self,
+        acc: &GitAccountRecord,
+    ) -> Result<Vec<GitNamespace>, GitForgeError> {
+        let mut out = Vec::new();
+        let (user, _, _): (GhUser, _, _) =
+            self.do_json(acc, "GET", "/user", "", None, LIST_TIMEOUT)?;
+        if !user.login.trim().is_empty() {
+            out.push(GitNamespace {
+                id: user.login.clone(),
+                name: user.login.clone(),
+                full_path: user.login,
+                kind: "user".to_string(),
+            });
+        }
+        if let Ok((orgs, _, _)) = self.do_json::<Vec<GhOrg>>(
+            acc,
+            "GET",
+            "/user/orgs?per_page=100",
+            "",
+            None,
+            LIST_TIMEOUT,
+        ) {
+            for org in orgs {
+                if org.login.trim().is_empty() {
+                    continue;
+                }
+                out.push(GitNamespace {
+                    id: org.login.clone(),
+                    name: org.login.clone(),
+                    full_path: org.login,
+                    kind: "org".to_string(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn create_repo(
+        &self,
+        acc: &GitAccountRecord,
+        input: &CreateRemoteRepoInput,
+    ) -> Result<CreatedRemoteRepo, GitForgeError> {
+        let ns = input.namespace.trim();
+        let path = if ns.is_empty() || ns.eq_ignore_ascii_case(acc.username.trim()) {
+            "/user/repos".to_string()
+        } else {
+            format!("/orgs/{}/repos", url_encode_path_segment(ns))
+        };
+        let mut payload_map = serde_json::Map::new();
+        payload_map.insert(
+            "name".to_string(),
+            Value::String(input.name.trim().to_string()),
+        );
+        if !input.description.trim().is_empty() {
+            payload_map.insert(
+                "description".to_string(),
+                Value::String(input.description.trim().to_string()),
+            );
+        }
+        payload_map.insert("private".to_string(), Value::Bool(input.private));
+        payload_map.insert("auto_init".to_string(), Value::Bool(input.auto_init));
+        let payload = serde_json::to_vec(&Value::Object(payload_map))
+            .map_err(|e| GitForgeError::InvalidInput(e.to_string()))?;
+
+        let (repo, _, _): (GhRepo, _, _) =
+            self.do_json(acc, "POST", &path, "", Some(payload), ACTION_TIMEOUT)?;
+        Ok(CreatedRemoteRepo {
+            full_name: repo.full_name,
+            default_branch: repo.default_branch,
+            web_url: repo.html_url,
+            clone_url: repo.clone_url,
+            private: repo.private,
+            watched_repo: None,
+        })
     }
 
     pub fn list_open_prs(
@@ -1105,6 +1183,12 @@ struct GhUser {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct GhOrg {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    login: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct GhRepo {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     full_name: String,
@@ -1112,6 +1196,8 @@ struct GhRepo {
     default_branch: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     html_url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    clone_url: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     private: bool,
     #[serde(default)]
@@ -1124,11 +1210,7 @@ struct GhRepo {
 
 #[derive(Debug, Default, Deserialize)]
 struct GhBranchRef {
-    #[serde(
-        rename = "ref",
-        default,
-        deserialize_with = "deserialize_null_default"
-    )]
+    #[serde(rename = "ref", default, deserialize_with = "deserialize_null_default")]
     ref_name: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     sha: String,
@@ -1592,5 +1674,74 @@ mod tests {
         assert_eq!(bundle.detail.body, "");
         assert_eq!(bundle.detail.summary.merge_commit_sha, "");
         assert_eq!(bundle.detail.files.len(), 1);
+    }
+
+    #[test]
+    fn github_list_namespaces_and_create_repo_user_and_org() {
+        let transport = MockTransport::new(|req| {
+            if req.method == "GET" && req.url.ends_with("/user") {
+                return Ok(json_response(200, r#"{"login":"octocat"}"#, vec![]));
+            }
+            if req.method == "GET" && req.url.contains("/user/orgs") {
+                return Ok(json_response(200, r#"[{"login":"acme"}]"#, vec![]));
+            }
+            if req.method == "POST" && req.url.ends_with("/user/repos") {
+                return Ok(json_response(
+                    201,
+                    r#"{"full_name":"octocat/demo","default_branch":"main","html_url":"https://github.com/octocat/demo","clone_url":"https://github.com/octocat/demo.git","private":true}"#,
+                    vec![],
+                ));
+            }
+            if req.method == "POST" && req.url.ends_with("/orgs/acme/repos") {
+                return Ok(json_response(
+                    201,
+                    r#"{"full_name":"acme/team-app","default_branch":"main","html_url":"https://github.com/acme/team-app","clone_url":"https://github.com/acme/team-app.git","private":false}"#,
+                    vec![],
+                ));
+            }
+            Ok(json_response(404, r#"{"message":"not found"}"#, vec![]))
+        });
+
+        let provider = GitHubProvider::new(transport);
+        let acc = sample_account();
+
+        let ns = provider.list_namespaces(&acc).unwrap();
+        assert_eq!(ns.len(), 2);
+        assert_eq!(ns[0].kind, "user");
+        assert_eq!(ns[1].full_path, "acme");
+        assert_eq!(ns[1].kind, "org");
+
+        let user_repo = provider
+            .create_repo(
+                &acc,
+                &CreateRemoteRepoInput {
+                    name: "demo".to_string(),
+                    description: "My demo".to_string(),
+                    private: true,
+                    namespace: String::new(),
+                    auto_init: true,
+                    watch: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(user_repo.full_name, "octocat/demo");
+        assert_eq!(user_repo.clone_url, "https://github.com/octocat/demo.git");
+        assert!(user_repo.private);
+
+        let org_repo = provider
+            .create_repo(
+                &acc,
+                &CreateRemoteRepoInput {
+                    name: "team-app".to_string(),
+                    description: String::new(),
+                    private: false,
+                    namespace: "acme".to_string(),
+                    auto_init: false,
+                    watch: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(org_repo.full_name, "acme/team-app");
+        assert!(!org_repo.private);
     }
 }

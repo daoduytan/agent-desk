@@ -73,6 +73,15 @@ impl GitForgeHttpTransport for MockGitForgeTransport {
         if req.url.ends_with("/user") {
             return Ok(json_ok(200, r#"{"login":"gh_dev","avatar_url":""}"#));
         }
+        if req.url.contains("/user/orgs") && req.method == "GET" {
+            return Ok(json_ok(200, r#"[{"login":"acme"}]"#));
+        }
+        if req.url.ends_with("/user/repos") && req.method == "POST" {
+            return Ok(json_ok(
+                201,
+                r#"{"full_name":"gh_dev/new-repo","default_branch":"main","html_url":"https://github.com/gh_dev/new-repo","clone_url":"https://github.com/gh_dev/new-repo.git","private":true}"#,
+            ));
+        }
         if req.url.contains("/api/v4/projects?membership=true") {
             return Ok(json_ok(
                 200,
@@ -318,6 +327,46 @@ async fn gitforge_rest_endpoints_and_saved_account_clone_work_end_to_end() {
     .await;
     assert_eq!(st_rem, reqwest::StatusCode::OK);
     assert_eq!(remote["repos"][0]["fullName"], "team/service");
+
+    // 4b. Namespaces & Create Remote Repo (GitHub)
+    let (st_ns, ns_body) = get_json(
+        &client,
+        format!("{base}/api/git/accounts/{gh_acc_id}/namespaces"),
+        "pin-9999",
+    )
+    .await;
+    assert_eq!(st_ns, reqwest::StatusCode::OK);
+    assert_eq!(ns_body["namespaces"].as_array().unwrap().len(), 2);
+
+    let (st_bad_cr, _) = post_json(
+        &client,
+        format!("{base}/api/git/accounts/{gh_acc_id}/repos"),
+        "pin-9999",
+        json!({ "name": "invalid/name", "private": true }),
+    )
+    .await;
+    assert_eq!(st_bad_cr, reqwest::StatusCode::BAD_REQUEST);
+
+    let (st_cr, cr_text) = post_json(
+        &client,
+        format!("{base}/api/git/accounts/{gh_acc_id}/repos"),
+        "pin-9999",
+        json!({
+            "name": "new-repo",
+            "description": "Created from API",
+            "private": true,
+            "watch": true
+        }),
+    )
+    .await;
+    assert_eq!(st_cr, reqwest::StatusCode::CREATED);
+    let created_repo: Value = serde_json::from_str(&cr_text).unwrap();
+    assert_eq!(created_repo["fullName"], "gh_dev/new-repo");
+    assert_eq!(
+        created_repo["cloneUrl"],
+        "https://github.com/gh_dev/new-repo.git"
+    );
+    assert_eq!(created_repo["watchedRepo"]["fullName"], "gh_dev/new-repo");
 
     let (st_r1, text_r1) = post_json(
         &client,

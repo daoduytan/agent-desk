@@ -2,16 +2,19 @@ import { useCallback, useEffect, useState } from "react";
 import {
   addGitAccount,
   addWatchedRepo,
+  createRemoteRepo,
   deleteGitAccount,
   deleteWatchedRepo,
   formatApiError,
+  listGitNamespaces,
   listRemoteRepos,
   updateGitAccount,
   updateWatchedRepo,
 } from "../api";
-import { providerDisplayName } from "../lib/gitforge";
+import { isSafeExternalHttpUrl, providerDisplayName } from "../lib/gitforge";
 import type {
   GitAccountPublic,
+  GitNamespace,
   GitProvider,
   RemoteRepoCandidate,
   WatchedRepo,
@@ -41,6 +44,17 @@ export function GitSettingsSection({
   const [repoQuery, setRepoQuery] = useState("");
   const [remoteRepos, setRemoteRepos] = useState<RemoteRepoCandidate[]>([]);
   const [loadingRemote, setLoadingRemote] = useState(false);
+
+  const [showCreateRepo, setShowCreateRepo] = useState(false);
+  const [namespaces, setNamespaces] = useState<GitNamespace[]>([]);
+  const [loadingNamespaces, setLoadingNamespaces] = useState(false);
+  const [createNamespace, setCreateNamespace] = useState("");
+  const [createRepoName, setCreateRepoName] = useState("");
+  const [createRepoDesc, setCreateRepoDesc] = useState("");
+  const [createRepoPrivate, setCreateRepoPrivate] = useState(true);
+  const [createRepoAutoInit, setCreateRepoAutoInit] = useState(false);
+  const [createRepoWatch, setCreateRepoWatch] = useState(true);
+  const [lastCreatedUrl, setLastCreatedUrl] = useState<string | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -142,6 +156,59 @@ export function GitSettingsSection({
     },
     [pickerAccountId, repoQuery]
   );
+
+  const handleLoadNamespaces = useCallback(async (accId: string) => {
+    if (!accId) return;
+    setLoadingNamespaces(true);
+    setError(null);
+    try {
+      const list = await listGitNamespaces(accId);
+      setNamespaces(list);
+    } catch (err) {
+      setError(formatApiError(err, "Không thể tải danh sách namespace/org/group."));
+    } finally {
+      setLoadingNamespaces(false);
+    }
+  }, []);
+
+  const handleCreateRepo = async () => {
+    if (!pickerAccountId) return;
+    if (!createRepoName.trim()) {
+      setError("Vui lòng nhập tên repository.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    setLastCreatedUrl(null);
+    try {
+      const created = await createRemoteRepo(pickerAccountId, {
+        name: createRepoName.trim(),
+        description: createRepoDesc.trim() || undefined,
+        private: createRepoPrivate,
+        namespace: createNamespace || undefined,
+        autoInit: createRepoAutoInit,
+        watch: createRepoWatch,
+      });
+      setCreateRepoName("");
+      setCreateRepoDesc("");
+      setLastCreatedUrl(
+        created.webUrl && isSafeExternalHttpUrl(created.webUrl)
+          ? created.webUrl
+          : null
+      );
+      setNotice(
+        created.watchedRepo
+          ? `Đã tạo repo ${created.fullName} và tự theo dõi PR/MR.`
+          : `Đã tạo repo ${created.fullName}.`
+      );
+      await onChanged();
+    } catch (err) {
+      setError(formatApiError(err, "Không thể tạo repository mới."));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleWatchRepo = async (fullName: string) => {
     if (!pickerAccountId) return;
@@ -379,8 +446,14 @@ export function GitSettingsSection({
               className="select-input"
               value={pickerAccountId}
               onChange={(e) => {
-                setPickerAccountId(e.target.value);
+                const nextId = e.target.value;
+                setPickerAccountId(nextId);
                 setRemoteRepos([]);
+                setNamespaces([]);
+                setCreateNamespace("");
+                if (showCreateRepo && nextId) {
+                  void handleLoadNamespaces(nextId);
+                }
               }}
             >
               {accounts.map((acc) => (
@@ -407,7 +480,113 @@ export function GitSettingsSection({
             >
               {loadingRemote ? "Đang tải..." : "Tải repo"}
             </button>
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => {
+                const next = !showCreateRepo;
+                setShowCreateRepo(next);
+                if (next && pickerAccountId && namespaces.length === 0) {
+                  void handleLoadNamespaces(pickerAccountId);
+                }
+              }}
+              disabled={!pickerAccountId}
+            >
+              {showCreateRepo ? "Đóng form" : "+ Tạo repo mới"}
+            </button>
           </div>
+
+          {showCreateRepo && (
+            <div className="git-form-card">
+              <div className="git-subblock-title">
+                Tạo repository mới{loadingNamespaces ? " (đang tải namespace...)" : ""}
+              </div>
+              <div className="git-form-row">
+                <select
+                  className="select-input"
+                  value={createNamespace}
+                  onChange={(e) => setCreateNamespace(e.target.value)}
+                  disabled={busy}
+                >
+                  <option value="">Mặc định (Tài khoản cá nhân)</option>
+                  {namespaces.map((ns) => (
+                    <option key={ns.id} value={ns.id}>
+                      {ns.fullPath} ({ns.kind})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="git-form-row">
+                <input
+                  type="text"
+                  className="text-input"
+                  placeholder="Tên repository mới (VD: my-service)"
+                  value={createRepoName}
+                  onChange={(e) => setCreateRepoName(e.target.value)}
+                  disabled={busy}
+                />
+              </div>
+              <div className="git-form-row">
+                <input
+                  type="text"
+                  className="text-input"
+                  placeholder="Mô tả (tuỳ chọn)"
+                  value={createRepoDesc}
+                  onChange={(e) => setCreateRepoDesc(e.target.value)}
+                  disabled={busy}
+                />
+              </div>
+              <div className="git-form-row">
+                <label className="git-checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={createRepoPrivate}
+                    onChange={(e) => setCreateRepoPrivate(e.target.checked)}
+                    disabled={busy}
+                  />
+                  Private
+                </label>
+                <label className="git-checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={createRepoAutoInit}
+                    onChange={(e) => setCreateRepoAutoInit(e.target.checked)}
+                    disabled={busy}
+                  />
+                  Khởi tạo README
+                </label>
+                <label className="git-checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={createRepoWatch}
+                    onChange={(e) => setCreateRepoWatch(e.target.checked)}
+                    disabled={busy}
+                  />
+                  Tự theo dõi PR/MR
+                </label>
+              </div>
+              <div className="git-inline-actions">
+                <button
+                  type="button"
+                  className="primary-btn"
+                  onClick={() => void handleCreateRepo()}
+                  disabled={busy || !createRepoName.trim()}
+                >
+                  {busy ? "Đang tạo..." : "Tạo repository"}
+                </button>
+                {lastCreatedUrl && (
+                  <a
+                    href={lastCreatedUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="ghost-btn small"
+                  >
+                    Mở trên trình duyệt
+                  </a>
+                )}
+              </div>
+            </div>
+          )}
 
           {remoteRepos.length > 0 && (
             <div className="git-list compact">

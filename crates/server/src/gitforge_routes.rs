@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use agent_desk_core::gitforge::{
-    GitForgeError, GitForgeManager, GitProvider, PRCherryPickInput, PRMergeInput, PRReviewInput,
-    normalize_git_base_url, redact_token,
+    CreateRemoteRepoInput, GitForgeError, GitForgeManager, GitProvider, PRCherryPickInput,
+    PRMergeInput, PRReviewInput, normalize_git_base_url, redact_token,
 };
 use axum::Router;
 use axum::extract::rejection::JsonRejection;
@@ -31,6 +31,14 @@ pub(crate) fn build_gitforge_router() -> Router<Arc<AppServerState>> {
         .route(
             "/api/git/accounts/{id}/remote-repos",
             get(list_remote_repos_handler),
+        )
+        .route(
+            "/api/git/accounts/{id}/namespaces",
+            get(list_account_namespaces_handler),
+        )
+        .route(
+            "/api/git/accounts/{id}/repos",
+            post(create_remote_repo_handler),
         )
         .route(
             "/api/git/repos",
@@ -265,6 +273,38 @@ async fn list_remote_repos_handler(
         .map_err(|e| GitApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| GitApiError::from_gitforge(e, None))?;
     Ok(axum::Json(json!({ "repos": repos })))
+}
+
+async fn list_account_namespaces_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(account_id): AxumPath<String>,
+) -> Result<axum::Json<Value>, GitApiError> {
+    let mgr = require_git_forge(&state)?;
+    let namespaces = tokio::task::spawn_blocking(move || mgr.list_account_namespaces(&account_id))
+        .await
+        .map_err(|e| GitApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| GitApiError::from_gitforge(e, None))?;
+    Ok(axum::Json(json!({ "namespaces": namespaces })))
+}
+
+async fn create_remote_repo_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(account_id): AxumPath<String>,
+    payload: Result<axum::Json<CreateRemoteRepoInput>, JsonRejection>,
+) -> Result<(StatusCode, axum::Json<Value>), GitApiError> {
+    let mgr = require_git_forge(&state)?;
+    let input = parse_json(payload, None)?;
+    if input.name.trim().is_empty() {
+        return Err(GitApiError::new(
+            StatusCode::BAD_REQUEST,
+            "repository name is required",
+        ));
+    }
+    let created = tokio::task::spawn_blocking(move || mgr.create_remote_repo(&account_id, &input))
+        .await
+        .map_err(|e| GitApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| GitApiError::from_gitforge(e, None))?;
+    Ok((StatusCode::CREATED, axum::Json(json!(created))))
 }
 
 async fn list_watched_repos_handler(

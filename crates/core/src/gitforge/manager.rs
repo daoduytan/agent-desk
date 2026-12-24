@@ -14,11 +14,11 @@ use crate::gitforge::lineage::{
     sort_pr_summaries, strip_nested_pr_fields,
 };
 use crate::gitforge::models::{
-    GitAccountPublic, GitAccountRecord, GitForgePushAlert, GitForgeStateSnapshot, GitProvider,
-    LocalRemote, PRCherryPickInput, PRCherryPickLink, PRCherryPickResult, PRDetailBundle,
-    PRMergeInput, PRMergeResult, PRReviewInput, PullRequestDetail, PullRequestSummary,
-    RemoteRepoCandidate, RepoBranch, SeenPRState, WatchedRepo, normalize_git_base_url,
-    now_epoch_ms,
+    CreateRemoteRepoInput, CreatedRemoteRepo, GitAccountPublic, GitAccountRecord,
+    GitForgePushAlert, GitForgeStateSnapshot, GitNamespace, GitProvider, LocalRemote,
+    PRCherryPickInput, PRCherryPickLink, PRCherryPickResult, PRDetailBundle, PRMergeInput,
+    PRMergeResult, PRReviewInput, PullRequestDetail, PullRequestSummary, RemoteRepoCandidate,
+    RepoBranch, SeenPRState, WatchedRepo, normalize_git_base_url, now_epoch_ms,
 };
 use crate::gitforge::store::GitForgeStore;
 use crate::gitforge::transport::{GitForgeError, GitForgeHttpTransport};
@@ -375,6 +375,57 @@ impl GitForgeManager {
         Ok(candidates)
     }
 
+    /// Lists namespaces (user, orgs, or groups) where `account_id` can create new repositories.
+    pub fn list_account_namespaces(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<GitNamespace>, GitForgeError> {
+        let clean_id = account_id.trim();
+        let acc = self
+            .store
+            .get_account(clean_id)?
+            .ok_or_else(|| GitForgeError::NotFound(format!("account '{clean_id}' not found")))?;
+
+        match acc.provider {
+            GitProvider::Github => self.github.list_namespaces(&acc),
+            GitProvider::Gitlab => self.gitlab.list_namespaces(&acc),
+        }
+        .map_err(|e| e.scrub_secret(&acc.token))
+    }
+
+    /// Creates a new remote repository on GitHub or GitLab and optionally watches it.
+    pub fn create_remote_repo(
+        &self,
+        account_id: &str,
+        input: &CreateRemoteRepoInput,
+    ) -> Result<CreatedRemoteRepo, GitForgeError> {
+        let clean_id = account_id.trim();
+        let valid_name = validate_new_repo_name(&input.name)?;
+        let acc = self
+            .store
+            .get_account(clean_id)?
+            .ok_or_else(|| GitForgeError::NotFound(format!("account '{clean_id}' not found")))?;
+
+        let mut normalized = input.clone();
+        normalized.name = valid_name;
+        normalized.description = input.description.trim().to_string();
+        normalized.namespace = input.namespace.trim().to_string();
+
+        let mut created = match acc.provider {
+            GitProvider::Github => self.github.create_repo(&acc, &normalized),
+            GitProvider::Gitlab => self.gitlab.create_repo(&acc, &normalized),
+        }
+        .map_err(|e| e.scrub_secret(&acc.token))?;
+
+        if normalized.watch && !created.full_name.trim().is_empty() {
+            created.watched_repo = self
+                .add_watched_repo(&acc.id, &created.full_name, true)
+                .ok();
+        }
+        self.notifier.on_state_changed();
+        Ok(created)
+    }
+
     /// Adds a watched repository under `account_id` and performs an initial silent poll
     /// (seeding `git_pr_seen` so existing PRs do not spam Web Push).
     pub fn add_watched_repo(
@@ -483,12 +534,22 @@ impl GitForgeManager {
 
     /// Polls all watched repositories sequentially using conditional ETags (when `bypass_etag == false`).
     pub fn poll_all(&self, bypass_etag: bool) {
+        let _ = self.poll_all_with_errors(bypass_etag);
+    }
+
+    /// Polls all watched repositories sequentially and returns any `(repo_id, error)` pairs
+    /// encountered without aborting remaining repositories.
+    pub fn poll_all_with_errors(&self, bypass_etag: bool) -> Vec<(String, GitForgeError)> {
         let Ok(repos) = self.store.list_watched_repos() else {
-            return;
+            return Vec::new();
         };
+        let mut errors = Vec::new();
         for repo in repos {
-            let _ = self.poll_repo(&repo, bypass_etag);
+            if let Err(err) = self.poll_repo(&repo, bypass_etag) {
+                errors.push((repo.id, err));
+            }
         }
+        errors
     }
 
     /// Polls one watched repository, updating cache, `git_pr_seen`, error/backoff state, and Web Push.
@@ -928,9 +989,11 @@ impl GitForgeManager {
             return Ok(out);
         }
 
-        if refresh {
-            self.poll_all(true);
-        }
+        let mut poll_errors = if refresh {
+            self.poll_all_with_errors(true)
+        } else {
+            Vec::new()
+        };
 
         let repos = self.store.list_watched_repos()?;
         let guard = lock_unpoisoned(&self.cache);
@@ -939,6 +1002,10 @@ impl GitForgeManager {
             if let Some(items) = guard.open_prs.get(&repo.id) {
                 out.extend(items.iter().cloned());
             }
+        }
+        drop(guard);
+        if out.is_empty() && !poll_errors.is_empty() {
+            return Err(poll_errors.remove(0).1);
         }
         sort_pr_summaries(&mut out);
         Ok(out)
@@ -1450,6 +1517,26 @@ fn generate_id(prefix: &str) -> String {
     format!("{prefix}-{hex}-{seq}")
 }
 
+fn validate_new_repo_name(raw: &str) -> Result<String, GitForgeError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(GitForgeError::InvalidInput(
+            "repository name is required".to_string(),
+        ));
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return Err(GitForgeError::InvalidInput(
+            "repository name must not contain '/', '\\', or '..'".to_string(),
+        ));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(GitForgeError::InvalidInput(
+            "repository name must not contain whitespace".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
@@ -1646,6 +1733,191 @@ mod tests {
         assert!(open_grouped[0].is_context_parent);
         assert_eq!(open_grouped[0].cherry_picks.len(), 1);
         assert_eq!(open_grouped[0].cherry_picks[0].number, 25);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_open_prs_all_repos_returns_error_when_all_polls_fail_and_cache_empty() {
+        let (dir, store) = temp_store("poll-all-fail");
+        let notifier = Arc::new(CaptureNotifier::default());
+        let fail_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_clone = Arc::clone(&fail_flag);
+
+        let transport = MockTransport::new(move |req| {
+            if req.url.ends_with("/user") {
+                return Ok(json_resp(200, r#"{"login":"octocat"}"#));
+            }
+            if req.url.contains("/pulls?state=open") {
+                if fail_clone.load(Ordering::SeqCst) {
+                    return Ok(json_resp(
+                        500,
+                        r#"{"message":"upstream boom for ghp_secret_tok"}"#,
+                    ));
+                }
+                return Ok(json_resp(200, "[]"));
+            }
+            if req.url.contains("/actions/runs") {
+                return Ok(json_resp(200, r#"{"workflow_runs":[]}"#));
+            }
+            Ok(json_resp(404, "{}"))
+        });
+
+        let mgr = GitForgeManager::new(store, transport, notifier, None);
+        let acc = mgr
+            .add_account(GitProvider::Github, "GH", "", "ghp_secret_tok")
+            .unwrap();
+        let _r1 = mgr.add_watched_repo(&acc.id, "acme/one", true).unwrap();
+        let _r2 = mgr.add_watched_repo(&acc.id, "acme/two", true).unwrap();
+
+        fail_flag.store(true, Ordering::SeqCst);
+        let err = mgr.list_prs(None, "open", true).unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains("ghp_secret_tok"), "token leaked: {msg}");
+        assert!(msg.contains("[REDACTED]"), "expected redaction: {msg}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_open_prs_all_repos_keeps_results_when_only_one_repo_fails() {
+        let (dir, store) = temp_store("poll-partial-fail");
+        let notifier = Arc::new(CaptureNotifier::default());
+        let fail_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_clone = Arc::clone(&fail_flag);
+
+        let transport = MockTransport::new(move |req| {
+            if req.url.ends_with("/user") {
+                return Ok(json_resp(200, r#"{"login":"octocat"}"#));
+            }
+            if req.url.contains("/acme/one/pulls?state=open") {
+                return Ok(json_resp(
+                    200,
+                    r#"[{"number":1,"title":"Alive PR","state":"open","draft":false,"html_url":"https://github.com/acme/one/pull/1","created_at":"2026-12-10T01:00:00Z","updated_at":"2026-12-10T02:00:00Z","user":{"login":"alice"},"head":{"ref":"a","sha":"111"},"base":{"ref":"main","sha":"000"}}]"#,
+                ));
+            }
+            if req.url.contains("/acme/two/pulls?state=open") {
+                if fail_clone.load(Ordering::SeqCst) {
+                    return Ok(json_resp(500, r#"{"message":"boom"}"#));
+                }
+                return Ok(json_resp(200, "[]"));
+            }
+            if req.url.contains("/actions/runs") {
+                return Ok(json_resp(200, r#"{"workflow_runs":[]}"#));
+            }
+            Ok(json_resp(404, "{}"))
+        });
+
+        let mgr = GitForgeManager::new(store, transport, notifier, None);
+        let acc = mgr
+            .add_account(GitProvider::Github, "GH", "", "ghp_tok")
+            .unwrap();
+        let _r1 = mgr.add_watched_repo(&acc.id, "acme/one", true).unwrap();
+        let _r2 = mgr.add_watched_repo(&acc.id, "acme/two", true).unwrap();
+
+        fail_flag.store(true, Ordering::SeqCst);
+        let prs = mgr.list_prs(None, "open", true).unwrap();
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0].title, "Alive PR");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_remote_repo_rejects_invalid_names() {
+        let (dir, store) = temp_store("create-invalid");
+        let notifier = Arc::new(CaptureNotifier::default());
+        let transport = MockTransport::new(|req| {
+            if req.url.ends_with("/user") {
+                return Ok(json_resp(200, r#"{"login":"octocat"}"#));
+            }
+            panic!("unexpected upstream request: {} {}", req.method, req.url);
+        });
+        let mgr = GitForgeManager::new(store, transport, notifier, None);
+        let acc = mgr
+            .add_account(GitProvider::Github, "GH", "", "ghp_tok")
+            .unwrap();
+
+        for bad in ["", "   ", "my repo", "owner/repo", "bad..name"] {
+            let err = mgr
+                .create_remote_repo(
+                    &acc.id,
+                    &CreateRemoteRepoInput {
+                        name: bad.to_string(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, GitForgeError::InvalidInput(_)),
+                "expected InvalidInput for '{bad}', got {err:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_remote_repo_auto_watches_and_scrubs_errors() {
+        let (dir, store) = temp_store("create-watch");
+        let notifier = Arc::new(CaptureNotifier::default());
+        let should_fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_clone = Arc::clone(&should_fail);
+
+        let transport = MockTransport::new(move |req| {
+            if req.url.ends_with("/user") {
+                return Ok(json_resp(200, r#"{"login":"octocat"}"#));
+            }
+            if req.method == "POST" && req.url.ends_with("/user/repos") {
+                if fail_clone.load(Ordering::SeqCst) {
+                    return Ok(json_resp(
+                        422,
+                        r#"{"message":"Repository exists for ghp_secret_99"}"#,
+                    ));
+                }
+                return Ok(json_resp(
+                    201,
+                    r#"{"full_name":"octocat/fresh","default_branch":"main","html_url":"https://github.com/octocat/fresh","clone_url":"https://github.com/octocat/fresh.git","private":true}"#,
+                ));
+            }
+            if req.url.contains("/pulls?state=open") {
+                return Ok(json_resp(200, "[]"));
+            }
+            Ok(json_resp(404, "{}"))
+        });
+
+        let mgr = GitForgeManager::new(store, transport, notifier, None);
+        let acc = mgr
+            .add_account(GitProvider::Github, "GH", "", "ghp_secret_99")
+            .unwrap();
+
+        let created = mgr
+            .create_remote_repo(
+                &acc.id,
+                &CreateRemoteRepoInput {
+                    name: "fresh".to_string(),
+                    private: true,
+                    watch: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(created.full_name, "octocat/fresh");
+        assert!(created.watched_repo.is_some());
+        assert_eq!(mgr.list_watched_repos().len(), 1);
+
+        should_fail.store(true, Ordering::SeqCst);
+        let err = mgr
+            .create_remote_repo(
+                &acc.id,
+                &CreateRemoteRepoInput {
+                    name: "fresh".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(!err.to_string().contains("ghp_secret_99"));
+        assert!(err.to_string().contains("[REDACTED]"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
