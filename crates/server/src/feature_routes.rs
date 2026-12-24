@@ -343,11 +343,10 @@ async fn draft_feature_spec_handler(
     let fm = require_feature_manager(&state)?;
     let req: DraftSpecRequest = parse_optional_workflow_json(body)?;
     let now_ms = now_epoch_ms();
-    let view =
-        tokio::task::spawn_blocking(move || fm.draft_spec(&id, req.note.as_deref(), now_ms))
-            .await
-            .map_err(|err| ApiError::internal(format!("draft spec task failed: {err}")))?
-            .map_err(map_feature_error)?;
+    let view = tokio::task::spawn_blocking(move || fm.draft_spec(&id, req.note.as_deref(), now_ms))
+        .await
+        .map_err(|err| ApiError::internal(format!("draft spec task failed: {err}")))?
+        .map_err(map_feature_error)?;
     Ok(Json(view))
 }
 
@@ -359,11 +358,10 @@ async fn update_feature_spec_handler(
     let fm = require_feature_manager(&state)?;
     let req: UpdateSpecRequest = parse_workflow_json(body)?;
     let now_ms = now_epoch_ms();
-    let view =
-        tokio::task::spawn_blocking(move || fm.update_spec(&id, &req.spec_markdown, now_ms))
-            .await
-            .map_err(|err| ApiError::internal(format!("update spec task failed: {err}")))?
-            .map_err(map_feature_error)?;
+    let view = tokio::task::spawn_blocking(move || fm.update_spec(&id, &req.spec_markdown, now_ms))
+        .await
+        .map_err(|err| ApiError::internal(format!("update spec task failed: {err}")))?
+        .map_err(map_feature_error)?;
     Ok(Json(view))
 }
 

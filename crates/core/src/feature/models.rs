@@ -413,8 +413,8 @@ impl Feature {
                     .find(|t| t.status == FeatureTaskStatus::Failed)
             });
 
-        let has_planning_run = !self.planning_run_id.trim().is_empty()
-            || !self.spec_draft_run_id.trim().is_empty();
+        let has_planning_run =
+            !self.planning_run_id.trim().is_empty() || !self.spec_draft_run_id.trim().is_empty();
         let planning_active =
             has_planning_run && active_run_status.is_none_or(WorkflowRunStatus::is_active);
 

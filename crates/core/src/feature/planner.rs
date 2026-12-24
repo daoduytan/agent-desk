@@ -214,9 +214,7 @@ pub fn build_planning_prompt_from_spec(
     }
 
     let mut prompt = build_planning_prompt(requirement, existing_title, note);
-    prompt.push_str(
-        "\nApproved Design Spec (follow this closely when splitting tasks):\n",
-    );
+    prompt.push_str("\nApproved Design Spec (follow this closely when splitting tasks):\n");
     prompt.push_str(spec);
     prompt.push('\n');
     prompt
