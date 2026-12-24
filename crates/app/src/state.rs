@@ -2644,6 +2644,60 @@ impl WorkspaceState {
             .or_else(|| self.synthetic_sessions.get(session_id))
     }
 
+    /// Resolves the context usage snapshot for the currently selected session.
+    ///
+    /// Prefers backend-reported `Exact` usage on the session when present;
+    /// otherwise estimates locally from loaded [`ChatMessage`] entries.
+    pub fn active_context_usage(
+        &self,
+    ) -> Option<agent_desk_core::context_usage::SessionContextUsage> {
+        if self.new_session_draft.is_some() {
+            return None;
+        }
+        let session = self.active_session_or_synthetic()?;
+        if let Some(usage) = session.context_usage.as_ref()
+            && usage.total_tokens > 0
+        {
+            return Some(usage.clone());
+        }
+        let messages = self.messages_by_session.get(&session.id)?;
+        let estimated = agent_desk_core::context_usage::estimate_session_context_usage(
+            messages,
+            &session.model,
+        );
+        (estimated.total_tokens > 0).then_some(estimated)
+    }
+
+    /// Formats a concise multi-line breakdown label for a [`SessionContextUsage`] pill.
+    pub fn format_context_usage_breakdown(
+        usage: &agent_desk_core::context_usage::SessionContextUsage,
+    ) -> String {
+        use agent_desk_core::context_usage::{ContextUsageSource, format_token_count};
+
+        let source_label = match usage.source {
+            ContextUsageSource::Exact => "Exact",
+            ContextUsageSource::Estimated => "Estimated",
+        };
+        let mut lines = vec![
+            format!("Context ({source_label})"),
+            format!("Input: {}", format_token_count(usage.input_tokens)),
+            format!("Output: {}", format_token_count(usage.output_tokens)),
+        ];
+        if usage.reasoning_tokens > 0 {
+            lines.push(format!(
+                "Reasoning: {}",
+                format_token_count(usage.reasoning_tokens)
+            ));
+        }
+        if usage.cache_read_tokens > 0 {
+            lines.push(format!(
+                "Cache read: {}",
+                format_token_count(usage.cache_read_tokens)
+            ));
+        }
+        lines.join("\n")
+    }
+
     /// Caches loaded chat messages for a session ID.
     pub fn set_messages(&mut self, session_id: String, messages: Vec<ChatMessage>) {
         self.messages_by_session.insert(session_id, messages);
@@ -19360,5 +19414,62 @@ mod tests {
             },
         );
         assert!(!state.is_agent_installing(&AgentType::OpenCode));
+    }
+
+    #[test]
+    fn active_context_usage_prefers_exact_and_falls_back_to_estimate() {
+        use agent_desk_core::context_usage::{ContextUsageSource, SessionContextUsage};
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        assert_eq!(state.active_context_usage(), None);
+
+        let session_id = "ctx-sess-1".to_string();
+        state.snapshot.sessions.push(Session {
+            id: session_id.clone(),
+            model: "claude-sonnet-4".to_string(),
+            ..Session::default()
+        });
+        state.selected_session_id = Some(session_id.clone());
+        assert_eq!(state.active_context_usage(), None);
+
+        state.set_messages(
+            session_id.clone(),
+            vec![ChatMessage {
+                role: "user".to_string(),
+                content: "a".repeat(400),
+                ..ChatMessage::default()
+            }],
+        );
+        let est = state
+            .active_context_usage()
+            .expect("expected estimated usage");
+        assert_eq!(est.source, ContextUsageSource::Estimated);
+        assert_eq!(est.input_tokens, 100);
+        assert_eq!(est.total_tokens, 100);
+        assert_eq!(est.context_window_limit, Some(200_000));
+
+        let exact = SessionContextUsage {
+            source: ContextUsageSource::Exact,
+            input_tokens: 1_200,
+            output_tokens: 300,
+            reasoning_tokens: 50,
+            cache_read_tokens: 400,
+            total_tokens: 1_550,
+            context_window_limit: Some(200_000),
+            model: Some("claude-sonnet-4".to_string()),
+            updated_at_ms: Some(1_700_000_000_000),
+        };
+        state.snapshot.sessions[0].context_usage = Some(exact.clone());
+        assert_eq!(state.active_context_usage(), Some(exact.clone()));
+
+        let breakdown = WorkspaceState::format_context_usage_breakdown(&exact);
+        assert!(breakdown.contains("Exact"));
+        assert!(breakdown.contains("1.2k"));
+        assert!(breakdown.contains("300"));
+        assert!(breakdown.contains("50"));
+        assert!(breakdown.contains("400"));
+
+        state.new_session_draft = Some(NewSessionDraft::default());
+        assert_eq!(state.active_context_usage(), None);
     }
 }

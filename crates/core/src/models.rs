@@ -490,6 +490,8 @@ pub struct Session {
     pub model: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub is_multi_agent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<crate::context_usage::SessionContextUsage>,
     #[serde(
         rename = "lastCompletedAt",
         alias = "lastCompletedAtMs",
@@ -1112,5 +1114,28 @@ mod tests {
         let null_msg: ChatMessage =
             serde_json::from_str(r#"{"id":"m-n","spawnedSubagents":null}"#).unwrap();
         assert!(null_msg.spawned_subagents.is_empty());
+    }
+
+    #[test]
+    fn session_context_usage_serde_roundtrip_and_omits_none() {
+        let plain: Session = serde_json::from_str(r#"{"id":"s-no-usage"}"#).unwrap();
+        assert_eq!(plain.context_usage, None);
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert!(plain_json.get("contextUsage").is_none());
+
+        let raw = r#"{"id":"s-with-usage","contextUsage":{"source":"exact","inputTokens":1200,"outputTokens":300,"totalTokens":1500}}"#;
+        let with_usage: Session = serde_json::from_str(raw).unwrap();
+        let usage = with_usage.context_usage.as_ref().unwrap();
+        assert_eq!(
+            usage.source,
+            crate::context_usage::ContextUsageSource::Exact
+        );
+        assert_eq!(usage.input_tokens, 1200);
+        assert_eq!(usage.output_tokens, 300);
+        assert_eq!(usage.total_tokens, 1500);
+
+        let serialized = serde_json::to_value(&with_usage).unwrap();
+        assert_eq!(serialized["contextUsage"]["source"], "exact");
+        assert_eq!(serialized["contextUsage"]["totalTokens"], 1500);
     }
 }

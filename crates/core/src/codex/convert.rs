@@ -417,6 +417,62 @@ pub struct TurnCompletedInfo {
     pub error: Option<String>,
 }
 
+/// Parses a Codex `thread/tokenUsage/updated` notification payload into an
+/// exact [`SessionContextUsage`] snapshot using `tokenUsage.total`.
+pub fn parse_token_usage_notification(
+    params: &Value,
+    model: &str,
+) -> Option<crate::context_usage::SessionContextUsage> {
+    use crate::context_usage::{
+        ContextUsageSource, SessionContextUsage, lookup_model_context_window,
+    };
+
+    let token_usage = params.get("tokenUsage")?;
+    let total = token_usage.get("total")?;
+
+    let read_u64 = |obj: &Value, key: &str| -> u64 {
+        obj.get(key)
+            .and_then(Value::as_i64)
+            .filter(|&v| v >= 0)
+            .map(|v| v as u64)
+            .unwrap_or(0)
+    };
+
+    let input_tokens = read_u64(total, "inputTokens");
+    let output_tokens = read_u64(total, "outputTokens");
+    let reasoning_tokens = read_u64(total, "reasoningOutputTokens");
+    let cache_read_tokens = read_u64(total, "cachedInputTokens");
+    let reported_total = read_u64(total, "totalTokens");
+    let total_tokens = if reported_total > 0 {
+        reported_total
+    } else {
+        input_tokens
+            .saturating_add(output_tokens)
+            .saturating_add(reasoning_tokens)
+    };
+
+    let model_trimmed = model.trim();
+    let model_opt = (!model_trimmed.is_empty()).then(|| model_trimmed.to_string());
+    let context_window_limit = token_usage
+        .get("modelContextWindow")
+        .and_then(Value::as_i64)
+        .filter(|&v| v > 0)
+        .map(|v| v as u64)
+        .or_else(|| model_opt.as_deref().and_then(lookup_model_context_window));
+
+    Some(SessionContextUsage {
+        source: ContextUsageSource::Exact,
+        input_tokens,
+        output_tokens,
+        reasoning_tokens,
+        cache_read_tokens,
+        total_tokens,
+        context_window_limit,
+        model: model_opt,
+        updated_at_ms: None,
+    })
+}
+
 /// Parses `turn/completed` params.
 pub fn parse_turn_completed(params: &Value) -> TurnCompletedInfo {
     let turn = params.get("turn");
@@ -1306,5 +1362,46 @@ mod tests {
                 "q2": { "answers": ["Yes"] }
             } })
         );
+    }
+
+    #[test]
+    fn parses_codex_thread_token_usage_updated_notification() {
+        use crate::context_usage::ContextUsageSource;
+
+        let params = json!({
+            "threadId": "th-1",
+            "turnId": "turn-2",
+            "tokenUsage": {
+                "modelContextWindow": 258400,
+                "total": {
+                    "inputTokens": 12000,
+                    "outputTokens": 1500,
+                    "reasoningOutputTokens": 400,
+                    "cachedInputTokens": 8000,
+                    "cacheWriteInputTokens": 0,
+                    "totalTokens": 13900
+                },
+                "last": {
+                    "inputTokens": 3000,
+                    "outputTokens": 500,
+                    "reasoningOutputTokens": 100,
+                    "cachedInputTokens": 2000,
+                    "totalTokens": 3600
+                }
+            }
+        });
+
+        let usage =
+            parse_token_usage_notification(&params, "gpt-5-codex").expect("expected parsed usage");
+        assert_eq!(usage.source, ContextUsageSource::Exact);
+        assert_eq!(usage.input_tokens, 12_000);
+        assert_eq!(usage.output_tokens, 1_500);
+        assert_eq!(usage.reasoning_tokens, 400);
+        assert_eq!(usage.cache_read_tokens, 8_000);
+        assert_eq!(usage.total_tokens, 13_900);
+        assert_eq!(usage.context_window_limit, Some(258_400));
+        assert_eq!(usage.model.as_deref(), Some("gpt-5-codex"));
+
+        assert!(parse_token_usage_notification(&json!({}), "gpt-5-codex").is_none());
     }
 }

@@ -561,6 +561,10 @@ pub fn parse_opencode_stats_output(
 #[serde(rename_all = "camelCase")]
 struct ClineHistoryRecord {
     #[serde(default)]
+    id: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
     updated_at: String,
     #[serde(default)]
     is_subagent: bool,
@@ -592,6 +596,67 @@ struct ClineUsageFields {
     cache_read_tokens: u64,
     #[serde(default)]
     total_cost: Option<f64>,
+}
+
+/// Extracts exact per-session [`SessionContextUsage`] entries from `cline history --json`,
+/// keyed by non-empty task/session `id`.
+///
+/// Supports both legacy `metadata.usage` and top-level `usage` fields. Skips
+/// subagent records, records without a non-empty `id`, and records missing usage.
+pub fn parse_cline_history_session_usage(
+    raw: &str,
+    now_ms: i64,
+) -> Result<BTreeMap<String, crate::context_usage::SessionContextUsage>, String> {
+    use crate::context_usage::{
+        ContextUsageSource, SessionContextUsage, lookup_model_context_window,
+    };
+
+    let cleaned = strip_ansi(raw);
+    let trimmed = cleaned.trim();
+    if trimmed == "null" {
+        return Ok(BTreeMap::new());
+    }
+    let records: Vec<ClineHistoryRecord> = decode_leading_json_array(trimmed)?;
+    let now = normalize_now_ms(now_ms);
+    let mut result = BTreeMap::new();
+
+    for record in records {
+        if record.is_subagent {
+            continue;
+        }
+        let id = record.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let meta_usage = record.metadata.as_ref().and_then(|m| m.usage.as_ref());
+        let Some(u) = meta_usage.or(record.usage.as_ref()) else {
+            continue;
+        };
+        let total_tokens = u.input_tokens.saturating_add(u.output_tokens);
+        let model = {
+            let m = record.model.trim();
+            (!m.is_empty()).then(|| m.to_string())
+        };
+        let context_window_limit = model.as_deref().and_then(lookup_model_context_window);
+        let updated_at_ms = parse_rfc3339_to_millis(&record.updated_at).or(Some(now));
+
+        result.insert(
+            id.to_string(),
+            SessionContextUsage {
+                source: ContextUsageSource::Exact,
+                input_tokens: u.input_tokens,
+                output_tokens: u.output_tokens,
+                reasoning_tokens: 0,
+                cache_read_tokens: u.cache_read_tokens,
+                total_tokens,
+                context_window_limit,
+                model,
+                updated_at_ms,
+            },
+        );
+    }
+
+    Ok(result)
 }
 
 /// Aggregates recent 30-day non-subagent records from `cline history --json`.
@@ -1425,5 +1490,75 @@ some warning
         assert!(agent_supports_quota(&AgentType::Cline));
         assert!(!agent_supports_quota(&AgentType::Cursor));
         assert!(!agent_supports_quota(&AgentType::Devin));
+    }
+
+    #[test]
+    fn cline_history_session_usage_parses_legacy_and_top_level_and_skips_invalid() {
+        use crate::context_usage::ContextUsageSource;
+
+        let raw = r#"[
+            {
+                "id": "cline-1",
+                "model": "claude-sonnet-4",
+                "updatedAt": "2026-12-22T05:00:00Z",
+                "metadata": {
+                    "usage": {
+                        "inputTokens": 1200,
+                        "outputTokens": 300,
+                        "cacheReadTokens": 400
+                    }
+                }
+            },
+            {
+                "id": "cline-2",
+                "updatedAt": "2026-12-22T05:10:00Z",
+                "usage": {
+                    "inputTokens": 500,
+                    "outputTokens": 100,
+                    "cacheReadTokens": 0
+                }
+            },
+            {
+                "id": "cline-sub",
+                "isSubagent": true,
+                "updatedAt": "2026-12-22T05:15:00Z",
+                "usage": { "inputTokens": 999, "outputTokens": 999 }
+            },
+            {
+                "id": "",
+                "updatedAt": "2026-12-22T05:20:00Z",
+                "usage": { "inputTokens": 100, "outputTokens": 100 }
+            },
+            {
+                "id": "cline-no-usage",
+                "updatedAt": "2026-12-22T05:25:00Z"
+            }
+        ]"#;
+
+        let map = parse_cline_history_session_usage(raw, TEST_NOW_MS).expect("should parse");
+        assert_eq!(map.len(), 2);
+
+        let u1 = map.get("cline-1").expect("cline-1 present");
+        assert_eq!(u1.source, ContextUsageSource::Exact);
+        assert_eq!(u1.input_tokens, 1200);
+        assert_eq!(u1.output_tokens, 300);
+        assert_eq!(u1.cache_read_tokens, 400);
+        assert_eq!(u1.total_tokens, 1500);
+        assert_eq!(u1.model.as_deref(), Some("claude-sonnet-4"));
+        assert_eq!(u1.context_window_limit, Some(200_000));
+
+        let u2 = map.get("cline-2").expect("cline-2 present");
+        assert_eq!(u2.source, ContextUsageSource::Exact);
+        assert_eq!(u2.input_tokens, 500);
+        assert_eq!(u2.output_tokens, 100);
+        assert_eq!(u2.total_tokens, 600);
+        assert_eq!(u2.model, None);
+        assert_eq!(u2.context_window_limit, None);
+
+        assert!(
+            parse_cline_history_session_usage("null", TEST_NOW_MS)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

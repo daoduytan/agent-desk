@@ -11,6 +11,7 @@ pub mod codex;
 pub mod coding_agent_install;
 pub mod coding_agent_quota;
 pub mod coding_agents;
+pub mod context_usage;
 pub mod desktop_notifications;
 pub mod editors;
 pub mod extensions;

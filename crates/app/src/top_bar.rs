@@ -16,6 +16,28 @@ use crate::ui_kit;
 use crate::view::AgentDeskView;
 use crate::workflow_state::WorkflowTab;
 
+struct ContextUsageTooltip {
+    text: String,
+    bg: Rgba,
+    border: Rgba,
+    fg: Rgba,
+}
+
+impl Render for ContextUsageTooltip {
+    fn render(&mut self, _window: &mut gpui::Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.border)
+            .text_size(px(11.0))
+            .text_color(self.fg)
+            .child(self.text.clone())
+    }
+}
+
 /// Identifiers for the four tools exposed in the top-bar dropdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolMenuId {
@@ -414,6 +436,55 @@ impl AgentDeskView {
             );
         }
 
+        let context_usage_pill = self.state.active_context_usage().map(|usage| {
+            let label = agent_desk_core::context_usage::format_context_usage_badge(&usage);
+            let is_exact =
+                usage.source == agent_desk_core::context_usage::ContextUsageSource::Exact;
+            let text_color = if is_exact {
+                p.text_secondary
+            } else {
+                p.text_muted
+            };
+            let breakdown = crate::state::WorkspaceState::format_context_usage_breakdown(&usage);
+            let tooltip_bg = p.bg_card;
+            let tooltip_border = p.border_strong;
+            let tooltip_text = p.text_primary;
+            div()
+                .id("top-bar-context-usage-pill")
+                .h(px(22.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .bg(p.bg_card)
+                .border_1()
+                .border_color(p.border_hairline)
+                .text_size(px(11.0))
+                .text_color(text_color)
+                .whitespace_nowrap()
+                .flex_shrink_0()
+                .tooltip(move |_window, cx| {
+                    let text = breakdown.clone();
+                    cx.new(move |_| ContextUsageTooltip {
+                        text,
+                        bg: tooltip_bg,
+                        border: tooltip_border,
+                        fg: tooltip_text,
+                    })
+                    .into()
+                })
+                .child(label)
+        });
+
+        let mut right_controls = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+        if let Some(pill) = context_usage_pill {
+            right_controls = right_controls.child(pill);
+        }
+        right_controls = right_controls
+            .child(features_btn)
+            .child(tools_btn)
+            .child(settings_btn);
+
         div()
             .h(px(TITLEBAR_BAND_HEIGHT))
             .w_full()
@@ -433,16 +504,7 @@ impl AgentDeskView {
                     .h_full()
                     .window_control_area(WindowControlArea::Drag),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .flex_shrink_0()
-                    .child(features_btn)
-                    .child(tools_btn)
-                    .child(settings_btn),
-            )
+            .child(right_controls)
     }
 
     /// Root-level overlay menu for the top-bar Tools dropdown.
