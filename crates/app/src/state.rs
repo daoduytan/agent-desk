@@ -1228,6 +1228,10 @@ pub struct WorkspaceState {
     pub models_refreshing: bool,
     pub models_refresh_error: Option<String>,
     pub selected_model_by_session: HashMap<String, String>,
+    /// Session IDs whose `selected_model_by_session` entry was auto-populated by
+    /// `AcpEvent::ModelsDiscovered` (not an explicit user choice), so a follow-up
+    /// `session/set_model` confirmation can safely update it.
+    auto_model_sessions: HashSet<String>,
     pub selected_model_by_session_agent: HashMap<(String, AgentType), String>,
     pub selected_agent_by_session: HashMap<String, AgentType>,
     pub draft_selected_model: Option<String>,
@@ -1363,6 +1367,7 @@ impl WorkspaceState {
             models_refreshing: false,
             models_refresh_error: None,
             selected_model_by_session: HashMap::new(),
+            auto_model_sessions: HashSet::new(),
             selected_model_by_session_agent: HashMap::new(),
             selected_agent_by_session: HashMap::new(),
             draft_selected_model: None,
@@ -4113,6 +4118,7 @@ impl WorkspaceState {
                 if let Some(model_id) = transferred_model {
                     self.selected_model_by_session
                         .insert(session_id.clone(), model_id);
+                    self.auto_model_sessions.remove(&session_id);
                 }
 
                 if !draft_parent_id.is_empty() {
@@ -4431,10 +4437,16 @@ impl WorkspaceState {
                 if let Some(sid) = session_id
                     && let Some(cur) = normalized_current
                 {
-                    self.selected_model_by_session
-                        .entry(sid.clone())
-                        .or_insert_with(|| cur.clone());
-                    if let Some(synth) = self.synthetic_sessions.get_mut(&sid)
+                    let is_auto_or_unset = !self.selected_model_by_session.contains_key(&sid)
+                        || self.auto_model_sessions.contains(&sid);
+                    if is_auto_or_unset {
+                        self.selected_model_by_session
+                            .insert(sid.clone(), cur.clone());
+                        self.auto_model_sessions.insert(sid.clone());
+                        if let Some(synth) = self.synthetic_sessions.get_mut(&sid) {
+                            synth.model = cur;
+                        }
+                    } else if let Some(synth) = self.synthetic_sessions.get_mut(&sid)
                         && synth.model.trim().is_empty()
                     {
                         synth.model = cur;
@@ -5469,10 +5481,12 @@ impl WorkspaceState {
             if let Some(id) = normalized {
                 self.selected_model_by_session
                     .insert(session_id.clone(), id.clone());
+                self.auto_model_sessions.remove(&session_id);
                 self.selected_model_by_session_agent
                     .insert((session_id, target_agent), id);
             } else {
                 self.selected_model_by_session.remove(&session_id);
+                self.auto_model_sessions.remove(&session_id);
                 self.selected_model_by_session_agent
                     .remove(&(session_id, target_agent));
             }
@@ -5967,6 +5981,7 @@ impl WorkspaceState {
         self.queued_prompts.remove(sid);
         self.session_errors.remove(sid);
         self.selected_model_by_session.remove(sid);
+        self.auto_model_sessions.remove(sid);
         self.selected_agent_by_session.remove(sid);
         self.selected_model_by_session_agent
             .retain(|(id, _), _| id != sid);
@@ -12751,6 +12766,99 @@ mod tests {
         );
         assert_eq!(state.installed_skills.len(), 3);
         assert!(state.skill_picker_open);
+    }
+
+    #[test]
+    fn auto_discovered_model_is_updated_by_subsequent_set_model_event() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![Project {
+                name: "Alpha".into(),
+                path: "/tmp/ws-alpha".into(),
+                ..Project::default()
+            }],
+            ..WorkspaceSnapshot::default()
+        });
+
+        // Simulate user leaving the new-session draft before SessionCreated arrives
+        // (so transferred_model is None).
+        let _ = state.apply_acp_event(
+            AcpEvent::SessionCreated {
+                session_id: "sess-race".into(),
+                workspace_path: "/tmp/ws-alpha".into(),
+                project_name: "Alpha".into(),
+                prompt: "hello".into(),
+                attachments: Vec::new(),
+            },
+            100,
+        );
+
+        // 1. ModelsDiscovered from session/new reports the CLI default (Neon).
+        let _ = state.apply_acp_event(
+            AcpEvent::ModelsDiscovered {
+                agent_type: Some(AgentType::Antigravity),
+                session_id: Some("sess-race".into()),
+                models: vec![
+                    AgentModelInfo {
+                        id: "gemini-4-neon-high".into(),
+                        name: "Gemini Neon (High)".into(),
+                        provider: String::new(),
+                        is_default: true,
+                    },
+                    AgentModelInfo {
+                        id: "gemini-4-helium-medium".into(),
+                        name: "Gemini Helium (Medium)".into(),
+                        provider: String::new(),
+                        is_default: false,
+                    },
+                ],
+                current_model_id: Some("gemini-4-neon-high".into()),
+            },
+            110,
+        );
+        assert_eq!(
+            state
+                .selected_model_by_session
+                .get("sess-race")
+                .map(String::as_str),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(
+            state
+                .synthetic_sessions
+                .get("sess-race")
+                .map(|s| s.model.as_str()),
+            Some("gemini-4-neon-high")
+        );
+
+        // 2. Subsequent ModelsDiscovered confirming session/set_model(Helium) MUST update it.
+        let _ = state.apply_acp_event(
+            AcpEvent::ModelsDiscovered {
+                agent_type: Some(AgentType::Antigravity),
+                session_id: Some("sess-race".into()),
+                models: Vec::new(),
+                current_model_id: Some("gemini-4-helium-medium".into()),
+            },
+            120,
+        );
+        assert_eq!(
+            state
+                .selected_model_by_session
+                .get("sess-race")
+                .map(String::as_str),
+            Some("gemini-4-helium-medium")
+        );
+        assert_eq!(
+            state
+                .synthetic_sessions
+                .get("sess-race")
+                .map(|s| s.model.as_str()),
+            Some("gemini-4-helium-medium")
+        );
+        state.select_session("sess-race".into());
+        assert_eq!(
+            state.effective_model_for_active().as_deref(),
+            Some("gemini-4-helium-medium")
+        );
     }
 
     #[test]
