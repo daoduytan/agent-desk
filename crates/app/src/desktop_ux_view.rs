@@ -201,7 +201,7 @@ fn collect_visible_subagents(node: &SplitLayoutNode, out: &mut Vec<(String, Stri
 }
 
 impl AgentDeskView {
-    pub(crate) fn all_text_inputs(&self) -> [&Entity<ComposerView>; 57] {
+    pub(crate) fn all_text_inputs(&self) -> [&Entity<ComposerView>; 64] {
         [
             &self.composer,
             &self.markdown_panel_editor,
@@ -214,6 +214,11 @@ impl AgentDeskView {
             &self.group_name_input,
             &self.quote_edit_input,
             &self.wf_checkpoint_note_input,
+            &self.feat_title_input,
+            &self.feat_req_input,
+            &self.feat_task_title_input,
+            &self.feat_task_desc_input,
+            &self.feat_checkpoint_note_input,
             &self.wf_tpl_name_input,
             &self.wf_tpl_desc_input,
             &self.wf_run_name_input,
@@ -223,6 +228,7 @@ impl AgentDeskView {
             &self.wf_step_title_input,
             &self.wf_step_prompt_input,
             &self.wf_run_editor_workspace_input,
+            &self.wf_attach_search_input,
             &self.aut_name_input,
             &self.aut_once_datetime_input,
             &self.aut_time_of_day_input,
@@ -237,6 +243,7 @@ impl AgentDeskView {
             &self.ra_name_input,
             &self.ra_port_input,
             &self.ra_roots_input,
+            &self.update_repo_input,
             &self.pm_create_name_input,
             &self.pm_create_parent_input,
             &self.pm_clone_url_input,
