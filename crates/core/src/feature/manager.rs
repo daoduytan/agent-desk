@@ -982,6 +982,14 @@ impl FeatureManager {
                 message: "Export path escapes docs/superpowers/specs/".to_string(),
             });
         }
+        if let Ok(meta) = std::fs::symlink_metadata(&safe_target)
+            && meta.file_type().is_symlink()
+        {
+            return Err(FeatureError::InvalidInput {
+                code: "invalid_export_path",
+                message: "Export path cannot overwrite a symlink".to_string(),
+            });
+        }
 
         let mut content = feature.spec_markdown.trim().to_string();
         content.push('\n');
@@ -2393,7 +2401,7 @@ fn resolve_export_rel_path(
         if existing.contains('\0')
             || rel.is_absolute()
             || has_parent_dir
-            || !rel.starts_with(&prefix)
+            || rel.parent() != Some(prefix.as_path())
             || rel.extension().and_then(|e| e.to_str()) != Some("md")
         {
             return Err(FeatureError::InvalidInput {
@@ -4343,7 +4351,10 @@ mod tests {
         let fid = created.feature.id.clone();
 
         // Cannot generate tasks before spec approval without skip_spec_check.
-        let err = env.manager.trigger_plan(&fid, None, BASE_TS + 1).unwrap_err();
+        let err = env
+            .manager
+            .trigger_plan(&fid, None, BASE_TS + 1)
+            .unwrap_err();
         assert_eq!(err.code(), Some("spec_not_approved"));
 
         // Seed brainstorm session for WorkflowSessionMode::Existing.
@@ -4375,7 +4386,10 @@ mod tests {
             "spec_error={:?}, spec_draft_run_id={:?}, run={:?}",
             review.feature.spec_error,
             review.feature.spec_draft_run_id,
-            env.engine.get_run(&drafting.feature.spec_draft_run_id).ok().map(|r| (r.status, r.error_message, r.steps[0].output_summary.clone()))
+            env.engine
+                .get_run(&drafting.feature.spec_draft_run_id)
+                .ok()
+                .map(|r| (r.status, r.error_message, r.steps[0].output_summary.clone()))
         );
         assert!(review.feature.spec_draft_run_id.is_empty());
         assert!(!review.feature.spec_approved);
@@ -4421,7 +4435,9 @@ mod tests {
             )
             .unwrap();
         let fid = created.feature.id.clone();
-        env.manager.update_spec(&fid, "# Old Spec", BASE_TS + 1).unwrap();
+        env.manager
+            .update_spec(&fid, "# Old Spec", BASE_TS + 1)
+            .unwrap();
         env.manager.approve_spec(&fid, BASE_TS + 2).unwrap();
 
         env.manager
@@ -4467,8 +4483,52 @@ mod tests {
         let mut bad = updated.feature;
         bad.spec_exported_path = "../../outside.md".to_string();
         upsert_feature(&env.store, &bad).unwrap();
-        let err = env.manager.export_spec_to_repo(&fid, BASE_TS + 3).unwrap_err();
+        let err = env
+            .manager
+            .export_spec_to_repo(&fid, BASE_TS + 3)
+            .unwrap_err();
         assert_eq!(err.code(), Some("invalid_export_path"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_spec_to_repo_rejects_symlink_target() {
+        let env = TestEnv::new("export-spec-symlink");
+        let ws = env.dir.join("repo");
+        let specs_dir = ws.join("docs/superpowers/specs");
+        std::fs::create_dir_all(&specs_dir).unwrap();
+        let outside = env.dir.join("outside.md");
+        std::fs::write(&outside, "untouched").unwrap();
+        let link = specs_dir.join("linked-design.md");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let created = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: ws.to_string_lossy().to_string(),
+                    title: "Symlink Test".to_string(),
+                    requirement: "Req".to_string(),
+                    start_mode: Some(FeatureStartMode::Manual),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = created.feature.id.clone();
+        env.manager
+            .update_spec(&fid, "# Overwrite attempt", BASE_TS + 1)
+            .unwrap();
+        let mut tampered = env.manager.get_view(&fid).unwrap().feature;
+        tampered.spec_exported_path = "docs/superpowers/specs/linked-design.md".to_string();
+        upsert_feature(&env.store, &tampered).unwrap();
+
+        let err = env
+            .manager
+            .export_spec_to_repo(&fid, BASE_TS + 2)
+            .unwrap_err();
+        assert_eq!(err.code(), Some("invalid_export_path"));
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "untouched");
     }
 
     #[test]
