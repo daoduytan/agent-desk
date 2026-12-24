@@ -9,6 +9,7 @@ import {
   type CreateTaskInput,
   type FeatureView,
   type FeaturesResponse,
+  type FileLineChanges,
   type RefreshModelsResponse,
   type RunFeatureInput,
   type RunTaskInput,
@@ -1955,6 +1956,16 @@ export async function saveSessionMarkdownFile(
     throw new ApiRequestError(res.status, message, code);
   }
   return (await res.json()) as SaveSessionMarkdownResponse;
+}
+
+export function getSessionMarkdownFileGitChanges(
+  sessionId: string,
+  path: string
+): Promise<FileLineChanges> {
+  const params = new URLSearchParams({ path });
+  return requestJson<FileLineChanges>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/markdown/file/git-changes?${params.toString()}`
+  );
 }
 
 // --- Features & Tasks API ---

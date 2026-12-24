@@ -1865,3 +1865,18 @@ export interface SaveSessionMarkdownResponse {
   sizeBytes: number;
   updatedAt?: string;
 }
+
+export type LineChangeKind =
+  | "added"
+  | "modified"
+  | "deletedAbove"
+  | "deletedBelow";
+
+export interface FileLineChanges {
+  status: DiffFileStatus | null;
+  additions: number;
+  deletions: number;
+  lines: Record<string, LineChangeKind>;
+  deletedMarkers: number[];
+  truncated: boolean;
+}

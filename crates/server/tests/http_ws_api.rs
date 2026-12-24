@@ -14743,3 +14743,210 @@ async fn session_markdown_list_read_save_conflict_and_guards() {
     handle.shutdown();
     runtime.shutdown();
 }
+
+#[tokio::test]
+async fn session_markdown_file_git_changes_route_handles_statuses_and_guards() {
+    let temp = TempDir::new("session-markdown-git-changes");
+    let home = temp.path();
+    let repo_ws = home.join("ws/repo-proj");
+    std::fs::create_dir_all(repo_ws.join("src")).unwrap();
+    std::fs::write(repo_ws.join("src/clean.rs"), "fn clean() {}\n").unwrap();
+    std::fs::write(
+        repo_ws.join("src/modified.rs"),
+        "fn a() {}\nfn b() {}\nfn c() {}\n",
+    )
+    .unwrap();
+
+    run_git(&repo_ws, &["init"]);
+    run_git(&repo_ws, &["config", "user.email", "test@example.com"]);
+    run_git(&repo_ws, &["config", "user.name", "Test User"]);
+    run_git(&repo_ws, &["add", "."]);
+    run_git(&repo_ws, &["commit", "-m", "initial"]);
+
+    // Modify one tracked file and add one untracked file
+    std::fs::write(
+        repo_ws.join("src/modified.rs"),
+        "fn a() {}\nfn b_changed() {}\nfn c() {}\nfn d() {}\n",
+    )
+    .unwrap();
+    std::fs::write(repo_ws.join("src/untracked.rs"), "fn new_one() {}\n").unwrap();
+
+    // Non-git workspace
+    let plain_ws = home.join("ws/plain-proj");
+    std::fs::create_dir_all(&plain_ws).unwrap();
+    std::fs::write(plain_ws.join("notes.md"), "# Notes\n").unwrap();
+
+    // Workspace outside allowed roots
+    let outside_ws = home.join("outside/other-proj");
+    std::fs::create_dir_all(&outside_ws).unwrap();
+    std::fs::write(outside_ws.join("file.rs"), "fn x() {}\n").unwrap();
+
+    let paths = WorkspacePaths::from_home(home);
+    seed_stage5_hub_db(&paths.hub_db);
+    {
+        let hub_store = SettingsStore::open(paths.hub_db.clone()).unwrap();
+        for (id, name, ws) in [
+            ("s-git-1", "repo-proj", &repo_ws),
+            ("s-plain-1", "plain-proj", &plain_ws),
+            ("s-outside-1", "other-proj", &outside_ws),
+        ] {
+            hub_store
+                .set_kv(
+                    "session",
+                    id,
+                    &json!({
+                        "id": id,
+                        "projectName": name,
+                        "workspacePath": ws.to_string_lossy(),
+                        "status": "idle"
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+        }
+    }
+
+    let store = Arc::new(SettingsStore::open(home.join(".agent-desk/state.db")).unwrap());
+    let (runtime, _rx) = AgentRuntime::new(AcpConfig::default_antigravity(Some(home)));
+    let runtime = Arc::new(runtime);
+    let keep_awake = Arc::new(KeepAwakeManager::with_inhibitor(Arc::new(
+        FakeSleepInhibitor::new(),
+    )));
+    let editor_env = Arc::new(MockStage5EditorEnv {
+        home: home.to_path_buf(),
+        launched: Mutex::new(Vec::new()),
+        has_zed: AtomicBool::new(false),
+    });
+    let clone_runner = Arc::new(MockStage5CloneRunner {
+        fail_with: Mutex::new(None),
+        delay: Duration::ZERO,
+    });
+    let handle = agent_desk_server::start_embedded_server_on_ephemeral_port_for_stage5_test(
+        ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            home_dir: Some(home.to_path_buf()),
+            allowed_roots: Some(vec![home.join("ws")]),
+            ..Default::default()
+        },
+        paths,
+        Arc::clone(&runtime),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+        Arc::clone(&editor_env) as Arc<dyn agent_desk_core::editors::EditorEnv>,
+        clone_runner,
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+
+    // 1. Clean tracked file -> 200 OK, null JSON
+    let clean = send_http(
+        addr,
+        "GET",
+        "/api/sessions/s-git-1/markdown/file/git-changes?path=src/clean.rs",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(clean.status, 200, "body={}", clean.body);
+    assert!(clean.json().is_null(), "expected null, got {}", clean.body);
+
+    // 2. Modified tracked file -> 200 OK, FileLineChanges JSON
+    let modified = send_http(
+        addr,
+        "GET",
+        "/api/sessions/s-git-1/markdown/file/git-changes?path=src/modified.rs",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(modified.status, 200, "body={}", modified.body);
+    let mod_json = modified.json();
+    assert_eq!(mod_json["status"], "modified");
+    assert_eq!(mod_json["additions"], 2);
+    assert_eq!(mod_json["deletions"], 1);
+    assert_eq!(mod_json["lines"]["2"], "modified");
+    assert_eq!(mod_json["lines"]["4"], "added");
+
+    // 3. Untracked file -> 200 OK, FileLineChanges JSON
+    let untracked = send_http(
+        addr,
+        "GET",
+        "/api/sessions/s-git-1/markdown/file/git-changes?path=src/untracked.rs",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(untracked.status, 200, "body={}", untracked.body);
+    let unt_json = untracked.json();
+    assert_eq!(unt_json["status"], "untracked");
+    assert_eq!(unt_json["additions"], 1);
+    assert_eq!(unt_json["deletions"], 0);
+    assert_eq!(unt_json["lines"]["1"], "added");
+
+    // 4. Invalid paths -> 400 Bad Request
+    for bad_query in [
+        "",
+        "?path=",
+        "?path=../secret.rs",
+        "?path=src/../clean.rs",
+        "?path=/etc/passwd",
+    ] {
+        let resp = send_http(
+            addr,
+            "GET",
+            &format!("/api/sessions/s-git-1/markdown/file/git-changes{bad_query}"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(
+            resp.status, 400,
+            "query={bad_query} status={} body={}",
+            resp.status, resp.body
+        );
+    }
+
+    // 5. Non-git workspace -> 200 OK, null JSON
+    let non_git = send_http(
+        addr,
+        "GET",
+        "/api/sessions/s-plain-1/markdown/file/git-changes?path=notes.md",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(non_git.status, 200, "body={}", non_git.body);
+    assert!(
+        non_git.json().is_null(),
+        "expected null, got {}",
+        non_git.body
+    );
+
+    // 6. Workspace outside allowed roots -> 400 Bad Request
+    let outside = send_http(
+        addr,
+        "GET",
+        "/api/sessions/s-outside-1/markdown/file/git-changes?path=file.rs",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(outside.status, 400, "body={}", outside.body);
+
+    // 7. Unknown session -> 404 Not Found
+    let missing_session = send_http(
+        addr,
+        "GET",
+        "/api/sessions/no-such-session/markdown/file/git-changes?path=src/clean.rs",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(missing_session.status, 404, "body={}", missing_session.body);
+
+    handle.shutdown();
+    runtime.shutdown();
+}

@@ -516,6 +516,10 @@ export function MarkdownPanel({
       ) : doc ? (
         isCodeDoc ? (
           <CodeReadView
+            sessionId={sessionId}
+            scope={doc.scope}
+            language={doc.language}
+            refreshSignal={refreshSignal}
             filePath={doc.path}
             content={doc.content}
             activeLine={activeLine}
