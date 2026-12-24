@@ -869,6 +869,7 @@ pub enum SidebarNavItem {
     AllSessions,
     RunningSessions,
     RecentlyFinished,
+    Features,
     Project {
         name: String,
     },
@@ -892,6 +893,7 @@ pub fn build_sidebar_nav_items(state: &WorkspaceState) -> Vec<SidebarNavItem> {
         SidebarNavItem::AllSessions,
         SidebarNavItem::RunningSessions,
         SidebarNavItem::RecentlyFinished,
+        SidebarNavItem::Features,
     ];
     if !state
         .shell_layout
@@ -946,6 +948,7 @@ pub fn build_sidebar_nav_items(state: &WorkspaceState) -> Vec<SidebarNavItem> {
 /// Returns the Sidebar item that best matches the active view/filter state.
 pub fn active_sidebar_nav_item(state: &WorkspaceState) -> SidebarNavItem {
     match state.chat_view_mode {
+        ChatViewMode::Features => return SidebarNavItem::Features,
         ChatViewMode::Workflows => return SidebarNavItem::Workflows,
         ChatViewMode::Extensions => return SidebarNavItem::Extensions,
         ChatViewMode::PullRequests => return SidebarNavItem::PullRequests,
@@ -1372,6 +1375,9 @@ impl AgentDeskView {
             SidebarNavItem::RecentlyFinished => {
                 self.sidebar_nav_status_filter(SessionStatusFilter::RecentlyFinished, cx);
             }
+            SidebarNavItem::Features => {
+                self.handle_open_features(None, window, cx);
+            }
             SidebarNavItem::Project { name } => {
                 let is_row_active = self
                     .state
@@ -1621,6 +1627,55 @@ impl AgentDeskView {
             this.sidebar_nav_status_filter(SessionStatusFilter::RecentlyFinished, cx);
         }));
 
+        let feat_summary =
+            crate::feature_state::top_bar_feature_indicators(&self.state.features.features);
+        let features_active = self.state.chat_view_mode == ChatViewMode::Features;
+        let (feat_dot, feat_count) = if feat_summary.has_waiting_confirm {
+            (
+                Some(p.accent_amber),
+                sidebar_optional_count(feat_summary.active_count),
+            )
+        } else if self.state.features.offline_unavailable {
+            (
+                Some(p.text_muted),
+                sidebar_optional_count(feat_summary.active_count),
+            )
+        } else if feat_summary.has_running {
+            (
+                Some(p.status_positive),
+                sidebar_optional_count(feat_summary.active_count),
+            )
+        } else {
+            (None, sidebar_optional_count(feat_summary.active_count))
+        };
+        let feat_trailing = sidebar_trailing_with_shortcut(
+            feat_dot,
+            feat_count,
+            None,
+            sidebar_shortcut_label(&effective_shortcuts, ShortcutActionId::OpenFeatures),
+            features_active,
+            p,
+        );
+        let features_row = ui_kit::with_menu_focus_highlight(
+            ui_kit::sidebar_row(
+                "sidebar-nav-features",
+                Some(ui_kit::SidebarRowLeading::Icon {
+                    name: IconName::Layers,
+                    accent: None,
+                }),
+                "Features",
+                None,
+                features_active,
+                feat_trailing,
+                p,
+            ),
+            self.is_sidebar_item_kb_focused(&SidebarNavItem::Features),
+            p,
+        )
+        .on_click(cx.listener(|this, _event, window, cx| {
+            this.handle_open_features(None, window, cx);
+        }));
+
         // --- Tools group (Workflows / Extensions / Merge-Pull Request) ---
         let active_wf_count = self.state.active_workflow_runs_count();
         let has_waiting_checkpoint = self
@@ -1727,6 +1782,7 @@ impl AgentDeskView {
             .child(all_row)
             .child(running_row)
             .child(finished_row)
+            .child(features_row)
             .child(self.render_sidebar_projects_section(cx, p))
             .child(self.render_sidebar_status_section(cx, p));
         if !self.state.snapshot.labels.is_empty() {
@@ -3267,6 +3323,24 @@ mod tests {
         // None store: load defaults, save is a no-op Ok.
         assert_eq!(load_project_appearance(None), ProjectAppearance::default());
         assert!(save_project_appearance(None, &app).is_ok());
+    }
+
+    #[test]
+    fn sidebar_includes_features_after_recently_finished_and_highlights_active() {
+        let mut state = WorkspaceState::new(agent_desk_core::models::WorkspaceSnapshot::default());
+        let items = build_sidebar_nav_items(&state);
+        assert_eq!(
+            &items[0..5],
+            &[
+                SidebarNavItem::Search,
+                SidebarNavItem::AllSessions,
+                SidebarNavItem::RunningSessions,
+                SidebarNavItem::RecentlyFinished,
+                SidebarNavItem::Features,
+            ]
+        );
+        state.chat_view_mode = ChatViewMode::Features;
+        assert_eq!(active_sidebar_nav_item(&state), SidebarNavItem::Features);
     }
 
     #[test]

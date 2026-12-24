@@ -8146,7 +8146,10 @@ button:disabled {
   overflow-x: auto;
   scrollbar-width: none;
   padding-bottom: 1px;
+  padding-right: 14px;
   -webkit-overflow-scrolling: touch;
+  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 20px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 20px), transparent 100%);
 }
 
 .top-nav-row::-webkit-scrollbar {

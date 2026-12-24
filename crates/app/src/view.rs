@@ -1669,6 +1669,7 @@ fn spotlight_action_icon(action: SpotlightActionKind) -> crate::icons::IconName 
         SpotlightActionKind::OpenActiveProjectInEditor => IconName::ExternalLink,
         SpotlightActionKind::OpenActiveProjectInFinder => IconName::FolderOpen,
         SpotlightActionKind::OpenFeatures => IconName::Layers,
+        SpotlightActionKind::NewFeature => IconName::Plus,
         SpotlightActionKind::OpenPullRequests | SpotlightActionKind::RefreshPullRequests => {
             IconName::GitPullRequest
         }
@@ -5312,6 +5313,12 @@ impl AgentDeskView {
                         self.close_active_modal_without_focus(cx);
                         self.modal_previous_focus = None;
                         self.handle_open_features(None, window, cx);
+                    }
+                    SpotlightActionKind::NewFeature => {
+                        self.close_active_modal_without_focus(cx);
+                        self.modal_previous_focus = None;
+                        self.handle_open_features(None, window, cx);
+                        self.open_new_feature_panel(cx);
                     }
                     SpotlightActionKind::OpenPullRequests => {
                         self.open_pull_requests_view(true, cx);

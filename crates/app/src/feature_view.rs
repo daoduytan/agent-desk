@@ -484,7 +484,7 @@ impl AgentDeskView {
         .detach();
     }
 
-    fn open_new_feature_panel(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn open_new_feature_panel(&mut self, cx: &mut Context<Self>) {
         let (active_path, active_name) = active_project_context(self);
         let choices = project_choices(self);
         let (project_name, workspace_path) = match (active_name, active_path) {

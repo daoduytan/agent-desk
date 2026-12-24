@@ -48,6 +48,7 @@ pub enum ShortcutActionId {
     ShowAllSessions,
     ToggleRunningFilter,
     ShowRecentlyFinished,
+    OpenFeatures,
     OpenWorkflows,
     OpenExtensions,
     OpenPullRequests,
@@ -129,6 +130,13 @@ pub const SHORTCUT_DEFINITIONS: &[ShortcutDefinition] = &[
         label: "Phiên vừa hoàn thành",
         description: "Lọc các phiên làm việc vừa hoàn thành gần đây",
         default_binding: "f",
+    },
+    ShortcutDefinition {
+        id: ShortcutActionId::OpenFeatures,
+        category: ShortcutCategory::Navigation,
+        label: "Mở Features",
+        description: "Chuyển đổi giữa chế độ hội thoại và bảng Features",
+        default_binding: "Shift+F",
     },
     ShortcutDefinition {
         id: ShortcutActionId::OpenWorkflows,
