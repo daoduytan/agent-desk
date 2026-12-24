@@ -415,8 +415,6 @@ impl MarkdownPanelState {
     /// Caches [`FileLineChanges`] for the currently open file. `path` must match
     /// the open document's canonical path so stale async results cannot clobber
     /// a newer file.
-    // Consumed by the file-viewer Git gutter integration task.
-    #[allow(dead_code)]
     pub fn set_git_line_changes(&mut self, path: &str, changes: FileLineChanges) {
         if self.rel_path.as_deref() == Some(path) {
             self.git_line_changes = Some(changes);

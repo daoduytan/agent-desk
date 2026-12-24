@@ -2,12 +2,16 @@
 //! panel (`MarkdownPanel`, `CodeReadView`, File Browser, Conflict Banner,
 //! Inline Review Comments, and Review Tray).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use agent_desk_core::gitdiff::{
+    FileLineChanges, LineChangeKind, compute_workspace_file_line_changes,
+};
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, FontWeight, Rgba, SharedString, Styled, Window, div,
-    prelude::*, px,
+    AnyElement, ClipboardItem, Context, Div, FontWeight, Rgba, SharedString, Styled, StyledText,
+    Window, div, prelude::*, px,
 };
 
 use crate::icons::{IconName, icon};
@@ -20,7 +24,8 @@ use crate::markdown_panel_state::{
     split_markdown_blocks_with_lines,
 };
 use crate::state::ChatViewMode;
-use crate::theme::ThemeTokens;
+use crate::syntax::{HighlightedLine, SyntaxHighlighter, SyntaxThemeTokens};
+use crate::theme::{ThemeMode, ThemeTokens};
 use crate::ui_kit::icon_button;
 use crate::view::AgentDeskView;
 
@@ -42,6 +47,108 @@ fn format_line_badge(start: usize, end: usize) -> String {
         format!("L{start}–L{end}")
     } else {
         format!("L{start}")
+    }
+}
+
+/// Computes Git working-tree line changes for workspace-scoped files only.
+/// Returns `None` for `@artifact` files, blank workspace paths, non-Git
+/// folders, clean files, or Git errors so the file panel never fails to open.
+fn load_workspace_git_line_changes(
+    workspace_path: &str,
+    scope: SessionFileScope,
+    rel_path: &str,
+) -> Option<FileLineChanges> {
+    if scope != SessionFileScope::Workspace || workspace_path.trim().is_empty() {
+        return None;
+    }
+    compute_workspace_file_line_changes(Path::new(workspace_path), None, rel_path)
+        .ok()
+        .flatten()
+}
+
+/// Computes the visible `[win_start, win_end)` line slice around `active_line`
+/// capped at `CODE_VIEW_WINDOW_LINES`.
+fn code_view_window_bounds(total_lines: usize, active_line: Option<usize>) -> (usize, usize) {
+    if total_lines <= CODE_VIEW_WINDOW_LINES {
+        return (0, total_lines);
+    }
+    let center = active_line.unwrap_or(1).saturating_sub(1);
+    let half = CODE_VIEW_WINDOW_LINES / 2;
+    let start = center.saturating_sub(half);
+    let end = start
+        .saturating_add(CODE_VIEW_WINDOW_LINES)
+        .min(total_lines);
+    let start = end.saturating_sub(CODE_VIEW_WINDOW_LINES);
+    (start, end)
+}
+
+/// Highlights `lines[win_start..win_end]` while preserving multi-line syntax
+/// state from line 1 using the active theme mode and palette.
+fn highlight_code_view_window(
+    lines: &[&str],
+    win_start: usize,
+    win_end: usize,
+    language: &str,
+    mode: ThemeMode,
+    p: &ThemeTokens,
+) -> Vec<HighlightedLine> {
+    let highlighter = SyntaxHighlighter::new();
+    let tokens = SyntaxThemeTokens::from_palette(mode, p);
+    highlighter.highlight_window(lines, win_start, win_end, Some(language), &tokens)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CodeLineGutterStyle {
+    bar_color: Option<Rgba>,
+    del_tick_top: bool,
+    del_tick_bottom: bool,
+    row_bg: Rgba,
+    line_num_color: Rgba,
+}
+
+/// Resolves gutter bar, deletion tick, subtle row tint, and line-number color
+/// for a 1-based code line, composing cleanly with line-selection highlighting.
+fn git_change_style_for_line(
+    kind: Option<LineChangeKind>,
+    has_deleted_marker: bool,
+    is_selected: bool,
+    p: &ThemeTokens,
+) -> CodeLineGutterStyle {
+    let bar_color = match kind {
+        Some(LineChangeKind::Added) => Some(p.diff_add_ink),
+        Some(LineChangeKind::Modified) => Some(p.accent_amber_ink),
+        _ => None,
+    };
+    let del_tick_bottom = kind == Some(LineChangeKind::DeletedBelow);
+    let del_tick_top =
+        kind == Some(LineChangeKind::DeletedAbove) || (has_deleted_marker && !del_tick_bottom);
+
+    let row_bg = if is_selected {
+        tinted(p.accent_primary, 0.18)
+    } else {
+        match kind {
+            Some(LineChangeKind::Added) => tinted(p.diff_add_ink, 0.08),
+            Some(LineChangeKind::Modified) => tinted(p.accent_amber_ink, 0.08),
+            _ => p.bg_deep,
+        }
+    };
+
+    let line_num_color = if is_selected {
+        p.accent_primary
+    } else {
+        match kind {
+            Some(LineChangeKind::Added) => p.diff_add_ink,
+            Some(LineChangeKind::Modified) => p.accent_amber_ink,
+            _ => p.text_muted,
+        }
+    };
+
+    CodeLineGutterStyle {
+        bar_color,
+        del_tick_top,
+        del_tick_bottom,
+        row_bg,
+        line_num_color,
     }
 }
 
@@ -105,8 +212,18 @@ impl AgentDeskView {
             Ok(doc) => {
                 let text = doc.content.clone();
                 let is_editable = !doc.read_only && doc.kind == SessionFileKind::Markdown;
-                self.markdown_panel
-                    .open_doc(effective_sid.clone(), ws, doc, line, end_line);
+                let doc_scope = doc.scope;
+                let doc_path = doc.path.clone();
+                self.markdown_panel.open_doc(
+                    effective_sid.clone(),
+                    ws.clone(),
+                    doc,
+                    line,
+                    end_line,
+                );
+                if let Some(changes) = load_workspace_git_line_changes(&ws, doc_scope, &doc_path) {
+                    self.markdown_panel.set_git_line_changes(&doc_path, changes);
+                }
                 if is_editable {
                     self.markdown_panel_editor.update(cx, |editor, cx| {
                         editor.restore_text(text, cx);
@@ -699,6 +816,44 @@ impl AgentDeskView {
             );
         }
 
+        if let Some(changes) = self
+            .markdown_panel
+            .git_line_changes
+            .as_ref()
+            .filter(|c| c.additions > 0 || c.deletions > 0)
+        {
+            let mut diff_badge = div()
+                .id("md-panel-git-diff-badge")
+                .px(px(5.0))
+                .py(px(1.5))
+                .rounded(px(4.0))
+                .bg(p.bg_raised)
+                .border_1()
+                .border_color(p.border_hairline)
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .font_family("Menlo")
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .flex_shrink_0();
+            if changes.additions > 0 {
+                diff_badge = diff_badge.child(
+                    div()
+                        .text_color(p.diff_add_ink)
+                        .child(format!("+{}", changes.additions)),
+                );
+            }
+            if changes.deletions > 0 {
+                diff_badge = diff_badge.child(
+                    div()
+                        .text_color(p.diff_del_ink)
+                        .child(format!("-{}", changes.deletions)),
+                );
+            }
+            header_left = header_left.child(diff_badge);
+        }
+
         if is_dirty {
             header_left = header_left.child(
                 div()
@@ -1148,16 +1303,19 @@ impl AgentDeskView {
         let hover_bg = p.bg_hover;
 
         // Windowed slice around active_line for very large files so GPUI stays responsive.
-        let (win_start, win_end) = if total_lines <= CODE_VIEW_WINDOW_LINES {
-            (0usize, total_lines)
-        } else {
-            let center = active_start.unwrap_or(1).saturating_sub(1);
-            let half = CODE_VIEW_WINDOW_LINES / 2;
-            let s = center.saturating_sub(half);
-            let e = (s + CODE_VIEW_WINDOW_LINES).min(total_lines);
-            let s = e.saturating_sub(CODE_VIEW_WINDOW_LINES);
-            (s, e)
-        };
+        let (win_start, win_end) = code_view_window_bounds(total_lines, active_start);
+        let highlighted_window = highlight_code_view_window(
+            &lines,
+            win_start,
+            win_end,
+            &doc.language,
+            self.state.theme.mode,
+            p,
+        );
+        let git_changes = self.markdown_panel.git_line_changes.as_ref();
+        let deleted_marker_set: HashSet<usize> = git_changes
+            .map(|c| c.deleted_markers.iter().copied().collect())
+            .unwrap_or_default();
 
         let comments = self.markdown_panel.comments_for_active();
         let mut comments_by_end_line: HashMap<usize, Vec<&ReviewComment>> = HashMap::new();
@@ -1250,63 +1408,102 @@ impl AgentDeskView {
         }
 
         for (offset, line_text) in lines[win_start..win_end].iter().enumerate() {
-            let line_num = win_start + offset + 1;
+            let line_num = win_start.saturating_add(offset).saturating_add(1);
             let is_highlighted = active_start
                 .zip(active_end)
                 .is_some_and(|(s, e)| line_num >= s && line_num <= e);
-            let row_bg = if is_highlighted {
-                tinted(p.accent_primary, 0.18)
+            let change_kind = git_changes.and_then(|c| c.lines.get(&line_num).copied());
+            let has_del_marker = deleted_marker_set.contains(&line_num);
+            let gutter = git_change_style_for_line(change_kind, has_del_marker, is_highlighted, p);
+            let highlighted_line = highlighted_window.get(offset);
+            let (display_line, line_highlights) = if line_text.is_empty() {
+                (" ".to_string(), Vec::new())
+            } else if let Some(hl) = highlighted_line {
+                (hl.text.clone(), hl.highlights.clone())
             } else {
-                p.bg_deep
+                ((*line_text).to_string(), Vec::new())
             };
-            let display_line = if line_text.is_empty() {
-                " ".to_string()
+            let code_element = if line_highlights.is_empty() {
+                StyledText::new(display_line)
             } else {
-                (*line_text).to_string()
+                StyledText::new(display_line).with_highlights(line_highlights)
             };
 
+            let mut row = div()
+                .id(SharedString::from(format!("code-line-{line_num}")))
+                .relative()
+                .w_full()
+                .pl(px(10.0))
+                .pr(px(10.0))
+                .py(px(1.5))
+                .bg(gutter.row_bg)
+                .hover(move |s| s.bg(tinted(p.accent_primary, 0.10)))
+                .cursor_pointer()
+                .flex()
+                .items_start()
+                .gap(px(8.0))
+                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _w, cx| {
+                    let shift = event.modifiers().shift;
+                    this.markdown_panel.select_code_line(line_num, shift);
+                    cx.notify();
+                }));
+
+            if let Some(bar_color) = gutter.bar_color {
+                row = row.child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .bottom(px(0.0))
+                        .left(px(0.0))
+                        .w(px(3.0))
+                        .bg(bar_color),
+                );
+            }
+            if gutter.del_tick_top {
+                row = row.child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .w(px(10.0))
+                        .h(px(2.0))
+                        .bg(p.diff_del_ink),
+                );
+            }
+            if gutter.del_tick_bottom {
+                row = row.child(
+                    div()
+                        .absolute()
+                        .bottom(px(0.0))
+                        .left(px(0.0))
+                        .w(px(10.0))
+                        .h(px(2.0))
+                        .bg(p.diff_del_ink),
+                );
+            }
+
             col = col.child(
-                div()
-                    .id(SharedString::from(format!("code-line-{line_num}")))
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(1.5))
-                    .bg(row_bg)
-                    .hover(move |s| s.bg(tinted(p.accent_primary, 0.10)))
-                    .cursor_pointer()
-                    .flex()
-                    .items_start()
-                    .gap(px(10.0))
-                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _w, cx| {
-                        let shift = event.modifiers().shift;
-                        this.markdown_panel.select_code_line(line_num, shift);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .w(px(40.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .justify_end()
-                            .font_family("Menlo")
-                            .text_size(px(11.0))
-                            .text_color(if is_highlighted {
-                                p.accent_primary
-                            } else {
-                                p.text_muted
-                            })
-                            .child(line_num.to_string()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .font_family("Menlo")
-                            .text_size(px(12.0))
-                            .line_height(px(18.0))
-                            .text_color(p.text_primary)
-                            .child(display_line),
-                    ),
+                row.child(
+                    div()
+                        .w(px(40.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_end()
+                        .font_family("Menlo")
+                        .text_size(px(11.0))
+                        .text_color(gutter.line_num_color)
+                        .child(line_num.to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .font_family("Menlo")
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
+                        .text_color(p.text_primary)
+                        .child(code_element),
+                ),
             );
 
             // Inline comment composer anchored at end_line
@@ -1912,4 +2109,172 @@ impl AgentDeskView {
 #[allow(dead_code)]
 fn _block_type_check(_b: &MarkdownReviewBlock) -> AnyElement {
     div().into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .expect("spawn git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    fn init_temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "agent_desk_md_panel_git_{label}_{}_{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn load_workspace_git_line_changes_handles_workspace_artifact_and_non_git() {
+        // Non-Git directory returns None without error.
+        let plain_dir = init_temp_dir("plain");
+        std::fs::write(plain_dir.join("note.md"), "hello\n").expect("write note.md");
+        assert!(
+            load_workspace_git_line_changes(
+                plain_dir.to_str().expect("utf8 path"),
+                SessionFileScope::Workspace,
+                "note.md",
+            )
+            .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&plain_dir);
+
+        // Git repo with a modified file.
+        let repo_dir = init_temp_dir("repo");
+        run_git(&repo_dir, &["init"]);
+        run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+        run_git(&repo_dir, &["config", "user.name", "Test User"]);
+        std::fs::write(repo_dir.join("a.rs"), "line1\nline2\n").expect("write a.rs");
+        run_git(&repo_dir, &["add", "a.rs"]);
+        run_git(&repo_dir, &["commit", "-m", "init"]);
+
+        // Clean file returns None.
+        let repo_str = repo_dir.to_str().expect("utf8 path");
+        assert!(
+            load_workspace_git_line_changes(repo_str, SessionFileScope::Workspace, "a.rs")
+                .is_none()
+        );
+
+        // Modify file: workspace scope reports additions/deletions.
+        std::fs::write(repo_dir.join("a.rs"), "line1\nchanged\nadded\n").expect("modify a.rs");
+        let changes =
+            load_workspace_git_line_changes(repo_str, SessionFileScope::Workspace, "a.rs")
+                .expect("expected git line changes");
+        assert_eq!(changes.additions, 2);
+        assert_eq!(changes.deletions, 1);
+
+        // Artifact scope always skips Git query even if path matches a modified file.
+        assert!(
+            load_workspace_git_line_changes(repo_str, SessionFileScope::Artifact, "a.rs").is_none()
+        );
+
+        // Reverting file clears changes on subsequent load/reload.
+        run_git(&repo_dir, &["checkout", "--", "a.rs"]);
+        assert!(
+            load_workspace_git_line_changes(repo_str, SessionFileScope::Workspace, "a.rs")
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    #[test]
+    fn highlight_code_view_window_preserves_multiline_state_and_theme_colors() {
+        use crate::theme::{ColorSchemeId, palette};
+
+        let mut lines: Vec<&str> = Vec::new();
+        lines.push("/* header comment");
+        lines.extend(std::iter::repeat_n(
+            "   comment body line",
+            CODE_VIEW_WINDOW_LINES + 50,
+        ));
+        lines.push("   end comment */");
+        lines.push("fn target() { let n = 7; }");
+
+        let total = lines.len();
+        let active_line = Some(total);
+        let (win_start, win_end) = code_view_window_bounds(total, active_line);
+        assert!(win_start > 0, "large file should shift window start");
+        assert_eq!(win_end - win_start, CODE_VIEW_WINDOW_LINES);
+
+        let dark_p = palette(ColorSchemeId::Default, ThemeMode::Dark);
+        let light_p = palette(ColorSchemeId::Gruvbox, ThemeMode::Light);
+
+        let dark_hl =
+            highlight_code_view_window(&lines, win_start, win_end, "rs", ThemeMode::Dark, dark_p);
+        let light_hl =
+            highlight_code_view_window(&lines, win_start, win_end, "rs", ThemeMode::Light, light_p);
+
+        assert_eq!(dark_hl.len(), win_end - win_start);
+        assert_eq!(light_hl.len(), win_end - win_start);
+
+        let dark_tokens = SyntaxThemeTokens::from_palette(ThemeMode::Dark, dark_p);
+        assert!(
+            dark_hl[0]
+                .highlights
+                .iter()
+                .all(|(_, s)| s.color == Some(dark_tokens.comment.into()))
+                && !dark_hl[0].highlights.is_empty(),
+            "first visible line inside multiline comment must stay comment-colored"
+        );
+        assert_ne!(
+            dark_hl.last().expect("dark last").highlights,
+            light_hl.last().expect("light last").highlights,
+            "switching ColorSchemeId/ThemeMode must update code view syntax colors"
+        );
+    }
+
+    #[test]
+    fn git_change_style_for_line_maps_markers_and_selection() {
+        use crate::theme::{ColorSchemeId, palette};
+
+        let p = palette(ColorSchemeId::Default, ThemeMode::Dark);
+
+        let added = git_change_style_for_line(Some(LineChangeKind::Added), false, false, p);
+        assert_eq!(added.bar_color, Some(p.diff_add_ink));
+        assert!(!added.del_tick_top && !added.del_tick_bottom);
+        assert_eq!(added.row_bg, tinted(p.diff_add_ink, 0.08));
+        assert_eq!(added.line_num_color, p.diff_add_ink);
+
+        let modified = git_change_style_for_line(Some(LineChangeKind::Modified), false, false, p);
+        assert_eq!(modified.bar_color, Some(p.accent_amber_ink));
+        assert_eq!(modified.row_bg, tinted(p.accent_amber_ink, 0.08));
+        assert_eq!(modified.line_num_color, p.accent_amber_ink);
+
+        let del_above =
+            git_change_style_for_line(Some(LineChangeKind::DeletedAbove), true, false, p);
+        assert_eq!(del_above.bar_color, None);
+        assert!(del_above.del_tick_top);
+        assert!(!del_above.del_tick_bottom);
+
+        let del_below =
+            git_change_style_for_line(Some(LineChangeKind::DeletedBelow), true, false, p);
+        assert!(!del_below.del_tick_top);
+        assert!(del_below.del_tick_bottom);
+
+        // Selected line preserves git gutter bar and deletion tick while using selection row tint.
+        let added_selected = git_change_style_for_line(Some(LineChangeKind::Added), true, true, p);
+        assert_eq!(added_selected.bar_color, Some(p.diff_add_ink));
+        assert!(added_selected.del_tick_top);
+        assert_eq!(added_selected.row_bg, tinted(p.accent_primary, 0.18));
+        assert_eq!(added_selected.line_num_color, p.accent_primary);
+
+        let clean = git_change_style_for_line(None, false, false, p);
+        assert_eq!(clean.bar_color, None);
+        assert!(!clean.del_tick_top && !clean.del_tick_bottom);
+        assert_eq!(clean.row_bg, p.bg_deep);
+        assert_eq!(clean.line_num_color, p.text_muted);
+    }
 }

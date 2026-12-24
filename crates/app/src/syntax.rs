@@ -158,8 +158,31 @@ impl SyntaxHighlighter {
         language: Option<&str>,
         tokens: &SyntaxThemeTokens,
     ) -> Vec<HighlightedLine> {
+        self.highlight_window(lines, 0, lines.len(), language, tokens)
+    }
+
+    /// Highlights `lines[win_start..win_end]` while advancing the parser state
+    /// from line 1 (`lines[0..win_start]`) so multi-line constructs entering the
+    /// visible window remain accurately colored without allocating highlight
+    /// buffers for lines outside the window.
+    ///
+    /// Unsupported languages and lines exceeding [`MAX_HIGHLIGHT_LINE_BYTES`]
+    /// gracefully fall back to plain text.
+    pub fn highlight_window(
+        &self,
+        lines: &[&str],
+        win_start: usize,
+        win_end: usize,
+        language: Option<&str>,
+        tokens: &SyntaxThemeTokens,
+    ) -> Vec<HighlightedLine> {
+        let clamped_end = win_end.min(lines.len());
+        let clamped_start = win_start.min(clamped_end);
+        if clamped_start == clamped_end {
+            return Vec::new();
+        }
         let Some(syntax) = self.resolve_syntax(language) else {
-            return lines
+            return lines[clamped_start..clamped_end]
                 .iter()
                 .map(|line| HighlightedLine::plain(line))
                 .collect();
@@ -167,11 +190,14 @@ impl SyntaxHighlighter {
 
         let mut parse_state = ParseState::new(syntax);
         let mut scope_stack = ScopeStack::new();
-        let mut out = Vec::with_capacity(lines.len());
+        let mut out = Vec::with_capacity(clamped_end.saturating_sub(clamped_start));
 
-        for &line in lines {
+        for (idx, &line) in lines[..clamped_end].iter().enumerate() {
+            let in_window = idx >= clamped_start;
             if line.is_empty() || line.len() > MAX_HIGHLIGHT_LINE_BYTES {
-                out.push(HighlightedLine::plain(line));
+                if in_window {
+                    out.push(HighlightedLine::plain(line));
+                }
                 continue;
             }
 
@@ -188,15 +214,24 @@ impl SyntaxHighlighter {
             };
 
             let Ok(ops) = parse_state.parse_line(&parse_input, self.syntax_set) else {
-                out.push(HighlightedLine::plain(line));
+                if in_window {
+                    out.push(HighlightedLine::plain(line));
+                }
                 continue;
             };
 
-            let highlights = ops_to_highlights(line, &parse_input, &ops, &mut scope_stack, tokens);
-            out.push(HighlightedLine {
-                text: line.to_string(),
-                highlights,
-            });
+            if in_window {
+                let highlights =
+                    ops_to_highlights(line, &parse_input, &ops, &mut scope_stack, tokens);
+                out.push(HighlightedLine {
+                    text: line.to_string(),
+                    highlights,
+                });
+            } else {
+                for (_, op) in ops {
+                    let _ = scope_stack.apply(&op);
+                }
+            }
         }
 
         out
@@ -691,5 +726,42 @@ mod tests {
         assert!(!highlighter.supports_language(Some("unknown")));
         assert!(!highlighter.supports_language(Some("text")));
         assert!(!highlighter.supports_language(None));
+    }
+
+    #[test]
+    fn highlight_window_preserves_multiline_state_from_line_one() {
+        let highlighter = SyntaxHighlighter::new();
+        let tokens = default_tokens();
+        let mut lines: Vec<&str> = Vec::new();
+        lines.push("/* block comment start");
+        lines.extend(std::iter::repeat_n("   still inside comment", 700));
+        lines.push("   comment ends here */");
+        lines.push("let after = 42;");
+
+        let win_start = 695usize;
+        let win_end = lines.len();
+        let windowed =
+            highlighter.highlight_window(&lines, win_start, win_end, Some("rs"), &tokens);
+        let full = highlighter.highlight_lines(&lines, Some("rs"), &tokens);
+
+        assert_eq!(windowed.len(), win_end - win_start);
+        assert_eq!(windowed, full[win_start..win_end].to_vec());
+        assert!(
+            windowed[0]
+                .highlights
+                .iter()
+                .all(|(_, s)| s.color == Some(tokens.comment.into()))
+                && !windowed[0].highlights.is_empty(),
+            "line entering window inside block comment must stay comment-colored"
+        );
+        assert!(
+            windowed
+                .last()
+                .expect("last line")
+                .highlights
+                .iter()
+                .any(|(_, s)| s.color == Some(tokens.number.into())),
+            "code line after block comment must resume normal syntax highlighting"
+        );
     }
 }
