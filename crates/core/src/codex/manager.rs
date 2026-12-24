@@ -15,7 +15,8 @@ use super::client::{
 };
 use super::convert::{
     ApprovalKind, build_approval_response, build_turn_input, map_update_notification,
-    parse_approval_request, parse_turn_completed, thread_id_from_params,
+    parse_approval_request, parse_token_usage_notification, parse_turn_completed,
+    thread_id_from_params,
 };
 use crate::acp::{
     AcpEvent, AgentModelInfo, PendingPermissionInfo, SendPromptOptions, StartSessionOptions,
@@ -177,6 +178,13 @@ impl ManagerInner {
                     return;
                 };
                 let session_id = format!("{CODEX_SESSION_PREFIX}{thread_id}");
+                if method == "thread/tokenUsage/updated" {
+                    if let Some(mut usage) = parse_token_usage_notification(&params, "") {
+                        usage.updated_at_ms = Some(now_ms());
+                        self.emit_event(AcpEvent::ContextUsageUpdated { session_id, usage });
+                    }
+                    return;
+                }
                 if let Some(event) = map_update_notification(&session_id, &method, &params) {
                     self.emit_event(event);
                 }

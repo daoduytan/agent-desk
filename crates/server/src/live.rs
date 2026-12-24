@@ -417,6 +417,11 @@ impl ServerLiveState {
                     }
                 }
             }
+            AcpEvent::ContextUsageUpdated { session_id, usage } => {
+                if let Some(synth) = self.synthetic_sessions.get_mut(session_id) {
+                    synth.context_usage = Some(usage.clone());
+                }
+            }
             AcpEvent::ModelsDiscovered {
                 agent_type,
                 session_id,

@@ -261,6 +261,10 @@ pub enum AcpEvent {
         models: Vec<AgentModelInfo>,
         current_model_id: Option<String>,
     },
+    ContextUsageUpdated {
+        session_id: String,
+        usage: crate::context_usage::SessionContextUsage,
+    },
     ProcessExited {
         reason: String,
     },

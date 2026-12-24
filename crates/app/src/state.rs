@@ -4442,6 +4442,19 @@ impl WorkspaceState {
                     effect.chat_reset = true;
                 }
             }
+            AcpEvent::ContextUsageUpdated { session_id, usage } => {
+                if let Some(session) = self
+                    .snapshot
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.id == session_id)
+                {
+                    session.context_usage = Some(usage.clone());
+                }
+                if let Some(synth) = self.synthetic_sessions.get_mut(&session_id) {
+                    synth.context_usage = Some(usage);
+                }
+            }
             AcpEvent::ModelsDiscovered {
                 agent_type,
                 session_id,

@@ -235,7 +235,8 @@ impl RuntimeInner {
         let event_sid = match &rewritten {
             AcpEvent::TurnStarted { session_id, .. }
             | AcpEvent::Update { session_id, .. }
-            | AcpEvent::TurnCompleted { session_id, .. } => Some(session_id.clone()),
+            | AcpEvent::TurnCompleted { session_id, .. }
+            | AcpEvent::ContextUsageUpdated { session_id, .. } => Some(session_id.clone()),
             AcpEvent::ModelsDiscovered {
                 session_id: Some(session_id),
                 ..

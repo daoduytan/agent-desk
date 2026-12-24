@@ -353,6 +353,28 @@ pub fn record_agent_acp_event(
             }
             Ok(())
         }
+        AcpEvent::ContextUsageUpdated { session_id, usage }
+            if agent_type_from_session_id(session_id).is_some() =>
+        {
+            let Some(mut session) = load_session_opt(store, session_id) else {
+                return Ok(());
+            };
+            let mut next_usage = usage.clone();
+            if next_usage.model.is_none() && !session.model.trim().is_empty() {
+                next_usage.model = Some(session.model.clone());
+            }
+            if next_usage.context_window_limit.is_none()
+                && let Some(model) = next_usage.model.as_deref()
+            {
+                next_usage.context_window_limit =
+                    crate::context_usage::lookup_model_context_window(model);
+            }
+            if session.context_usage.as_ref() != Some(&next_usage) {
+                session.context_usage = Some(next_usage);
+                save_agent_session(store, &session)?;
+            }
+            Ok(())
+        }
         AcpEvent::TurnStarted {
             session_id,
             prompt,
@@ -1159,5 +1181,63 @@ mod tests {
             Some("Trả lời mới nhất của A")
         );
         assert!(!summaries.contains_key("cline-b"));
+    }
+
+    #[test]
+    fn context_usage_updated_event_persists_usage_and_backfills_model_limit() {
+        use crate::context_usage::{ContextUsageSource, SessionContextUsage};
+
+        let (_dir, store) = temp_store("context-usage");
+        record_agent_acp_event(
+            &store,
+            &AcpEvent::SessionCreated {
+                session_id: "codex-usage-1".to_string(),
+                workspace_path: "/tmp/ws".to_string(),
+                project_name: "ws".to_string(),
+                prompt: "hi".to_string(),
+                attachments: Vec::new(),
+            },
+            100,
+        )
+        .unwrap();
+        record_agent_acp_event(
+            &store,
+            &AcpEvent::ModelsDiscovered {
+                agent_type: Some(AgentType::Codex),
+                session_id: Some("codex-usage-1".to_string()),
+                models: Vec::new(),
+                current_model_id: Some("gpt-5-codex".to_string()),
+            },
+            101,
+        )
+        .unwrap();
+
+        let incoming = SessionContextUsage {
+            source: ContextUsageSource::Exact,
+            input_tokens: 1_000,
+            output_tokens: 250,
+            reasoning_tokens: 50,
+            cache_read_tokens: 600,
+            total_tokens: 1_300,
+            context_window_limit: None,
+            model: None,
+            updated_at_ms: Some(102),
+        };
+        record_agent_acp_event(
+            &store,
+            &AcpEvent::ContextUsageUpdated {
+                session_id: "codex-usage-1".to_string(),
+                usage: incoming,
+            },
+            102,
+        )
+        .unwrap();
+
+        let session = load_session_opt(&store, "codex-usage-1").expect("session saved");
+        let saved = session.context_usage.expect("context_usage persisted");
+        assert_eq!(saved.source, ContextUsageSource::Exact);
+        assert_eq!(saved.total_tokens, 1_300);
+        assert_eq!(saved.model.as_deref(), Some("gpt-5-codex"));
+        assert_eq!(saved.context_window_limit, Some(400_000));
     }
 }
