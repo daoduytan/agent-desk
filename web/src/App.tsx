@@ -984,6 +984,16 @@ export function App() {
           break;
         }
 
+        case "contextUsageUpdated": {
+          const { sessionId, usage } = event.data;
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === sessionId ? { ...s, contextUsage: usage } : s
+            )
+          );
+          break;
+        }
+
         case "modelsDiscovered": {
           const { agentType, sessionId, models, currentModelId } = event.data;
           const effectiveAgent =

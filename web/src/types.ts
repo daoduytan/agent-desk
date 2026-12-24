@@ -397,6 +397,20 @@ export interface WorkspaceFilesResponse {
   truncated?: boolean;
 }
 
+export type ContextUsageSource = "exact" | "estimated";
+
+export interface SessionContextUsage {
+  source: ContextUsageSource;
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cacheReadTokens: number;
+  totalTokens: number;
+  contextWindowLimit?: number;
+  model?: string;
+  updatedAtMs?: number;
+}
+
 export interface Session {
   id: string;
   nodeId: string;
@@ -417,6 +431,7 @@ export interface Session {
   lifecycleState: SessionLifecycleState;
   model: string;
   isMultiAgent: boolean;
+  contextUsage?: SessionContextUsage;
   lastCompletedAt: number | null;
   updatedAt: number;
 }
@@ -768,6 +783,13 @@ export type AcpEvent =
         sessionId: string | null;
         models: AgentModelInfo[];
         currentModelId: string | null;
+      };
+    }
+  | {
+      kind: "contextUsageUpdated";
+      data: {
+        sessionId: string;
+        usage: SessionContextUsage;
       };
     }
   | {

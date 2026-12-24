@@ -42,6 +42,11 @@ import {
   type ComposerAttachmentItem,
 } from "../lib/attachments";
 import {
+  formatContextUsageBadge,
+  formatContextUsageBreakdown,
+  resolveSessionContextUsage,
+} from "../lib/contextUsage";
+import {
   agentDisplayName,
   canBranchOrCreateSubSession,
   CLINE_IMAGE_UNSUPPORTED_MESSAGE,
@@ -995,6 +1000,11 @@ export function SessionDetail({
   const sessionLabels = useMemo(
     () => resolveSessionLabels(session.labelIds, labelsById),
     [session.labelIds, labelsById]
+  );
+
+  const contextUsage = useMemo(
+    () => resolveSessionContextUsage(session, messages),
+    [session, messages]
   );
 
   const sessionsById = useMemo(() => {
@@ -2322,6 +2332,19 @@ export function SessionDetail({
               />
             </span>
           </div>
+
+          {contextUsage && (
+            <span
+              className={`context-usage-pill ${
+                contextUsage.source === "exact"
+                  ? "context-usage-pill--exact"
+                  : ""
+              }`}
+              title={formatContextUsageBreakdown(contextUsage)}
+            >
+              {formatContextUsageBadge(contextUsage)}
+            </span>
+          )}
 
           <button
             type="button"
