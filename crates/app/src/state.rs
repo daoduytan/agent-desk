@@ -594,6 +594,7 @@ pub enum SpotlightActionKind {
     OpenActiveProjectInEditor,
     OpenActiveProjectInFinder,
     OpenFeatures,
+    NewFeature,
     OpenPullRequests,
     OpenGitAccounts,
     RefreshPullRequests,
@@ -7391,7 +7392,7 @@ fn spotlight_quick_actions(
     sidebar_collapsed: bool,
     keep_awake: bool,
     global_auto_approve: bool,
-) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 24] {
+) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 25] {
     [
         (
             SpotlightActionKind::NewSession,
@@ -7483,9 +7484,30 @@ fn spotlight_quick_actions(
         ),
         (
             SpotlightActionKind::OpenFeatures,
-            "Open Features".to_string(),
-            "Break requirements into tasks and run multi-agent workflows".to_string(),
-            &["features", "feature", "tasks", "plan"],
+            "Mở Features (Chia task & điều phối)".to_string(),
+            "Phân tích yêu cầu thành task, xác nhận và chạy nhiều agent theo thứ tự".to_string(),
+            &[
+                "features",
+                "feature",
+                "tasks",
+                "plan",
+                "tinh nang",
+                "chia task",
+                "ke hoach",
+            ],
+        ),
+        (
+            SpotlightActionKind::NewFeature,
+            "Tạo Feature mới".to_string(),
+            "Mở biểu mẫu tạo Feature và để AI phân tích chia task".to_string(),
+            &[
+                "tao feature",
+                "new feature",
+                "create feature",
+                "chia task",
+                "tinh nang moi",
+                "plan feature",
+            ],
         ),
         (
             SpotlightActionKind::OpenPullRequests,
@@ -13181,9 +13203,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(counts_by_section, vec![6, 6, 6, 24]);
+        assert_eq!(counts_by_section, vec![6, 6, 6, 25]);
 
-        // Ensure quick actions contain all 24 expected SpotlightActionKind variants.
+        // Ensure quick actions contain all 25 expected SpotlightActionKind variants.
         let action_kinds: Vec<SpotlightActionKind> = empty_rows
             .iter()
             .filter_map(|row| match row.as_item() {
@@ -13209,6 +13231,7 @@ mod tests {
                 SpotlightActionKind::OpenActiveProjectInEditor,
                 SpotlightActionKind::OpenActiveProjectInFinder,
                 SpotlightActionKind::OpenFeatures,
+                SpotlightActionKind::NewFeature,
                 SpotlightActionKind::OpenPullRequests,
                 SpotlightActionKind::OpenGitAccounts,
                 SpotlightActionKind::RefreshPullRequests,
@@ -13223,6 +13246,27 @@ mod tests {
                 SpotlightActionKind::ReplayVoiceAnnouncement,
             ]
         );
+
+        let feature_rows = build_spotlight_rows(&state, false, false, "tao feature");
+        assert!(feature_rows.iter().any(|row| matches!(
+            row.as_item(),
+            Some(SpotlightItem {
+                kind: SpotlightItemKind::Action {
+                    action: SpotlightActionKind::NewFeature
+                },
+                ..
+            })
+        )));
+        let tinh_nang_rows = build_spotlight_rows(&state, false, false, "tinh nang");
+        assert!(tinh_nang_rows.iter().any(|row| matches!(
+            row.as_item(),
+            Some(SpotlightItem {
+                kind: SpotlightItemKind::Action {
+                    action: SpotlightActionKind::OpenFeatures
+                },
+                ..
+            })
+        )));
 
         // Query "du an" matches Vietnamese session "Dự án Alpha".
         let du_an_rows = build_spotlight_rows(&state, false, false, "du an");
@@ -17059,8 +17103,8 @@ mod tests {
         state.refresh_spotlight(false, false, "");
         assert_eq!(state.spotlight.type_counts.sessions, 2);
         assert_eq!(state.spotlight.type_counts.projects, 1);
-        assert_eq!(state.spotlight.type_counts.actions, 24);
-        assert_eq!(state.spotlight.type_counts.all, 2 + 1 + 24);
+        assert_eq!(state.spotlight.type_counts.actions, 25);
+        assert_eq!(state.spotlight.type_counts.all, 2 + 1 + 25);
 
         // Filtering to Sessions keeps unfiltered chip counts intact (like Go)
         state

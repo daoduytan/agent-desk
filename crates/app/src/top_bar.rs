@@ -283,6 +283,76 @@ impl AgentDeskView {
         let tools_model = self.top_bar_tools_model();
         let tools_open = self.state.tools_dropdown_open;
         let tools_lit = tools_model.trigger_active || tools_open;
+        let feat_item = &tools_model.items[0];
+        let feat_dot_color = tool_dot_color(feat_item.dot, p);
+        let feat_pill_active = feat_item.active;
+        let mut features_btn = div()
+            .id("top-bar-features-btn")
+            .h(px(24.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .flex_shrink_0()
+            .cursor_pointer()
+            .bg(if feat_pill_active {
+                p.bg_raised
+            } else {
+                p.bg_card
+            })
+            .border_1()
+            .border_color(if feat_pill_active {
+                p.accent_primary
+            } else {
+                p.border_hairline
+            })
+            .hover(|s| {
+                if feat_pill_active {
+                    s
+                } else {
+                    s.bg(p.bg_hover).border_color(p.border_strong)
+                }
+            })
+            .child(crate::icons::icon(
+                IconName::Layers,
+                if feat_pill_active {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                },
+                px(13.0),
+            ))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(if feat_pill_active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(if feat_pill_active {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .child("Features"),
+            )
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.activate_top_bar_tool(ToolMenuId::Features, window, cx);
+            }));
+        if let Some(color) = feat_dot_color {
+            features_btn = features_btn.child(ui_kit::status_dot(color, px(6.0)));
+        }
+        if let Some(count) = feat_item.count_label.clone() {
+            features_btn = features_btn.child(
+                div()
+                    .font_family("Menlo")
+                    .text_size(px(10.5))
+                    .text_color(p.text_muted)
+                    .child(count),
+            );
+        }
 
         let tools_btn = ui_kit::icon_button(
             "top-bar-tools-btn",
@@ -369,6 +439,7 @@ impl AgentDeskView {
                     .items_center()
                     .gap(px(6.0))
                     .flex_shrink_0()
+                    .child(features_btn)
                     .child(tools_btn)
                     .child(settings_btn),
             )
@@ -409,10 +480,10 @@ impl AgentDeskView {
                 item.active,
             );
             let shortcut_label = match item.id {
+                ToolMenuId::Features => Some(ShortcutActionId::OpenFeatures),
                 ToolMenuId::Workflows => Some(ShortcutActionId::OpenWorkflows),
                 ToolMenuId::PullRequests => Some(ShortcutActionId::OpenPullRequests),
                 ToolMenuId::Extensions => Some(ShortcutActionId::OpenExtensions),
-                ToolMenuId::Features => None,
             }
             .and_then(|action| {
                 format_binding_mac(effective_shortcuts.get(&action).and_then(|o| o.as_deref()))

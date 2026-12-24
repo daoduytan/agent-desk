@@ -433,6 +433,13 @@ impl AgentDeskView {
                     cx,
                 );
             }
+            ShortcutActionId::OpenFeatures => {
+                if self.state.chat_view_mode == ChatViewMode::Features {
+                    self.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
+                } else {
+                    self.handle_open_features(None, window, cx);
+                }
+            }
             ShortcutActionId::OpenWorkflows => {
                 if self.state.chat_view_mode == ChatViewMode::Workflows {
                     self.handle_set_chat_view_mode(ChatViewMode::Chat, cx);

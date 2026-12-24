@@ -891,6 +891,42 @@ export function SessionInbox({
           <button
             type="button"
             className={`wf-header-btn ${
+              waitingFeatureConfirmCount > 0
+                ? "wf-header-btn--warn"
+                : activeFeatureCount > 0
+                  ? "wf-header-btn--active"
+                  : ""
+            }`}
+            aria-label="Mở Features"
+            title="Features"
+            onClick={onOpenFeatures}
+          >
+            <span className="wf-header-label">Features</span>
+            {activeFeatureCount > 0 && (
+              <span className="wf-header-badge">{activeFeatureCount}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            className={`wf-header-btn ${
+              waitingCheckpointCount > 0
+                ? "wf-header-btn--warn"
+                : activeWorkflowCount > 0
+                  ? "wf-header-btn--active"
+                  : ""
+            }`}
+            aria-label="Mở Workflows"
+            title="Workflows"
+            onClick={onOpenWorkflows}
+          >
+            <span className="wf-header-label">Workflows</span>
+            {activeWorkflowCount > 0 && (
+              <span className="wf-header-badge">{activeWorkflowCount}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            className={`wf-header-btn ${
               openPrCount > 0 ? "wf-header-btn--active" : ""
             }`}
             aria-label="GitHub & GitLab PR/MR"
@@ -926,42 +962,6 @@ export function SessionInbox({
             <span className="wf-header-label">Ext</span>
             {extensionsCount > 0 && (
               <span className="wf-header-badge">{extensionsCount}</span>
-            )}
-          </button>
-          <button
-            type="button"
-            className={`wf-header-btn ${
-              waitingCheckpointCount > 0
-                ? "wf-header-btn--warn"
-                : activeWorkflowCount > 0
-                  ? "wf-header-btn--active"
-                  : ""
-            }`}
-            aria-label="Mở Workflows"
-            title="Workflows"
-            onClick={onOpenWorkflows}
-          >
-            <span className="wf-header-label">Workflows</span>
-            {activeWorkflowCount > 0 && (
-              <span className="wf-header-badge">{activeWorkflowCount}</span>
-            )}
-          </button>
-          <button
-            type="button"
-            className={`wf-header-btn ${
-              waitingFeatureConfirmCount > 0
-                ? "wf-header-btn--warn"
-                : activeFeatureCount > 0
-                  ? "wf-header-btn--active"
-                  : ""
-            }`}
-            aria-label="Mở Features"
-            title="Features"
-            onClick={onOpenFeatures}
-          >
-            <span className="wf-header-label">Features</span>
-            {activeFeatureCount > 0 && (
-              <span className="wf-header-badge">{activeFeatureCount}</span>
             )}
           </button>
         </nav>
