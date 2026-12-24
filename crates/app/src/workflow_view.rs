@@ -274,23 +274,58 @@ pub(crate) fn workflow_step_status_color(status: WorkflowStepStatus) -> u32 {
     }
 }
 
-/// Formats concise step progress text (`"Chờ lượt hiện tại"`, `"Bước X/Y"`, or `"Hoàn tất X/Y"`).
+/// Formats concise step progress text (`"Waiting for current turn"`, `"Step X/Y"`, or `"Completed X/Y"`).
 pub(crate) fn workflow_run_step_progress_label(run: &WorkflowRun) -> String {
     let total = run.steps.len();
     if run.waiting_current_turn {
-        return format!("Chờ lượt hiện tại ({total} bước)");
+        return format!("Waiting for current turn ({total} steps)");
     }
     if total == 0 {
-        return "0 bước".to_string();
+        return "0 steps".to_string();
     }
     if run.status == WorkflowRunStatus::Completed {
-        return format!("Hoàn tất {total}/{total}");
+        return format!("Completed {total}/{total}");
     }
     let idx = usize::try_from(run.current_step_index)
         .unwrap_or(0)
         .saturating_add(1)
         .min(total);
-    format!("Bước {idx}/{total}")
+    format!("Step {idx}/{total}")
+}
+
+/// Returns a concise English status label for the inline Chat workflow strip.
+pub(crate) fn workflow_strip_status_label(status: WorkflowRunStatus) -> &'static str {
+    match status {
+        WorkflowRunStatus::Running => "Running",
+        WorkflowRunStatus::WaitingCheckpoint => "Waiting Approval",
+        WorkflowRunStatus::Paused => "Paused",
+        WorkflowRunStatus::Completed => "Completed",
+        WorkflowRunStatus::Failed => "Failed",
+        WorkflowRunStatus::Cancelled => "Cancelled",
+    }
+}
+
+/// Formats a workflow step display title in English (`"Step N: <title>"`) for checkpoint UI.
+pub(crate) fn workflow_checkpoint_step_title(spec: &WorkflowStepSpec, index: usize) -> String {
+    let step_num = index.saturating_add(1);
+    let raw_title = spec.title.trim();
+    let base = if !raw_title.is_empty() {
+        raw_title.to_string()
+    } else {
+        match spec.kind {
+            WorkflowStepKind::Checkpoint => "Checkpoint".to_string(),
+            WorkflowStepKind::UpdateTaskStatus => "Update Task".to_string(),
+            WorkflowStepKind::AgentPrompt => {
+                match spec.session_mode.unwrap_or(WorkflowSessionMode::Continue) {
+                    WorkflowSessionMode::Continue => "Continue Session".to_string(),
+                    WorkflowSessionMode::New => "New Session".to_string(),
+                    WorkflowSessionMode::NewSub => "Subagent Session".to_string(),
+                    WorkflowSessionMode::Existing => "Existing Session".to_string(),
+                }
+            }
+        }
+    };
+    format!("Step {step_num}: {base}")
 }
 
 /// Builds a stable toggle key for `expanded_rendered_steps` / `expanded_output_steps`.
@@ -3535,21 +3570,24 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) {
         let note = self.wf_checkpoint_note_input.read(cx).content().to_string();
+        let feature_manager = self
+            .server_handle
+            .as_ref()
+            .and_then(|h| h.feature_manager());
         self.run_workflow_engine_action(
             move |engine, now_ms| {
-                engine
-                    .decide_checkpoint(
-                        &run_id,
-                        CheckpointDecisionInput {
-                            action,
-                            target_step_index,
-                            retry_session_mode: (action == CheckpointDecisionAction::Retry)
-                                .then_some(retry_mode),
-                            note,
-                        },
-                        now_ms,
-                    )
-                    .map(|_| ())
+                let input = CheckpointDecisionInput {
+                    action,
+                    target_step_index,
+                    retry_session_mode: (action == CheckpointDecisionAction::Retry)
+                        .then_some(retry_mode),
+                    note,
+                };
+                if let Some(fm) = feature_manager {
+                    fm.decide_checkpoint(&run_id, input, now_ms).map(|_| ())
+                } else {
+                    engine.decide_checkpoint(&run_id, input, now_ms).map(|_| ())
+                }
             },
             |view, cx| {
                 view.synced_wf_checkpoint_key = None;
@@ -5007,7 +5045,7 @@ impl AgentDeskView {
     ) -> Option<Div> {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let run = self.state.active_workflow_for_session(session_id)?;
-        let status_label = workflow_run_status_label(run.status);
+        let status_label = workflow_strip_status_label(run.status);
         let status_color = workflow_run_status_color(run.status);
         let progress = workflow_run_step_progress_label(run);
         let disabled =
@@ -5024,7 +5062,7 @@ impl AgentDeskView {
             right = right.child(
                 workflow_action_button(
                     "chat-wf-strip-jump-sess",
-                    "Mở phiên bước",
+                    "Open Step Session",
                     0x1e3a8a,
                     0x1d4ed8,
                     0xdbeafe,
@@ -5042,7 +5080,7 @@ impl AgentDeskView {
             right = right.child(
                 workflow_action_button(
                     "chat-wf-strip-pause",
-                    "Tạm dừng",
+                    "Pause",
                     0x27272a,
                     0x3f3f46,
                     0xfcd34d,
@@ -5063,7 +5101,7 @@ impl AgentDeskView {
             right = right.child(
                 workflow_action_button(
                     "chat-wf-strip-resume",
-                    "Tiếp tục",
+                    "Resume",
                     0x2563eb,
                     0x1d4ed8,
                     0xffffff,
@@ -5087,7 +5125,7 @@ impl AgentDeskView {
         right = right.child(
             workflow_action_button(
                 "chat-wf-strip-open",
-                "Mở Workflow",
+                "Open Workflow",
                 0x18181b,
                 0x27272a,
                 0xe4e4e7,
@@ -5170,12 +5208,12 @@ impl AgentDeskView {
                         .truncate()
                         .text_xs()
                         .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
-                        .child("Workflow đang chạy bước trên phiên này — bấm Tạm dừng nếu muốn nhắn tay."),
+                        .child("Workflow is running a step on this session — click Pause to send manual messages."),
                 )
                 .child(
                     workflow_action_button(
                         "composer-wf-quick-pause",
-                        "Tạm dừng Workflow",
+                        "Pause Workflow",
                         0x78350f,
                         0x92400e,
                         0xfef3c7,
@@ -5205,13 +5243,23 @@ impl AgentDeskView {
             .and_then(|idx| run.steps.get(idx));
         let cp_title = current_step
             .map(|st| {
-                step_display_title(
+                workflow_checkpoint_step_title(
                     &st.spec,
                     usize::try_from(run.current_step_index).unwrap_or(0),
                 )
             })
-            .unwrap_or_else(|| "Chờ duyệt Checkpoint".to_string());
-        let targets = WorkspaceState::checkpoint_retry_targets(run);
+            .unwrap_or_else(|| "Checkpoint Approval".to_string());
+        let targets: Vec<(usize, String)> = WorkspaceState::checkpoint_retry_targets(run)
+            .into_iter()
+            .map(|(idx, fallback)| {
+                let label = run
+                    .steps
+                    .get(idx)
+                    .map(|st| workflow_checkpoint_step_title(&st.spec, idx))
+                    .unwrap_or(fallback);
+                (idx, label)
+            })
+            .collect();
         let selected_target =
             effective_checkpoint_retry_target(ui.checkpoint_retry_target_index, &targets);
         let retry_mode = ui.checkpoint_retry_mode;
@@ -5250,7 +5298,7 @@ impl AgentDeskView {
                             .items_center()
                             .gap(px(8.0))
                             .min_w(px(0.0))
-                            .child(workflow_badge("Chờ duyệt Checkpoint", 0xf59e0b, p))
+                            .child(workflow_badge("Waiting for Approval", 0xf59e0b, p))
                             .child(
                                 div()
                                     .truncate()
@@ -5286,7 +5334,7 @@ impl AgentDeskView {
                             .text_size(px(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_muted)
-                            .child("Tóm tắt bước trước"),
+                            .child("Previous Step Summary"),
                     )
                     .child(
                         div()
@@ -5307,7 +5355,7 @@ impl AgentDeskView {
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(crate::theme::status_ink_for_hex(0xfde68a, p))
-                        .child("Ghi chú phản hồi / hướng dẫn thêm cho bước sau (tùy chọn):"),
+                        .child("Optional feedback / instructions for the next step:"),
                 )
                 .child(self.wf_checkpoint_note_input.clone()),
         );
@@ -5335,12 +5383,12 @@ impl AgentDeskView {
                     div()
                         .text_xs()
                         .text_color(p.text_muted)
-                        .child("Chế độ chạy lại:"),
+                        .child("Retry session mode:"),
                 )
                 .child(
                     header_button(
                         "wf-cp-mode-reuse",
-                        "Dùng lại phiên",
+                        "Reuse Session",
                         retry_mode == WorkflowRetrySessionMode::Reuse,
                         p,
                     )
@@ -5353,7 +5401,7 @@ impl AgentDeskView {
                 .child(
                     header_button(
                         "wf-cp-mode-new",
-                        "Phiên mới",
+                        "New Session",
                         retry_mode == WorkflowRetrySessionMode::New,
                         p,
                     )
@@ -5377,7 +5425,7 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .text_color(p.text_muted)
-                            .child("Nếu cần chạy lại, chọn bước quay lại:"),
+                            .child("To retry, choose a step to return to:"),
                     )
                     .child(target_chips)
                     .child(mode_row),
@@ -5389,7 +5437,7 @@ impl AgentDeskView {
         let mut actions = div().flex().flex_wrap().items_center().gap(px(8.0)).child(
             workflow_action_button(
                 "wf-cp-approve-btn",
-                "✓ Duyệt tiếp",
+                "✓ Approve & Continue",
                 0x16a34a,
                 0x15803d,
                 0xffffff,
@@ -5414,7 +5462,7 @@ impl AgentDeskView {
             actions = actions.child(
                 workflow_action_button(
                     "wf-cp-retry-btn",
-                    "↺ Chạy lại bước đã chọn",
+                    "↺ Retry Selected Step",
                     0x2563eb,
                     0x1d4ed8,
                     0xffffff,
@@ -5438,7 +5486,7 @@ impl AgentDeskView {
         actions = actions.child(
             workflow_action_button(
                 "wf-cp-cancel-btn",
-                "■ Hủy Workflow",
+                "■ Cancel Workflow",
                 0x7f1d1d,
                 0x991b1b,
                 0xfecaca,
@@ -8003,20 +8051,28 @@ mod tests {
         };
         assert_eq!(
             super::workflow_run_step_progress_label(&run),
-            "Chờ lượt hiện tại (2 bước)"
+            "Waiting for current turn (2 steps)"
         );
 
         run.waiting_current_turn = false;
         run.current_step_index = 1;
-        assert_eq!(super::workflow_run_step_progress_label(&run), "Bước 2/2");
+        assert_eq!(super::workflow_run_step_progress_label(&run), "Step 2/2");
 
         run.status = WorkflowRunStatus::Completed;
         assert_eq!(
             super::workflow_run_step_progress_label(&run),
-            "Hoàn tất 2/2"
+            "Completed 2/2"
+        );
+        assert_eq!(
+            super::workflow_strip_status_label(WorkflowRunStatus::WaitingCheckpoint),
+            "Waiting Approval"
+        );
+        assert_eq!(
+            super::workflow_checkpoint_step_title(&run.steps[1].spec, 1),
+            "Step 2: Checkpoint"
         );
 
-        let targets = vec![(0, "Bước 1".into()), (2, "Bước 3".into())];
+        let targets = vec![(0, "Step 1".into()), (2, "Step 3".into())];
         assert_eq!(
             super::effective_checkpoint_retry_target(None, &targets),
             Some(2)

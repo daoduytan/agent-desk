@@ -815,22 +815,23 @@ impl AgentDeskView {
                 .read(cx)
                 .content()
                 .to_string();
-            self.run_feature_workflow_action(
-                move |engine, now_ms| {
-                    engine
-                        .decide_checkpoint(
-                            &active_run_id,
-                            CheckpointDecisionInput {
-                                action: CheckpointDecisionAction::Continue,
-                                target_step_index: None,
-                                retry_session_mode: None,
-                                note,
-                            },
-                            now_ms,
-                        )
-                        .map(|_| ())
+            let fid = feature_id.clone();
+            self.run_feature_manager_action(
+                move |fm, now_ms| {
+                    fm.decide_checkpoint(
+                        &active_run_id,
+                        CheckpointDecisionInput {
+                            action: CheckpointDecisionAction::Continue,
+                            target_step_index: None,
+                            retry_session_mode: None,
+                            note,
+                        },
+                        now_ms,
+                    )
+                    .map_err(FeatureError::from)
+                    .map(|_| Some(fid))
                 },
-                |view, cx| {
+                |view, _, cx| {
                     view.clear_checkpoint_note(cx);
                 },
                 cx,

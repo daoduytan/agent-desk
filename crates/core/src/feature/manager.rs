@@ -8,9 +8,10 @@ use crate::metadata::{MAX_GROUP_NAME_CHARS, create_group};
 use crate::models::{AgentType, deserialize_null_default, deserialize_opt_agent_type};
 use crate::settings_store::SettingsStore;
 use crate::workflow::{
-    CancelRunInput, MAX_PREV_OUTPUT_CHARS, MAX_WORKFLOW_NAME_CHARS, StartRunInput, WorkflowEngine,
-    WorkflowError, WorkflowRunStatus, WorkflowSessionMode, WorkflowStepKind, WorkflowStepSpec,
-    WorkflowTaskHook, tail_chars, truncate_chars,
+    CancelRunInput, CheckpointDecisionAction, CheckpointDecisionInput, MAX_PREV_OUTPUT_CHARS,
+    MAX_WORKFLOW_NAME_CHARS, StartRunInput, WorkflowEngine, WorkflowError, WorkflowRun,
+    WorkflowRunStatus, WorkflowSessionMode, WorkflowStepKind, WorkflowStepSpec, WorkflowTaskHook,
+    tail_chars, truncate_chars,
 };
 use crate::workspace::load_workspace_snapshot_with_store;
 
@@ -1034,6 +1035,7 @@ impl FeatureManager {
             feature_id,
             advance_mode_override,
             ExecutionTarget::Feature { start_from_task_id },
+            "",
             now_ms,
         )
     }
@@ -1050,8 +1052,106 @@ impl FeatureManager {
             feature_id,
             advance_mode_override,
             ExecutionTarget::SingleTask { task_id },
+            "",
             now_ms,
         )
+    }
+
+    /// Decides a workflow checkpoint and, when continuing past the final checkpoint of a
+    /// completed feature execution run (such as a single-task run), automatically launches
+    /// the next runnable task(s) in the feature after the just-completed task.
+    pub fn decide_checkpoint(
+        &self,
+        run_id: &str,
+        input: CheckpointDecisionInput,
+        now_ms: i64,
+    ) -> Result<WorkflowRun, WorkflowError> {
+        let action = input.action;
+        let reviewer_note = input.note.trim().to_string();
+        let run = self
+            .workflow_engine
+            .decide_checkpoint(run_id, input, now_ms)?;
+
+        if action == CheckpointDecisionAction::Continue
+            && run.status == WorkflowRunStatus::Completed
+            && !run.is_feature_planning
+            && !run.feature_id.trim().is_empty()
+        {
+            self.try_continue_next_feature_task(&run, &reviewer_note, now_ms);
+        }
+
+        Ok(run)
+    }
+
+    fn try_continue_next_feature_task(
+        &self,
+        completed_run: &WorkflowRun,
+        reviewer_note: &str,
+        now_ms: i64,
+    ) {
+        let fid = completed_run.feature_id.trim();
+        if fid.is_empty() {
+            return;
+        }
+        let completed_task_id = if !completed_run.task_id.trim().is_empty() {
+            completed_run.task_id.trim().to_string()
+        } else {
+            completed_run
+                .steps
+                .iter()
+                .rev()
+                .find(|st| !st.spec.task_id.trim().is_empty())
+                .map(|st| st.spec.task_id.trim().to_string())
+                .unwrap_or_default()
+        };
+        if completed_task_id.is_empty() {
+            return;
+        }
+
+        let next_task_id = {
+            let _guard = self.lock_mu();
+            let Ok(Some(feature)) = get_feature(&self.settings_store, fid) else {
+                return;
+            };
+            if !feature.confirmed
+                || !feature.active_run_id.trim().is_empty()
+                || !feature.planning_run_id.trim().is_empty()
+            {
+                return;
+            }
+            let mut indexed: Vec<(usize, &FeatureTask)> =
+                feature.tasks.iter().enumerate().collect();
+            indexed.sort_by_key(|(idx, task)| (task.order, *idx));
+            let Some(pos) = indexed
+                .iter()
+                .position(|(_, task)| task.id.trim() == completed_task_id)
+            else {
+                return;
+            };
+            indexed[pos.saturating_add(1)..]
+                .iter()
+                .find(|(_, task)| {
+                    matches!(
+                        task.status,
+                        FeatureTaskStatus::Todo
+                            | FeatureTaskStatus::Reopen
+                            | FeatureTaskStatus::Failed
+                    )
+                })
+                .map(|(_, task)| task.id.clone())
+        };
+
+        if let Some(next_tid) = next_task_id {
+            let _ = self.start_execution_run(
+                fid,
+                None,
+                ExecutionTarget::Feature {
+                    start_from_task_id: Some(&next_tid),
+                },
+                reviewer_note,
+                now_ms,
+            );
+        }
     }
 
     fn start_execution_run(
@@ -1059,6 +1159,7 @@ impl FeatureManager {
         feature_id: &str,
         advance_mode_override: Option<FeatureAdvanceMode>,
         target: ExecutionTarget<'_>,
+        initial_reviewer_note: &str,
         now_ms: i64,
     ) -> Result<FeatureView, FeatureError> {
         let fid = feature_id.trim().to_string();
@@ -1104,6 +1205,19 @@ impl FeatureManager {
                     }
                 }
             }
+        }
+
+        let trimmed_reviewer_note = initial_reviewer_note.trim();
+        if !trimmed_reviewer_note.is_empty()
+            && let Some(first_agent_step) = start_input
+                .steps
+                .iter_mut()
+                .find(|step| step.kind == WorkflowStepKind::AgentPrompt)
+        {
+            first_agent_step
+                .prompt
+                .push_str("\n\nAdditional instructions from reviewer:\n");
+            first_agent_step.prompt.push_str(trimmed_reviewer_note);
         }
 
         if start_input.group_id.trim().is_empty()
@@ -3066,5 +3180,343 @@ mod tests {
         assert_eq!(after_plan.feature.tasks.len(), 20);
         assert_eq!(after_plan.feature.tasks[0].title, "Task 1");
         assert_eq!(after_plan.feature.tasks[19].title, "Task 20");
+    }
+
+    #[test]
+    fn decide_checkpoint_continue_on_single_task_run_starts_next_runnable_task_after_it() {
+        let env = TestEnv::new("cp-single-task-auto-next");
+        let feat = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: env.workspace(),
+                    title: "Syntax Highlight".to_string(),
+                    requirement: "Add syntax highlighting step by step".to_string(),
+                    advance_mode: Some(FeatureAdvanceMode::Confirm),
+                    auto_plan: Some(false),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = feat.feature.id.clone();
+
+        let t1 = env
+            .manager
+            .add_task(
+                &fid,
+                CreateTaskInput {
+                    title: "Task 1 failed earlier".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS + 1,
+            )
+            .unwrap()
+            .feature
+            .tasks[0]
+            .id
+            .clone();
+        let t2 = env
+            .manager
+            .add_task(
+                &fid,
+                CreateTaskInput {
+                    title: "Task 2 current".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS + 2,
+            )
+            .unwrap()
+            .feature
+            .tasks[1]
+            .id
+            .clone();
+        let t3 = env
+            .manager
+            .add_task(
+                &fid,
+                CreateTaskInput {
+                    title: "Task 3 next".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS + 3,
+            )
+            .unwrap()
+            .feature
+            .tasks[2]
+            .id
+            .clone();
+        let t4 = env
+            .manager
+            .add_task(
+                &fid,
+                CreateTaskInput {
+                    title: "Task 4 final".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS + 4,
+            )
+            .unwrap()
+            .feature
+            .tasks[3]
+            .id
+            .clone();
+
+        env.manager.confirm_feature(&fid, BASE_TS + 5).unwrap();
+        env.manager
+            .update_task(
+                &fid,
+                &t1,
+                UpdateTaskInput {
+                    status: Some(FeatureTaskStatus::Failed),
+                    ..Default::default()
+                },
+                BASE_TS + 6,
+            )
+            .unwrap();
+
+        // Start a single-task run for Task 2 (Confirm mode -> stops at checkpoint).
+        let started = env.manager.run_task(&fid, &t2, None, BASE_TS + 7).unwrap();
+        let run1_id = started.feature.active_run_id.clone();
+        env.engine.wait_dispatches_for_test();
+        let run1 = env.engine.get_run(&run1_id).unwrap();
+        env.runner
+            .set_output(&run1.current_session_id, "Task 2 output");
+        env.engine
+            .handle_session_completed(&run1.current_session_id, BASE_TS + 8);
+
+        let at_review = env.manager.get_view(&fid).unwrap();
+        assert_eq!(at_review.progress.status, FeatureStatus::WaitingConfirm);
+        assert_eq!(at_review.feature.tasks[1].status, FeatureTaskStatus::Review);
+
+        // Approve & Continue via FeatureManager::decide_checkpoint -> marks T2 Done and starts T3..T4.
+        let decided_run = env
+            .manager
+            .decide_checkpoint(
+                &run1_id,
+                CheckpointDecisionInput {
+                    action: CheckpointDecisionAction::Continue,
+                    note: "Prefer BTreeMap".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS + 9,
+            )
+            .unwrap();
+        assert_eq!(decided_run.id, run1_id);
+        assert_eq!(decided_run.status, WorkflowRunStatus::Completed);
+        env.engine.wait_dispatches_for_test();
+
+        let after_approve = env.manager.get_view(&fid).unwrap();
+        assert_eq!(
+            after_approve.feature.tasks[0].status,
+            FeatureTaskStatus::Failed
+        );
+        assert_eq!(
+            after_approve.feature.tasks[1].status,
+            FeatureTaskStatus::Done
+        );
+        assert_eq!(
+            after_approve.feature.tasks[2].status,
+            FeatureTaskStatus::Doing
+        );
+        assert_eq!(
+            after_approve.feature.tasks[3].status,
+            FeatureTaskStatus::Todo
+        );
+        assert!(!after_approve.feature.active_run_id.is_empty());
+        assert_ne!(after_approve.feature.active_run_id, run1_id);
+
+        // Reviewer note was propagated into Task 3's prompt.
+        let run2_id = after_approve.feature.active_run_id.clone();
+        let run2 = env.engine.get_run(&run2_id).unwrap();
+        let first_agent_step = run2
+            .steps
+            .iter()
+            .find(|s| s.spec.kind == WorkflowStepKind::AgentPrompt)
+            .expect("first agent step for T3");
+        assert!(
+            first_agent_step.rendered_prompt.contains("Prefer BTreeMap"),
+            "expected reviewer note in prompt, got: {}",
+            first_agent_step.rendered_prompt
+        );
+
+        // Completing T3 and approving continues directly to T4 inside run2.
+        env.runner
+            .set_output(&run2.current_session_id, "Task 3 output");
+        env.engine
+            .handle_session_completed(&run2.current_session_id, BASE_TS + 10);
+        env.manager
+            .decide_checkpoint(
+                &run2_id,
+                CheckpointDecisionInput {
+                    action: CheckpointDecisionAction::Continue,
+                    ..Default::default()
+                },
+                BASE_TS + 11,
+            )
+            .unwrap();
+        env.engine.wait_dispatches_for_test();
+
+        let on_t4 = env.manager.get_view(&fid).unwrap();
+        assert_eq!(on_t4.feature.tasks[2].status, FeatureTaskStatus::Done);
+        assert_eq!(on_t4.feature.tasks[3].status, FeatureTaskStatus::Doing);
+        assert_eq!(on_t4.feature.active_run_id, run2_id);
+        let _ = t3;
+        let _ = t4;
+    }
+
+    #[test]
+    fn decide_checkpoint_continue_on_last_task_does_not_loop_back_to_earlier_failed_task() {
+        let env = TestEnv::new("cp-last-task-no-loopback");
+        let feat = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: env.workspace(),
+                    title: "Last Task Check".to_string(),
+                    requirement: "Verify no backward jump".to_string(),
+                    advance_mode: Some(FeatureAdvanceMode::Confirm),
+                    auto_plan: Some(false),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = feat.feature.id.clone();
+        let t1 = env
+            .manager
+            .add_task(
+                &fid,
+                CreateTaskInput {
+                    title: "Task 1 failed".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS + 1,
+            )
+            .unwrap()
+            .feature
+            .tasks[0]
+            .id
+            .clone();
+        let t2 = env
+            .manager
+            .add_task(
+                &fid,
+                CreateTaskInput {
+                    title: "Task 2 last".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS + 2,
+            )
+            .unwrap()
+            .feature
+            .tasks[1]
+            .id
+            .clone();
+        env.manager.confirm_feature(&fid, BASE_TS + 3).unwrap();
+        env.manager
+            .update_task(
+                &fid,
+                &t1,
+                UpdateTaskInput {
+                    status: Some(FeatureTaskStatus::Failed),
+                    ..Default::default()
+                },
+                BASE_TS + 4,
+            )
+            .unwrap();
+
+        let started = env.manager.run_task(&fid, &t2, None, BASE_TS + 5).unwrap();
+        let run_id = started.feature.active_run_id.clone();
+        env.engine.wait_dispatches_for_test();
+        let run = env.engine.get_run(&run_id).unwrap();
+        env.engine
+            .handle_session_completed(&run.current_session_id, BASE_TS + 6);
+
+        env.manager
+            .decide_checkpoint(
+                &run_id,
+                CheckpointDecisionInput {
+                    action: CheckpointDecisionAction::Continue,
+                    ..Default::default()
+                },
+                BASE_TS + 7,
+            )
+            .unwrap();
+        env.engine.wait_dispatches_for_test();
+
+        let after = env.manager.get_view(&fid).unwrap();
+        assert_eq!(after.feature.tasks[0].status, FeatureTaskStatus::Failed);
+        assert_eq!(after.feature.tasks[1].status, FeatureTaskStatus::Done);
+        assert!(after.feature.active_run_id.is_empty());
+    }
+
+    #[test]
+    fn decide_checkpoint_cancel_on_single_task_does_not_start_next_task() {
+        let env = TestEnv::new("cp-cancel-no-next");
+        let feat = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: env.workspace(),
+                    title: "Cancel Check".to_string(),
+                    requirement: "Verify cancel stops".to_string(),
+                    advance_mode: Some(FeatureAdvanceMode::Confirm),
+                    auto_plan: Some(false),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = feat.feature.id.clone();
+        let t1 = env
+            .manager
+            .add_task(
+                &fid,
+                CreateTaskInput {
+                    title: "Task 1".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS + 1,
+            )
+            .unwrap()
+            .feature
+            .tasks[0]
+            .id
+            .clone();
+        env.manager
+            .add_task(
+                &fid,
+                CreateTaskInput {
+                    title: "Task 2".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS + 2,
+            )
+            .unwrap();
+        env.manager.confirm_feature(&fid, BASE_TS + 3).unwrap();
+
+        let started = env.manager.run_task(&fid, &t1, None, BASE_TS + 4).unwrap();
+        let run_id = started.feature.active_run_id.clone();
+        env.engine.wait_dispatches_for_test();
+        let run = env.engine.get_run(&run_id).unwrap();
+        env.engine
+            .handle_session_completed(&run.current_session_id, BASE_TS + 5);
+
+        env.manager
+            .decide_checkpoint(
+                &run_id,
+                CheckpointDecisionInput {
+                    action: CheckpointDecisionAction::Cancel,
+                    ..Default::default()
+                },
+                BASE_TS + 6,
+            )
+            .unwrap();
+        env.engine.wait_dispatches_for_test();
+
+        let after = env.manager.get_view(&fid).unwrap();
+        assert_eq!(after.feature.tasks[1].status, FeatureTaskStatus::Todo);
+        assert!(after.feature.active_run_id.is_empty());
     }
 }

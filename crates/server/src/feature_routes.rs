@@ -478,8 +478,7 @@ async fn decide_feature_checkpoint_handler(
     let now_ms = now_epoch_ms();
     let view = tokio::task::spawn_blocking(move || {
         let run_id = active_run_id_or_conflict(&fm, &engine, &id)?;
-        engine
-            .decide_checkpoint(&run_id, input, now_ms)
+        fm.decide_checkpoint(&run_id, input, now_ms)
             .map_err(map_workflow_error)?;
         fm.get_view(&id).map_err(map_feature_error)
     })
@@ -1135,7 +1134,7 @@ mod tests {
             r.status == agent_desk_core::workflow::WorkflowRunStatus::WaitingCheckpoint
         })
         .await;
-        let (st, _) = req_json(
+        let (st, after_cp) = req_json(
             &client,
             reqwest::Method::POST,
             format!("{base}/api/features/{fid}/checkpoint"),
@@ -1145,6 +1144,23 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         let _ = wait_for_run_condition(&engine, &active_run_id, |r| !r.status.is_active()).await;
+
+        // Continuing past the final checkpoint of a single-task run automatically starts the next task.
+        let next_run_id = after_cp["activeRunId"].as_str().unwrap().to_string();
+        assert!(!next_run_id.is_empty());
+        assert_ne!(next_run_id, active_run_id);
+        let _ = wait_for_run_condition(&engine, &next_run_id, |r| !r.current_session_id.is_empty())
+            .await;
+        let (st, _) = req_json(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/api/features/{fid}/cancel"),
+            auth,
+            Some(json!({ "stopActiveSession": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let _ = wait_for_run_condition(&engine, &next_run_id, |r| !r.status.is_active()).await;
 
         // Run full feature and cancel it cleanly.
         let (st, full_run_view) = req_json(

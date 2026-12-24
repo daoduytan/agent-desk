@@ -424,34 +424,34 @@ export function isSessionLockedByWorkflow(
 export function workflowRunStatusLabel(status: WorkflowRunStatus): string {
   switch (status) {
     case "running":
-      return "Đang chạy";
+      return "Running";
     case "waiting_checkpoint":
-      return "Chờ duyệt";
+      return "Waiting Approval";
     case "paused":
-      return "Tạm dừng";
+      return "Paused";
     case "completed":
-      return "Hoàn tất";
+      return "Completed";
     case "failed":
-      return "Lỗi";
+      return "Failed";
     case "cancelled":
-      return "Đã hủy";
+      return "Cancelled";
   }
 }
 
 export function workflowStepStatusLabel(status: WorkflowStepStatus): string {
   switch (status) {
     case "pending":
-      return "Chờ chạy";
+      return "Pending";
     case "running":
-      return "Đang chạy";
+      return "Running";
     case "waiting":
-      return "Đang chờ";
+      return "Waiting";
     case "completed":
-      return "Hoàn tất";
+      return "Completed";
     case "failed":
-      return "Lỗi";
+      return "Failed";
     case "skipped":
-      return "Bỏ qua";
+      return "Skipped";
   }
 }
 
@@ -460,14 +460,14 @@ export function workflowSessionModeLabel(
 ): string {
   switch (mode) {
     case "new":
-      return "Phiên mới";
+      return "New Session";
     case "new_sub":
-      return "Phiên con";
+      return "Subagent Session";
     case "existing":
-      return "Phiên chỉ định";
+      return "Existing Session";
     case "continue":
     default:
-      return "Tiếp tục phiên";
+      return "Continue Session";
   }
 }
 
@@ -477,7 +477,7 @@ export function workflowStepKindLabel(
   if (step.kind === "checkpoint") return "Checkpoint";
   if (step.kind === "update_task_status") {
     const target = step.targetStatus?.trim();
-    return target ? `Task → ${target}` : "Cập nhật Task";
+    return target ? `Task → ${target}` : "Update Task";
   }
   return workflowSessionModeLabel(step.sessionMode ?? "continue");
 }
@@ -492,11 +492,11 @@ export function workflowStepDisplayTitle(
     rawTitle.length > 0
       ? rawTitle
       : step.kind === "checkpoint"
-        ? "Chờ duyệt"
+        ? "Checkpoint"
         : step.kind === "update_task_status"
-          ? "Cập nhật Task"
+          ? "Update Task"
           : workflowSessionModeLabel(step.sessionMode ?? "continue");
-  return `Bước ${stepNum}: ${base}`;
+  return `Step ${stepNum}: ${base}`;
 }
 
 export function workflowRunProgressLabel(
@@ -504,18 +504,18 @@ export function workflowRunProgressLabel(
 ): string {
   const total = run.steps?.length ?? 0;
   if (run.waitingCurrentTurn) {
-    return `Chờ lượt hiện tại (${total} bước)`;
+    return `Waiting for current turn (${total} steps)`;
   }
   if (total === 0) {
-    return "0 bước";
+    return "0 steps";
   }
   if (run.status === "completed") {
-    return `Hoàn tất ${total}/${total}`;
+    return `Completed ${total}/${total}`;
   }
   const safeIdx = Number.isFinite(run.currentStepIndex)
     ? Math.max(0, Math.floor(run.currentStepIndex))
     : 0;
-  return `Bước ${Math.min(safeIdx + 1, total)}/${total}`;
+  return `Step ${Math.min(safeIdx + 1, total)}/${total}`;
 }
 
 export function countActiveWorkflowRuns(
