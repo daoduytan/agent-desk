@@ -193,6 +193,20 @@ impl TaskEditDraft {
     }
 }
 
+/// Active inline dropdown menu inside the Features view.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FeatureMenuState {
+    #[default]
+    None,
+    NewAgentPicker,
+    NewModelPicker,
+    DetailAgentPicker,
+    DetailModelPicker,
+    TaskAgentPicker,
+    TaskModelPicker,
+    TaskActions(String),
+}
+
 /// Pure UI state for the Desktop Features screen.
 #[derive(Debug, Clone)]
 pub struct FeatureUiState {
@@ -211,6 +225,7 @@ pub struct FeatureUiState {
     pub checkpoint_note: String,
     pub checkpoint_note_feature_id: Option<String>,
     pub pending_delete_feature_id: Option<String>,
+    pub open_menu: FeatureMenuState,
 }
 
 impl Default for FeatureUiState {
@@ -231,6 +246,7 @@ impl Default for FeatureUiState {
             checkpoint_note: String::new(),
             checkpoint_note_feature_id: None,
             pending_delete_feature_id: None,
+            open_menu: FeatureMenuState::None,
         }
     }
 }
@@ -309,21 +325,42 @@ impl FeatureUiState {
             ..Default::default()
         };
         self.new_modal_open = true;
+        self.open_menu = FeatureMenuState::None;
         self.action_error = None;
     }
 
     pub fn open_new_task(&mut self, feature_id: String) {
         self.task_editor = Some(TaskEditDraft::new_task(feature_id));
+        self.open_menu = FeatureMenuState::None;
         self.action_error = None;
     }
 
     pub fn open_edit_task(&mut self, feature_id: String, task: &FeatureTask) {
         self.task_editor = Some(TaskEditDraft::from_task(feature_id, task));
+        self.open_menu = FeatureMenuState::None;
         self.action_error = None;
     }
 
     pub fn close_task_editor(&mut self) {
         self.task_editor = None;
+        if matches!(
+            self.open_menu,
+            FeatureMenuState::TaskAgentPicker | FeatureMenuState::TaskModelPicker
+        ) {
+            self.open_menu = FeatureMenuState::None;
+        }
+    }
+
+    pub fn toggle_menu(&mut self, menu: FeatureMenuState) {
+        if self.open_menu == menu {
+            self.open_menu = FeatureMenuState::None;
+        } else {
+            self.open_menu = menu;
+        }
+    }
+
+    pub fn close_menu(&mut self) {
+        self.open_menu = FeatureMenuState::None;
     }
 }
 
@@ -395,6 +432,38 @@ pub fn can_run_task_row(locked: bool, is_run_busy: bool, status: FeatureTaskStat
 /// Reports whether a task row's quick-status buttons (`Done`/`Reopen`/`Todo`) should be enabled.
 pub fn can_edit_task_status_row(locked: bool, is_checkpoint_task: bool) -> bool {
     !locked && !is_checkpoint_task
+}
+
+/// Resolves the effective agent type used when browsing models for a task editor draft.
+///
+/// Falls back to the parent feature's `default_agent` when the task inherits its agent.
+pub fn effective_task_editor_agent<'a>(
+    task_agent: Option<&'a AgentType>,
+    feature_default_agent: &'a AgentType,
+) -> &'a AgentType {
+    task_agent.unwrap_or(feature_default_agent)
+}
+
+/// Returns the single primary action label shown inline on a confirmed task row.
+pub fn task_row_primary_run_label(status: FeatureTaskStatus) -> &'static str {
+    match status {
+        FeatureTaskStatus::Failed | FeatureTaskStatus::Reopen => "Retry",
+        _ => "Run",
+    }
+}
+
+/// Formats an `AgentModelInfo` label preferring `name` over a shortened `id`.
+pub fn format_model_label(model_id: &str, model_name: &str) -> String {
+    let trimmed_name = model_name.trim();
+    if !trimmed_name.is_empty() {
+        return trimmed_name.to_string();
+    }
+    let trimmed_id = model_id.trim();
+    if let Some((_, tail)) = trimmed_id.rsplit_once('/') {
+        tail.to_string()
+    } else {
+        trimmed_id.to_string()
+    }
 }
 
 /// Returns active feature count and dot flags for the top-bar `Features` menu item.
@@ -938,5 +1007,53 @@ mod tests {
         assert!(!can_edit_task_status_row(false, true));
         assert!(!can_edit_task_status_row(true, false));
         assert!(!can_edit_task_status_row(true, true));
+    }
+
+    #[test]
+    fn menu_toggle_and_model_label_helpers() {
+        let mut ui = FeatureUiState::default();
+        assert_eq!(ui.open_menu, FeatureMenuState::None);
+
+        ui.toggle_menu(FeatureMenuState::DetailModelPicker);
+        assert_eq!(ui.open_menu, FeatureMenuState::DetailModelPicker);
+        ui.toggle_menu(FeatureMenuState::DetailModelPicker);
+        assert_eq!(ui.open_menu, FeatureMenuState::None);
+
+        ui.toggle_menu(FeatureMenuState::TaskActions("t1".to_string()));
+        assert_eq!(
+            ui.open_menu,
+            FeatureMenuState::TaskActions("t1".to_string())
+        );
+        ui.toggle_menu(FeatureMenuState::TaskActions("t2".to_string()));
+        assert_eq!(
+            ui.open_menu,
+            FeatureMenuState::TaskActions("t2".to_string())
+        );
+        ui.close_menu();
+        assert_eq!(ui.open_menu, FeatureMenuState::None);
+
+        // Task editor inherits parent feature's default agent for model listing.
+        assert_eq!(
+            effective_task_editor_agent(None, &AgentType::Codex),
+            &AgentType::Codex
+        );
+        assert_eq!(
+            effective_task_editor_agent(Some(&AgentType::OpenCode), &AgentType::Codex),
+            &AgentType::OpenCode
+        );
+
+        assert_eq!(
+            task_row_primary_run_label(FeatureTaskStatus::Failed),
+            "Retry"
+        );
+        assert_eq!(
+            task_row_primary_run_label(FeatureTaskStatus::Reopen),
+            "Retry"
+        );
+        assert_eq!(task_row_primary_run_label(FeatureTaskStatus::Todo), "Run");
+
+        assert_eq!(format_model_label("openai/gpt-5", "GPT-5"), "GPT-5");
+        assert_eq!(format_model_label("openai/gpt-5", "  "), "gpt-5");
+        assert_eq!(format_model_label("claude-sonnet-4", ""), "claude-sonnet-4");
     }
 }

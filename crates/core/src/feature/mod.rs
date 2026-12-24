@@ -6,7 +6,9 @@ pub mod store;
 
 use std::fmt;
 
-pub use compiler::{build_task_prompt, compile_feature_run, compile_single_task_run};
+pub use compiler::{
+    build_task_prompt, build_task_retry_prompt, compile_feature_run, compile_single_task_run,
+};
 pub use manager::{
     CreateFeatureInput, CreateTaskInput, FeatureManager, UpdateFeatureInput, UpdateTaskInput,
 };
