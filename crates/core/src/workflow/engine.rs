@@ -197,6 +197,36 @@ pub trait WorkflowTaskHook: Send + Sync {
         status: WorkflowRunStatus,
         now_ms: i64,
     );
+
+    fn on_spec_draft_completed(
+        &self,
+        feature_id: &str,
+        run_id: &str,
+        output_summary: &str,
+        now_ms: i64,
+    ) {
+        let _ = (feature_id, run_id, output_summary, now_ms);
+    }
+
+    fn on_spec_draft_failed(
+        &self,
+        feature_id: &str,
+        run_id: &str,
+        error_message: &str,
+        now_ms: i64,
+    ) {
+        let _ = (feature_id, run_id, error_message, now_ms);
+    }
+
+    fn on_spec_draft_terminal(
+        &self,
+        feature_id: &str,
+        run_id: &str,
+        status: WorkflowRunStatus,
+        now_ms: i64,
+    ) {
+        let _ = (feature_id, run_id, status, now_ms);
+    }
 }
 
 /// Request payload for creating or updating a [`WorkflowTemplate`].
@@ -237,6 +267,8 @@ pub struct StartRunInput {
     pub feature_id: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub is_feature_planning: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub is_feature_spec_draft: bool,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub attach_session_id: String,
     #[serde(deserialize_with = "deserialize_null_default")]
@@ -384,6 +416,7 @@ pub(crate) enum TaskHookEvent {
         task_id: String,
         run_id: String,
         is_planning: bool,
+        is_spec_draft: bool,
         output_summary: String,
         now_ms: i64,
     },
@@ -392,6 +425,7 @@ pub(crate) enum TaskHookEvent {
         task_id: String,
         run_id: String,
         is_planning: bool,
+        is_spec_draft: bool,
         error_message: String,
         now_ms: i64,
     },
@@ -399,6 +433,7 @@ pub(crate) enum TaskHookEvent {
         feature_id: String,
         run_id: String,
         is_planning: bool,
+        is_spec_draft: bool,
         status: WorkflowRunStatus,
         now_ms: i64,
     },
@@ -793,38 +828,59 @@ impl WorkflowEngine {
                     task_id,
                     run_id,
                     is_planning,
+                    is_spec_draft,
                     output_summary,
                     now_ms,
-                } => hook.on_step_completed(
-                    &feature_id,
-                    &task_id,
-                    &run_id,
-                    is_planning,
-                    &output_summary,
-                    now_ms,
-                ),
+                } => {
+                    if is_spec_draft {
+                        hook.on_spec_draft_completed(&feature_id, &run_id, &output_summary, now_ms);
+                    } else {
+                        hook.on_step_completed(
+                            &feature_id,
+                            &task_id,
+                            &run_id,
+                            is_planning,
+                            &output_summary,
+                            now_ms,
+                        );
+                    }
+                }
                 TaskHookEvent::StepFailed {
                     feature_id,
                     task_id,
                     run_id,
                     is_planning,
+                    is_spec_draft,
                     error_message,
                     now_ms,
-                } => hook.on_step_failed(
-                    &feature_id,
-                    &task_id,
-                    &run_id,
-                    is_planning,
-                    &error_message,
-                    now_ms,
-                ),
+                } => {
+                    if is_spec_draft {
+                        hook.on_spec_draft_failed(&feature_id, &run_id, &error_message, now_ms);
+                    } else {
+                        hook.on_step_failed(
+                            &feature_id,
+                            &task_id,
+                            &run_id,
+                            is_planning,
+                            &error_message,
+                            now_ms,
+                        );
+                    }
+                }
                 TaskHookEvent::RunTerminal {
                     feature_id,
                     run_id,
                     is_planning,
+                    is_spec_draft,
                     status,
                     now_ms,
-                } => hook.on_run_terminal(&feature_id, &run_id, is_planning, status, now_ms),
+                } => {
+                    if is_spec_draft {
+                        hook.on_spec_draft_terminal(&feature_id, &run_id, status, now_ms);
+                    } else {
+                        hook.on_run_terminal(&feature_id, &run_id, is_planning, status, now_ms);
+                    }
+                }
             }
         }
     }
@@ -1263,6 +1319,7 @@ impl WorkflowEngine {
         let task_id = input.task_id.trim().to_string();
         let feature_id = input.feature_id.trim().to_string();
         let is_feature_planning = input.is_feature_planning;
+        let is_feature_spec_draft = input.is_feature_spec_draft;
         let group_id = input.group_id.trim().to_string();
         let session_title = input.session_title.trim().to_string();
 
@@ -1315,6 +1372,7 @@ impl WorkflowEngine {
             task_id: task_id.clone(),
             feature_id,
             is_feature_planning,
+            is_feature_spec_draft,
             attached_session_id: attach_sid.clone(),
             parent_session_id: parent_session_id.clone(),
             group_id: group_id.clone(),
@@ -2911,7 +2969,8 @@ impl WorkflowEngine {
                             step_index: idx,
                             seq,
                             session_id: target_session_id.clone(),
-                            is_feature_planning: run.is_feature_planning,
+                            is_feature_planning: run.is_feature_planning
+                                || run.is_feature_spec_draft,
                             early_completed: false,
                             early_completed_output: None,
                             early_completed_raw_output: None,
@@ -2940,7 +2999,7 @@ impl WorkflowEngine {
                         seq,
                         mode,
                         session_id: target_session_id,
-                        is_feature_planning: run.is_feature_planning,
+                        is_feature_planning: run.is_feature_planning || run.is_feature_spec_draft,
                         agent_type: effective_agent,
                         model: step_model,
                         hidden_context: step_hidden_context,
@@ -3558,7 +3617,7 @@ impl WorkflowEngine {
                     let _ = upsert_workflow_run(store, &run);
                     self.rebuild_auto_approve_sessions_locked(store);
                     bound_new_sid = true;
-                    if run.status != WorkflowRunStatus::Cancelled {
+                    if run.status != WorkflowRunStatus::Cancelled && !run.is_feature_spec_draft {
                         linked_ev = Some(TaskHookEvent::StepSessionLinked {
                             feature_id: run.feature_id.clone(),
                             task_id: effective_step_task_id(&run, job.step_index),
@@ -4329,6 +4388,7 @@ pub(crate) fn run_terminal_hook_event(run: &WorkflowRun, now_ms: i64) -> TaskHoo
         feature_id: run.feature_id.clone(),
         run_id: run.id.clone(),
         is_planning: run.is_feature_planning,
+        is_spec_draft: run.is_feature_spec_draft,
         status: run.status,
         now_ms,
     }
@@ -4342,6 +4402,9 @@ fn push_step_started_hook_events(
     session_id: &str,
     now_ms: i64,
 ) {
+    if run.is_feature_spec_draft {
+        return;
+    }
     let task_id = effective_step_task_id(run, step_index);
     eff.hook_events.push(TaskHookEvent::StepStarted {
         feature_id: run.feature_id.clone(),
@@ -4384,6 +4447,7 @@ pub(crate) fn complete_step_with_hook_output_locked(
         task_id,
         run_id: run.id.clone(),
         is_planning: run.is_feature_planning,
+        is_spec_draft: run.is_feature_spec_draft,
         output_summary: hook_output_summary,
         now_ms,
     }
@@ -4413,6 +4477,7 @@ pub(crate) fn fail_step_and_run_locked(
             task_id,
             run_id: run.id.clone(),
             is_planning: run.is_feature_planning,
+            is_spec_draft: run.is_feature_spec_draft,
             error_message: msg,
             now_ms,
         },
@@ -4517,7 +4582,7 @@ pub(crate) fn extract_step_outputs_from_cache(
     fallback_summary: &str,
 ) -> (String, String) {
     let capped = extract_output_from_cache(cache, session_id, fallback_summary);
-    let hook_output = if run.is_feature_planning {
+    let hook_output = if run.is_feature_planning || run.is_feature_spec_draft {
         extract_raw_output_from_cache(cache, session_id, fallback_summary)
     } else {
         capped.clone()
@@ -4539,7 +4604,7 @@ fn resolve_step_completion_outputs(
         && let Some(ref output) = in_flight.early_completed_output
     {
         let capped = output.clone();
-        let hook_output = if run.is_feature_planning {
+        let hook_output = if run.is_feature_planning || run.is_feature_spec_draft {
             in_flight
                 .early_completed_raw_output
                 .clone()
@@ -8494,6 +8559,24 @@ mod tests {
             status: WorkflowRunStatus,
             now_ms: i64,
         },
+        SpecDraftCompleted {
+            feature_id: String,
+            run_id: String,
+            output_summary: String,
+            now_ms: i64,
+        },
+        SpecDraftFailed {
+            feature_id: String,
+            run_id: String,
+            error_message: String,
+            now_ms: i64,
+        },
+        SpecDraftTerminal {
+            feature_id: String,
+            run_id: String,
+            status: WorkflowRunStatus,
+            now_ms: i64,
+        },
     }
 
     #[derive(Default)]
@@ -8672,6 +8755,66 @@ mod tests {
                     feature_id: feature_id.to_string(),
                     run_id: run_id.to_string(),
                     is_planning,
+                    status,
+                    now_ms,
+                });
+        }
+
+        fn on_spec_draft_completed(
+            &self,
+            feature_id: &str,
+            run_id: &str,
+            output_summary: &str,
+            now_ms: i64,
+        ) {
+            self.probe_engine_unlocked();
+            self.inner
+                .lock()
+                .unwrap()
+                .calls
+                .push(HookCall::SpecDraftCompleted {
+                    feature_id: feature_id.to_string(),
+                    run_id: run_id.to_string(),
+                    output_summary: output_summary.to_string(),
+                    now_ms,
+                });
+        }
+
+        fn on_spec_draft_failed(
+            &self,
+            feature_id: &str,
+            run_id: &str,
+            error_message: &str,
+            now_ms: i64,
+        ) {
+            self.probe_engine_unlocked();
+            self.inner
+                .lock()
+                .unwrap()
+                .calls
+                .push(HookCall::SpecDraftFailed {
+                    feature_id: feature_id.to_string(),
+                    run_id: run_id.to_string(),
+                    error_message: error_message.to_string(),
+                    now_ms,
+                });
+        }
+
+        fn on_spec_draft_terminal(
+            &self,
+            feature_id: &str,
+            run_id: &str,
+            status: WorkflowRunStatus,
+            now_ms: i64,
+        ) {
+            self.probe_engine_unlocked();
+            self.inner
+                .lock()
+                .unwrap()
+                .calls
+                .push(HookCall::SpecDraftTerminal {
+                    feature_id: feature_id.to_string(),
+                    run_id: run_id.to_string(),
                     status,
                     now_ms,
                 });
@@ -9307,5 +9450,70 @@ mod tests {
             }]
         );
         engine2.shutdown();
+    }
+
+    #[test]
+    fn spec_draft_run_invokes_spec_draft_hook_callbacks_without_calling_task_plan_callbacks() {
+        let env = TestEnv::new("spec-draft-hook");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier);
+        let hook = Arc::new(FakeTaskHook::new(false));
+        hook.set_engine(engine.clone());
+        engine.set_task_hook(hook.clone());
+
+        runner.insert_session(WorkflowSessionRef {
+            id: "sess-brainstorm".into(),
+            workspace_path: "/ws/demo".into(),
+            status: SessionStatus::Idle,
+            ..Default::default()
+        });
+
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Draft Spec".into(),
+                    workspace_path: "/ws/demo".into(),
+                    feature_id: "feat-spec".into(),
+                    is_feature_spec_draft: true,
+                    steps: vec![WorkflowStepSpec {
+                        id: "s0".into(),
+                        kind: WorkflowStepKind::AgentPrompt,
+                        session_mode: Some(WorkflowSessionMode::Existing),
+                        target_session_id: "sess-brainstorm".into(),
+                        prompt: "Summarize spec".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        assert!(run.is_feature_spec_draft);
+        engine.wait_dispatches_for_test();
+
+        let spec_body = "# Feature Spec\n\nDetails here.";
+        runner.set_session_idle("sess-brainstorm", spec_body);
+        engine.handle_session_completed("sess-brainstorm", BASE_TS + 500);
+        engine.wait_dispatches_for_test();
+
+        assert_eq!(
+            hook.calls(),
+            vec![
+                HookCall::SpecDraftCompleted {
+                    feature_id: "feat-spec".into(),
+                    run_id: run.id.clone(),
+                    output_summary: spec_body.into(),
+                    now_ms: BASE_TS + 500,
+                },
+                HookCall::SpecDraftTerminal {
+                    feature_id: "feat-spec".into(),
+                    run_id: run.id,
+                    status: WorkflowRunStatus::Completed,
+                    now_ms: BASE_TS + 500,
+                },
+            ]
+        );
+        engine.shutdown();
     }
 }

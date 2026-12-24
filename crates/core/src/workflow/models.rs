@@ -393,6 +393,8 @@ pub struct WorkflowRun {
     pub feature_id: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub is_feature_planning: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub is_feature_spec_draft: bool,
     #[serde(
         default,
         skip_serializing_if = "String::is_empty",
