@@ -19,11 +19,12 @@ use gpui::{
 use crate::attachment_state::is_valid_preceding_boundary;
 use crate::icons::{IconName, agent_logo, icon};
 use crate::prompt_mention_bars::BUILTIN_MENTION_SPECS;
+use crate::syntax::{SyntaxHighlighter, SyntaxThemeTokens};
 use crate::text_select::{
     ChatTextSelection, SelectableText, SelectionTarget, TextLayoutRegistry,
     merge_selection_highlight,
 };
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeMode, ThemeTokens};
 use crate::view::AgentDeskView;
 use agent_desk_core::models::AgentType;
 use agent_desk_core::session_files::{
@@ -2250,6 +2251,43 @@ pub fn render_markdown_with_ctx(
     col
 }
 
+/// Highlights a fenced Markdown code block using the shared syntax engine.
+///
+/// Returns byte-range highlight spans relative to `code`, or an empty list when
+/// the language is missing/unsupported so the block renders as plain monospace.
+pub fn highlight_fenced_code(
+    code: &str,
+    lang: &str,
+    p: &ThemeTokens,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let trimmed_lang = lang.trim();
+    if code.is_empty() || trimmed_lang.is_empty() {
+        return Vec::new();
+    }
+    let highlighter = SyntaxHighlighter::new();
+    let tokens = SyntaxThemeTokens::from_palette(ThemeMode::Dark, p);
+    let highlighted_lines = highlighter.highlight_document(code, Some(trimmed_lang), &tokens);
+    let mut spans = Vec::new();
+    let mut line_offset = 0usize;
+    for line in highlighted_lines {
+        for (range, style) in line.highlights {
+            let start = line_offset.saturating_add(range.start);
+            let end = line_offset.saturating_add(range.end);
+            if start < end
+                && end <= code.len()
+                && code.is_char_boundary(start)
+                && code.is_char_boundary(end)
+            {
+                spans.push((start..end, style));
+            }
+        }
+        line_offset = line_offset
+            .saturating_add(line.text.len())
+            .saturating_add(1);
+    }
+    spans
+}
+
 fn render_block(
     block: &MarkdownBlock,
     id: &str,
@@ -2508,6 +2546,11 @@ fn render_block(
             } else {
                 code.clone()
             };
+            let code_highlights = if code.is_empty() {
+                Vec::new()
+            } else {
+                highlight_fenced_code(code, lang, p)
+            };
 
             div()
                 .w_full()
@@ -2560,7 +2603,7 @@ fn render_block(
                         .text_color(p.text_primary)
                         .child(wrap_selectable_text(
                             code_display,
-                            Vec::new(),
+                            code_highlights,
                             &code_block_id,
                             p.text_primary,
                             sel_ctx,
@@ -3001,6 +3044,53 @@ mod tests {
             InlineNode::Link { label, .. }
                 if !label.iter().any(|c| matches!(c, InlineNode::AgentMention { .. }))
         )));
+    }
+
+    #[test]
+    fn highlight_fenced_code_highlights_supported_language_and_maps_multiline_offsets() {
+        let code = "fn greet() {\n    // Xin chào thế giới\n    let msg = \"hi\";\n}";
+        let hl = highlight_fenced_code(code, "rust", dark());
+        assert_highlight_invariants(code, &hl);
+
+        let tokens =
+            crate::syntax::SyntaxThemeTokens::from_theme(ColorSchemeId::Default, ThemeMode::Dark);
+        let fn_style = hl
+            .iter()
+            .find(|(r, _)| &code[r.clone()] == "fn")
+            .map(|(_, s)| *s)
+            .expect("fn keyword should be highlighted");
+        assert_eq!(fn_style.color, Some(tokens.keyword.into()));
+
+        let comment_style = hl
+            .iter()
+            .find(|(r, _)| code[r.clone()].contains("Xin chào"))
+            .map(|(_, s)| *s)
+            .expect("comment on second line should be highlighted");
+        assert_eq!(comment_style.color, Some(tokens.comment.into()));
+    }
+
+    #[test]
+    fn highlight_fenced_code_falls_back_for_missing_or_unknown_language_and_follows_theme() {
+        let code = "const x = 1;";
+        for lang in ["", "unknown-lang", "text"] {
+            let hl = highlight_fenced_code(code, lang, dark());
+            assert!(
+                hl.is_empty(),
+                "expected plain fallback for lang {lang:?}, got {hl:?}"
+            );
+        }
+        assert!(highlight_fenced_code("", "rust", dark()).is_empty());
+
+        let rust = "fn main() { let x = \"ok\"; }";
+        let dark_hl = highlight_fenced_code(rust, "rust", dark());
+        let light_p = palette(ColorSchemeId::Gruvbox, ThemeMode::Light);
+        let light_hl = highlight_fenced_code(rust, "rust", light_p);
+        assert_highlight_invariants(rust, &dark_hl);
+        assert_highlight_invariants(rust, &light_hl);
+        assert_ne!(
+            dark_hl, light_hl,
+            "syntax colors should follow the active theme palette"
+        );
     }
 
     #[test]
