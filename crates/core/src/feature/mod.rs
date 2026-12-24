@@ -14,8 +14,9 @@ pub use manager::{
 };
 pub use models::*;
 pub use planner::{
-    MAX_PLANNED_TASKS, PlannedFeatureDraft, PlannedTaskDraft, build_planning_prompt,
-    parse_planned_tasks,
+    MAX_PLANNED_TASKS, PlannedFeatureDraft, PlannedTaskDraft, build_brainstorm_kickoff_prompt,
+    build_planning_prompt, build_planning_prompt_from_spec, build_spec_draft_prompt,
+    extract_spec_markdown, parse_planned_tasks,
 };
 pub use store::*;
 
