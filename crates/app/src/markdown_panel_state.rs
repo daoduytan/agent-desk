@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use agent_desk_core::gitdiff::FileLineChanges;
 use agent_desk_core::models::{ChatMessage, Session};
 pub use agent_desk_core::session_files::{
     MarkdownReviewBlock, ReviewComment, SaveSessionFileRequest, SaveSessionFileResponse,
@@ -224,6 +225,14 @@ pub struct InlineCommentDraft {
     pub quote: String,
 }
 
+/// Lightweight cache key identifying which document content and language the
+/// cached syntax highlights were produced for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyntaxCacheKey {
+    pub doc_hash: String,
+    pub language: String,
+}
+
 /// Pure UI state backing the Desktop Session Files Split Panel (`MarkdownPanel`
 /// + `CodeReadView` + Inline Review Comments & Review Tray).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -252,6 +261,11 @@ pub struct MarkdownPanelState {
     pub code_anchor_line: Option<usize>,
     pub tray_expanded: bool,
     pub next_comment_seq: u64,
+    /// Git working-tree line changes mapped for the currently open file.
+    pub git_line_changes: Option<FileLineChanges>,
+    /// Cache key (`doc hash` + `language`) for the currently open file's syntax
+    /// highlights so the render layer can reuse or invalidate them.
+    pub syntax_cache_key: Option<SyntaxCacheKey>,
 }
 
 impl MarkdownPanelState {
@@ -293,6 +307,8 @@ impl MarkdownPanelState {
             self.editing_comment_id = None;
             self.code_anchor_line = None;
             self.tray_expanded = false;
+            self.git_line_changes = None;
+            self.syntax_cache_key = None;
         }
     }
 
@@ -339,6 +355,11 @@ impl MarkdownPanelState {
         self.switch_session_if_needed(&session_id);
         let canonical = doc.path.clone();
         let next_kind = doc.kind;
+        self.syntax_cache_key = Some(SyntaxCacheKey {
+            doc_hash: doc.hash.clone(),
+            language: doc.language.clone(),
+        });
+        self.git_line_changes = None;
         self.open = true;
         self.session_id = Some(session_id);
         self.workspace_path = Some(workspace_path);
@@ -387,6 +408,19 @@ impl MarkdownPanelState {
         self.active_end_line = None;
         self.comment_draft = None;
         self.editing_comment_id = None;
+        self.git_line_changes = None;
+        self.syntax_cache_key = None;
+    }
+
+    /// Caches [`FileLineChanges`] for the currently open file. `path` must match
+    /// the open document's canonical path so stale async results cannot clobber
+    /// a newer file.
+    // Consumed by the file-viewer Git gutter integration task.
+    #[allow(dead_code)]
+    pub fn set_git_line_changes(&mut self, path: &str, changes: FileLineChanges) {
+        if self.rel_path.as_deref() == Some(path) {
+            self.git_line_changes = Some(changes);
+        }
     }
 
     pub fn set_mode(&mut self, mode: MarkdownPanelMode) {
@@ -425,6 +459,13 @@ impl MarkdownPanelState {
             self.last_saved_agent_path = Some(doc.agent_path.clone());
         }
         self.rel_path = Some(saved.path);
+        self.syntax_cache_key = self.doc.as_ref().map(|d| SyntaxCacheKey {
+            doc_hash: d.hash.clone(),
+            language: d.language.clone(),
+        });
+        // Saved content shifts working-tree lines, so cached Git line changes
+        // and the syntax highlight cache no longer apply.
+        self.git_line_changes = None;
         self.dirty = false;
         self.conflict = None;
         self.error = None;
@@ -441,7 +482,12 @@ impl MarkdownPanelState {
         let current = self.conflict.take()?;
         let text = current.content.clone();
         self.rel_path = Some(current.path.clone());
+        self.syntax_cache_key = Some(SyntaxCacheKey {
+            doc_hash: current.hash.clone(),
+            language: current.language.clone(),
+        });
         self.doc = Some(current);
+        self.git_line_changes = None;
         self.dirty = false;
         self.error = None;
         self.notice = Some("Reloaded latest version from disk".to_string());
@@ -828,6 +874,81 @@ mod tests {
         assert_eq!(st.comments_for_active().len(), 1);
         assert!(st.delete_comment(&added.id));
         assert_eq!(st.comments_for_active().len(), 0);
+    }
+
+    fn sample_line_changes(additions: usize) -> FileLineChanges {
+        FileLineChanges {
+            status: Some(agent_desk_core::gitdiff::DiffFileStatus::Modified),
+            additions,
+            deletions: 0,
+            lines: std::collections::BTreeMap::from([(
+                2usize,
+                agent_desk_core::gitdiff::LineChangeKind::Added,
+            )]),
+            deleted_markers: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn git_line_changes_and_syntax_key_reset_across_open_reload_error_and_session_switch() {
+        let mut st = MarkdownPanelState::default();
+        let doc_a = make_doc("src/a.rs", SessionFileKind::Code, "fn a() {}\n");
+        st.open_doc("s1".into(), "/ws".into(), doc_a, None, None);
+
+        // open_doc seeds the syntax cache key and clears git line changes.
+        assert_eq!(
+            st.syntax_cache_key,
+            Some(SyntaxCacheKey {
+                doc_hash: "hash-1".to_string(),
+                language: "rust".to_string(),
+            })
+        );
+        assert!(st.git_line_changes.is_none());
+
+        // Caching is keyed to the open document path.
+        st.set_git_line_changes("src/a.rs", sample_line_changes(3));
+        assert_eq!(st.git_line_changes.as_ref().map(|c| c.additions), Some(3));
+        st.set_git_line_changes("src/other.rs", sample_line_changes(9));
+        assert_eq!(st.git_line_changes.as_ref().map(|c| c.additions), Some(3));
+
+        // Reloading the same file clears the stale cache so fresh data can be set.
+        let mut doc_a2 = make_doc("src/a.rs", SessionFileKind::Code, "fn a() {}\nfn b() {}\n");
+        doc_a2.hash = "hash-2".to_string();
+        st.open_doc("s1".into(), "/ws".into(), doc_a2, None, None);
+        assert!(st.git_line_changes.is_none());
+        assert_eq!(
+            st.syntax_cache_key.as_ref().map(|k| k.doc_hash.as_str()),
+            Some("hash-2")
+        );
+        st.set_git_line_changes("src/a.rs", sample_line_changes(5));
+        assert_eq!(st.git_line_changes.as_ref().map(|c| c.additions), Some(5));
+
+        // Opening a different file in the same session clears stale data.
+        let doc_b = make_doc("src/b.rs", SessionFileKind::Code, "fn b() {}\n");
+        st.open_doc("s1".into(), "/ws".into(), doc_b, None, None);
+        assert!(st.git_line_changes.is_none());
+        st.set_git_line_changes("src/b.rs", sample_line_changes(1));
+        assert!(st.git_line_changes.is_some());
+
+        // open_error clears both caches.
+        st.open_error(
+            "s1".into(),
+            "/ws".into(),
+            "src/b.rs".into(),
+            "boom".to_string(),
+        );
+        assert!(st.git_line_changes.is_none());
+        assert!(st.syntax_cache_key.is_none());
+
+        // Switching sessions clears caches via switch_session_if_needed.
+        let doc_c = make_doc("src/c.rs", SessionFileKind::Code, "fn c() {}\n");
+        st.open_doc("s1".into(), "/ws".into(), doc_c, None, None);
+        st.set_git_line_changes("src/c.rs", sample_line_changes(2));
+        let doc_d = make_doc("src/d.rs", SessionFileKind::Code, "fn d() {}\n");
+        st.open_doc("s2".into(), "/ws".into(), doc_d, None, None);
+        assert!(st.git_line_changes.is_none());
+        assert!(st.is_open_for_session("s2"));
     }
 
     #[test]
