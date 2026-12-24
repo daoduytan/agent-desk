@@ -15,7 +15,7 @@ use crate::workflow::{
 use crate::workspace::load_workspace_snapshot_with_store;
 
 use super::FeatureError;
-use super::compiler::{compile_feature_run, compile_single_task_run};
+use super::compiler::{build_task_prompt, compile_feature_run, compile_single_task_run};
 use super::models::{
     Feature, FeatureAdvanceMode, FeatureTask, FeatureTaskStatus, FeatureView,
     MAX_FEATURE_TITLE_CHARS, MAX_TASK_TITLE_CHARS, new_feature_id, new_task_id,
@@ -1073,6 +1073,38 @@ impl FeatureManager {
                 compile_single_task_run(&feature, task_id, mode)?
             }
         };
+
+        // Fallback to a new session when the task's previous session was deleted
+        // or belongs to a different coding agent than the task now requests.
+        if let Some(ref runner) = self.workflow_engine.inner.runner {
+            let mut agent_step_pos = 0usize;
+            for step in &mut start_input.steps {
+                if step.kind != WorkflowStepKind::AgentPrompt {
+                    continue;
+                }
+                let include_prev_output = agent_step_pos > 0;
+                agent_step_pos = agent_step_pos.saturating_add(1);
+                if step.session_mode != Some(WorkflowSessionMode::Existing) {
+                    continue;
+                }
+                let target_sid = step.target_session_id.trim();
+                let effective_agent = step
+                    .agent_type
+                    .clone()
+                    .unwrap_or_else(|| feature.default_agent.clone());
+                let can_reuse = !target_sid.is_empty()
+                    && runner
+                        .get_session(target_sid)
+                        .is_some_and(|sess| sess.agent_type == effective_agent);
+                if !can_reuse {
+                    step.session_mode = Some(WorkflowSessionMode::New);
+                    step.target_session_id.clear();
+                    if let Some(task) = feature.tasks.iter().find(|t| t.id == step.task_id) {
+                        step.prompt = build_task_prompt(&feature, task, include_prev_output);
+                    }
+                }
+            }
+        }
 
         if start_input.group_id.trim().is_empty()
             && let Some(group_id) = self.ensure_feature_group(&feature, now_ms)

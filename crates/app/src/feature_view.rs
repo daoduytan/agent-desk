@@ -1,11 +1,13 @@
 //! GPUI layout, actions, and background-executor wiring for the Desktop
 //! `Features` screen (`ChatViewMode::Features`).
 
+use agent_desk_core::acp::AgentModelInfo;
 use agent_desk_core::coding_agents::INTEGRATED_CODING_AGENTS;
 use agent_desk_core::feature::{
     CreateTaskInput, FeatureAdvanceMode, FeatureError, FeatureManager, FeatureStatus, FeatureTask,
     FeatureTaskStatus, FeatureView, UpdateFeatureInput, UpdateTaskInput,
 };
+use agent_desk_core::models::AgentType;
 use agent_desk_core::workflow::{
     CancelRunInput, CheckpointDecisionAction, CheckpointDecisionInput, ResumeRunAction,
     ResumeRunInput, WorkflowEngine, WorkflowError, WorkflowRetrySessionMode, WorkflowRunStatus,
@@ -16,10 +18,11 @@ use gpui::{
 };
 
 use crate::feature_state::{
-    FeatureBannerEntry, FeatureProjectFilter, FeatureStatusFilter,
+    FeatureBannerEntry, FeatureMenuState, FeatureProjectFilter, FeatureStatusFilter,
     active_checkpoint_review_task_id, can_edit_task_status_row, can_run_task_row,
-    feature_offline_banner_text, feature_status_label, feature_task_status_label,
-    format_feature_error, format_progress_summary, swap_task_order, top_bar_feature_indicators,
+    effective_task_editor_agent, feature_offline_banner_text, feature_status_label,
+    feature_task_status_label, format_feature_error, format_model_label, format_progress_summary,
+    swap_task_order, task_row_primary_run_label, top_bar_feature_indicators,
 };
 use crate::icons::{IconName, agent_logo, icon};
 use crate::state::ChatViewMode;
@@ -27,8 +30,7 @@ use crate::theme::ThemeTokens;
 use crate::ui_kit;
 use crate::view::{AgentDeskView, now_epoch_ms};
 
-const FEATURE_LIST_WIDTH_PX: f32 = 296.0;
-const MODEL_CHIP_CAP: usize = 6;
+const FEATURE_LIST_WIDTH_PX: f32 = 280.0;
 
 #[derive(Clone, Copy)]
 enum FeatureTone {
@@ -206,11 +208,194 @@ fn progress_bar(percent: u8, tone: FeatureTone, p: &ThemeTokens) -> Div {
     };
     div()
         .w_full()
-        .h(px(4.0))
+        .h(px(3.0))
         .rounded_full()
         .bg(p.bg_hover)
         .overflow_hidden()
         .child(div().h_full().w(gpui::relative(pct)).bg(fill))
+}
+
+fn dropdown_trigger(
+    id: impl Into<ElementId>,
+    leading_icon: gpui::AnyElement,
+    label: impl Into<SharedString>,
+    open: bool,
+    disabled: bool,
+    p: &ThemeTokens,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .h(px(28.0))
+        .px(px(9.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(if open {
+            p.accent_primary
+        } else {
+            p.border_strong
+        })
+        .bg(if open { p.bg_hover } else { p.bg_raised })
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(p.text_primary)
+        .when(!disabled, |el| {
+            el.cursor_pointer().hover(move |s| s.bg(p.bg_hover))
+        })
+        .when(disabled, |el| el.opacity(0.45))
+        .child(leading_icon)
+        .child(div().max_w(px(190.0)).truncate().child(label.into()))
+        .child(icon(IconName::ChevronDown, p.text_muted, px(12.0)))
+}
+
+fn picker_panel(id: impl Into<ElementId>, p: &ThemeTokens) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w_full()
+        .max_h(px(240.0))
+        .overflow_y_scroll()
+        .p(px(4.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(p.border_strong)
+        .bg(ui_kit::popover_menu_bg(p))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+fn picker_option_row(
+    id: impl Into<ElementId>,
+    leading: Option<gpui::AnyElement>,
+    label: impl Into<SharedString>,
+    sublabel: Option<String>,
+    selected: bool,
+    p: &ThemeTokens,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w_full()
+        .px(px(8.0))
+        .py(px(6.0))
+        .rounded(px(5.0))
+        .bg(if selected {
+            Rgba {
+                a: 0.12,
+                ..p.accent_primary
+            }
+        } else {
+            Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }
+        })
+        .hover(move |s| s.bg(p.bg_hover))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .when_some(leading, |el, l| el.child(l))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(if selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if selected {
+                                    p.text_primary
+                                } else {
+                                    p.text_secondary
+                                })
+                                .truncate()
+                                .child(label.into()),
+                        )
+                        .when_some(sublabel, |el, sub| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_family("Menlo")
+                                    .text_color(p.text_muted)
+                                    .truncate()
+                                    .child(sub),
+                            )
+                        }),
+                ),
+        )
+        .when(selected, |el| {
+            el.child(icon(IconName::Check, p.accent_primary, px(13.0)))
+        })
+}
+
+fn task_menu_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    ic: IconName,
+    danger: bool,
+    disabled: bool,
+    p: &ThemeTokens,
+) -> Stateful<Div> {
+    let ink = if danger {
+        p.status_negative_ink
+    } else {
+        p.text_primary
+    };
+    let icon_ink = if danger {
+        p.status_negative_ink
+    } else {
+        p.text_secondary
+    };
+    div()
+        .id(id)
+        .w_full()
+        .px(px(8.0))
+        .py(px(5.0))
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(ink)
+        .when(!disabled, |el| {
+            el.cursor_pointer().hover(move |s| s.bg(p.bg_hover))
+        })
+        .when(disabled, |el| el.opacity(0.4))
+        .child(icon(ic, icon_ink, px(13.0)))
+        .child(label.into())
+}
+
+fn resolve_selected_model_label(model_id: &str, models: &[AgentModelInfo]) -> String {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return "Default model".to_string();
+    }
+    if let Some(found) = models.iter().find(|m| m.id == trimmed) {
+        return format_model_label(&found.id, &found.name);
+    }
+    format_model_label(trimmed, "")
 }
 
 fn active_project_context(view: &AgentDeskView) -> (Option<String>, Option<String>) {
@@ -258,12 +443,7 @@ fn project_choices(view: &AgentDeskView) -> Vec<(String, String)> {
 }
 
 fn short_model_label(model_id: &str) -> String {
-    let trimmed = model_id.trim();
-    if let Some((_, tail)) = trimmed.rsplit_once('/') {
-        tail.to_string()
-    } else {
-        trimmed.to_string()
-    }
+    format_model_label(model_id, "")
 }
 
 impl AgentDeskView {
@@ -745,6 +925,15 @@ impl AgentDeskView {
             .bg(p.bg_session_detail)
             .text_color(p.text_primary)
             .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.state.features.open_menu != FeatureMenuState::None {
+                        this.state.features.close_menu();
+                        cx.notify();
+                    }
+                }),
+            )
             .child(header);
 
         if ui.offline_unavailable {
@@ -1228,14 +1417,172 @@ impl AgentDeskView {
             )
     }
 
+    fn render_agent_picker_menu<F>(
+        &self,
+        id_prefix: &'static str,
+        include_inherit: bool,
+        selected_agent: Option<&AgentType>,
+        p: &ThemeTokens,
+        on_select: F,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div>
+    where
+        F: Fn(&mut Self, Option<AgentType>, &mut Context<Self>) + Clone + 'static,
+    {
+        let mut panel = picker_panel(
+            gpui::ElementId::Name(format!("{id_prefix}-panel").into()),
+            p,
+        );
+        if include_inherit {
+            let cb = on_select.clone();
+            panel = panel.child(
+                picker_option_row(
+                    gpui::ElementId::Name(format!("{id_prefix}-inherit").into()),
+                    Some(icon(IconName::Layers, p.text_muted, px(13.0)).into_any_element()),
+                    "Inherit from feature",
+                    None,
+                    selected_agent.is_none(),
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cb(this, None, cx);
+                    this.state.features.close_menu();
+                    cx.notify();
+                })),
+            );
+        }
+
+        for (idx, agent) in INTEGRATED_CODING_AGENTS.iter().enumerate() {
+            let selected = selected_agent == Some(agent);
+            let next_agent = agent.clone();
+            let cb = on_select.clone();
+            panel = panel.child(
+                picker_option_row(
+                    gpui::ElementId::Name(format!("{id_prefix}-{idx}").into()),
+                    Some(agent_logo(agent, p.text_secondary, px(13.0)).into_any_element()),
+                    agent.display_name(),
+                    None,
+                    selected,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cb(this, Some(next_agent.clone()), cx);
+                    this.state.features.close_menu();
+                    cx.notify();
+                })),
+            );
+        }
+        panel
+    }
+
+    fn render_model_picker_menu<F>(
+        &self,
+        id_prefix: &'static str,
+        agent: &AgentType,
+        selected_model: &str,
+        p: &ThemeTokens,
+        on_select: F,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div>
+    where
+        F: Fn(&mut Self, String, &mut Context<Self>) + Clone + 'static,
+    {
+        let models = self.state.models_for_agent(agent);
+        let selected_trimmed = selected_model.trim();
+        let cb_default = on_select.clone();
+        let mut panel = picker_panel(
+            gpui::ElementId::Name(format!("{id_prefix}-panel").into()),
+            p,
+        )
+        .child(
+            picker_option_row(
+                gpui::ElementId::Name(format!("{id_prefix}-default").into()),
+                Some(icon(IconName::Cpu, p.text_muted, px(13.0)).into_any_element()),
+                "Default model",
+                Some("Use agent default".to_string()),
+                selected_trimmed.is_empty(),
+                p,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cb_default(this, String::new(), cx);
+                this.state.features.close_menu();
+                cx.notify();
+            })),
+        );
+
+        if models.is_empty() {
+            let refresh_agent = agent.clone();
+            panel = panel.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.text_muted)
+                            .child(format!("No models loaded for {}", agent.display_name())),
+                    )
+                    .child(
+                        compact_button(
+                            gpui::ElementId::Name(format!("{id_prefix}-refresh").into()),
+                            "Refresh",
+                            false,
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.handle_refresh_models_for_agent(refresh_agent.clone(), cx);
+                        })),
+                    ),
+            );
+            return panel;
+        }
+
+        for (idx, m) in models.iter().enumerate() {
+            let mid = m.id.clone();
+            let label = format_model_label(&m.id, &m.name);
+            let sublabel = if label != m.id {
+                Some(m.id.clone())
+            } else {
+                None
+            };
+            let selected = selected_trimmed == mid;
+            let cb = on_select.clone();
+            panel = panel.child(
+                picker_option_row(
+                    gpui::ElementId::Name(format!("{id_prefix}-{idx}").into()),
+                    None,
+                    label,
+                    sublabel,
+                    selected,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cb(this, mid.clone(), cx);
+                    this.state.features.close_menu();
+                    cx.notify();
+                })),
+            );
+        }
+        panel
+    }
+
     fn render_new_feature_panel(&self, p: &ThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
         let draft = &self.state.features.new_draft;
         let disabled =
             self.state.features.action_pending || self.state.features.offline_unavailable;
         let projects = project_choices(self);
         let models = self.state.models_for_agent(&draft.default_agent);
+        let open_menu = &self.state.features.open_menu;
+        let agent_menu_open = *open_menu == FeatureMenuState::NewAgentPicker;
+        let model_menu_open = *open_menu == FeatureMenuState::NewModelPicker;
 
-        let mut project_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+        let mut project_row = div().flex().flex_wrap().items_center().gap(px(5.0));
         for (idx, (name, path)) in projects.into_iter().take(8).enumerate() {
             let selected = draft.workspace_path == path;
             let p_name = name.clone();
@@ -1255,84 +1602,48 @@ impl AgentDeskView {
             );
         }
 
-        let mut agent_row = div().flex().flex_wrap().items_center().gap(px(6.0));
-        for (idx, agent) in INTEGRATED_CODING_AGENTS.iter().enumerate() {
-            let selected = draft.default_agent == *agent;
-            let next_agent = agent.clone();
-            agent_row = agent_row.child(
-                div()
-                    .id(gpui::ElementId::named_usize("feat-new-agent", idx))
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(if selected {
-                        p.accent_primary
-                    } else {
-                        p.border_strong
-                    })
-                    .bg(if selected {
-                        Rgba {
-                            a: 0.14,
-                            ..p.accent_primary
-                        }
-                    } else {
-                        p.bg_raised
-                    })
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .cursor_pointer()
-                    .text_size(px(11.5))
-                    .text_color(if selected {
-                        p.text_primary
-                    } else {
-                        p.text_secondary
-                    })
-                    .child(agent_logo(agent, p.text_secondary, px(13.0)))
-                    .child(agent.display_name())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.features.new_draft.default_agent = next_agent.clone();
-                        this.state.features.new_draft.default_model.clear();
-                        cx.notify();
-                    })),
-            );
-        }
-
-        let mut model_row = div().flex().flex_wrap().items_center().gap(px(5.0)).child(
-            segment_chip(
-                "feat-new-model-default",
-                "Default model",
-                draft.default_model.trim().is_empty(),
-                p,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.state.features.new_draft.default_model.clear();
+        let model_label = resolve_selected_model_label(&draft.default_model, models);
+        let agent_trigger = dropdown_trigger(
+            "feat-new-agent-trigger",
+            agent_logo(&draft.default_agent, p.text_secondary, px(13.0)).into_any_element(),
+            draft.default_agent.display_name().to_string(),
+            agent_menu_open,
+            disabled,
+            p,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when(!disabled, |el| {
+            el.on_click(cx.listener(|this, _, _, cx| {
+                this.state
+                    .features
+                    .toggle_menu(FeatureMenuState::NewAgentPicker);
                 cx.notify();
-            })),
-        );
-        for (idx, m) in models.iter().take(MODEL_CHIP_CAP).enumerate() {
-            let model_id = m.id.clone();
-            let selected = draft.default_model == model_id;
-            model_row = model_row.child(
-                segment_chip(
-                    gpui::ElementId::named_usize("feat-new-model", idx),
-                    short_model_label(&model_id),
-                    selected,
-                    p,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.features.new_draft.default_model = model_id.clone();
-                    cx.notify();
-                })),
-            );
-        }
+            }))
+        });
+
+        let model_trigger = dropdown_trigger(
+            "feat-new-model-trigger",
+            icon(IconName::Cpu, p.text_muted, px(13.0)).into_any_element(),
+            model_label,
+            model_menu_open,
+            disabled,
+            p,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when(!disabled, |el| {
+            el.on_click(cx.listener(|this, _, _, cx| {
+                this.state
+                    .features
+                    .toggle_menu(FeatureMenuState::NewModelPicker);
+                cx.notify();
+            }))
+        });
 
         div()
             .id("feat-new-panel")
             .mx(px(16.0))
             .mt(px(10.0))
-            .max_h(px(460.0))
+            .max_h(px(520.0))
             .overflow_y_scroll()
             .p(px(14.0))
             .rounded(px(10.0))
@@ -1342,6 +1653,7 @@ impl AgentDeskView {
             .flex()
             .flex_col()
             .gap(px(10.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()
@@ -1365,6 +1677,7 @@ impl AgentDeskView {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.features.new_modal_open = false;
+                            this.state.features.close_menu();
                             cx.notify();
                         })),
                     ),
@@ -1411,33 +1724,68 @@ impl AgentDeskView {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(4.0))
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(12.0))
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(p.text_muted)
-                            .child("Default Agent"),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_muted)
+                                    .child("Agent"),
+                            )
+                            .child(agent_trigger),
                     )
-                    .child(agent_row),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_muted)
+                                    .child("Model"),
+                            )
+                            .child(model_trigger),
+                    ),
             )
-            .when(!models.is_empty(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(p.text_muted)
-                                .child("Default Model"),
-                        )
-                        .child(model_row),
-                )
+            .when(agent_menu_open, |el| {
+                el.child(self.render_agent_picker_menu(
+                    "feat-new-agent-opt",
+                    false,
+                    Some(&draft.default_agent),
+                    p,
+                    |this, picked, _cx| {
+                        if let Some(agent) = picked {
+                            this.state.features.new_draft.default_agent = agent;
+                            this.state.features.new_draft.default_model.clear();
+                        }
+                    },
+                    cx,
+                ))
+            })
+            .when(model_menu_open, |el| {
+                el.child(self.render_model_picker_menu(
+                    "feat-new-model-opt",
+                    &draft.default_agent,
+                    &draft.default_model,
+                    p,
+                    |this, model_id, _cx| {
+                        this.state.features.new_draft.default_model = model_id;
+                    },
+                    cx,
+                ))
             })
             .child(
                 div()
+                    .pt(px(4.0))
+                    .border_t_1()
+                    .border_color(p.border_hairline)
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -1534,6 +1882,7 @@ impl AgentDeskView {
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.state.features.new_modal_open = false;
+                                        this.state.features.close_menu();
                                         cx.notify();
                                     },
                                 )),
@@ -1635,24 +1984,40 @@ impl AgentDeskView {
             list = list.child(
                 div()
                     .id(gpui::ElementId::Name(format!("feat-card-{fid}").into()))
-                    .p(px(10.0))
+                    .px(px(11.0))
+                    .py(px(9.0))
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(if selected {
                         p.accent_primary
                     } else {
-                        p.border_hairline
+                        Rgba {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.0,
+                        }
                     })
-                    .bg(if selected { p.bg_card } else { p.bg_raised })
-                    .hover(move |s| s.border_color(p.border_strong))
+                    .bg(if selected {
+                        p.bg_card
+                    } else {
+                        Rgba {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.0,
+                        }
+                    })
+                    .hover(move |s| s.bg(p.bg_card))
                     .cursor_pointer()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.features.selected_feature_id = Some(fid.clone());
                         this.state.features.pending_delete_feature_id = None;
                         this.state.features.close_task_editor();
+                        this.state.features.close_menu();
                         this.sync_feature_checkpoint_note_input(cx);
                         cx.notify();
                     }))
@@ -1667,8 +2032,16 @@ impl AgentDeskView {
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
+                                    .font_weight(if selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if selected {
+                                        p.text_primary
+                                    } else {
+                                        p.text_secondary
+                                    })
                                     .truncate()
                                     .child(view.feature.title.clone()),
                             )
@@ -1687,7 +2060,13 @@ impl AgentDeskView {
                             .text_size(px(11.0))
                             .text_color(p.text_muted)
                             .child(div().flex_1().min_w(px(0.0)).truncate().child(subtitle))
-                            .child(div().flex_shrink_0().child(progress_text)),
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family("Menlo")
+                                    .text_size(px(10.5))
+                                    .child(progress_text),
+                            ),
                     )
                     .child(progress_bar(view.progress.percent, tone, p)),
             );
@@ -1938,126 +2317,223 @@ impl AgentDeskView {
             }
         }
 
-        // Settings bar (Auto/Confirm, Agent, Model, Auto-Approve)
+        // Compact single-row settings bar (Agent dropdown, Model dropdown, Mode, Auto-Approve)
         let fid_mode_confirm = fid.clone();
         let fid_mode_auto = fid.clone();
         let fid_auto_approve = fid.clone();
+        let fid_agent_menu = fid.clone();
+        let fid_model_menu = fid.clone();
         let next_aa = !feature.auto_approve;
+        let detail_agent_open = ui.open_menu == FeatureMenuState::DetailAgentPicker;
+        let detail_model_open = ui.open_menu == FeatureMenuState::DetailModelPicker;
+        let model_label = resolve_selected_model_label(&feature.default_model, models);
 
-        let mut agent_chips = div().flex().flex_wrap().items_center().gap(px(4.0));
-        for (idx, agent) in INTEGRATED_CODING_AGENTS.iter().enumerate() {
-            let selected = feature.default_agent == *agent;
-            let update_fid = fid.clone();
-            let target_agent = agent.clone();
-            agent_chips = agent_chips.child(
+        let agent_trigger = dropdown_trigger(
+            "feat-detail-agent-trigger",
+            agent_logo(&feature.default_agent, p.text_secondary, px(13.0)).into_any_element(),
+            feature.default_agent.display_name().to_string(),
+            detail_agent_open,
+            busy,
+            p,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when(!busy, |el| {
+            el.on_click(cx.listener(|this, _, _, cx| {
+                this.state
+                    .features
+                    .toggle_menu(FeatureMenuState::DetailAgentPicker);
+                cx.notify();
+            }))
+        });
+
+        let model_trigger = dropdown_trigger(
+            "feat-detail-model-trigger",
+            icon(IconName::Cpu, p.text_muted, px(13.0)).into_any_element(),
+            model_label,
+            detail_model_open,
+            busy,
+            p,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when(!busy, |el| {
+            el.on_click(cx.listener(|this, _, _, cx| {
+                this.state
+                    .features
+                    .toggle_menu(FeatureMenuState::DetailModelPicker);
+                cx.notify();
+            }))
+        });
+
+        let settings_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
                 div()
-                    .id(gpui::ElementId::named_usize("feat-detail-agent", idx))
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(5.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
                     .border_1()
-                    .border_color(if selected {
-                        p.accent_primary
-                    } else {
-                        p.border_hairline
-                    })
-                    .bg(if selected {
-                        Rgba {
-                            a: 0.14,
-                            ..p.accent_primary
-                        }
-                    } else {
-                        p.bg_raised
-                    })
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_card)
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(4.0))
-                    .text_size(px(11.0))
-                    .text_color(if selected {
-                        p.text_primary
-                    } else {
-                        p.text_muted
-                    })
-                    .when(!busy, |el| {
-                        el.cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let id = update_fid.clone();
-                                let ag = target_agent.clone();
-                                this.run_feature_manager_action(
-                                    move |fm, now_ms| {
-                                        fm.update_feature(
-                                            &id,
-                                            UpdateFeatureInput {
-                                                default_agent: Some(ag),
-                                                default_model: Some(String::new()),
-                                                ..Default::default()
-                                            },
-                                            now_ms,
-                                        )
-                                        .map(|v| Some(v.feature.id))
-                                    },
-                                    |_, _, _| {},
-                                    cx,
-                                );
-                            }))
-                    })
-                    .child(agent_logo(agent, p.text_secondary, px(12.0)))
-                    .child(agent.display_name()),
-            );
-        }
-
-        let mut model_chips = div().flex().flex_wrap().items_center().gap(px(4.0));
-        if !models.is_empty() {
-            let fid_def_model = fid.clone();
-            model_chips = model_chips.child(
-                segment_chip(
-                    "feat-detail-model-default",
-                    "Default",
-                    feature.default_model.trim().is_empty(),
-                    p,
-                )
-                .when(!busy, |el| {
-                    el.on_click(cx.listener(move |this, _, _, cx| {
-                        let id = fid_def_model.clone();
-                        this.run_feature_manager_action(
-                            move |fm, now_ms| {
-                                fm.update_feature(
-                                    &id,
-                                    UpdateFeatureInput {
-                                        default_model: Some(String::new()),
-                                        ..Default::default()
-                                    },
-                                    now_ms,
-                                )
-                                .map(|v| Some(v.feature.id))
-                            },
-                            |_, _, _| {},
-                            cx,
-                        );
-                    }))
-                }),
-            );
-            for (idx, m) in models.iter().take(MODEL_CHIP_CAP).enumerate() {
-                let mid = m.id.clone();
-                let update_fid = fid.clone();
-                let selected = feature.default_model == mid;
-                model_chips = model_chips.child(
-                    segment_chip(
-                        gpui::ElementId::named_usize("feat-detail-model", idx),
-                        short_model_label(&mid),
-                        selected,
-                        p,
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(agent_trigger)
+                            .child(model_trigger),
                     )
-                    .when(!busy, |el| {
-                        el.on_click(cx.listener(move |this, _, _, cx| {
-                            let id = update_fid.clone();
-                            let model_val = mid.clone();
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .p(px(2.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(p.border_hairline)
+                                    .bg(p.bg_raised)
+                                    .child(
+                                        segment_chip(
+                                            "feat-detail-mode-confirm",
+                                            "Confirm",
+                                            feature.advance_mode == FeatureAdvanceMode::Confirm,
+                                            p,
+                                        )
+                                        .when(
+                                            !busy,
+                                            |el| {
+                                                el.on_click(cx.listener(move |this, _, _, cx| {
+                                                    let id = fid_mode_confirm.clone();
+                                                    this.run_feature_manager_action(
+                                                        move |fm, now_ms| {
+                                                            fm.update_feature(
+                                                                &id,
+                                                                UpdateFeatureInput {
+                                                                    advance_mode: Some(
+                                                                        FeatureAdvanceMode::Confirm,
+                                                                    ),
+                                                                    ..Default::default()
+                                                                },
+                                                                now_ms,
+                                                            )
+                                                            .map(|v| Some(v.feature.id))
+                                                        },
+                                                        |_, _, _| {},
+                                                        cx,
+                                                    );
+                                                }))
+                                            },
+                                        ),
+                                    )
+                                    .child(
+                                        segment_chip(
+                                            "feat-detail-mode-auto",
+                                            "Auto",
+                                            feature.advance_mode == FeatureAdvanceMode::Auto,
+                                            p,
+                                        )
+                                        .when(
+                                            !busy,
+                                            |el| {
+                                                el.on_click(cx.listener(move |this, _, _, cx| {
+                                                    let id = fid_mode_auto.clone();
+                                                    this.run_feature_manager_action(
+                                                        move |fm, now_ms| {
+                                                            fm.update_feature(
+                                                                &id,
+                                                                UpdateFeatureInput {
+                                                                    advance_mode: Some(
+                                                                        FeatureAdvanceMode::Auto,
+                                                                    ),
+                                                                    ..Default::default()
+                                                                },
+                                                                now_ms,
+                                                            )
+                                                            .map(|v| Some(v.feature.id))
+                                                        },
+                                                        |_, _, _| {},
+                                                        cx,
+                                                    );
+                                                }))
+                                            },
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_muted)
+                                            .child("Auto-Approve"),
+                                    )
+                                    .child(
+                                        ui_kit::toggle_switch(
+                                            "feat-detail-auto-approve",
+                                            feature.auto_approve,
+                                            p,
+                                        )
+                                        .when(
+                                            !busy,
+                                            |el| {
+                                                el.on_click(cx.listener(move |this, _, _, cx| {
+                                                    let id = fid_auto_approve.clone();
+                                                    this.run_feature_manager_action(
+                                                        move |fm, now_ms| {
+                                                            fm.update_feature(
+                                                                &id,
+                                                                UpdateFeatureInput {
+                                                                    auto_approve: Some(next_aa),
+                                                                    ..Default::default()
+                                                                },
+                                                                now_ms,
+                                                            )
+                                                            .map(|v| Some(v.feature.id))
+                                                        },
+                                                        |_, _, _| {},
+                                                        cx,
+                                                    );
+                                                }))
+                                            },
+                                        ),
+                                    ),
+                            ),
+                    ),
+            )
+            .when(detail_agent_open, |el| {
+                let target_fid = fid_agent_menu.clone();
+                el.child(self.render_agent_picker_menu(
+                    "feat-detail-agent-opt",
+                    false,
+                    Some(&feature.default_agent),
+                    p,
+                    move |this, picked, cx| {
+                        if let Some(ag) = picked {
+                            let id = target_fid.clone();
                             this.run_feature_manager_action(
                                 move |fm, now_ms| {
                                     fm.update_feature(
                                         &id,
                                         UpdateFeatureInput {
-                                            default_model: Some(model_val),
+                                            default_agent: Some(ag),
+                                            default_model: Some(String::new()),
                                             ..Default::default()
                                         },
                                         now_ms,
@@ -2067,142 +2543,39 @@ impl AgentDeskView {
                                 |_, _, _| {},
                                 cx,
                             );
-                        }))
-                    }),
-                );
-            }
-        }
-
-        let settings_card = div()
-            .p(px(12.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(p.border_hairline)
-            .bg(p.bg_card)
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(p.text_muted)
-                                    .child("Mode:"),
-                            )
-                            .child(
-                                segment_chip(
-                                    "feat-detail-mode-confirm",
-                                    "Confirm",
-                                    feature.advance_mode == FeatureAdvanceMode::Confirm,
-                                    p,
+                        }
+                    },
+                    cx,
+                ))
+            })
+            .when(detail_model_open, |el| {
+                let target_fid = fid_model_menu.clone();
+                el.child(self.render_model_picker_menu(
+                    "feat-detail-model-opt",
+                    &feature.default_agent,
+                    &feature.default_model,
+                    p,
+                    move |this, model_val, cx| {
+                        let id = target_fid.clone();
+                        this.run_feature_manager_action(
+                            move |fm, now_ms| {
+                                fm.update_feature(
+                                    &id,
+                                    UpdateFeatureInput {
+                                        default_model: Some(model_val),
+                                        ..Default::default()
+                                    },
+                                    now_ms,
                                 )
-                                .when(!busy, |el| {
-                                    el.on_click(cx.listener(move |this, _, _, cx| {
-                                        let id = fid_mode_confirm.clone();
-                                        this.run_feature_manager_action(
-                                            move |fm, now_ms| {
-                                                fm.update_feature(
-                                                    &id,
-                                                    UpdateFeatureInput {
-                                                        advance_mode: Some(
-                                                            FeatureAdvanceMode::Confirm,
-                                                        ),
-                                                        ..Default::default()
-                                                    },
-                                                    now_ms,
-                                                )
-                                                .map(|v| Some(v.feature.id))
-                                            },
-                                            |_, _, _| {},
-                                            cx,
-                                        );
-                                    }))
-                                }),
-                            )
-                            .child(
-                                segment_chip(
-                                    "feat-detail-mode-auto",
-                                    "Auto",
-                                    feature.advance_mode == FeatureAdvanceMode::Auto,
-                                    p,
-                                )
-                                .when(!busy, |el| {
-                                    el.on_click(cx.listener(move |this, _, _, cx| {
-                                        let id = fid_mode_auto.clone();
-                                        this.run_feature_manager_action(
-                                            move |fm, now_ms| {
-                                                fm.update_feature(
-                                                    &id,
-                                                    UpdateFeatureInput {
-                                                        advance_mode: Some(
-                                                            FeatureAdvanceMode::Auto,
-                                                        ),
-                                                        ..Default::default()
-                                                    },
-                                                    now_ms,
-                                                )
-                                                .map(|v| Some(v.feature.id))
-                                            },
-                                            |_, _, _| {},
-                                            cx,
-                                        );
-                                    }))
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(p.text_muted)
-                                    .child("Auto-Approve"),
-                            )
-                            .child(
-                                ui_kit::toggle_switch(
-                                    "feat-detail-auto-approve",
-                                    feature.auto_approve,
-                                    p,
-                                )
-                                .when(!busy, |el| {
-                                    el.on_click(cx.listener(move |this, _, _, cx| {
-                                        let id = fid_auto_approve.clone();
-                                        this.run_feature_manager_action(
-                                            move |fm, now_ms| {
-                                                fm.update_feature(
-                                                    &id,
-                                                    UpdateFeatureInput {
-                                                        auto_approve: Some(next_aa),
-                                                        ..Default::default()
-                                                    },
-                                                    now_ms,
-                                                )
-                                                .map(|v| Some(v.feature.id))
-                                            },
-                                            |_, _, _| {},
-                                            cx,
-                                        );
-                                    }))
-                                }),
-                            ),
-                    ),
-            )
-            .child(agent_chips)
-            .when(!models.is_empty(), |el| el.child(model_chips));
+                                .map(|v| Some(v.feature.id))
+                            },
+                            |_, _, _| {},
+                            cx,
+                        );
+                    },
+                    cx,
+                ))
+            });
 
         // Collapsible Requirement section
         let req_section = self.render_requirement_section(view, busy, p, cx);
@@ -2445,8 +2818,13 @@ impl AgentDeskView {
             );
 
         if let Some(draft) = editor_for_this {
-            section =
-                section.child(self.render_task_editor_card(draft.task_id.is_some(), busy, p, cx));
+            section = section.child(self.render_task_editor_card(
+                &feature.default_agent,
+                draft.task_id.is_some(),
+                busy,
+                p,
+                cx,
+            ));
         }
 
         if feature.tasks.is_empty() {
@@ -2486,6 +2864,7 @@ impl AgentDeskView {
 
     fn render_task_editor_card(
         &self,
+        feature_default_agent: &AgentType,
         is_edit: bool,
         busy: bool,
         p: &ThemeTokens,
@@ -2505,80 +2884,57 @@ impl AgentDeskView {
             .map(|d| d.model.clone())
             .unwrap_or_default();
 
-        let mut agent_row = div().flex().flex_wrap().items_center().gap(px(4.0)).child(
-            segment_chip(
-                "feat-task-agent-inherit",
-                "Inherit",
-                selected_agent.is_none(),
-                p,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(ref mut d) = this.state.features.task_editor {
-                    d.agent_type = None;
-                    d.model.clear();
-                }
-                cx.notify();
-            })),
-        );
-        for (idx, agent) in INTEGRATED_CODING_AGENTS.iter().enumerate() {
-            let active = selected_agent.as_ref() == Some(agent);
-            let next_ag = agent.clone();
-            agent_row = agent_row.child(
-                segment_chip(
-                    gpui::ElementId::named_usize("feat-task-agent", idx),
-                    agent.display_name(),
-                    active,
-                    p,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(ref mut d) = this.state.features.task_editor {
-                        d.agent_type = Some(next_ag.clone());
-                        d.model.clear();
-                    }
-                    cx.notify();
-                })),
-            );
-        }
+        let effective_agent =
+            effective_task_editor_agent(selected_agent.as_ref(), feature_default_agent);
+        let models = self.state.models_for_agent(effective_agent);
+        let agent_menu_open = self.state.features.open_menu == FeatureMenuState::TaskAgentPicker;
+        let model_menu_open = self.state.features.open_menu == FeatureMenuState::TaskModelPicker;
 
-        let models = selected_agent
-            .as_ref()
-            .map(|a| self.state.models_for_agent(a))
-            .unwrap_or(&[]);
-        let mut model_row = div().flex().flex_wrap().items_center().gap(px(4.0));
-        if !models.is_empty() {
-            model_row = model_row.child(
-                segment_chip(
-                    "feat-task-model-default",
-                    "Default",
-                    selected_model.trim().is_empty(),
-                    p,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(ref mut d) = this.state.features.task_editor {
-                        d.model.clear();
-                    }
-                    cx.notify();
-                })),
-            );
-            for (idx, m) in models.iter().take(MODEL_CHIP_CAP).enumerate() {
-                let mid = m.id.clone();
-                let active = selected_model == mid;
-                model_row = model_row.child(
-                    segment_chip(
-                        gpui::ElementId::named_usize("feat-task-model", idx),
-                        short_model_label(&mid),
-                        active,
-                        p,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(ref mut d) = this.state.features.task_editor {
-                            d.model = mid.clone();
-                        }
-                        cx.notify();
-                    })),
-                );
-            }
-        }
+        let agent_label = match selected_agent {
+            Some(ref ag) => ag.display_name().to_string(),
+            None => format!("Inherit ({})", feature_default_agent.display_name()),
+        };
+        let agent_icon = match selected_agent {
+            Some(ref ag) => agent_logo(ag, p.text_secondary, px(13.0)).into_any_element(),
+            None => icon(IconName::Layers, p.text_muted, px(13.0)).into_any_element(),
+        };
+        let model_label = resolve_selected_model_label(&selected_model, models);
+
+        let agent_trigger = dropdown_trigger(
+            "feat-task-agent-trigger",
+            agent_icon,
+            agent_label,
+            agent_menu_open,
+            busy,
+            p,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when(!busy, |el| {
+            el.on_click(cx.listener(|this, _, _, cx| {
+                this.state
+                    .features
+                    .toggle_menu(FeatureMenuState::TaskAgentPicker);
+                cx.notify();
+            }))
+        });
+
+        let model_trigger = dropdown_trigger(
+            "feat-task-model-trigger",
+            icon(IconName::Cpu, p.text_muted, px(13.0)).into_any_element(),
+            model_label,
+            model_menu_open,
+            busy,
+            p,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when(!busy, |el| {
+            el.on_click(cx.listener(|this, _, _, cx| {
+                this.state
+                    .features
+                    .toggle_menu(FeatureMenuState::TaskModelPicker);
+                cx.notify();
+            }))
+        });
 
         div()
             .p(px(12.0))
@@ -2588,47 +2944,122 @@ impl AgentDeskView {
             .bg(p.bg_card)
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_primary)
-                    .child(if is_edit { "Edit Task" } else { "Add Task" }),
-            )
-            .child(self.feat_task_title_input.clone())
-            .child(self.feat_task_desc_input.clone())
-            .child(agent_row)
-            .when(!models.is_empty(), |el| el.child(model_row))
+            .gap(px(9.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_end()
-                    .gap(px(6.0))
+                    .justify_between()
                     .child(
-                        compact_button("feat-task-cancel-btn", "Cancel", false, false, false, p)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.features.close_task_editor();
-                                cx.notify();
-                            })),
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(if is_edit { "Edit Task" } else { "Add Task" }),
                     )
                     .child(
-                        compact_button(
-                            "feat-task-save-btn",
-                            if is_edit { "Save Task" } else { "Add Task" },
-                            true,
+                        ui_kit::icon_button(
+                            "feat-task-close-btn",
+                            IconName::X,
+                            px(22.0),
+                            px(13.0),
                             false,
-                            busy,
                             p,
                         )
-                        .when(!busy, |btn| {
-                            btn.on_click(cx.listener(|this, _, _, cx| {
-                                this.submit_task_editor(cx);
-                            }))
-                        }),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.features.close_task_editor();
+                            cx.notify();
+                        })),
                     ),
             )
+            .child(self.feat_task_title_input.clone())
+            .child(self.feat_task_desc_input.clone())
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(agent_trigger)
+                            .child(model_trigger),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                compact_button(
+                                    "feat-task-cancel-btn",
+                                    "Cancel",
+                                    false,
+                                    false,
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.state.features.close_task_editor();
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                compact_button(
+                                    "feat-task-save-btn",
+                                    if is_edit { "Save Task" } else { "Add Task" },
+                                    true,
+                                    false,
+                                    busy,
+                                    p,
+                                )
+                                .when(!busy, |btn| {
+                                    btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_task_editor(cx);
+                                    }))
+                                }),
+                            ),
+                    ),
+            )
+            .when(agent_menu_open, |el| {
+                el.child(self.render_agent_picker_menu(
+                    "feat-task-agent-opt",
+                    true,
+                    selected_agent.as_ref(),
+                    p,
+                    |this, picked, _cx| {
+                        if let Some(ref mut d) = this.state.features.task_editor
+                            && d.agent_type != picked
+                        {
+                            d.agent_type = picked;
+                            d.model.clear();
+                        }
+                    },
+                    cx,
+                ))
+            })
+            .when(model_menu_open, |el| {
+                el.child(self.render_model_picker_menu(
+                    "feat-task-model-opt",
+                    effective_agent,
+                    &selected_model,
+                    p,
+                    |this, model_val, _cx| {
+                        if let Some(ref mut d) = this.state.features.task_editor {
+                            d.model = model_val;
+                        }
+                    },
+                    cx,
+                ))
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2649,6 +3080,8 @@ impl AgentDeskView {
         let is_doing = task.status == FeatureTaskStatus::Doing;
         let locked = busy || is_doing;
         let tone = task_status_tone(task.status);
+        let has_session = !task.latest_session_id.trim().is_empty();
+        let menu_open = self.state.features.open_menu == FeatureMenuState::TaskActions(tid.clone());
 
         let override_label = match (&task.agent_type, task.model.trim()) {
             (Some(ag), "") => Some(ag.display_name().to_string()),
@@ -2657,12 +3090,8 @@ impl AgentDeskView {
             _ => None,
         };
 
-        let mut actions = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(4.0))
-            .flex_shrink_0();
+        let mut actions = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
+
         if !feature.confirmed {
             let can_up = idx > 0 && !locked;
             let can_down = idx.saturating_add(1) < all_task_ids.len() && !locked;
@@ -2721,106 +3150,282 @@ impl AgentDeskView {
                 );
             }
         } else {
-            let run_disabled = !can_run_task_row(locked, is_run_busy, task.status);
-            let run_fid = fid.clone();
-            let run_tid = tid.clone();
-            actions = actions.child(
-                compact_button(
-                    gpui::ElementId::Name(format!("feat-task-run-{tid}").into()),
-                    "Run",
+            // Single primary contextual action button.
+            match task.status {
+                FeatureTaskStatus::Failed | FeatureTaskStatus::Reopen | FeatureTaskStatus::Todo => {
+                    let run_disabled = !can_run_task_row(locked, is_run_busy, task.status);
+                    let run_fid = fid.clone();
+                    let run_tid = tid.clone();
+                    let is_retry = matches!(
+                        task.status,
+                        FeatureTaskStatus::Failed | FeatureTaskStatus::Reopen
+                    );
+                    actions = actions.child(
+                        compact_button(
+                            gpui::ElementId::Name(format!("feat-task-run-{tid}").into()),
+                            task_row_primary_run_label(task.status),
+                            is_retry,
+                            false,
+                            run_disabled,
+                            p,
+                        )
+                        .when(!run_disabled, |btn| {
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                let id = run_fid.clone();
+                                let t = run_tid.clone();
+                                this.run_feature_manager_action(
+                                    move |fm, now_ms| {
+                                        fm.run_task(&id, &t, None, now_ms)
+                                            .map(|v| Some(v.feature.id))
+                                    },
+                                    |_, _, _| {},
+                                    cx,
+                                );
+                            }))
+                        }),
+                    );
+                }
+                FeatureTaskStatus::Review if !is_checkpoint_task => {
+                    let done_disabled = !can_edit_task_status_row(locked, is_checkpoint_task);
+                    let done_fid = fid.clone();
+                    let done_tid = tid.clone();
+                    actions = actions.child(
+                        compact_button(
+                            gpui::ElementId::Name(format!("feat-task-done-primary-{tid}").into()),
+                            "Done",
+                            true,
+                            false,
+                            done_disabled,
+                            p,
+                        )
+                        .when(!done_disabled, |btn| {
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                let id = done_fid.clone();
+                                let t = done_tid.clone();
+                                this.run_feature_manager_action(
+                                    move |fm, now_ms| {
+                                        fm.update_task(
+                                            &id,
+                                            &t,
+                                            UpdateTaskInput {
+                                                status: Some(FeatureTaskStatus::Done),
+                                                ..Default::default()
+                                            },
+                                            now_ms,
+                                        )
+                                        .map(|v| Some(v.feature.id))
+                                    },
+                                    |_, _, _| {},
+                                    cx,
+                                );
+                            }))
+                        }),
+                    );
+                }
+                _ => {}
+            }
+
+            if has_session {
+                let sid_chat = task.latest_session_id.clone();
+                actions = actions.child(
+                    compact_button(
+                        gpui::ElementId::Name(format!("feat-task-chat-{tid}").into()),
+                        "Chat",
+                        false,
+                        false,
+                        false,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.handle_open_feature_session(&sid_chat, false, window, cx);
+                    })),
+                );
+            }
+        }
+
+        // Single overflow `⋯` button per task row.
+        let menu_tid = tid.clone();
+        actions = actions.child(
+            ui_kit::icon_button(
+                gpui::ElementId::Name(format!("feat-task-more-{tid}").into()),
+                IconName::MoreHorizontal,
+                px(26.0),
+                px(14.0),
+                menu_open,
+                p,
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.state
+                    .features
+                    .toggle_menu(FeatureMenuState::TaskActions(menu_tid.clone()));
+                cx.notify();
+            })),
+        );
+
+        let mut card = div()
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(if menu_open {
+                p.accent_primary
+            } else if task.status == FeatureTaskStatus::Review {
+                p.accent_amber_border
+            } else if task.status == FeatureTaskStatus::Failed {
+                p.status_negative_border
+            } else {
+                p.border_hairline
+            })
+            .bg(p.bg_card)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .items_start()
+                            .gap(px(9.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .mt(px(1.0))
+                                    .w(px(22.0))
+                                    .h(px(20.0))
+                                    .rounded(px(5.0))
+                                    .bg(p.bg_raised)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.5))
+                                    .font_family("Menlo")
+                                    .text_color(p.text_muted)
+                                    .child(format!("{:02}", idx.saturating_add(1))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.text_primary)
+                                                    .child(task.title.clone()),
+                                            )
+                                            .child(status_badge(
+                                                feature_task_status_label(task.status),
+                                                tone,
+                                                p,
+                                            ))
+                                            .when_some(override_label, |el, lbl| {
+                                                el.child(status_badge(lbl, FeatureTone::Accent, p))
+                                            }),
+                                    )
+                                    .when(!task.description.trim().is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .line_height(px(17.0))
+                                                .text_color(p.text_secondary)
+                                                .child(task.description.clone()),
+                                        )
+                                    })
+                                    .when(!task.last_error.trim().is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .mt(px(2.0))
+                                                .px(px(8.0))
+                                                .py(px(5.0))
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(p.status_negative_border)
+                                                .bg(p.status_negative_surface)
+                                                .text_size(px(11.5))
+                                                .text_color(p.status_negative_ink)
+                                                .child(task.last_error.clone()),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(actions),
+            );
+
+        if menu_open {
+            let mut menu = div()
+                .w_full()
+                .p(px(4.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(p.border_strong)
+                .bg(ui_kit::popover_menu_bg(p))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+            let edit_fid = fid.clone();
+            let edit_task = task.clone();
+            menu = menu.child(
+                task_menu_item(
+                    gpui::ElementId::Name(format!("feat-task-menu-edit-{tid}").into()),
+                    "Edit task",
+                    IconName::Pencil,
                     false,
-                    false,
-                    run_disabled,
+                    locked,
                     p,
                 )
-                .when(!run_disabled, |btn| {
-                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                        let id = run_fid.clone();
-                        let t = run_tid.clone();
-                        this.run_feature_manager_action(
-                            move |fm, now_ms| {
-                                fm.run_task(&id, &t, None, now_ms)
-                                    .map(|v| Some(v.feature.id))
-                            },
-                            |_, _, _| {},
-                            cx,
-                        );
+                .when(!locked, |el| {
+                    el.on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_task_editor_for_edit(edit_fid.clone(), &edit_task, cx);
                     }))
                 }),
             );
 
-            if !task.latest_session_id.trim().is_empty() {
-                let sid_chat = task.latest_session_id.clone();
-                let sid_diff = task.latest_session_id.clone();
-                actions = actions
-                    .child(
-                        compact_button(
-                            gpui::ElementId::Name(format!("feat-task-chat-{tid}").into()),
-                            "Chat",
-                            false,
-                            false,
-                            false,
-                            p,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.handle_open_feature_session(&sid_chat, false, window, cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        compact_button(
-                            gpui::ElementId::Name(format!("feat-task-diff-{tid}").into()),
-                            "Diff",
-                            false,
-                            false,
-                            false,
-                            p,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.handle_open_feature_session(&sid_diff, true, window, cx);
-                            },
-                        )),
-                    );
-            }
-
-            let status_disabled = !can_edit_task_status_row(locked, is_checkpoint_task);
-            for (label, target) in [
-                ("Done", FeatureTaskStatus::Done),
-                ("Reopen", FeatureTaskStatus::Reopen),
-                ("Todo", FeatureTaskStatus::Todo),
-            ] {
-                if task.status == target {
-                    continue;
-                }
-                let st_fid = fid.clone();
-                let st_tid = tid.clone();
-                actions = actions.child(
-                    compact_button(
-                        gpui::ElementId::Name(format!("feat-task-status-{label}-{tid}").into()),
-                        label,
+            if feature.confirmed {
+                let run_disabled = !can_run_task_row(locked, is_run_busy, task.status);
+                let run_fid = fid.clone();
+                let run_tid = tid.clone();
+                let run_label = if has_session {
+                    "Retry in same session"
+                } else {
+                    "Run task"
+                };
+                menu = menu.child(
+                    task_menu_item(
+                        gpui::ElementId::Name(format!("feat-task-menu-run-{tid}").into()),
+                        run_label,
+                        IconName::RotateCcw,
                         false,
-                        false,
-                        status_disabled,
+                        run_disabled,
                         p,
                     )
-                    .when(!status_disabled, |btn| {
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
-                            let id = st_fid.clone();
-                            let t = st_tid.clone();
+                    .when(!run_disabled, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.features.close_menu();
+                            let id = run_fid.clone();
+                            let t = run_tid.clone();
                             this.run_feature_manager_action(
                                 move |fm, now_ms| {
-                                    fm.update_task(
-                                        &id,
-                                        &t,
-                                        UpdateTaskInput {
-                                            status: Some(target),
-                                            ..Default::default()
-                                        },
-                                        now_ms,
-                                    )
-                                    .map(|v| Some(v.feature.id))
+                                    fm.run_task(&id, &t, None, now_ms)
+                                        .map(|v| Some(v.feature.id))
                                 },
                                 |_, _, _| {},
                                 cx,
@@ -2828,40 +3433,91 @@ impl AgentDeskView {
                         }))
                     }),
                 );
-            }
-        }
 
-        let edit_fid = fid.clone();
-        let edit_task = task.clone();
-        let del_fid = fid.clone();
-        let del_tid = tid.clone();
-        actions = actions
-            .child(
-                compact_button(
-                    gpui::ElementId::Name(format!("feat-task-edit-{tid}").into()),
-                    "Edit",
-                    false,
-                    false,
-                    locked,
-                    p,
-                )
-                .when(!locked, |btn| {
-                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_task_editor_for_edit(edit_fid.clone(), &edit_task, cx);
-                    }))
-                }),
-            )
-            .child(
-                compact_button(
-                    gpui::ElementId::Name(format!("feat-task-del-{tid}").into()),
-                    "Delete",
-                    false,
+                if has_session {
+                    let sid_diff = task.latest_session_id.clone();
+                    menu = menu.child(
+                        task_menu_item(
+                            gpui::ElementId::Name(format!("feat-task-menu-diff-{tid}").into()),
+                            "View diff",
+                            IconName::FileDiff,
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.state.features.close_menu();
+                                this.handle_open_feature_session(&sid_diff, true, window, cx);
+                            },
+                        )),
+                    );
+                }
+
+                let status_disabled = !can_edit_task_status_row(locked, is_checkpoint_task);
+                menu = menu.child(ui_kit::menu_divider(p));
+                for (label, target, ic) in [
+                    ("Mark done", FeatureTaskStatus::Done, IconName::CheckCircle),
+                    ("Reopen", FeatureTaskStatus::Reopen, IconName::RotateCcw),
+                    ("Move to todo", FeatureTaskStatus::Todo, IconName::CircleDot),
+                ] {
+                    if task.status == target {
+                        continue;
+                    }
+                    let st_fid = fid.clone();
+                    let st_tid = tid.clone();
+                    menu = menu.child(
+                        task_menu_item(
+                            gpui::ElementId::Name(
+                                format!("feat-task-menu-status-{label}-{tid}").into(),
+                            ),
+                            label,
+                            ic,
+                            false,
+                            status_disabled,
+                            p,
+                        )
+                        .when(!status_disabled, |el| {
+                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.features.close_menu();
+                                let id = st_fid.clone();
+                                let t = st_tid.clone();
+                                this.run_feature_manager_action(
+                                    move |fm, now_ms| {
+                                        fm.update_task(
+                                            &id,
+                                            &t,
+                                            UpdateTaskInput {
+                                                status: Some(target),
+                                                ..Default::default()
+                                            },
+                                            now_ms,
+                                        )
+                                        .map(|v| Some(v.feature.id))
+                                    },
+                                    |_, _, _| {},
+                                    cx,
+                                );
+                            }))
+                        }),
+                    );
+                }
+            }
+
+            let del_fid = fid.clone();
+            let del_tid = tid.clone();
+            menu = menu.child(ui_kit::menu_divider(p)).child(
+                task_menu_item(
+                    gpui::ElementId::Name(format!("feat-task-menu-del-{tid}").into()),
+                    "Delete task",
+                    IconName::Trash,
                     true,
                     locked,
                     p,
                 )
-                .when(!locked, |btn| {
-                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                .when(!locked, |el| {
+                    el.on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.features.close_menu();
                         let id = del_fid.clone();
                         let t = del_tid.clone();
                         this.run_feature_manager_action(
@@ -2875,81 +3531,8 @@ impl AgentDeskView {
                 }),
             );
 
-        let mut card = div()
-            .p(px(12.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(if task.status == FeatureTaskStatus::Review {
-                p.accent_amber_border
-            } else {
-                p.border_hairline
-            })
-            .bg(p.bg_card)
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_start()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(200.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .font_family("Menlo")
-                                            .text_color(p.text_muted)
-                                            .child(format!("{}.", idx.saturating_add(1))),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text_primary)
-                                            .child(task.title.clone()),
-                                    )
-                                    .child(status_badge(
-                                        feature_task_status_label(task.status),
-                                        tone,
-                                        p,
-                                    ))
-                                    .when_some(override_label, |el, lbl| {
-                                        el.child(status_badge(lbl, FeatureTone::Accent, p))
-                                    }),
-                            )
-                            .when(!task.description.trim().is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(p.text_secondary)
-                                        .child(task.description.clone()),
-                                )
-                            })
-                            .when(!task.last_error.trim().is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(p.status_negative_ink)
-                                        .child(format!("Error: {}", task.last_error)),
-                                )
-                            }),
-                    )
-                    .child(actions),
-            );
+            card = card.child(menu);
+        }
 
         if task.status == FeatureTaskStatus::Review {
             card = card.child(self.render_inline_confirm_card(
@@ -3170,7 +3753,7 @@ impl AgentDeskView {
                             gpui::ElementId::Name(
                                 format!("feat-review-rerun-btn-{tid_key}").into(),
                             ),
-                            "Re-run Task",
+                            "Retry (Same Session)",
                             false,
                             false,
                             disabled,

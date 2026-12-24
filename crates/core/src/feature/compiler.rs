@@ -91,6 +91,70 @@ pub fn build_task_prompt(
     prompt
 }
 
+/// Builds a concise follow-up prompt when retrying or re-running a [`FeatureTask`] inside its
+/// existing session after an error or task edit.
+pub fn build_task_retry_prompt(
+    feature: &Feature,
+    task: &FeatureTask,
+    include_prev_output: bool,
+) -> String {
+    let mut prompt = String::new();
+    let feat_title = feature.title.trim();
+
+    prompt.push_str(
+        "You are retrying this task in the same session. Review the updated task details below",
+    );
+    if !feat_title.is_empty() {
+        prompt.push_str(" for feature \"");
+        prompt.push_str(feat_title);
+        prompt.push('"');
+    }
+    prompt.push_str(", address any issue from the previous attempt, and complete the task.\n");
+
+    let last_error = task.last_error.trim();
+    if !last_error.is_empty() {
+        prompt.push_str("\nPrevious Error:\n");
+        prompt.push_str(last_error);
+        prompt.push('\n');
+    }
+
+    prompt.push_str("\nUpdated Task:\n");
+    prompt.push_str(task.title.trim());
+    prompt.push('\n');
+
+    let description = task.description.trim();
+    if !description.is_empty() {
+        prompt.push_str("\nDetails:\n");
+        prompt.push_str(description);
+        prompt.push('\n');
+    }
+
+    let criteria: Vec<&str> = task
+        .acceptance_criteria
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !criteria.is_empty() {
+        prompt.push_str("\nAcceptance Criteria:\n");
+        for item in criteria {
+            prompt.push_str("- ");
+            prompt.push_str(item);
+            prompt.push('\n');
+        }
+    }
+
+    if include_prev_output {
+        prompt.push_str("\nPrevious Task Output:\n{{prev_output}}\n");
+    }
+
+    prompt.push_str(
+        "\nWhen finished, provide a brief summary of the files you modified and the verification checks you ran.\n",
+    );
+
+    prompt
+}
+
 /// Compiles all pending (`Todo`, `Reopen`, `Failed`) tasks of a confirmed [`Feature`]
 /// into a sequential [`StartRunInput`] for [`crate::workflow::WorkflowEngine`].
 ///
@@ -269,12 +333,28 @@ fn append_task_steps(
         .clone()
         .unwrap_or_else(|| feature.default_agent.clone());
 
+    let existing_session_id = task.latest_session_id.trim();
+    let (session_mode, target_session_id, prompt) = if !existing_session_id.is_empty() {
+        (
+            WorkflowSessionMode::Existing,
+            existing_session_id.to_string(),
+            build_task_retry_prompt(feature, task, include_prev_output),
+        )
+    } else {
+        (
+            WorkflowSessionMode::New,
+            String::new(),
+            build_task_prompt(feature, task, include_prev_output),
+        )
+    };
+
     steps.push(status_step(task, "doing"));
     steps.push(WorkflowStepSpec {
         title: truncate_step_title(task.title.trim()),
         kind: WorkflowStepKind::AgentPrompt,
-        prompt: build_task_prompt(feature, task, include_prev_output),
-        session_mode: Some(WorkflowSessionMode::New),
+        prompt,
+        session_mode: Some(session_mode),
+        target_session_id,
         agent_type: Some(agent_type),
         model,
         task_id: task.id.clone(),
@@ -556,5 +636,45 @@ mod tests {
 
         let chained_prompt = build_task_prompt(&feature, &current, true);
         assert!(chained_prompt.contains("{{prev_output}}"));
+    }
+
+    #[test]
+    fn compile_reuses_existing_session_for_previously_run_tasks() {
+        let mut failed = make_task("t1", "Fix parser", FeatureTaskStatus::Failed, 0);
+        failed.latest_session_id = "sess-old-1".to_string();
+        failed.last_error = "Unit test failed on line 42".to_string();
+        failed.description = "Updated description after edit".to_string();
+
+        let fresh = make_task("t2", "Add docs", FeatureTaskStatus::Todo, 1);
+        let feature = make_feature(vec![failed, fresh]);
+
+        // Single task rerun reuses existing session and includes updated details + error.
+        let single = compile_single_task_run(&feature, "t1", FeatureAdvanceMode::Auto).unwrap();
+        assert_eq!(
+            single.steps[1].session_mode,
+            Some(WorkflowSessionMode::Existing)
+        );
+        assert_eq!(single.steps[1].target_session_id, "sess-old-1");
+        assert!(single.steps[1].prompt.contains("same session"));
+        assert!(
+            single.steps[1]
+                .prompt
+                .contains("Unit test failed on line 42")
+        );
+        assert!(
+            single.steps[1]
+                .prompt
+                .contains("Updated description after edit")
+        );
+
+        // Feature rerun reuses existing session for t1 and starts a new session for fresh t2.
+        let batch = compile_feature_run(&feature, FeatureAdvanceMode::Auto, None).unwrap();
+        assert_eq!(
+            batch.steps[1].session_mode,
+            Some(WorkflowSessionMode::Existing)
+        );
+        assert_eq!(batch.steps[1].target_session_id, "sess-old-1");
+        assert_eq!(batch.steps[4].session_mode, Some(WorkflowSessionMode::New));
+        assert!(batch.steps[4].target_session_id.is_empty());
     }
 }
