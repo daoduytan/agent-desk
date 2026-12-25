@@ -3,6 +3,7 @@ pub mod dag;
 pub mod engine;
 pub mod models;
 pub mod store;
+pub mod supervisor;
 
 use std::fmt;
 
@@ -11,6 +12,7 @@ pub use dag::*;
 pub use engine::*;
 pub use models::*;
 pub use store::*;
+pub use supervisor::*;
 
 use crate::models::CoreError;
 
