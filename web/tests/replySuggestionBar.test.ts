@@ -90,6 +90,10 @@ test("shouldShowReplySuggestions allows clean idle state and enforces all guards
     false
   );
   assert.equal(
+    shouldShowReplySuggestions(makeBaseInput({ pickerOpen: true })),
+    false
+  );
+  assert.equal(
     shouldShowReplySuggestions(
       makeBaseInput({ dismissedMessageKey: "s1:m1:3" })
     ),

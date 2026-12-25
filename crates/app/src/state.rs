@@ -3884,9 +3884,16 @@ impl WorkspaceState {
             return None;
         }
         if self.waiting_subagents_hints.contains(&session.id)
-            || self.pending_permissions.contains_key(&session.id)
+            || self.effective_waiting_subagents(session)
+            || self
+                .pending_permissions
+                .values()
+                .any(|perm| perm.belongs_to_session(&session.id))
             || self.dispatching_manual_sessions.contains(&session.id)
+            || self.dispatching_queued_sessions.contains(&session.id)
             || self.prompt_mention_popup.is_open()
+            || self.skill_picker_open
+            || self.voice.listening
         {
             return None;
         }
@@ -19653,9 +19660,9 @@ mod tests {
         );
         state.queued_prompts.clear();
 
-        // Pending permission hides suggestions
+        // Pending permission keyed by perm_id (matching production) hides suggestions
         state.pending_permissions.insert(
-            sess.id.clone(),
+            "perm-1".to_string(),
             PendingPermissionInfo {
                 id: "perm-1".to_string(),
                 session_id: sess.id.clone(),
@@ -19674,6 +19681,40 @@ mod tests {
                 .is_none()
         );
         state.pending_permissions.clear();
+
+        // Effective waiting subagents hides suggestions even without hint set
+        let mut waiting_sub = sess.clone();
+        waiting_sub.waiting_subagents = true;
+        assert!(
+            state
+                .active_reply_suggestions(&waiting_sub, &messages, true)
+                .is_none()
+        );
+
+        // Skill picker, voice listening, and dispatching queued session hide suggestions
+        state.skill_picker_open = true;
+        assert!(
+            state
+                .active_reply_suggestions(&sess, &messages, true)
+                .is_none()
+        );
+        state.skill_picker_open = false;
+
+        state.voice.listening = true;
+        assert!(
+            state
+                .active_reply_suggestions(&sess, &messages, true)
+                .is_none()
+        );
+        state.voice.listening = false;
+
+        state.dispatching_queued_sessions.insert(sess.id.clone());
+        assert!(
+            state
+                .active_reply_suggestions(&sess, &messages, true)
+                .is_none()
+        );
+        state.dispatching_queued_sessions.clear();
 
         // Running status hides suggestions
         let mut running = sess.clone();

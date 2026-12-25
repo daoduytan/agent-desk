@@ -181,7 +181,9 @@ fn strip_fenced_code_blocks(raw: &str) -> String {
         let first = trimmed_start.chars().next();
         if let Some(ch @ ('`' | '~')) = first {
             let len = trimmed_start.chars().take_while(|c| *c == ch).count();
-            if len >= 3 {
+            let rest_of_line = &trimmed_start[len.saturating_mul(ch.len_utf8())..];
+            // Per CommonMark §4.5, backtick fence info strings cannot contain backticks.
+            if len >= 3 && (ch == '~' || !rest_of_line.contains('`')) {
                 open_char = Some(ch);
                 open_len = len;
                 out.push("");
@@ -613,6 +615,13 @@ fn is_change_seeking_question(text: &str) -> bool {
             "có cần điều chỉnh",
             "có cần chỉnh sửa",
             "có cần sửa thêm",
+            "có cần sửa",
+            "có cần đổi",
+            "có cần chỉnh",
+            "muốn chỉnh sửa",
+            "tweak anything",
+            "something to change",
+            "change something",
         ],
     )
 }
@@ -694,7 +703,6 @@ fn strip_leading_heading_or_bullet(line: &str) -> &str {
 
 fn parse_labeled_option(line: &str, line_index: usize) -> Option<ParsedOptionItem> {
     let s = strip_leading_heading_or_bullet(line);
-    let lower = s.to_lowercase();
     const LABELS: &[&str] = &[
         "phương án",
         "phuong an",
@@ -708,8 +716,10 @@ fn parse_labeled_option(line: &str, line_index: usize) -> Option<ParsedOptionIte
         "cach",
         "way",
     ];
-    let prefix = LABELS.iter().find(|lbl| lower.starts_with(**lbl))?;
-    let after_prefix = &s[prefix.len()..];
+    let (prefix_end, _) = LABELS
+        .iter()
+        .find_map(|lbl| match_prefix_case_insensitive(s, lbl).map(|end| (end, *lbl)))?;
+    let after_prefix = &s[prefix_end..];
     let ws_len = after_prefix
         .chars()
         .take_while(|c| c.is_whitespace())
@@ -730,8 +740,7 @@ fn parse_labeled_option(line: &str, line_index: usize) -> Option<ParsedOptionIte
             .saturating_add(1),
         _ => return None,
     };
-    let marker_end = prefix
-        .len()
+    let marker_end = prefix_end
         .saturating_add(ws_len)
         .saturating_add(token_char.len_utf8());
     let marker = clean_inline_markdown(&s[..marker_end]);
@@ -883,11 +892,30 @@ fn extract_listed_options(
     })
 }
 
+/// Matches `prefix_lower` (already lowercase) case-insensitively at the start of `input`,
+/// returning the exact UTF-8 byte offset in `input` immediately after the matched prefix.
+fn match_prefix_case_insensitive(input: &str, prefix_lower: &str) -> Option<usize> {
+    let mut input_iter = input.char_indices();
+    let mut prefix_iter = prefix_lower.chars().peekable();
+    let mut consumed_end = 0usize;
+
+    while prefix_iter.peek().is_some() {
+        let (byte_idx, ch) = input_iter.next()?;
+        for lc in ch.to_lowercase() {
+            if prefix_iter.next() != Some(lc) {
+                return None;
+            }
+        }
+        consumed_end = byte_idx.saturating_add(ch.len_utf8());
+    }
+
+    Some(consumed_end)
+}
+
 fn strip_leading_phrase<'a>(input: &'a str, prefixes: &[&str]) -> &'a str {
-    let lower = input.to_lowercase();
     for prefix in prefixes {
-        if lower.starts_with(prefix) {
-            let after = &input[prefix.len()..];
+        if let Some(end) = match_prefix_case_insensitive(input, prefix) {
+            let after = &input[end..];
             if after.is_empty() || after.starts_with(char::is_whitespace) {
                 return after.trim_start();
             }
@@ -903,6 +931,8 @@ fn strip_inline_choice_frame(clause: &str, lang: ReplyLanguage) -> String {
         s = strip_leading_phrase(
             s,
             &[
+                "bạn có muốn dùng",
+                "bạn muốn dùng",
                 "bạn có muốn mình",
                 "bạn có muốn",
                 "bạn muốn mình",
@@ -973,40 +1003,55 @@ fn strip_inline_choice_frame(clause: &str, lang: ReplyLanguage) -> String {
 }
 
 fn split_on_separators<'a>(text: &'a str, seps: &[&str]) -> Vec<&'a str> {
-    let lower = text.to_lowercase();
     let mut parts = Vec::new();
     let mut start = 0usize;
-    let mut i = 0usize;
-    while i < lower.len() {
-        let mut matched_len = 0usize;
-        for sep in seps {
-            if lower[i..].starts_with(sep) {
-                let before_ws = lower[..i]
-                    .chars()
-                    .next_back()
-                    .is_some_and(char::is_whitespace);
-                let after_idx = i.saturating_add(sep.len());
-                let after_ws = lower[after_idx..]
-                    .chars()
-                    .next()
-                    .is_some_and(char::is_whitespace);
-                if before_ws && after_ws {
-                    matched_len = sep.len();
+    let mut prev_ws = false;
+    let mut byte_pos = 0usize;
+
+    while byte_pos < text.len() {
+        let mut matched_end: Option<usize> = None;
+        if prev_ws {
+            let rest = &text[byte_pos..];
+            for sep in seps {
+                if let Some(rel_end) = match_prefix_case_insensitive(rest, sep)
+                    && rest[rel_end..].starts_with(char::is_whitespace)
+                {
+                    matched_end = Some(byte_pos.saturating_add(rel_end));
                     break;
                 }
             }
         }
-        if matched_len > 0 {
-            parts.push(text[start..i].trim());
-            let next_start = i.saturating_add(matched_len);
-            start = next_start;
-            i = next_start;
+        if let Some(end) = matched_end {
+            parts.push(text[start..byte_pos].trim());
+            start = end;
+            byte_pos = end;
+            prev_ws = false;
             continue;
         }
-        let step = lower[i..].chars().next().map_or(1, char::len_utf8);
-        i = i.saturating_add(step);
+        let Some(ch) = text[byte_pos..].chars().next() else {
+            break;
+        };
+        prev_ws = ch.is_whitespace();
+        byte_pos = byte_pos.saturating_add(ch.len_utf8());
     }
+
     parts.push(text[start..].trim());
+    parts
+}
+
+fn expand_inline_comma_options<'a>(parts: Vec<&'a str>) -> Vec<&'a str> {
+    if parts.len() != 2 {
+        return parts;
+    }
+    let first = parts[0].trim_end_matches([',', ' ']);
+    let second = parts[1].trim();
+    if let Some((head, tail)) = first.rsplit_once(',') {
+        let head = head.trim();
+        let tail = tail.trim();
+        if !head.is_empty() && !tail.is_empty() && !second.is_empty() && !head.contains(',') {
+            return vec![head, tail, second];
+        }
+    }
     parts
 }
 
@@ -1027,15 +1072,22 @@ fn extract_inline_choice(
         ReplyLanguage::En => &["or"],
     };
 
-    if let Some(comma) = body.rfind(',') {
-        let after_comma = body[comma.saturating_add(1)..].trim();
-        if split_on_separators(after_comma, seps).len() >= 2 {
-            body = after_comma;
+    // Only discard leading context before a comma when it is NOT a 3-option list ("A, B or C").
+    let full_framed = strip_inline_choice_frame(body, lang);
+    let raw_full = expand_inline_comma_options(split_on_separators(&full_framed, seps));
+    let trimmed_framed: String;
+    let raw_parts = if raw_full.len() == 3 {
+        raw_full
+    } else {
+        if let Some(comma) = body.rfind(',') {
+            let after_comma = body[comma.saturating_add(1)..].trim();
+            if split_on_separators(after_comma, seps).len() >= 2 {
+                body = after_comma;
+            }
         }
-    }
-
-    let framed = strip_inline_choice_frame(body, lang);
-    let raw_parts = split_on_separators(&framed, seps);
+        trimmed_framed = strip_inline_choice_frame(body, lang);
+        expand_inline_comma_options(split_on_separators(&trimmed_framed, seps))
+    };
     if raw_parts.len() < 2 || raw_parts.len() > 3 {
         return None;
     }
@@ -1112,11 +1164,26 @@ fn extract_proceed_prompt(
                         "duyệt",
                     ],
                 );
-                let has_approval =
-                    has_any_phrase(l, &["không", "nhé", "nha", "chứ", "khong", "nhe"]);
+                let trimmed = l.trim_end_matches(['?', '.', '!']).trim_end();
+                let has_trailing_approval = l.trim_end().ends_with('?')
+                    || ["nhé", "nha", "chứ", "nhe", "không", "khong"]
+                        .iter()
+                        .any(|ending| trimmed.ends_with(ending));
                 let has_soft = has_any_phrase(l, &["thấy ổn", "đồng ý", "duyệt"])
-                    && has_any_phrase(l, &["báo", "triển khai", "tiếp tục", "làm tiếp", "nhé"]);
-                (has_action && has_approval) || has_soft
+                    && has_any_phrase(
+                        l,
+                        &[
+                            "báo mình",
+                            "nhắn mình",
+                            "triển khai",
+                            "tiếp tục",
+                            "làm tiếp",
+                            "nhé",
+                        ],
+                    )
+                    && (l.trim_end().ends_with('?')
+                        || has_any_phrase(l, &["nhé", "nha", "nhe", "báo mình", "nhắn mình"]));
+                (has_action && has_trailing_approval) || has_soft
             };
             is_vi_proceed(&l1) || is_vi_proceed(&l2)
         }
@@ -1124,7 +1191,7 @@ fn extract_proceed_prompt(
             let l1 = tail_sentence.to_lowercase();
             let l2 = tail_prompt.to_lowercase();
             let is_en_proceed = |l: &str| {
-                has_any_phrase(
+                let base_match = has_any_phrase(
                     l,
                     &[
                         "ready to proceed",
@@ -1163,9 +1230,12 @@ fn extract_proceed_prompt(
                         "approve the design",
                         "approve this spec",
                         "approve the spec",
-                        "look good",
                     ],
-                )
+                );
+                let look_good_prompt = has_word_phrase(l, "look good")
+                    && (l.trim_end().ends_with('?')
+                        || has_any_phrase(l, &["let me know if", "if this", "if it", "if that"]));
+                base_match || look_good_prompt
             };
             is_en_proceed(&l1) || is_en_proceed(&l2)
         }
@@ -1551,5 +1621,82 @@ Which option do you prefer?";
         assert_eq!(val["category"], "proceed");
         assert_eq!(val["suggestions"][0]["kind"], "proceed");
         assert_eq!(val["suggestions"][0]["label"], "Yes, proceed");
+    }
+
+    #[test]
+    fn review_fixes_utf8_safety_and_false_positives() {
+        // Critical 1: Unicode case-expansion/contraction must never panic or corrupt slices
+        let _ = extract_reply_suggestions("İİ or Ω?");
+        let _ = extract_reply_suggestions("İİ hay ở?");
+        let imm = extract_reply_suggestions("İmmediately or later?")
+            .expect("expected inline_choice for İmmediately or later?");
+        assert_eq!(imm.suggestions[0].label, "İmmediately");
+        assert_eq!(imm.suggestions[1].label, "Later");
+
+        // Critical 2: Kelvin sign 'K' in prefix must never panic or mis-slice
+        let _ = extract_reply_suggestions("Should I picK A or B?");
+        let _ = extract_reply_suggestions("Should I Keep A or B?");
+
+        // Important 4: plain declarative statements must not emit Proceed chips
+        assert_eq!(extract_reply_suggestions("The tests look good."), None);
+        assert_eq!(extract_reply_suggestions("Both diffs look good."), None);
+        assert_eq!(
+            extract_reply_suggestions("Mình không tiếp tục triển khai phần này."),
+            None
+        );
+        assert_eq!(extract_reply_suggestions("Báo cáo đã được duyệt."), None);
+
+        // Important 5: 3-option comma lists emit all 3 alternatives cleanly
+        let oxford = extract_reply_suggestions("Should I use Redis, Postgres, or SQLite?")
+            .expect("expected 3-option inline choice");
+        assert_eq!(oxford.category, ReplySuggestionCategory::InlineChoice);
+        assert_eq!(
+            oxford
+                .suggestions
+                .iter()
+                .map(|s| s.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Redis", "Postgres", "SQLite"]
+        );
+
+        let non_oxford = extract_reply_suggestions("Should I use Redis, Postgres or SQLite?")
+            .expect("expected 3-option non-oxford inline choice");
+        assert_eq!(
+            non_oxford
+                .suggestions
+                .iter()
+                .map(|s| s.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Redis", "Postgres", "SQLite"]
+        );
+
+        let vi_three = extract_reply_suggestions("Bạn muốn dùng Redis, Postgres, hay SQLite?")
+            .expect("expected 3-option vi inline choice");
+        assert_eq!(
+            vi_three
+                .suggestions
+                .iter()
+                .map(|s| s.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Redis", "Postgres", "SQLite"]
+        );
+
+        // Important 6: short VI change-seeking & mixed EN proceed/change prompts
+        assert_eq!(extract_reply_suggestions("Có cần sửa không?"), None);
+        assert_eq!(extract_reply_suggestions("Có cần đổi không?"), None);
+        assert_eq!(
+            extract_reply_suggestions("Ready to proceed, or would you like to tweak anything?"),
+            None
+        );
+        assert_eq!(
+            extract_reply_suggestions("Does this look good, or is there something to change?"),
+            None
+        );
+
+        // Important 7: line-leading inline triple-backtick code span does not open a fence
+        let inline_code =
+            extract_reply_suggestions("```foo``` is a literal token.\n\nShould I commit?")
+                .expect("expected yes_no after inline triple-backtick");
+        assert_eq!(inline_code.category, ReplySuggestionCategory::YesNo);
     }
 }

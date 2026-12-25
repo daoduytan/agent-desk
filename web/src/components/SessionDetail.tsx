@@ -1940,6 +1940,7 @@ export function SessionDetail({
       setDraft("");
       setSkillModelHint(null);
       setDismissedSubagentPrompt(null);
+      setReplySuggestions(null);
       // Attachments are now bound server-side — clear chips without deleting drafts.
       composerAtt.clearAttachments();
     } catch (err) {
@@ -3056,7 +3057,7 @@ export function SessionDetail({
             );
             const showReplySuggestions = shouldShowReplySuggestions({
               canSendPrompt,
-              sessionStatus: session.status,
+              sessionStatus: isRunning ? "running" : session.status,
               waitingSubagents: session.waitingSubagents,
               pendingPermissionCount: pendingPermissions.length,
               workflowLocked,
@@ -3065,8 +3066,9 @@ export function SessionDetail({
               sending,
               draft,
               hasAttachedWorkflow: Boolean(attachDraft),
-              readyAttachmentCount: composerAtt.readyAttachments.length,
+              readyAttachmentCount: composerAttItems.length,
               voiceListening: voice.listening,
+              pickerOpen: skillSheetOpen || composerMention.isOpen,
               messageKey: suggestionMessageKey,
               dismissedMessageKey: dismissedSuggestionKey,
               result: replySuggestions,
