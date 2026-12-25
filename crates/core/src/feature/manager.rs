@@ -1,6 +1,8 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -9,23 +11,28 @@ use crate::metadata::{MAX_GROUP_NAME_CHARS, create_group};
 use crate::models::{AgentType, deserialize_null_default, deserialize_opt_agent_type};
 use crate::settings_store::SettingsStore;
 use crate::workflow::{
-    CancelRunInput, CheckpointDecisionAction, CheckpointDecisionInput, MAX_PREV_OUTPUT_CHARS,
-    MAX_WORKFLOW_NAME_CHARS, StartRunInput, WorkflowEngine, WorkflowError, WorkflowRun,
-    WorkflowRunStatus, WorkflowSessionMode, WorkflowStepKind, WorkflowStepSpec, WorkflowTaskHook,
-    tail_chars, truncate_chars,
+    CancelRunInput, CheckpointDecisionAction, CheckpointDecisionInput, ExecutionPolicy,
+    MAX_PREV_OUTPUT_CHARS, MAX_WORKFLOW_NAME_CHARS, StartRunInput, WorkflowEngine, WorkflowError,
+    WorkflowRun, WorkflowRunStatus, WorkflowSessionMode, WorkflowStepKind, WorkflowStepSpec,
+    WorkflowTaskHook, WorkflowTemplate, tail_chars, truncate_chars, upsert_workflow_template,
+    validate_dag,
 };
 use crate::workspace::load_workspace_snapshot_with_store;
+use crate::worktree::{MergeOutcome, current_branch_and_dirty, merge_feature_into_base};
 
 use super::FeatureError;
-use super::compiler::{build_task_prompt, compile_feature_run, compile_single_task_run};
+use super::compiler::{
+    build_task_prompt, compile_feature_run, compile_single_task_run, export_feature_as_template,
+};
 use super::models::{
     Feature, FeatureAdvanceMode, FeatureStartMode, FeatureTask, FeatureTaskStatus, FeatureView,
     MAX_FEATURE_TITLE_CHARS, MAX_TASK_TITLE_CHARS, new_feature_id, new_task_id,
     normalize_task_orders,
 };
 use super::planner::{
-    build_brainstorm_kickoff_prompt, build_planning_prompt, build_planning_prompt_from_spec,
-    build_spec_draft_prompt, extract_spec_markdown, parse_planned_tasks,
+    PlannedTaskDraft, build_brainstorm_kickoff_prompt, build_planning_prompt,
+    build_planning_prompt_from_spec, build_spec_draft_prompt, extract_spec_markdown,
+    parse_planned_tasks,
 };
 use super::store::{
     delete_feature as store_delete_feature, get_feature, list_features, upsert_feature,
@@ -622,6 +629,245 @@ impl FeatureManager {
 
         self.notify_changed();
         Ok(self.build_view(feature))
+    }
+
+    /// Updates and normalizes the [`ExecutionPolicy`] for `id`.
+    pub fn update_feature_policy(
+        &self,
+        id: &str,
+        policy: ExecutionPolicy,
+    ) -> Result<Feature, FeatureError> {
+        if policy
+            .evaluate_commands
+            .iter()
+            .any(|cmd| cmd.contains('\0'))
+        {
+            return Err(invalid_input_nul("Evaluate command"));
+        }
+        let normalized = policy.normalized();
+        let now_ms = current_epoch_ms();
+        let feature = {
+            let _guard = self.lock_mu();
+            let mut feature = self.load_feature_or_err(id)?;
+            feature.execution_policy = normalized;
+            feature.updated_at_ms = now_ms;
+            upsert_feature(&self.settings_store, &feature)?;
+            feature
+        };
+        self.notify_changed();
+        Ok(feature)
+    }
+
+    /// Updates a task's DAG dependencies and fallback agents after validating the full task graph
+    /// with [`validate_dag`].
+    pub fn update_feature_task_dag(
+        &self,
+        feature_id: &str,
+        task_id: &str,
+        depends_on: Vec<String>,
+        fallback_agents: Vec<AgentType>,
+    ) -> Result<Feature, FeatureError> {
+        if depends_on.iter().any(|dep| dep.contains('\0')) {
+            return Err(invalid_input_nul("Task dependency"));
+        }
+        let clean_deps = clean_dag_dependencies(depends_on);
+        let clean_fallbacks = dedupe_agents(fallback_agents);
+        let tid = task_id.trim();
+        let now_ms = current_epoch_ms();
+
+        let feature = {
+            let _guard = self.lock_mu();
+            let mut feature = self.load_feature_or_err(feature_id)?;
+            let task_idx = feature
+                .tasks
+                .iter()
+                .position(|t| t.id.trim() == tid)
+                .ok_or_else(|| FeatureError::NotFound {
+                    code: "task_not_found",
+                    message: format!("Task '{tid}' not found"),
+                })?;
+
+            if feature.tasks[task_idx].status == FeatureTaskStatus::Doing {
+                return Err(FeatureError::Conflict {
+                    code: "task_running",
+                    message: "Cannot modify a task while it is running".to_string(),
+                });
+            }
+
+            let specs: Vec<WorkflowStepSpec> = feature
+                .tasks
+                .iter()
+                .enumerate()
+                .map(|(idx, task)| WorkflowStepSpec {
+                    id: task.id.clone(),
+                    title: task.title.clone(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    depends_on: if idx == task_idx {
+                        clean_deps.clone()
+                    } else {
+                        task.depends_on.clone()
+                    },
+                    ..Default::default()
+                })
+                .collect();
+            validate_dag(&specs).map_err(|err| match err {
+                WorkflowError::InvalidInput { code, message } => {
+                    FeatureError::InvalidInput { code, message }
+                }
+                other => FeatureError::InvalidInput {
+                    code: other.code().unwrap_or("invalid_dag"),
+                    message: other.to_string(),
+                },
+            })?;
+
+            feature.tasks[task_idx].depends_on = clean_deps;
+            feature.tasks[task_idx].fallback_agents = clean_fallbacks;
+            feature.tasks[task_idx].updated_at_ms = now_ms;
+            feature.updated_at_ms = now_ms;
+            upsert_feature(&self.settings_store, &feature)?;
+            feature
+        };
+
+        self.notify_changed();
+        Ok(feature)
+    }
+
+    /// Exports `feature_id` as a reusable [`WorkflowTemplate`] and persists it in `state.db`.
+    pub fn export_feature_template(
+        &self,
+        feature_id: &str,
+        name: &str,
+    ) -> Result<WorkflowTemplate, FeatureError> {
+        if name.contains('\0') {
+            return Err(invalid_input_nul("Template name"));
+        }
+        let feature = {
+            let _guard = self.lock_mu();
+            self.load_feature_or_err(feature_id)?
+        };
+        let template = export_feature_as_template(&feature, name)?;
+        {
+            let _guard = self.lock_mu();
+            upsert_workflow_template(&self.settings_store, &template)?;
+        }
+        self.notify_changed();
+        Ok(template)
+    }
+
+    /// Returns a human-readable warning when the feature's git workspace has uncommitted changes.
+    ///
+    /// Releases `mu` before invoking git subprocesses. Returns `Ok(None)` when the workspace is
+    /// clean or is not a git repository.
+    pub fn workspace_dirty_warning(
+        &self,
+        feature_id: &str,
+    ) -> Result<Option<String>, FeatureError> {
+        let workspace_path = {
+            let _guard = self.lock_mu();
+            self.load_feature_or_err(feature_id)?.workspace_path
+        };
+        let trimmed = workspace_path.trim();
+        let ws_path = Path::new(trimmed);
+        if trimmed.is_empty() || !ws_path.is_dir() {
+            return Ok(None);
+        }
+        let Ok((branch, dirty)) = current_branch_and_dirty(ws_path) else {
+            return Ok(None);
+        };
+        if dirty {
+            Ok(Some(format!(
+                "Workspace on branch '{branch}' has uncommitted changes. Commit or stash changes before merging."
+            )))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Merges the feature's `feature_branch` into `base_branch` after verifying a clean primary
+    /// workspace. On [`MergeOutcome::Merged`], cleans up inactive DAG worktrees and deletes the
+    /// merged `feature_branch`.
+    ///
+    /// Never holds `mu` across git subprocess calls.
+    pub fn merge_feature_branch_into_base(
+        &self,
+        feature_id: &str,
+    ) -> Result<MergeOutcome, FeatureError> {
+        let fid = feature_id.trim().to_string();
+        let (feature, guard) = self.ensure_not_busy_and_reserve(&fid)?;
+        let ws = feature.workspace_path.trim().to_string();
+        let ws_path = Path::new(&ws);
+        if ws.is_empty() || !ws_path.is_dir() {
+            drop(guard);
+            return Err(FeatureError::InvalidInput {
+                code: "invalid_workspace",
+                message: "Workspace directory does not exist".to_string(),
+            });
+        }
+        let base_branch = feature.base_branch.trim().to_string();
+        let feature_branch = feature.feature_branch.trim().to_string();
+        if base_branch.is_empty() || feature_branch.is_empty() {
+            drop(guard);
+            return Err(FeatureError::InvalidTransition {
+                code: "missing_branch_info",
+                message: "Feature has no recorded base or feature branch to merge".to_string(),
+            });
+        }
+        if base_branch == feature_branch {
+            drop(guard);
+            return Err(FeatureError::InvalidInput {
+                code: "same_branch",
+                message: "Feature branch and base branch must be different".to_string(),
+            });
+        }
+
+        let (_current_branch, dirty) =
+            current_branch_and_dirty(ws_path).map_err(|err| FeatureError::Conflict {
+                code: "git_error",
+                message: err.to_string(),
+            })?;
+        if dirty {
+            drop(guard);
+            return Err(FeatureError::Conflict {
+                code: "dirty_workspace",
+                message:
+                    "Workspace has uncommitted changes; commit or stash changes before merging"
+                        .to_string(),
+            });
+        }
+
+        let outcome =
+            merge_feature_into_base(ws_path, &base_branch, &feature_branch).map_err(|err| {
+                FeatureError::Conflict {
+                    code: "merge_failed",
+                    message: err.to_string(),
+                }
+            })?;
+
+        if matches!(outcome, MergeOutcome::Merged) {
+            let _ = self.workflow_engine.cleanup_inactive_dag_worktrees(ws_path);
+            let branch_deleted = delete_merged_branch(ws_path, &feature_branch);
+            if branch_deleted {
+                let now_ms = current_epoch_ms();
+                let changed = {
+                    let _mu = self.lock_mu();
+                    if let Ok(mut current) = self.load_feature_or_err(&fid)
+                        && current.feature_branch.trim() == feature_branch
+                    {
+                        current.feature_branch.clear();
+                        current.updated_at_ms = now_ms;
+                        upsert_feature(&self.settings_store, &current).is_ok()
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    self.notify_changed();
+                }
+            }
+        }
+
+        drop(guard);
+        Ok(outcome)
     }
 
     /// Deletes an idle [`Feature`] record from `state.db` while leaving all linked sessions
@@ -1708,15 +1954,23 @@ impl FeatureManager {
             }
         };
 
+        let run_sync = (
+            run.feature_branch.trim().to_string(),
+            run.base_branch.trim().to_string(),
+            run.evaluation_report.clone(),
+        );
         {
             let mu = self.lock_mu();
-            if run.status.is_active()
-                && !mu.terminal_runs.contains(&run.id)
-                && let Ok(mut current) = self.load_feature_or_err(&fid)
-            {
-                current.active_run_id = run.id.clone();
-                current.updated_at_ms = now_ms;
-                upsert_feature(&self.settings_store, &current)?;
+            if let Ok(mut current) = self.load_feature_or_err(&fid) {
+                let mut row_changed = apply_run_sync_fields(&mut current, Some(&run_sync));
+                if run.status.is_active() && !mu.terminal_runs.contains(&run.id) {
+                    current.active_run_id = run.id.clone();
+                    row_changed = true;
+                }
+                if row_changed {
+                    current.updated_at_ms = now_ms;
+                    upsert_feature(&self.settings_store, &current)?;
+                }
             }
         }
         drop(guard);
@@ -1916,6 +2170,20 @@ impl FeatureManager {
             self.notify_changed();
         }
     }
+
+    fn fetch_run_sync_fields(&self, run_id: &str) -> Option<(String, String, String)> {
+        let rid = run_id.trim();
+        if rid.is_empty() {
+            return None;
+        }
+        self.workflow_engine.get_run(rid).ok().map(|run| {
+            (
+                run.feature_branch.trim().to_string(),
+                run.base_branch.trim().to_string(),
+                run.evaluation_report,
+            )
+        })
+    }
 }
 
 impl WorkflowTaskHook for FeatureManager {
@@ -1989,10 +2257,11 @@ impl WorkflowTaskHook for FeatureManager {
         let fid = feature_id.trim();
         let tid = task_id.trim();
         let rid = run_id.trim();
-        if fid.is_empty() || tid.is_empty() {
+        if fid.is_empty() {
             return;
         }
 
+        let run_sync = self.fetch_run_sync_fields(rid);
         let changed = {
             let _guard = self.lock_mu();
             let Ok(Some(mut feature)) = get_feature(&self.settings_store, fid) else {
@@ -2001,16 +2270,22 @@ impl WorkflowTaskHook for FeatureManager {
             if is_stale_run(&feature.active_run_id, rid) {
                 return;
             }
-            let Some(task) = feature.tasks.iter_mut().find(|t| t.id.trim() == tid) else {
+            let mut row_changed = apply_run_sync_fields(&mut feature, run_sync.as_ref());
+            if !tid.is_empty()
+                && let Some(task) = feature.tasks.iter_mut().find(|t| t.id.trim() == tid)
+            {
+                task.status = FeatureTaskStatus::Doing;
+                task.started_at_ms = Some(now_ms);
+                task.finished_at_ms = None;
+                task.last_error.clear();
+                task.updated_at_ms = now_ms;
+                feature.finished_at_ms = None;
+                row_changed = true;
+            }
+            if !row_changed {
                 return;
-            };
-            task.status = FeatureTaskStatus::Doing;
-            task.started_at_ms = Some(now_ms);
-            task.finished_at_ms = None;
-            task.last_error.clear();
-            task.updated_at_ms = now_ms;
+            }
             feature.updated_at_ms = now_ms;
-            feature.finished_at_ms = None;
             upsert_feature(&self.settings_store, &feature).is_ok()
         };
 
@@ -2084,6 +2359,11 @@ impl WorkflowTaskHook for FeatureManager {
             return;
         }
 
+        let run_sync = if !is_planning {
+            self.fetch_run_sync_fields(rid)
+        } else {
+            None
+        };
         let changed = {
             let _guard = self.lock_mu();
             let Ok(Some(mut feature)) = get_feature(&self.settings_store, fid) else {
@@ -2102,22 +2382,7 @@ impl WorkflowTaskHook for FeatureManager {
                                 feature.title = new_title;
                             }
                         }
-                        feature.tasks = draft
-                            .tasks
-                            .into_iter()
-                            .enumerate()
-                            .map(|(idx, item)| FeatureTask {
-                                id: new_task_id(),
-                                title: item.title,
-                                description: item.description,
-                                acceptance_criteria: item.acceptance_criteria,
-                                status: FeatureTaskStatus::Draft,
-                                order: idx,
-                                created_at_ms: now_ms,
-                                updated_at_ms: now_ms,
-                                ..Default::default()
-                            })
-                            .collect();
+                        feature.tasks = map_planned_tasks_to_feature_tasks(draft.tasks, now_ms);
                         feature.plan_error.clear();
                         feature.finished_at_ms = None;
                     }
@@ -2127,14 +2392,20 @@ impl WorkflowTaskHook for FeatureManager {
                     }
                 }
             } else {
-                if is_stale_run(&feature.active_run_id, rid) || tid.is_empty() {
+                if is_stale_run(&feature.active_run_id, rid) {
                     return;
                 }
-                let Some(task) = feature.tasks.iter_mut().find(|t| t.id.trim() == tid) else {
+                let mut row_changed = apply_run_sync_fields(&mut feature, run_sync.as_ref());
+                if !tid.is_empty()
+                    && let Some(task) = feature.tasks.iter_mut().find(|t| t.id.trim() == tid)
+                {
+                    task.output_summary = tail_chars(output_summary.trim(), MAX_PREV_OUTPUT_CHARS);
+                    task.updated_at_ms = now_ms;
+                    row_changed = true;
+                }
+                if !row_changed {
                     return;
-                };
-                task.output_summary = tail_chars(output_summary.trim(), MAX_PREV_OUTPUT_CHARS);
-                task.updated_at_ms = now_ms;
+                }
             }
             feature.updated_at_ms = now_ms;
             upsert_feature(&self.settings_store, &feature).is_ok()
@@ -2161,6 +2432,11 @@ impl WorkflowTaskHook for FeatureManager {
             return;
         }
 
+        let run_sync = if !is_planning {
+            self.fetch_run_sync_fields(rid)
+        } else {
+            None
+        };
         let changed = {
             let _guard = self.lock_mu();
             let Ok(Some(mut feature)) = get_feature(&self.settings_store, fid) else {
@@ -2177,22 +2453,28 @@ impl WorkflowTaskHook for FeatureManager {
                     trimmed.to_string()
                 };
             } else {
-                if is_stale_run(&feature.active_run_id, rid) || tid.is_empty() {
+                if is_stale_run(&feature.active_run_id, rid) {
                     return;
                 }
-                let Some(task) = feature.tasks.iter_mut().find(|t| t.id.trim() == tid) else {
+                let mut row_changed = apply_run_sync_fields(&mut feature, run_sync.as_ref());
+                if !tid.is_empty()
+                    && let Some(task) = feature.tasks.iter_mut().find(|t| t.id.trim() == tid)
+                {
+                    task.status = FeatureTaskStatus::Failed;
+                    let trimmed = error_message.trim();
+                    task.last_error = if trimmed.is_empty() {
+                        "Task execution failed".to_string()
+                    } else {
+                        trimmed.to_string()
+                    };
+                    task.finished_at_ms = Some(now_ms);
+                    task.updated_at_ms = now_ms;
+                    feature.finished_at_ms = None;
+                    row_changed = true;
+                }
+                if !row_changed {
                     return;
-                };
-                task.status = FeatureTaskStatus::Failed;
-                let trimmed = error_message.trim();
-                task.last_error = if trimmed.is_empty() {
-                    "Task execution failed".to_string()
-                } else {
-                    trimmed.to_string()
-                };
-                task.finished_at_ms = Some(now_ms);
-                task.updated_at_ms = now_ms;
-                feature.finished_at_ms = None;
+                }
             }
             feature.updated_at_ms = now_ms;
             upsert_feature(&self.settings_store, &feature).is_ok()
@@ -2213,6 +2495,11 @@ impl WorkflowTaskHook for FeatureManager {
     ) {
         let fid = feature_id.trim();
         let rid = run_id.trim();
+        let run_sync = if !is_planning && !fid.is_empty() {
+            self.fetch_run_sync_fields(rid)
+        } else {
+            None
+        };
 
         let changed = {
             let mut mu = self.lock_mu();
@@ -2230,6 +2517,11 @@ impl WorkflowTaskHook for FeatureManager {
                     }
                 } else {
                     let run_matches_or_empty = !is_stale_run(&feature.active_run_id, rid);
+                    if run_matches_or_empty
+                        && apply_run_sync_fields(&mut feature, run_sync.as_ref())
+                    {
+                        row_changed = true;
+                    }
                     if !feature.active_run_id.trim().is_empty()
                         && feature.active_run_id.trim() == rid
                     {
@@ -2582,6 +2874,120 @@ fn is_view_active_for_sort(view: &FeatureView) -> bool {
     view.progress.status.is_active()
         || !view.feature.active_run_id.trim().is_empty()
         || !view.feature.planning_run_id.trim().is_empty()
+}
+
+fn map_planned_tasks_to_feature_tasks(
+    draft_tasks: Vec<PlannedTaskDraft>,
+    now_ms: i64,
+) -> Vec<FeatureTask> {
+    let mut ids: Vec<String> = Vec::with_capacity(draft_tasks.len());
+    let mut key_to_id: HashMap<String, String> = HashMap::with_capacity(draft_tasks.len());
+
+    for item in &draft_tasks {
+        let task_id = new_task_id();
+        let key = item.key.trim();
+        if !key.is_empty() {
+            key_to_id
+                .entry(key.to_string())
+                .or_insert_with(|| task_id.clone());
+        }
+        ids.push(task_id);
+    }
+
+    draft_tasks
+        .into_iter()
+        .zip(ids)
+        .enumerate()
+        .map(|(idx, (item, task_id))| {
+            let mut seen_deps = HashSet::new();
+            let depends_on: Vec<String> = item
+                .depends_on_keys
+                .into_iter()
+                .filter_map(|raw_key| key_to_id.get(raw_key.trim()).cloned())
+                .filter(|dep_id| dep_id != &task_id && seen_deps.insert(dep_id.clone()))
+                .collect();
+
+            FeatureTask {
+                id: task_id,
+                title: item.title,
+                description: item.description,
+                acceptance_criteria: item.acceptance_criteria,
+                status: FeatureTaskStatus::Draft,
+                order: idx,
+                agent_type: item.suggested_agent,
+                fallback_agents: dedupe_agents(item.fallback_agents),
+                depends_on,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+fn apply_run_sync_fields(feature: &mut Feature, sync: Option<&(String, String, String)>) -> bool {
+    let Some((feature_branch, base_branch, evaluation_report)) = sync else {
+        return false;
+    };
+    let mut changed = false;
+    if !feature_branch.is_empty() && feature.feature_branch != *feature_branch {
+        feature.feature_branch = feature_branch.clone();
+        changed = true;
+    }
+    if !base_branch.is_empty() && feature.base_branch != *base_branch {
+        feature.base_branch = base_branch.clone();
+        changed = true;
+    }
+    if !evaluation_report.trim().is_empty() && feature.evaluation_report != *evaluation_report {
+        feature.evaluation_report = evaluation_report.clone();
+        changed = true;
+    }
+    changed
+}
+
+fn clean_dag_dependencies(deps: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in deps {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn dedupe_agents(agents: Vec<AgentType>) -> Vec<AgentType> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for agent in agents {
+        let key = agent.as_str().to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(agent);
+        }
+    }
+    out
+}
+
+fn delete_merged_branch(repo_root: &Path, branch: &str) -> bool {
+    let trimmed = branch.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return false;
+    }
+    Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["branch", "-d", "--", trimmed])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 fn feature_err_to_workflow(err: FeatureError) -> WorkflowError {
@@ -4561,5 +4967,338 @@ mod tests {
         assert_eq!(after.feature.spec_markdown, "# Keep Me");
         assert_eq!(after.feature.brainstorm_session_id, "sess-bs");
         assert_eq!(after.feature.spec_error, ERR_INTERRUPTED_ON_RESTART);
+    }
+
+    fn init_git_repo(path: &Path) {
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: stdout={} stderr={}",
+                args,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.email", "test@agent-desk.local"]);
+        run(&["config", "user.name", "Agent Desk Test"]);
+        std::fs::write(path.join("README.md"), "initial\n").unwrap();
+        run(&["add", "README.md"]);
+        run(&["commit", "-m", "initial commit"]);
+    }
+
+    fn git_ok(path: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn test_manager_maps_planned_dag_keys_to_task_ids() {
+        let env = TestEnv::new("map-planned-dag");
+        let created = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: env.workspace(),
+                    title: "DAG Plan".to_string(),
+                    requirement: "Build DAG feature".to_string(),
+                    auto_plan: Some(true),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = created.feature.id.clone();
+        env.engine.wait_dispatches_for_test();
+        let run_id = created.feature.planning_run_id.clone();
+        let run = env.engine.get_run(&run_id).unwrap();
+
+        let plan_json = r#"```json
+{
+  "title": "DAG Feature",
+  "tasks": [
+    {
+      "key": "core-models",
+      "title": "Core Models",
+      "description": "Define structs",
+      "agentType": "codex",
+      "fallbackAgents": ["opencode"]
+    },
+    {
+      "key": "api-routes",
+      "title": "API Routes",
+      "description": "Expose routes",
+      "dependsOn": ["core-models"],
+      "agentType": "opencode"
+    }
+  ]
+}
+```"#;
+        env.runner.set_output(&run.current_session_id, plan_json);
+        env.engine
+            .handle_session_completed(&run.current_session_id, BASE_TS + 10);
+
+        let view = env.manager.get_view(&fid).unwrap();
+        assert_eq!(view.feature.tasks.len(), 2);
+        let t0 = &view.feature.tasks[0];
+        let t1 = &view.feature.tasks[1];
+        assert_eq!(t0.agent_type, Some(AgentType::Codex));
+        assert_eq!(t0.fallback_agents, vec![AgentType::OpenCode]);
+        assert!(t0.depends_on.is_empty());
+        assert_eq!(t1.agent_type, Some(AgentType::OpenCode));
+        assert_eq!(t1.depends_on, vec![t0.id.clone()]);
+    }
+
+    #[test]
+    fn test_update_feature_task_dag_rejects_cycle() {
+        let env = TestEnv::new("dag-cycle-reject");
+        let created = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: env.workspace(),
+                    title: "Cycle Check".to_string(),
+                    requirement: "Prevent DAG cycles".to_string(),
+                    start_mode: Some(FeatureStartMode::Manual),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = created.feature.id.clone();
+
+        let v1 = env
+            .manager
+            .add_task(
+                &fid,
+                CreateTaskInput {
+                    title: "Task A".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS + 1,
+            )
+            .unwrap();
+        let id_a = v1.feature.tasks[0].id.clone();
+        let v2 = env
+            .manager
+            .add_task(
+                &fid,
+                CreateTaskInput {
+                    title: "Task B".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS + 2,
+            )
+            .unwrap();
+        let id_b = v2.feature.tasks[1].id.clone();
+
+        let updated = env
+            .manager
+            .update_feature_task_dag(
+                &fid,
+                &id_b,
+                vec![id_a.clone()],
+                vec![AgentType::Codex, AgentType::Codex],
+            )
+            .unwrap();
+        assert_eq!(updated.tasks[1].depends_on, vec![id_a.clone()]);
+        assert_eq!(updated.tasks[1].fallback_agents, vec![AgentType::Codex]);
+
+        let err = env
+            .manager
+            .update_feature_task_dag(&fid, &id_a, vec![id_b.clone()], vec![])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FeatureError::InvalidInput {
+                code: "dag_cycle",
+                ..
+            }
+        ));
+
+        // Original graph remains unchanged after rejected edit.
+        let reloaded = env.manager.get_view(&fid).unwrap();
+        assert!(reloaded.feature.tasks[0].depends_on.is_empty());
+        assert_eq!(reloaded.feature.tasks[1].depends_on, vec![id_a]);
+    }
+
+    #[test]
+    fn test_merge_feature_branch_into_base_rejects_dirty_workspace() {
+        let env = TestEnv::new("merge-dirty");
+        let ws = env.dir.join("repo");
+        init_git_repo(&ws);
+        let feature_branch = "feat/dirty-merge-test";
+        crate::worktree::ensure_feature_branch(&ws, feature_branch).unwrap();
+
+        let created = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: ws.to_string_lossy().to_string(),
+                    title: "Dirty Merge".to_string(),
+                    requirement: "Reject dirty merge".to_string(),
+                    start_mode: Some(FeatureStartMode::Manual),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = created.feature.id.clone();
+        let mut feature = created.feature;
+        feature.base_branch = "main".to_string();
+        feature.feature_branch = feature_branch.to_string();
+        upsert_feature(&env.store, &feature).unwrap();
+
+        assert!(env.manager.workspace_dirty_warning(&fid).unwrap().is_none());
+
+        std::fs::write(ws.join("README.md"), "uncommitted change\n").unwrap();
+        assert!(env.manager.workspace_dirty_warning(&fid).unwrap().is_some());
+
+        let err = env
+            .manager
+            .merge_feature_branch_into_base(&fid)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FeatureError::Conflict {
+                code: "dirty_workspace",
+                ..
+            }
+        ));
+        assert_eq!(
+            git_ok(&ws, &["branch", "--list", feature_branch]),
+            feature_branch
+        );
+    }
+
+    #[test]
+    fn test_policy_template_export_hook_sync_and_clean_merge() {
+        let env = TestEnv::new("policy-template-sync-merge");
+        let ws = env.dir.join("repo");
+        init_git_repo(&ws);
+
+        let created = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: ws.to_string_lossy().to_string(),
+                    title: "Full Flow".to_string(),
+                    requirement: "Verify policy, template export, sync, and merge".to_string(),
+                    start_mode: Some(FeatureStartMode::Manual),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = created.feature.id.clone();
+        env.manager
+            .add_task(
+                &fid,
+                CreateTaskInput {
+                    title: "Implement".to_string(),
+                    agent_type: Some(AgentType::Codex),
+                    ..Default::default()
+                },
+                BASE_TS + 1,
+            )
+            .unwrap();
+
+        // Policy update clamps max_concurrency into 1..=6.
+        let updated = env
+            .manager
+            .update_feature_policy(
+                &fid,
+                crate::workflow::ExecutionPolicy {
+                    max_concurrency: 99,
+                    evaluate_commands: vec!["cargo test".to_string()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.execution_policy.max_concurrency, 6);
+        assert_eq!(
+            updated.execution_policy.evaluate_commands,
+            vec!["cargo test"]
+        );
+
+        // Export template persists into state.db without wrapper steps.
+        let tpl = env
+            .manager
+            .export_feature_template(&fid, "Reusable DAG Template")
+            .unwrap();
+        assert_eq!(tpl.name, "Reusable DAG Template");
+        assert_eq!(tpl.steps.len(), 1);
+        assert_eq!(tpl.execution_policy.max_concurrency, 6);
+        assert!(env.engine.get_template(&tpl.id).is_ok());
+
+        // Hook sync copies feature_branch, base_branch, and evaluation_report from WorkflowRun.
+        let run = WorkflowRun {
+            id: "wfr-sync-1".to_string(),
+            workspace_path: ws.to_string_lossy().to_string(),
+            project_name: "repo".to_string(),
+            feature_id: fid.clone(),
+            base_branch: "main".to_string(),
+            feature_branch: "feat/sync-merge".to_string(),
+            evaluation_report: "[PASS] cargo test".to_string(),
+            status: WorkflowRunStatus::Completed,
+            created_at_ms: BASE_TS + 2,
+            updated_at_ms: BASE_TS + 3,
+            finished_at_ms: Some(BASE_TS + 3),
+            ..Default::default()
+        };
+        upsert_workflow_run(&env.store, &run).unwrap();
+        env.manager.on_run_terminal(
+            &fid,
+            &run.id,
+            false,
+            WorkflowRunStatus::Completed,
+            BASE_TS + 3,
+        );
+        let synced = env.manager.get_view(&fid).unwrap();
+        assert_eq!(synced.feature.base_branch, "main");
+        assert_eq!(synced.feature.feature_branch, "feat/sync-merge");
+        assert_eq!(synced.feature.evaluation_report, "[PASS] cargo test");
+
+        // Prepare integration worktree + commit on feature_branch, then merge cleanly.
+        let integration =
+            crate::worktree::prepare_integration_worktree(&ws, "run-merge-1", "feat/sync-merge")
+                .unwrap();
+        std::fs::write(integration.path.join("feature.txt"), "done\n").unwrap();
+        assert!(crate::worktree::commit_all_if_dirty(&integration.path, "feat change").unwrap());
+
+        let outcome = env.manager.merge_feature_branch_into_base(&fid).unwrap();
+        assert_eq!(outcome, crate::worktree::MergeOutcome::Merged);
+        assert_eq!(
+            std::fs::read_to_string(ws.join("feature.txt")).unwrap(),
+            "done\n"
+        );
+        assert!(!integration.path.exists());
+        assert!(git_ok(&ws, &["branch", "--list", "feat/sync-merge"]).is_empty());
+        assert!(
+            env.manager
+                .get_view(&fid)
+                .unwrap()
+                .feature
+                .feature_branch
+                .is_empty()
+        );
     }
 }
