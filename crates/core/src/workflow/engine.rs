@@ -4327,60 +4327,77 @@ impl WorkflowEngine {
         &self,
         run_id: &str,
         step_idx: usize,
-        workspace_path: &str,
-        wt_path: &str,
-        wt_branch: &str,
+        _workspace_path: &str,
+        _wt_path: &str,
+        _wt_branch: &str,
         now_ms: i64,
     ) -> Result<bool, String> {
         let Some(ref store) = self.inner.settings_store else {
             return Ok(true);
         };
-        {
+        // Strict lock order: ALWAYS acquire `merge_lock` before `mu`, never `mu` before `merge_lock`.
+        let merge_lock = self.dag_merge_lock(run_id);
+        let merge_guard = merge_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let (workspace_path, wt_path, wt_branch) = {
             let _guard = self.lock_mu();
-            if let Ok(Some(run)) = get_workflow_run(&self.inner.paths, store, run_id)
-                && has_active_conflict_resolve(&run)
-            {
+            let Ok(Some(run)) = get_workflow_run(&self.inner.paths, store, run_id) else {
+                return Ok(true);
+            };
+            let Some(step) = run.steps.get(step_idx) else {
+                return Ok(true);
+            };
+            if step.merged_into_feature || step.worktree_branch.trim().is_empty() {
+                return Ok(true);
+            }
+            if has_active_conflict_resolve(&run) {
                 return Ok(false);
             }
-        }
-        let integration_path =
-            integration_worktree_path(workspace_path, run_id).map_err(|err| err.to_string())?;
-        let merge_lock = self.dag_merge_lock(run_id);
-        // Hold `merge_lock` continuously across `merge` AND `abort_merge` so no sibling thread can
-        // observe a conflicted integration index.
-        let outcome = {
-            let _merge_guard = merge_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let res = merge_step_into_integration(&integration_path, wt_branch)
-                .map_err(|err| err.to_string())?;
-            if matches!(res, MergeOutcome::Conflict(_)) {
-                let _ = abort_merge(&integration_path);
-            }
-            res
+            (
+                run.workspace_path.clone(),
+                step.worktree_path.clone(),
+                step.worktree_branch.clone(),
+            )
         };
+
+        let integration_path =
+            integration_worktree_path(&workspace_path, run_id).map_err(|err| err.to_string())?;
+        // Hold `merge_guard` continuously across `merge` AND `abort_merge` (or until `merged_into_feature`
+        // is persisted under `mu`) so no sibling thread can double-merge or see a conflicted index.
+        let outcome = merge_step_into_integration(&integration_path, &wt_branch)
+            .map_err(|err| err.to_string())?;
+        if matches!(outcome, MergeOutcome::Conflict(_)) {
+            let _ = abort_merge(&integration_path);
+        }
 
         match outcome {
             MergeOutcome::Merged => {
+                {
+                    let _guard = self.lock_mu();
+                    if let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, run_id)
+                        && let Some(step) = run.steps.get_mut(step_idx)
+                    {
+                        step.merged_into_feature = true;
+                        step.worktree_path.clear();
+                        step.worktree_branch.clear();
+                        run.updated_at_ms = now_ms;
+                        let _ = upsert_workflow_run(store, &run);
+                    }
+                }
+                drop(merge_guard);
                 if !wt_path.trim().is_empty() {
                     let handle = WorktreeHandle {
                         path: PathBuf::from(wt_path),
-                        branch: wt_branch.to_string(),
+                        branch: wt_branch,
                     };
-                    let _ = remove_worktree_and_branch(Path::new(workspace_path), &handle, true);
-                }
-                let _guard = self.lock_mu();
-                if let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, run_id)
-                    && let Some(step) = run.steps.get_mut(step_idx)
-                {
-                    step.merged_into_feature = true;
-                    step.worktree_path.clear();
-                    run.updated_at_ms = now_ms;
-                    let _ = upsert_workflow_run(store, &run);
+                    let _ = remove_worktree_and_branch(Path::new(&workspace_path), &handle, true);
                 }
                 Ok(true)
             }
             MergeOutcome::Conflict(summary) => {
+                drop(merge_guard);
                 self.handle_dag_merge_conflict(run_id, step_idx, summary, now_ms);
                 Ok(false)
             }
@@ -4398,6 +4415,12 @@ impl WorkflowEngine {
         let Some(ref store) = self.inner.settings_store else {
             return;
         };
+        // Strict lock order: acquire `merge_lock` before `mu` so pushing `CONFLICT_RESOLVE_MARKER`
+        // cannot race with an in-progress merge check.
+        let merge_lock = self.dag_merge_lock(run_id);
+        let merge_guard = merge_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let pause_action = {
             let guard = self.lock_mu();
             let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, run_id) else {
@@ -4479,6 +4502,7 @@ impl WorkflowEngine {
                 run.updated_at_ms = now_ms;
                 let _ = upsert_workflow_run(store, &run);
                 drop(guard);
+                drop(merge_guard);
                 self.notify_state_changed();
                 self.advance_dag_run_loop(run_id, now_ms);
                 return;
@@ -4487,6 +4511,7 @@ impl WorkflowEngine {
                 store, &mut run, step_idx, &detail, &event_msg, now_ms,
             );
             drop(guard);
+            drop(merge_guard);
             action
         };
 
@@ -5181,7 +5206,6 @@ impl WorkflowEngine {
                     step.worktree_path.clone(),
                     step.worktree_branch.clone(),
                     has_pending_checkpoint_gate(&run.steps, step_index),
-                    has_active_conflict_resolve(&run),
                     run.evaluation_report.clone(),
                     run.execution_policy.evaluate_commands.clone(),
                 )
@@ -5196,7 +5220,6 @@ impl WorkflowEngine {
                 wt_path,
                 wt_branch,
                 gated_by_checkpoint,
-                conflict_resolve_active,
                 existing_report,
                 eval_commands,
             ) = snapshot;
@@ -5317,6 +5340,7 @@ impl WorkflowEngine {
                         run.steps.iter_mut().find(|s| s.spec.id.trim() == target_id)
                     {
                         target.worktree_path.clear();
+                        target.worktree_branch.clear();
                         target.merged_into_feature = true;
                     }
                     let ev = complete_dag_step_locked(
@@ -5335,7 +5359,7 @@ impl WorkflowEngine {
                 self.emit_hook_events(vec![completed_ev]);
                 PostFinalize::Advance
             } else {
-                let mut merged_into_feature = false;
+                let mut already_finalized_ev: Option<TaskHookEvent> = None;
                 let mut conflict_outcome = None;
                 let mut failure_outcome = None;
                 if worktree_isolated && !wt_path.trim().is_empty() && !wt_branch.trim().is_empty() {
@@ -5345,47 +5369,104 @@ impl WorkflowEngine {
                             FailureReason::Transient,
                             format!("Failed to commit step worktree: {err}"),
                         ));
-                    } else if !gated_by_checkpoint && !conflict_resolve_active {
+                    } else if !gated_by_checkpoint {
                         match integration_worktree_path(&workspace_path, run_id) {
                             Err(err) => {
                                 failure_outcome = Some((FailureReason::Transient, err.to_string()));
                             }
                             Ok(integration_path) => {
+                                // Strict lock order: acquire `merge_lock` BEFORE `mu`.
                                 let merge_lock = self.dag_merge_lock(run_id);
-                                // Hold `merge_lock` continuously across `merge` AND `abort_merge`.
-                                let outcome = {
-                                    let _merge_guard = merge_lock
-                                        .lock()
-                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                    let res =
-                                        merge_step_into_integration(&integration_path, &wt_branch);
+                                let merge_guard = merge_lock
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                let merge_plan = {
+                                    let _guard = self.lock_mu();
+                                    match get_workflow_run(&self.inner.paths, store, run_id) {
+                                        Ok(Some(run)) => match run.steps.get(step_index) {
+                                            Some(step)
+                                                if !step.merged_into_feature
+                                                    && !step.worktree_branch.trim().is_empty()
+                                                    && !has_active_conflict_resolve(&run) =>
+                                            {
+                                                Some((
+                                                    step.worktree_path.clone(),
+                                                    step.worktree_branch.clone(),
+                                                ))
+                                            }
+                                            _ => None,
+                                        },
+                                        _ => None,
+                                    }
+                                };
+                                if let Some((fresh_wt_path, fresh_wt_branch)) = merge_plan {
+                                    let res = merge_step_into_integration(
+                                        &integration_path,
+                                        &fresh_wt_branch,
+                                    );
                                     if matches!(res, Ok(MergeOutcome::Conflict(_))) {
                                         let _ = abort_merge(&integration_path);
                                     }
-                                    res
-                                };
-                                match outcome {
-                                    Ok(MergeOutcome::Merged) => {
-                                        let handle = WorktreeHandle {
-                                            path: PathBuf::from(&wt_path),
-                                            branch: wt_branch,
-                                        };
-                                        let _ = remove_worktree_and_branch(
-                                            Path::new(&workspace_path),
-                                            &handle,
-                                            true,
-                                        );
-                                        merged_into_feature = true;
+                                    match res {
+                                        Ok(MergeOutcome::Merged) => {
+                                            let ev_opt = {
+                                                let _guard = self.lock_mu();
+                                                if let Ok(Some(mut run)) = get_workflow_run(
+                                                    &self.inner.paths,
+                                                    store,
+                                                    run_id,
+                                                ) {
+                                                    if let Some(step) =
+                                                        run.steps.get_mut(step_index)
+                                                    {
+                                                        step.worktree_path.clear();
+                                                        step.worktree_branch.clear();
+                                                    }
+                                                    let ev = complete_dag_step_locked(
+                                                        &mut run,
+                                                        step_index,
+                                                        output.clone(),
+                                                        hook_output.clone(),
+                                                        true,
+                                                        now_ms,
+                                                    );
+                                                    let _ = upsert_workflow_run(store, &run);
+                                                    self.rebuild_auto_approve_sessions_locked(
+                                                        store,
+                                                    );
+                                                    Some(ev)
+                                                } else {
+                                                    None
+                                                }
+                                            };
+                                            drop(merge_guard);
+                                            if !fresh_wt_path.trim().is_empty() {
+                                                let handle = WorktreeHandle {
+                                                    path: PathBuf::from(&fresh_wt_path),
+                                                    branch: fresh_wt_branch,
+                                                };
+                                                let _ = remove_worktree_and_branch(
+                                                    Path::new(&workspace_path),
+                                                    &handle,
+                                                    true,
+                                                );
+                                            }
+                                            already_finalized_ev = ev_opt;
+                                        }
+                                        Ok(MergeOutcome::Conflict(summary)) => {
+                                            drop(merge_guard);
+                                            conflict_outcome = Some(summary);
+                                        }
+                                        Err(err) => {
+                                            drop(merge_guard);
+                                            failure_outcome = Some((
+                                                FailureReason::Transient,
+                                                format!("Failed to merge step worktree: {err}"),
+                                            ));
+                                        }
                                     }
-                                    Ok(MergeOutcome::Conflict(summary)) => {
-                                        conflict_outcome = Some(summary);
-                                    }
-                                    Err(err) => {
-                                        failure_outcome = Some((
-                                            FailureReason::Transient,
-                                            format!("Failed to merge step worktree: {err}"),
-                                        ));
-                                    }
+                                } else {
+                                    drop(merge_guard);
                                 }
                             }
                         }
@@ -5412,6 +5493,10 @@ impl WorkflowEngine {
                         }
                     }
                     PostFinalize::Conflict(summary)
+                } else if let Some(completed_ev) = already_finalized_ev {
+                    self.notify_state_changed();
+                    self.emit_hook_events(vec![completed_ev]);
+                    PostFinalize::Advance
                 } else {
                     let completed_ev = {
                         let _guard = self.lock_mu();
@@ -5419,15 +5504,12 @@ impl WorkflowEngine {
                         else {
                             return;
                         };
-                        if merged_into_feature && let Some(step) = run.steps.get_mut(step_index) {
-                            step.worktree_path.clear();
-                        }
                         let ev = complete_dag_step_locked(
                             &mut run,
                             step_index,
                             output,
                             hook_output,
-                            merged_into_feature,
+                            false,
                             now_ms,
                         );
                         let _ = upsert_workflow_run(store, &run);
