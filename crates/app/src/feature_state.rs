@@ -405,6 +405,11 @@ pub struct FeatureUiState {
     pub policy_draft: Option<ExecutionPolicyDraft>,
     pub policy_draft_feature_id: Option<String>,
     pub detail_meta: HashMap<String, FeatureDetailMeta>,
+    pub aggregate_diff: Option<agent_desk_core::feature::FeatureAggregateDiff>,
+    pub aggregate_diff_feature_id: Option<String>,
+    pub aggregate_diff_open: bool,
+    pub aggregate_diff_loading: bool,
+    pub aggregate_diff_error: Option<String>,
     pub tasks_view_mode: FeatureTasksViewMode,
     pub dag_canvas: DagCanvasState,
     pub new_modal_open: bool,
@@ -434,6 +439,11 @@ impl Default for FeatureUiState {
             policy_draft: None,
             policy_draft_feature_id: None,
             detail_meta: HashMap::new(),
+            aggregate_diff: None,
+            aggregate_diff_feature_id: None,
+            aggregate_diff_open: false,
+            aggregate_diff_loading: false,
+            aggregate_diff_error: None,
             tasks_view_mode: FeatureTasksViewMode::WaveList,
             dag_canvas: DagCanvasState::default(),
             new_modal_open: false,
@@ -479,6 +489,11 @@ impl FeatureUiState {
         if prev_selected != self.selected_feature_id {
             self.supervisor_expanded = false;
             self.action_notice = None;
+            self.aggregate_diff = None;
+            self.aggregate_diff_feature_id = None;
+            self.aggregate_diff_open = false;
+            self.aggregate_diff_loading = false;
+            self.aggregate_diff_error = None;
             self.dag_canvas.reset_view();
             self.dag_canvas.selected_task_id = None;
             self.dag_canvas.selected_edge = None;
@@ -497,6 +512,11 @@ impl FeatureUiState {
             self.selected_feature_id = Some(feature_id);
             self.supervisor_expanded = false;
             self.action_notice = None;
+            self.aggregate_diff = None;
+            self.aggregate_diff_feature_id = None;
+            self.aggregate_diff_open = false;
+            self.aggregate_diff_loading = false;
+            self.aggregate_diff_error = None;
             self.dag_canvas.reset_view();
             self.dag_canvas.selected_task_id = None;
             self.dag_canvas.selected_edge = None;

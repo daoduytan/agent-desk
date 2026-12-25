@@ -95,6 +95,7 @@ pub(crate) fn build_feature_router() -> Router<Arc<AppServerState>> {
             "/api/features/{id}/export-template",
             post(export_feature_template_handler),
         )
+        .route("/api/features/{id}/diff", get(get_feature_diff_handler))
         .route("/api/features/{id}/merge", post(merge_feature_handler))
         .layer(DefaultBodyLimit::max(MAX_WORKFLOW_BODY_BYTES))
 }
@@ -791,6 +792,19 @@ async fn export_feature_template_handler(
         .map_err(|err| ApiError::internal(format!("export feature template task failed: {err}")))?
         .map_err(map_feature_error)?;
     Ok((StatusCode::CREATED, Json(template)))
+}
+
+async fn get_feature_diff_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let fm = require_feature_manager(&state)?;
+    let diff = tokio::task::spawn_blocking(move || {
+        fm.feature_aggregate_diff(&id).map_err(map_feature_error)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("load feature aggregate diff failed: {err}")))??;
+    Ok((StatusCode::OK, Json(diff)).into_response())
 }
 
 async fn merge_feature_handler(

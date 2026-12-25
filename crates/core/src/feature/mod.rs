@@ -11,8 +11,8 @@ pub use compiler::{
     export_feature_as_template,
 };
 pub use manager::{
-    CreateFeatureInput, CreateTaskInput, FeatureBrainstormLauncher, FeatureManager,
-    UpdateFeatureInput, UpdateTaskInput,
+    CreateFeatureInput, CreateTaskInput, FeatureAggregateDiff, FeatureBrainstormLauncher,
+    FeatureManager, UpdateFeatureInput, UpdateTaskInput,
 };
 pub use models::*;
 pub use planner::{

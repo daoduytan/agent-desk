@@ -43,6 +43,7 @@ import {
   featureTaskStatusLabel,
   filterFeatures,
   getFeatureDetail,
+  getFeatureDiff,
   mergeFeatureBranch,
   normalizeExecutionPolicy,
   resolveFeatureWaves,
@@ -52,6 +53,7 @@ import {
   type AutonomyLevel,
   type ExecutionPolicy,
   type FailurePolicy,
+  type FeatureAggregateDiff,
   type FeatureDetailResponse,
   type FeatureStatusFilter,
   type FeatureTaskWithDag,
@@ -226,6 +228,10 @@ export function FeaturesView({
   const [mergeError, setMergeError] = useState<string | null>(null);
   const [mergeConflict, setMergeConflict] =
     useState<MergeConflictSummary | null>(null);
+  const [aggDiffOpen, setAggDiffOpen] = useState(false);
+  const [aggDiffLoading, setAggDiffLoading] = useState(false);
+  const [aggDiffError, setAggDiffError] = useState<string | null>(null);
+  const [aggDiff, setAggDiff] = useState<FeatureAggregateDiff | null>(null);
   const [reqExpanded, setReqExpanded] = useState(false);
   const [planNote, setPlanNote] = useState("");
   const [showPlanNoteInput, setShowPlanNoteInput] = useState(false);
@@ -284,6 +290,10 @@ export function FeaturesView({
     setMergeMessage(null);
     setMergeError(null);
     setMergeConflict(null);
+    setAggDiffOpen(false);
+    setAggDiffLoading(false);
+    setAggDiffError(null);
+    setAggDiff(null);
     setReqExpanded(false);
     setPlanNote("");
     setShowPlanNoteInput(false);
@@ -384,6 +394,27 @@ export function FeaturesView({
     }
   };
 
+  const handleToggleAggregateDiff = async (feature: FeatureView) => {
+    if (aggDiffOpen) {
+      setAggDiffOpen(false);
+      return;
+    }
+    setAggDiffOpen(true);
+    setAggDiffLoading(true);
+    setAggDiffError(null);
+    try {
+      const data = await getFeatureDiff(feature.id);
+      setAggDiff(data);
+    } catch (err) {
+      setAggDiff(null);
+      setAggDiffError(
+        formatApiError(err, "Không thể tải diff tổng hợp của Feature.")
+      );
+    } finally {
+      setAggDiffLoading(false);
+    }
+  };
+
   const handleMergeFeature = async (feature: FeatureView) => {
     if (busy) return;
     setBusy(true);
@@ -391,6 +422,10 @@ export function FeaturesView({
     setMergeMessage(null);
     setMergeError(null);
     setMergeConflict(null);
+    setAggDiffOpen(false);
+    setAggDiffLoading(false);
+    setAggDiffError(null);
+    setAggDiff(null);
     try {
       const result = await mergeFeatureBranch(feature.id);
       setDetail(result.feature);
@@ -2020,6 +2055,17 @@ export function FeaturesView({
               {featureBranch && (
                 <button
                   type="button"
+                  className="btn btn--sm feat-touch-btn"
+                  disabled={aggDiffLoading}
+                  aria-expanded={aggDiffOpen}
+                  onClick={() => void handleToggleAggregateDiff(feature)}
+                >
+                  {aggDiffOpen ? "Ẩn Diff tổng hợp" : "Xem Diff tổng hợp"}
+                </button>
+              )}
+              {featureBranch && (
+                <button
+                  type="button"
                   className="btn btn--primary btn--sm feat-touch-btn"
                   disabled={busy || isRunBusy}
                   onClick={() => void handleMergeFeature(feature)}
@@ -2046,6 +2092,40 @@ export function FeaturesView({
                 Lưu Template
               </button>
             </div>
+            {aggDiffOpen && (
+              <div className="feat-eval-report">
+                {aggDiffLoading && (
+                  <p className="feat-muted-text">
+                    Đang tải unified diff giữa base branch và feature branch...
+                  </p>
+                )}
+                {!aggDiffLoading && aggDiffError && (
+                  <p className="feat-error-text">{aggDiffError}</p>
+                )}
+                {!aggDiffLoading && !aggDiffError && aggDiff && (
+                  <>
+                    <div className="feat-muted-text">
+                      {aggDiff.baseBranch}..{aggDiff.featureBranch} ·{" "}
+                      {aggDiff.fileCount} files · +{aggDiff.additions} / -
+                      {aggDiff.deletions}
+                    </div>
+                    <pre
+                      style={{
+                        maxHeight: 280,
+                        overflow: "auto",
+                        fontSize: 11,
+                        marginTop: 6,
+                        whiteSpace: "pre",
+                      }}
+                    >
+                      {aggDiff.diff.trim()
+                        ? aggDiff.diff
+                        : "Không có thay đổi khác biệt giữa hai nhánh."}
+                    </pre>
+                  </>
+                )}
+              </div>
+            )}
 
             {showExportTemplateInput && (
               <div className="feat-inline-panel">
