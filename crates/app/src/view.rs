@@ -13112,14 +13112,22 @@ impl AgentDeskView {
 
     /// Opens a standalone GPUI window displaying `session_id` backed by the same
     /// shared `AgentDeskView` entity (zero duplicate SQLite/server state).
+    ///
+    /// Window creation is deferred with `cx.defer` because `gpui::App::open_window`
+    /// synchronously invokes `window.draw(cx)`, which reads `AgentDeskView`; calling
+    /// it directly from inside an `AgentDeskView` event listener would panic with a
+    /// double-borrow on the leased entity.
     pub(crate) fn open_session_in_new_window(&self, session_id: String, cx: &mut Context<Self>) {
         let view_entity = cx.entity().clone();
-        let title = self
+        let session = self
             .state
             .snapshot
             .sessions
             .iter()
             .find(|s| s.id == session_id)
+            .cloned();
+        let title = session
+            .as_ref()
             .map(|s| {
                 let t = s.title.trim();
                 if t.is_empty() {
@@ -13129,26 +13137,68 @@ impl AgentDeskView {
                 }
             })
             .unwrap_or_else(|| session_id.clone());
-        let bounds = gpui::Bounds::centered(None, gpui::size(px(860.0), px(680.0)), cx);
-        let _ = cx.open_window(
-            gpui::WindowOptions {
-                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: Some(title.into()),
-                    appears_transparent: false,
-                    traffic_light_position: None,
-                }),
-                window_min_size: Some(gpui::size(px(480.0), px(360.0))),
-                ..Default::default()
-            },
-            move |_window, cx| {
-                cx.new(|_cx| StandaloneSessionWindow {
-                    view: view_entity,
-                    session_id,
-                    scroll: ScrollHandle::new(),
-                })
-            },
-        );
+
+        if let Some(session) = session
+            && !self.state.messages_by_session.contains_key(&session_id)
+        {
+            let paths = self.paths.clone();
+            let store = self.settings_store.clone();
+            let load_sid = session_id.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        load_session_messages_with_store(&paths, &session, store.as_deref())
+                    })
+                    .await;
+                match result {
+                    Ok(messages) => {
+                        let _ = this.update(cx, |view, cx| {
+                            if !view.state.messages_by_session.contains_key(&load_sid) {
+                                view.state.set_messages(load_sid, messages);
+                                cx.notify();
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        eprintln!("warning: failed to load messages for session window: {err}");
+                    }
+                }
+            })
+            .detach();
+        }
+
+        cx.defer(move |cx| {
+            let bounds = gpui::Bounds::centered(None, gpui::size(px(860.0), px(680.0)), cx);
+            let result = cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    titlebar: Some(gpui::TitlebarOptions {
+                        title: Some(title.into()),
+                        appears_transparent: false,
+                        traffic_light_position: None,
+                    }),
+                    window_min_size: Some(gpui::size(px(480.0), px(360.0))),
+                    ..Default::default()
+                },
+                move |_window, cx| {
+                    cx.new(|cx| {
+                        let _observe = cx.observe(&view_entity, |_, _, cx| {
+                            cx.notify();
+                        });
+                        StandaloneSessionWindow {
+                            view: view_entity,
+                            session_id,
+                            scroll: ScrollHandle::new(),
+                            _observe,
+                        }
+                    })
+                },
+            );
+            if let Err(err) = result {
+                eprintln!("warning: failed to open session window: {err}");
+            }
+        });
     }
 
     pub(crate) fn render_status_banners(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -21003,6 +21053,7 @@ struct StandaloneSessionWindow {
     view: Entity<AgentDeskView>,
     session_id: String,
     scroll: ScrollHandle,
+    _observe: gpui::Subscription,
 }
 
 impl Render for StandaloneSessionWindow {
