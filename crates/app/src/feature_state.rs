@@ -1,11 +1,34 @@
 //! Pure Rust state, filtering, progress banner projection, and draft validation
 //! helpers for the Desktop `Features` screen (`ChatViewMode::Features`).
 
+use std::collections::{HashMap, HashSet};
+
 use agent_desk_core::feature::{
     CreateFeatureInput, FeatureAdvanceMode, FeatureError, FeatureStartMode, FeatureStatus,
     FeatureTask, FeatureTaskStatus, FeatureView,
 };
 use agent_desk_core::models::AgentType;
+use agent_desk_core::workflow::{
+    AutonomyLevel, ExecutionPolicy, FailurePolicy, SupervisorEvent, SupervisorEventKind,
+    WorkflowStepKind, WorkflowStepSpec, compute_waves,
+};
+use agent_desk_core::worktree::MergeOutcome;
+
+/// Minimum parallel task concurrency allowed by [`ExecutionPolicy`].
+pub const MIN_CONCURRENCY: usize = 1;
+
+/// Maximum parallel task concurrency allowed by [`ExecutionPolicy`].
+pub const MAX_CONCURRENCY: usize = 6;
+
+/// Quick-toggle evaluation command presets shown in the Orchestrator Policy panel.
+pub const EVALUATE_COMMAND_PRESETS: [&str; 6] = [
+    "cargo test",
+    "cargo clippy --workspace --all-targets -- -D warnings",
+    "cargo fmt --all -- --check",
+    "npm test",
+    "npm run build",
+    "go test ./...",
+];
 
 /// Project scope filter for the Features master list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -230,6 +253,126 @@ pub enum FeatureMenuState {
     TaskAgentPicker,
     TaskModelPicker,
     TaskActions(String),
+    TaskDepsPicker(String),
+}
+
+/// Live orchestration metadata fetched alongside a [`FeatureView`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FeatureDetailMeta {
+    pub dirty_warning: Option<String>,
+    pub supervisor_events: Vec<SupervisorEvent>,
+    pub run_evaluation_report: String,
+}
+
+/// Editable draft wrapper around [`ExecutionPolicy`] with clamping and validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionPolicyDraft {
+    pub policy: ExecutionPolicy,
+}
+
+impl ExecutionPolicyDraft {
+    pub fn from_policy(policy: &ExecutionPolicy) -> Self {
+        Self {
+            policy: policy.normalized(),
+        }
+    }
+
+    pub fn set_autonomy_level(&mut self, level: AutonomyLevel) {
+        self.policy.autonomy_level = level;
+    }
+
+    pub fn set_failure_policy(&mut self, failure_policy: FailurePolicy) {
+        self.policy.failure_policy = failure_policy;
+    }
+
+    pub fn set_max_concurrency(&mut self, value: usize) {
+        self.policy.max_concurrency = value.clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
+    }
+
+    pub fn step_max_concurrency(&mut self, delta: isize) {
+        let next = if delta >= 0 {
+            self.policy
+                .max_concurrency
+                .saturating_add(delta.unsigned_abs())
+        } else {
+            self.policy
+                .max_concurrency
+                .saturating_sub(delta.unsigned_abs())
+        };
+        self.set_max_concurrency(next);
+    }
+
+    pub fn toggle_ai_review(&mut self) {
+        self.policy.enable_ai_review = !self.policy.enable_ai_review;
+    }
+
+    pub fn toggle_auto_resolve_minor_conflicts(&mut self) {
+        self.policy.allow_auto_resolve_minor_conflicts =
+            !self.policy.allow_auto_resolve_minor_conflicts;
+    }
+
+    pub fn toggle_fallback_agent(&mut self, agent: AgentType) {
+        if let Some(pos) = self
+            .policy
+            .fallback_agents
+            .iter()
+            .position(|existing| *existing == agent)
+        {
+            self.policy.fallback_agents.remove(pos);
+        } else {
+            self.policy.fallback_agents.push(agent);
+        }
+    }
+
+    pub fn add_evaluate_command(&mut self, raw: &str) {
+        if raw.contains('\0') {
+            return;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self
+            .policy
+            .evaluate_commands
+            .iter()
+            .any(|cmd| cmd.trim() == trimmed)
+        {
+            self.policy.evaluate_commands.push(trimmed.to_string());
+        }
+    }
+
+    pub fn remove_evaluate_command(&mut self, target: &str) {
+        let needle = target.trim();
+        self.policy
+            .evaluate_commands
+            .retain(|cmd| cmd.trim() != needle);
+    }
+
+    pub fn toggle_evaluate_command(&mut self, raw: &str) {
+        let needle = raw.trim();
+        if needle.is_empty() || raw.contains('\0') {
+            return;
+        }
+        if self
+            .policy
+            .evaluate_commands
+            .iter()
+            .any(|cmd| cmd.trim() == needle)
+        {
+            self.remove_evaluate_command(needle);
+        } else {
+            self.add_evaluate_command(needle);
+        }
+    }
+
+    pub fn is_dirty(&self, saved: &ExecutionPolicy) -> bool {
+        self.build_policy() != saved.normalized()
+    }
+
+    pub fn build_policy(&self) -> ExecutionPolicy {
+        self.policy.normalized()
+    }
 }
 
 /// Pure UI state for the Desktop Features screen.
@@ -240,10 +383,16 @@ pub struct FeatureUiState {
     pub loading: bool,
     pub action_pending: bool,
     pub action_error: Option<String>,
+    pub action_notice: Option<String>,
     pub selected_feature_id: Option<String>,
     pub project_filter: FeatureProjectFilter,
     pub status_filter: FeatureStatusFilter,
     pub requirement_expanded: bool,
+    pub policy_panel_expanded: bool,
+    pub supervisor_expanded: bool,
+    pub policy_draft: Option<ExecutionPolicyDraft>,
+    pub policy_draft_feature_id: Option<String>,
+    pub detail_meta: HashMap<String, FeatureDetailMeta>,
     pub new_modal_open: bool,
     pub new_draft: NewFeatureDraft,
     pub task_editor: Option<TaskEditDraft>,
@@ -261,10 +410,16 @@ impl Default for FeatureUiState {
             loading: false,
             action_pending: false,
             action_error: None,
+            action_notice: None,
             selected_feature_id: None,
             project_filter: FeatureProjectFilter::AllProjects,
             status_filter: FeatureStatusFilter::All,
             requirement_expanded: true,
+            policy_panel_expanded: true,
+            supervisor_expanded: false,
+            policy_draft: None,
+            policy_draft_feature_id: None,
+            detail_meta: HashMap::new(),
             new_modal_open: false,
             new_draft: NewFeatureDraft::default(),
             task_editor: None,
@@ -279,19 +434,83 @@ impl Default for FeatureUiState {
 impl FeatureUiState {
     /// Replaces cached feature views and reconciles selection and pending delete state.
     pub fn set_features(&mut self, views: Vec<FeatureView>) {
+        let prev_selected = self.selected_feature_id.clone();
         self.features = views;
+        let valid_ids: HashSet<String> =
+            self.features.iter().map(|v| v.feature.id.clone()).collect();
+        self.detail_meta.retain(|id, _| valid_ids.contains(id));
+
         if let Some(ref pending_id) = self.pending_delete_feature_id
-            && !self.features.iter().any(|v| v.feature.id == *pending_id)
+            && !valid_ids.contains(pending_id)
         {
             self.pending_delete_feature_id = None;
         }
         let still_exists = self
             .selected_feature_id
             .as_deref()
-            .is_some_and(|id| self.features.iter().any(|v| v.feature.id == id));
+            .is_some_and(|id| valid_ids.contains(id));
         if !still_exists {
             self.selected_feature_id = self.features.first().map(|v| v.feature.id.clone());
         }
+        if prev_selected != self.selected_feature_id {
+            self.supervisor_expanded = false;
+            self.action_notice = None;
+        }
+        self.sync_policy_draft();
+    }
+
+    pub fn select_feature(&mut self, feature_id: String) {
+        if self.selected_feature_id.as_deref() != Some(feature_id.as_str()) {
+            self.selected_feature_id = Some(feature_id);
+            self.supervisor_expanded = false;
+            self.action_notice = None;
+        }
+        self.sync_policy_draft();
+    }
+
+    pub fn set_detail_meta(&mut self, feature_id: String, meta: FeatureDetailMeta) {
+        self.detail_meta.insert(feature_id, meta);
+    }
+
+    pub fn selected_detail_meta(&self) -> Option<&FeatureDetailMeta> {
+        let id = self.selected_feature_id.as_deref()?;
+        self.detail_meta.get(id)
+    }
+
+    pub fn sync_policy_draft(&mut self) {
+        let Some(selected) = self.selected_feature() else {
+            self.policy_draft = None;
+            self.policy_draft_feature_id = None;
+            return;
+        };
+        let selected_id = selected.feature.id.clone();
+        let saved_policy = selected.feature.execution_policy.clone();
+        if self.policy_draft_feature_id.as_deref() != Some(selected_id.as_str())
+            || self.policy_draft.is_none()
+        {
+            self.policy_draft_feature_id = Some(selected_id);
+            self.policy_draft = Some(ExecutionPolicyDraft::from_policy(&saved_policy));
+        }
+    }
+
+    pub fn reset_policy_draft(&mut self) {
+        let Some(selected) = self.selected_feature() else {
+            self.policy_draft = None;
+            self.policy_draft_feature_id = None;
+            return;
+        };
+        let selected_id = selected.feature.id.clone();
+        let saved_policy = selected.feature.execution_policy.clone();
+        self.policy_draft_feature_id = Some(selected_id);
+        self.policy_draft = Some(ExecutionPolicyDraft::from_policy(&saved_policy));
+    }
+
+    pub fn toggle_supervisor_expanded(&mut self) {
+        self.supervisor_expanded = !self.supervisor_expanded;
+    }
+
+    pub fn toggle_policy_panel(&mut self) {
+        self.policy_panel_expanded = !self.policy_panel_expanded;
     }
 
     pub fn set_offline_unavailable(&mut self, offline: bool) {
@@ -671,6 +890,445 @@ pub fn format_progress_summary(done_tasks: usize, total_tasks: usize, percent: u
 /// Formats a [`FeatureError`] into a concise English user-facing message.
 pub fn format_feature_error(err: &FeatureError) -> String {
     err.to_string()
+}
+
+/// One task reference placed inside a [`FeatureWaveGroup`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureWaveTaskRef {
+    pub task_index: usize,
+    pub task_id: String,
+    pub depends_on: Vec<String>,
+    pub dependency_labels: Vec<String>,
+}
+
+/// One 1-indexed execution wave returned by [`group_tasks_into_waves`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureWaveGroup {
+    pub wave_number: usize,
+    pub tasks: Vec<FeatureWaveTaskRef>,
+    pub is_parallel_running: bool,
+    pub doing_count: usize,
+    pub done_count: usize,
+    pub failed_count: usize,
+}
+
+/// Returns `true` when at least one task declares a DAG dependency.
+pub fn is_dag_mode(tasks: &[FeatureTask]) -> bool {
+    tasks
+        .iter()
+        .any(|task| task.depends_on.iter().any(|dep| !dep.trim().is_empty()))
+}
+
+/// Returns how many tasks are currently running simultaneously (`FeatureTaskStatus::Doing`).
+pub fn parallel_running_task_count(tasks: &[FeatureTask]) -> usize {
+    tasks
+        .iter()
+        .filter(|task| task.status == FeatureTaskStatus::Doing)
+        .count()
+}
+
+/// Groups feature tasks into topological execution waves via [`compute_waves`].
+///
+/// Legacy sequential tasks (without `depends_on`) and malformed/cyclic graphs fall back cleanly
+/// to singleton sequential waves so the UI never fails to render tasks.
+pub fn group_tasks_into_waves(tasks: &[FeatureTask]) -> Vec<FeatureWaveGroup> {
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+
+    let specs: Vec<WorkflowStepSpec> = tasks
+        .iter()
+        .map(|task| WorkflowStepSpec {
+            id: task.id.clone(),
+            title: task.title.clone(),
+            kind: WorkflowStepKind::AgentPrompt,
+            depends_on: task.depends_on.clone(),
+            ..Default::default()
+        })
+        .collect();
+
+    let raw_waves =
+        compute_waves(&specs).unwrap_or_else(|_| (0..tasks.len()).map(|idx| vec![idx]).collect());
+
+    let task_lookup: HashMap<&str, (usize, &str)> = tasks
+        .iter()
+        .enumerate()
+        .map(|(idx, task)| (task.id.trim(), (idx, task.title.trim())))
+        .collect();
+
+    raw_waves
+        .into_iter()
+        .enumerate()
+        .map(|(wave_idx, indices)| {
+            let mut doing_count = 0usize;
+            let mut done_count = 0usize;
+            let mut failed_count = 0usize;
+            let mut refs = Vec::with_capacity(indices.len());
+
+            for task_index in indices {
+                let Some(task) = tasks.get(task_index) else {
+                    continue;
+                };
+                match task.status {
+                    FeatureTaskStatus::Doing => doing_count = doing_count.saturating_add(1),
+                    FeatureTaskStatus::Done => done_count = done_count.saturating_add(1),
+                    FeatureTaskStatus::Failed => failed_count = failed_count.saturating_add(1),
+                    FeatureTaskStatus::Draft
+                    | FeatureTaskStatus::Todo
+                    | FeatureTaskStatus::Reopen
+                    | FeatureTaskStatus::Review => {}
+                }
+
+                let mut seen = HashSet::new();
+                let mut depends_on = Vec::new();
+                let mut dependency_labels = Vec::new();
+                for raw_dep in &task.depends_on {
+                    let dep_id = raw_dep.trim();
+                    if dep_id.is_empty() || !seen.insert(dep_id.to_string()) {
+                        continue;
+                    }
+                    depends_on.push(dep_id.to_string());
+                    let label = match task_lookup.get(dep_id) {
+                        Some((idx, title)) if !title.is_empty() => {
+                            format!("#{:02} {title}", idx.saturating_add(1))
+                        }
+                        Some((idx, _)) => format!("#{:02}", idx.saturating_add(1)),
+                        None => dep_id.to_string(),
+                    };
+                    dependency_labels.push(label);
+                }
+
+                refs.push(FeatureWaveTaskRef {
+                    task_index,
+                    task_id: task.id.clone(),
+                    depends_on,
+                    dependency_labels,
+                });
+            }
+
+            FeatureWaveGroup {
+                wave_number: wave_idx.saturating_add(1),
+                is_parallel_running: doing_count > 1,
+                doing_count,
+                done_count,
+                failed_count,
+                tasks: refs,
+            }
+        })
+        .collect()
+}
+
+/// Formats a compact header string for a wave group.
+pub fn format_wave_header(wave: &FeatureWaveGroup) -> String {
+    let total = wave.tasks.len();
+    let mut parts = vec![format!("Wave {}", wave.wave_number)];
+    if total > 0 {
+        parts.push(format!("{}/{total} done", wave.done_count));
+    }
+    if wave.is_parallel_running {
+        parts.push(format!("{} parallel running", wave.doing_count));
+    } else if wave.doing_count == 1 {
+        parts.push("running".to_string());
+    }
+    if wave.failed_count > 0 {
+        parts.push(format!("{} failed", wave.failed_count));
+    }
+    parts.join(" · ")
+}
+
+/// Toggles `dep_id` inside a task's `depends_on` list while blocking self-dependencies.
+pub fn toggle_task_dependency(current: &[String], task_id: &str, dep_id: &str) -> Vec<String> {
+    let target_tid = task_id.trim();
+    let target_dep = dep_id.trim();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut existed = false;
+
+    for raw in current {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == target_tid || !seen.insert(trimmed.to_string()) {
+            continue;
+        }
+        if trimmed == target_dep {
+            existed = true;
+            continue;
+        }
+        out.push(trimmed.to_string());
+    }
+
+    if !existed && !target_dep.is_empty() && target_dep != target_tid {
+        out.push(target_dep.to_string());
+    }
+    out
+}
+
+/// Short Vietnamese level label (`Mức 1`, `Mức 2`, `Mức 3`).
+pub fn autonomy_level_short_label(level: AutonomyLevel) -> &'static str {
+    match level {
+        AutonomyLevel::Conservative => "Mức 1",
+        AutonomyLevel::Bounded => "Mức 2",
+        AutonomyLevel::High => "Mức 3",
+    }
+}
+
+/// Full display label for an [`AutonomyLevel`].
+pub fn autonomy_level_label(level: AutonomyLevel) -> &'static str {
+    match level {
+        AutonomyLevel::Conservative => "Mức 1 · Conservative",
+        AutonomyLevel::Bounded => "Mức 2 · Bounded",
+        AutonomyLevel::High => "Mức 3 · High",
+    }
+}
+
+/// Display label for a [`FailurePolicy`].
+pub fn failure_policy_label(policy: FailurePolicy) -> &'static str {
+    match policy {
+        FailurePolicy::ContinueIndependent => "ContinueIndependent",
+        FailurePolicy::FailFast => "FailFast",
+    }
+}
+
+/// Compact summary badge string for an [`ExecutionPolicy`].
+pub fn format_policy_summary(policy: &ExecutionPolicy) -> String {
+    let normalized = policy.normalized();
+    let mut parts = vec![
+        autonomy_level_short_label(normalized.autonomy_level).to_string(),
+        format!("{}x", normalized.max_concurrency),
+        failure_policy_label(normalized.failure_policy).to_string(),
+    ];
+    if normalized.enable_ai_review {
+        parts.push("AI Review".to_string());
+    }
+    if !normalized.evaluate_commands.is_empty() {
+        parts.push(format!("{} cmd", normalized.evaluate_commands.len()));
+    }
+    parts.join(" · ")
+}
+
+/// Display label for a [`SupervisorEventKind`].
+pub fn supervisor_event_kind_label(kind: SupervisorEventKind) -> &'static str {
+    match kind {
+        SupervisorEventKind::Retry => "Retry",
+        SupervisorEventKind::FallbackAgent => "Fallback Agent",
+        SupervisorEventKind::InjectFixStep => "Inject Fix Step",
+        SupervisorEventKind::AutoResolveConflict => "Auto-Resolve Conflict",
+        SupervisorEventKind::PauseForUser => "Pause For User",
+    }
+}
+
+/// Normalized event row displayed inside the expanded Supervisor log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupervisorEventRow {
+    pub id: String,
+    pub kind: SupervisorEventKind,
+    pub kind_label: &'static str,
+    pub step_id: String,
+    pub message: String,
+    pub created_at_ms: i64,
+}
+
+/// Projected Supervisor banner view model showing the latest event and toggle state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupervisorBannerView {
+    pub latest_kind_label: &'static str,
+    pub latest_step_id: String,
+    pub latest_message: String,
+    pub total_count: usize,
+    pub entries: Vec<SupervisorEventRow>,
+    pub expanded: bool,
+    pub toggle_label: String,
+}
+
+/// Formats the Supervisor audit trail into a compact banner view ordered newest first.
+pub fn build_supervisor_banner(
+    events: &[SupervisorEvent],
+    expanded: bool,
+) -> Option<SupervisorBannerView> {
+    if events.is_empty() {
+        return None;
+    }
+    let mut ordered: Vec<(usize, &SupervisorEvent)> = events.iter().enumerate().collect();
+    ordered.sort_by(|a, b| {
+        b.1.created_at_ms
+            .cmp(&a.1.created_at_ms)
+            .then_with(|| b.0.cmp(&a.0))
+    });
+
+    let entries: Vec<SupervisorEventRow> = ordered
+        .into_iter()
+        .map(|(_, ev)| {
+            let kind_label = supervisor_event_kind_label(ev.kind);
+            let msg = ev.message.trim();
+            SupervisorEventRow {
+                id: ev.id.clone(),
+                kind: ev.kind,
+                kind_label,
+                step_id: ev.step_id.trim().to_string(),
+                message: if msg.is_empty() {
+                    kind_label.to_string()
+                } else {
+                    msg.to_string()
+                },
+                created_at_ms: ev.created_at_ms,
+            }
+        })
+        .collect();
+
+    let total_count = entries.len();
+    let latest = entries.first()?;
+    let toggle_label = if expanded {
+        "Hide log".to_string()
+    } else if total_count > 1 {
+        format!("View all ({total_count})")
+    } else {
+        "Details".to_string()
+    };
+
+    Some(SupervisorBannerView {
+        latest_kind_label: latest.kind_label,
+        latest_step_id: latest.step_id.clone(),
+        latest_message: latest.message.clone(),
+        total_count,
+        entries,
+        expanded,
+        toggle_label,
+    })
+}
+
+/// Formats the dirty workspace warning with extra DAG context when the feature uses DAG waves.
+pub fn format_dirty_workspace_warning(warning: Option<&str>, has_dag: bool) -> Option<String> {
+    let trimmed = warning?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if has_dag && !trimmed.to_ascii_lowercase().contains("dag") {
+        Some(format!(
+            "{trimmed} (Lưu ý khi bắt đầu chạy DAG hoặc merge về nhánh chính.)"
+        ))
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Prefers the feature's persisted evaluation report, falling back to the latest run's report.
+pub fn effective_evaluation_report<'a>(feature_report: &'a str, run_report: &'a str) -> &'a str {
+    let feat = feature_report.trim();
+    if !feat.is_empty() {
+        return feat;
+    }
+    run_report.trim()
+}
+
+/// Selects the best session ID to open when viewing a feature's diff.
+pub fn resolve_feature_diff_session_id(view: &FeatureView) -> Option<String> {
+    resolve_banner_session_id(view)
+}
+
+/// Derives a clean default template name from a feature title.
+pub fn default_template_name(feature_title: &str) -> String {
+    let trimmed = feature_title.trim();
+    if trimmed.is_empty() {
+        "Feature Template".to_string()
+    } else if trimmed.to_ascii_lowercase().ends_with("template") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed} Template")
+    }
+}
+
+/// View model for the Evaluate Result card and post-run actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvaluateResultSummary {
+    pub report: String,
+    pub status_label: &'static str,
+    pub passed: Option<bool>,
+    pub feature_branch: String,
+    pub base_branch: String,
+    pub can_merge: bool,
+    pub can_view_diff: bool,
+    pub diff_session_id: Option<String>,
+    pub template_name_default: String,
+}
+
+/// Builds the Evaluate Result summary card when a report, feature branch, or completed run exists.
+pub fn build_evaluate_result_summary(
+    view: &FeatureView,
+    run_eval_report: &str,
+    dirty_warning: Option<&str>,
+) -> Option<EvaluateResultSummary> {
+    let report = effective_evaluation_report(&view.feature.evaluation_report, run_eval_report);
+    let feature_branch = view.feature.feature_branch.trim();
+    let base_branch = view.feature.base_branch.trim();
+    if report.is_empty() && feature_branch.is_empty() && view.progress.status != FeatureStatus::Done
+    {
+        return None;
+    }
+
+    let upper = report.to_ascii_uppercase();
+    let (passed, status_label) = if report.is_empty() {
+        (None, "Pending")
+    } else if upper.contains("[FAIL]") || upper.contains("FAILED") {
+        (Some(false), "Failed")
+    } else if upper.contains("[PASS]") || upper.contains("PASSED") {
+        (Some(true), "Passed")
+    } else {
+        (None, "Report")
+    };
+
+    let is_dirty = dirty_warning.is_some_and(|w| !w.trim().is_empty());
+    let can_merge = !feature_branch.is_empty()
+        && !base_branch.is_empty()
+        && feature_branch != base_branch
+        && !is_dirty;
+    let diff_session_id = resolve_feature_diff_session_id(view);
+    let can_view_diff = diff_session_id.is_some();
+
+    Some(EvaluateResultSummary {
+        report: report.to_string(),
+        status_label,
+        passed,
+        feature_branch: feature_branch.to_string(),
+        base_branch: base_branch.to_string(),
+        can_merge,
+        can_view_diff,
+        diff_session_id,
+        template_name_default: default_template_name(&view.feature.title),
+    })
+}
+
+/// Formats a [`MergeOutcome`] into either a success notice (`Ok`) or conflict error (`Err`).
+pub fn format_merge_outcome(
+    outcome: &MergeOutcome,
+    feature_branch: &str,
+    base_branch: &str,
+) -> Result<String, String> {
+    match outcome {
+        MergeOutcome::Merged => Ok(format!(
+            "Đã merge nhánh '{feature_branch}' về '{base_branch}'."
+        )),
+        MergeOutcome::Conflict(summary) => {
+            let mut details = Vec::new();
+            if !summary.files.is_empty() {
+                details.push(format!("files: {}", summary.files.join(", ")));
+            }
+            if summary.has_binary {
+                details.push("has binary conflict".to_string());
+            }
+            if summary.has_delete_modify {
+                details.push("has delete/modify conflict".to_string());
+            }
+            if details.is_empty() {
+                Err(format!(
+                    "Merge conflict khi merge '{feature_branch}' về '{base_branch}'."
+                ))
+            } else {
+                Err(format!(
+                    "Merge conflict khi merge '{feature_branch}' về '{base_branch}' ({}).",
+                    details.join("; ")
+                ))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1185,5 +1843,277 @@ mod tests {
         );
         assert!(active_brainstorm_feature_for_session(&list, "sess-bs-2").is_none());
         assert!(active_brainstorm_feature_for_session(&list, "").is_none());
+    }
+
+    #[test]
+    fn group_tasks_into_waves_groups_parallel_and_falls_back_sequentially() {
+        let t1 = make_task("t1", "Schema", FeatureTaskStatus::Done, 0, "s1");
+        let mut t2 = make_task("t2", "Backend API", FeatureTaskStatus::Doing, 1, "s2");
+        t2.depends_on = vec!["t1".to_string()];
+        let mut t3 = make_task("t3", "Frontend UI", FeatureTaskStatus::Doing, 2, "s3");
+        t3.depends_on = vec!["t1".to_string()];
+        let mut t4 = make_task("t4", "Integration", FeatureTaskStatus::Todo, 3, "");
+        t4.depends_on = vec!["t2".to_string(), "t3".to_string()];
+
+        assert!(is_dag_mode(&[
+            t1.clone(),
+            t2.clone(),
+            t3.clone(),
+            t4.clone()
+        ]));
+        let waves = group_tasks_into_waves(&[t1.clone(), t2.clone(), t3.clone(), t4.clone()]);
+        assert_eq!(waves.len(), 3);
+        assert_eq!(waves[0].wave_number, 1);
+        assert_eq!(waves[0].tasks.len(), 1);
+        assert_eq!(waves[0].tasks[0].task_id, "t1");
+        assert_eq!(waves[0].done_count, 1);
+        assert!(!waves[0].is_parallel_running);
+
+        assert_eq!(waves[1].wave_number, 2);
+        assert_eq!(
+            waves[1]
+                .tasks
+                .iter()
+                .map(|r| r.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["t2", "t3"]
+        );
+        assert_eq!(waves[1].doing_count, 2);
+        assert!(waves[1].is_parallel_running);
+        assert_eq!(waves[1].tasks[0].dependency_labels, vec!["#01 Schema"]);
+        assert!(format_wave_header(&waves[1]).contains("Wave 2"));
+        assert!(format_wave_header(&waves[1]).contains("2 parallel"));
+
+        assert_eq!(waves[2].wave_number, 3);
+        assert_eq!(waves[2].tasks[0].task_id, "t4");
+        assert_eq!(
+            waves[2].tasks[0].dependency_labels,
+            vec!["#02 Backend API", "#03 Frontend UI"]
+        );
+        assert_eq!(parallel_running_task_count(&[t1, t2, t3, t4]), 2);
+
+        // Legacy sequential tasks (no depends_on) become singleton waves.
+        let s1 = make_task("a", "First", FeatureTaskStatus::Done, 0, "");
+        let s2 = make_task("b", "Second", FeatureTaskStatus::Todo, 1, "");
+        assert!(!is_dag_mode(&[s1.clone(), s2.clone()]));
+        let seq_waves = group_tasks_into_waves(&[s1, s2]);
+        assert_eq!(seq_waves.len(), 2);
+        assert_eq!(seq_waves[0].tasks[0].task_id, "a");
+        assert_eq!(seq_waves[1].tasks[0].task_id, "b");
+
+        // Cyclic tasks fall back safely to sequential waves instead of failing.
+        let mut c1 = make_task("c1", "One", FeatureTaskStatus::Todo, 0, "");
+        c1.depends_on = vec!["c2".to_string()];
+        let mut c2 = make_task("c2", "Two", FeatureTaskStatus::Todo, 1, "");
+        c2.depends_on = vec!["c1".to_string()];
+        let cyclic_waves = group_tasks_into_waves(&[c1, c2]);
+        assert_eq!(cyclic_waves.len(), 2);
+        assert_eq!(cyclic_waves[0].tasks[0].task_id, "c1");
+        assert_eq!(cyclic_waves[1].tasks[0].task_id, "c2");
+
+        assert!(group_tasks_into_waves(&[]).is_empty());
+    }
+
+    #[test]
+    fn execution_policy_draft_updates_and_clamps() {
+        let mut draft = ExecutionPolicyDraft::from_policy(&ExecutionPolicy::default());
+        assert_eq!(draft.policy.autonomy_level, AutonomyLevel::Bounded);
+        assert_eq!(
+            draft.policy.failure_policy,
+            FailurePolicy::ContinueIndependent
+        );
+        assert_eq!(draft.policy.max_concurrency, 3);
+        assert!(draft.policy.enable_ai_review);
+        assert!(!draft.is_dirty(&ExecutionPolicy::default()));
+
+        draft.set_autonomy_level(AutonomyLevel::High);
+        draft.set_failure_policy(FailurePolicy::FailFast);
+        draft.set_max_concurrency(99);
+        assert_eq!(draft.policy.max_concurrency, MAX_CONCURRENCY);
+        draft.set_max_concurrency(0);
+        assert_eq!(draft.policy.max_concurrency, MIN_CONCURRENCY);
+        draft.step_max_concurrency(2);
+        assert_eq!(draft.policy.max_concurrency, 3);
+        draft.step_max_concurrency(-10);
+        assert_eq!(draft.policy.max_concurrency, MIN_CONCURRENCY);
+        draft.step_max_concurrency(10);
+        assert_eq!(draft.policy.max_concurrency, MAX_CONCURRENCY);
+
+        draft.add_evaluate_command("  cargo test  ");
+        draft.add_evaluate_command("cargo test");
+        draft.add_evaluate_command("bad\0cmd");
+        draft.add_evaluate_command("   ");
+        draft.toggle_evaluate_command("npm test");
+        assert_eq!(
+            draft.policy.evaluate_commands,
+            vec!["cargo test".to_string(), "npm test".to_string()]
+        );
+        draft.remove_evaluate_command("cargo test");
+        assert_eq!(draft.policy.evaluate_commands, vec!["npm test".to_string()]);
+        draft.toggle_evaluate_command("cargo fmt");
+        assert_eq!(
+            draft.policy.evaluate_commands,
+            vec!["npm test".to_string(), "cargo fmt".to_string()]
+        );
+
+        draft.toggle_ai_review();
+        assert!(!draft.policy.enable_ai_review);
+        draft.toggle_fallback_agent(AgentType::Codex);
+        draft.toggle_fallback_agent(AgentType::OpenCode);
+        draft.toggle_fallback_agent(AgentType::Codex);
+        assert_eq!(draft.policy.fallback_agents, vec![AgentType::OpenCode]);
+
+        assert!(draft.is_dirty(&ExecutionPolicy::default()));
+        let summary = format_policy_summary(&draft.build_policy());
+        assert!(summary.contains("Mức 3"));
+        assert!(summary.contains("6x"));
+        assert!(summary.contains("FailFast"));
+        assert!(!summary.contains("AI Review"));
+
+        assert_eq!(
+            autonomy_level_short_label(AutonomyLevel::Conservative),
+            "Mức 1"
+        );
+        assert_eq!(autonomy_level_short_label(AutonomyLevel::Bounded), "Mức 2");
+        assert_eq!(autonomy_level_short_label(AutonomyLevel::High), "Mức 3");
+        assert_eq!(
+            failure_policy_label(FailurePolicy::ContinueIndependent),
+            "ContinueIndependent"
+        );
+        assert_eq!(failure_policy_label(FailurePolicy::FailFast), "FailFast");
+    }
+
+    #[test]
+    fn supervisor_banner_formats_latest_event_count_and_toggle() {
+        assert!(build_supervisor_banner(&[], false).is_none());
+
+        let events = vec![
+            SupervisorEvent {
+                id: "ev-1".to_string(),
+                step_id: "t1".to_string(),
+                kind: SupervisorEventKind::Retry,
+                message: "Retrying flaky test".to_string(),
+                created_at_ms: 100,
+            },
+            SupervisorEvent {
+                id: "ev-2".to_string(),
+                step_id: "t2".to_string(),
+                kind: SupervisorEventKind::FallbackAgent,
+                message: "Switched to Codex".to_string(),
+                created_at_ms: 250,
+            },
+            SupervisorEvent {
+                id: "ev-3".to_string(),
+                step_id: "t3".to_string(),
+                kind: SupervisorEventKind::InjectFixStep,
+                message: "".to_string(),
+                created_at_ms: 200,
+            },
+        ];
+
+        let collapsed = build_supervisor_banner(&events, false).expect("banner present");
+        assert_eq!(collapsed.total_count, 3);
+        assert_eq!(collapsed.latest_kind_label, "Fallback Agent");
+        assert_eq!(collapsed.latest_step_id, "t2");
+        assert_eq!(collapsed.latest_message, "Switched to Codex");
+        assert!(!collapsed.expanded);
+        assert_eq!(collapsed.toggle_label, "View all (3)");
+        assert_eq!(collapsed.entries[0].id, "ev-2");
+        assert_eq!(collapsed.entries[1].id, "ev-3");
+        assert_eq!(collapsed.entries[1].message, "Inject Fix Step");
+        assert_eq!(collapsed.entries[2].id, "ev-1");
+
+        let expanded = build_supervisor_banner(&events, true).expect("expanded banner");
+        assert!(expanded.expanded);
+        assert_eq!(expanded.toggle_label, "Hide log");
+
+        let single = build_supervisor_banner(&events[..1], false).expect("single banner");
+        assert_eq!(single.toggle_label, "Details");
+    }
+
+    #[test]
+    fn dirty_warning_evaluate_result_and_merge_outcome_helpers() {
+        assert_eq!(format_dirty_workspace_warning(None, true), None);
+        assert_eq!(format_dirty_workspace_warning(Some("   "), true), None);
+        let warn_dag = format_dirty_workspace_warning(
+            Some("Workspace on branch 'main' has uncommitted changes."),
+            true,
+        )
+        .expect("dag warning");
+        assert!(warn_dag.contains("uncommitted changes"));
+        assert!(warn_dag.contains("DAG"));
+
+        let warn_seq = format_dirty_workspace_warning(
+            Some("Workspace on branch 'main' has uncommitted changes."),
+            false,
+        )
+        .expect("seq warning");
+        assert_eq!(
+            warn_seq,
+            "Workspace on branch 'main' has uncommitted changes."
+        );
+
+        let mut view = make_view(
+            "f-eval",
+            "agent-desk",
+            true,
+            vec![make_task(
+                "t1",
+                "Build",
+                FeatureTaskStatus::Done,
+                0,
+                "sess-1",
+            )],
+            "",
+            None,
+            100,
+        );
+        view.feature.title = "Hybrid DAG".to_string();
+        view.feature.feature_branch = "ad-feat-1".to_string();
+        view.feature.base_branch = "main".to_string();
+
+        assert_eq!(effective_evaluation_report("", "[PASS] ok"), "[PASS] ok");
+        assert_eq!(
+            effective_evaluation_report("[FAIL] lint", "[PASS] ok"),
+            "[FAIL] lint"
+        );
+
+        let eval_pass = build_evaluate_result_summary(&view, "[PASS] cargo test", None)
+            .expect("evaluate summary");
+        assert_eq!(eval_pass.passed, Some(true));
+        assert_eq!(eval_pass.status_label, "Passed");
+        assert!(eval_pass.can_merge);
+        assert!(eval_pass.can_view_diff);
+        assert_eq!(eval_pass.diff_session_id.as_deref(), Some("sess-1"));
+        assert_eq!(eval_pass.template_name_default, "Hybrid DAG Template");
+
+        let eval_dirty =
+            build_evaluate_result_summary(&view, "[FAIL] clippy failed", Some("dirty workspace"))
+                .expect("dirty evaluate summary");
+        assert_eq!(eval_dirty.passed, Some(false));
+        assert_eq!(eval_dirty.status_label, "Failed");
+        assert!(!eval_dirty.can_merge);
+
+        assert_eq!(
+            format_merge_outcome(&MergeOutcome::Merged, "ad-feat-1", "main"),
+            Ok("Đã merge nhánh 'ad-feat-1' về 'main'.".to_string())
+        );
+        let conflict = MergeOutcome::Conflict(agent_desk_core::worktree::ConflictSummary {
+            files: vec!["src/lib.rs".to_string(), "Cargo.toml".to_string()],
+            has_binary: true,
+            has_delete_modify: false,
+        });
+        let err = format_merge_outcome(&conflict, "ad-feat-1", "main").unwrap_err();
+        assert!(err.contains("src/lib.rs"));
+        assert!(err.contains("Cargo.toml"));
+        assert!(err.contains("binary"));
+
+        // Dependency toggle prevents self-dependency and deduplicates.
+        let deps = toggle_task_dependency(&["t1".to_string()], "t2", "t2");
+        assert_eq!(deps, vec!["t1".to_string()]);
+        let deps = toggle_task_dependency(&deps, "t2", "t3");
+        assert_eq!(deps, vec!["t1".to_string(), "t3".to_string()]);
+        let deps = toggle_task_dependency(&deps, "t2", "t1");
+        assert_eq!(deps, vec!["t3".to_string()]);
     }
 }
