@@ -8,6 +8,7 @@ use std::fmt;
 
 pub use compiler::{
     build_task_prompt, build_task_retry_prompt, compile_feature_run, compile_single_task_run,
+    export_feature_as_template,
 };
 pub use manager::{
     CreateFeatureInput, CreateTaskInput, FeatureBrainstormLauncher, FeatureManager,

@@ -1,6 +1,10 @@
+use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use crate::workflow::{
     MAX_STEP_TITLE_CHARS, MAX_WORKFLOW_NAME_CHARS, StartRunInput, WorkflowSessionMode,
-    WorkflowStepKind, WorkflowStepSpec, truncate_chars,
+    WorkflowStepKind, WorkflowStepSpec, WorkflowTemplate, next_template_id, truncate_chars,
+    validate_dag,
 };
 
 use super::FeatureError;
@@ -213,9 +217,80 @@ pub fn compile_feature_run(
         });
     }
 
+    let has_dag = sorted
+        .iter()
+        .any(|task| task.depends_on.iter().any(|dep| !dep.trim().is_empty()));
+
     let mut steps = Vec::new();
-    for (pos, task) in runnable.iter().enumerate() {
-        append_task_steps(&mut steps, feature, task, advance_mode, pos > 0);
+    if has_dag {
+        let all_done_ids: HashSet<&str> = sorted
+            .iter()
+            .filter(|task| task.status == FeatureTaskStatus::Done)
+            .map(|task| task.id.trim())
+            .filter(|id| !id.is_empty())
+            .collect();
+
+        let mut task_step_bounds: Vec<(&FeatureTask, usize, String)> =
+            Vec::with_capacity(runnable.len());
+        let mut last_step_by_task: HashMap<&str, String> = HashMap::with_capacity(runnable.len());
+
+        for task in &runnable {
+            let deps = normalize_unique_deps(&task.depends_on);
+            let has_parents = !deps.is_empty();
+            let (first_idx, last_id) =
+                append_dag_task_steps(&mut steps, feature, task, advance_mode, has_parents);
+            let tid = task.id.trim();
+            if !tid.is_empty() {
+                last_step_by_task.insert(tid, last_id.clone());
+            }
+            task_step_bounds.push((task, first_idx, last_id));
+        }
+
+        let mut depended_on: HashSet<&str> = HashSet::new();
+        for (task, first_idx, _) in &task_step_bounds {
+            let deps = normalize_unique_deps(&task.depends_on);
+            if deps.is_empty() {
+                continue;
+            }
+            let first_step = &mut steps[*first_idx];
+            for dep in deps {
+                if let Some((parent_tid, parent_last_id)) =
+                    last_step_by_task.get_key_value(dep.as_str())
+                {
+                    depended_on.insert(*parent_tid);
+                    if !first_step.depends_on.contains(parent_last_id) {
+                        first_step.depends_on.push(parent_last_id.clone());
+                    }
+                } else if all_done_ids.contains(dep.as_str()) {
+                    continue;
+                } else {
+                    // Forward unknown/non-runnable dependency so validate_dag reports it.
+                    first_step.depends_on.push(dep);
+                }
+            }
+        }
+
+        let leaf_step_ids: Vec<String> = task_step_bounds
+            .iter()
+            .filter(|(task, _, _)| !depended_on.contains(task.id.trim()))
+            .map(|(_, _, last_id)| last_id.clone())
+            .collect();
+
+        if should_append_evaluate_step(feature) && !leaf_step_ids.is_empty() {
+            steps.push(WorkflowStepSpec {
+                id: "evaluate::result".to_string(),
+                title: truncate_step_title("Evaluate feature result"),
+                kind: WorkflowStepKind::EvaluateResult,
+                depends_on: leaf_step_ids,
+                ..Default::default()
+            });
+        }
+
+        validate_dag(&steps)?;
+    } else {
+        for (pos, task) in runnable.iter().enumerate() {
+            append_task_steps(&mut steps, feature, task, advance_mode, pos > 0);
+        }
     }
 
     let run_name = if feature.title.trim().is_empty() {
@@ -300,6 +375,89 @@ pub fn compile_single_task_run(
         input_description: task.description.clone(),
         steps,
         ..Default::default()
+    })
+}
+
+/// Exports a [`Feature`] as a reusable [`WorkflowTemplate`].
+///
+/// Strips auto-generated `UpdateTaskStatus` and `Checkpoint` wrapper steps as well as runtime
+/// `task_id` and `target_session_id` fields, while preserving task DAG dependencies,
+/// `agent_type`, `fallback_agents`, `layout`, and `execution_policy`.
+pub fn export_feature_as_template(
+    feature: &Feature,
+    name: &str,
+) -> Result<WorkflowTemplate, FeatureError> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Err(FeatureError::InvalidInput {
+            code: "empty_template_name",
+            message: "Template name is required".to_string(),
+        });
+    }
+
+    let mut indexed: Vec<(usize, &FeatureTask)> = feature.tasks.iter().enumerate().collect();
+    indexed.sort_by_key(|(idx, task)| (task.order, *idx));
+    let sorted: Vec<&FeatureTask> = indexed.into_iter().map(|(_, task)| task).collect();
+
+    if sorted.is_empty() {
+        return Err(FeatureError::InvalidInput {
+            code: "empty_tasks",
+            message: "Feature has no tasks to export".to_string(),
+        });
+    }
+
+    let has_dag = sorted
+        .iter()
+        .any(|task| task.depends_on.iter().any(|dep| !dep.trim().is_empty()));
+
+    let mut steps = Vec::with_capacity(sorted.len());
+    for (idx, task) in sorted.iter().enumerate() {
+        let id = {
+            let trimmed = task.id.trim();
+            if trimmed.is_empty() {
+                format!("step-{}", idx.saturating_add(1))
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let depends_on = normalize_unique_deps(&task.depends_on);
+        let prompt = build_task_prompt(feature, task, !depends_on.is_empty());
+
+        steps.push(WorkflowStepSpec {
+            id,
+            title: truncate_step_title(task.title.trim()),
+            kind: WorkflowStepKind::AgentPrompt,
+            prompt,
+            session_mode: Some(WorkflowSessionMode::New),
+            target_session_id: String::new(),
+            agent_type: task.agent_type.clone(),
+            model: task.model.trim().to_string(),
+            task_id: String::new(),
+            depends_on,
+            fallback_agents: task.fallback_agents.clone(),
+            worktree_isolated: has_dag,
+            layout: task.layout,
+            injected_by_supervisor: false,
+            ..Default::default()
+        });
+    }
+
+    validate_dag(&steps)?;
+
+    let now_ms = current_epoch_ms();
+    Ok(WorkflowTemplate {
+        id: next_template_id(now_ms),
+        name: truncate_chars(trimmed_name, MAX_WORKFLOW_NAME_CHARS)
+            .trim_end()
+            .to_string(),
+        description: feature.requirement.trim().to_string(),
+        default_project_name: feature.project_name.clone(),
+        default_agent: Some(feature.default_agent.clone()),
+        auto_approve: feature.auto_approve,
+        steps,
+        execution_policy: feature.execution_policy.clone(),
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
     })
 }
 
@@ -388,6 +546,132 @@ fn status_step(task: &FeatureTask, target_status: &'static str) -> WorkflowStepS
     }
 }
 
+fn append_dag_task_steps(
+    steps: &mut Vec<WorkflowStepSpec>,
+    feature: &Feature,
+    task: &FeatureTask,
+    advance_mode: FeatureAdvanceMode,
+    include_prev_output: bool,
+) -> (usize, String) {
+    let tid = task.id.trim();
+    let doing_id = format!("task:{tid}:doing");
+    let prompt_id = format!("task:{tid}:prompt");
+    let done_id = format!("task:{tid}:done");
+
+    let model = {
+        let task_model = task.model.trim();
+        if task_model.is_empty() {
+            feature.default_model.trim().to_string()
+        } else {
+            task_model.to_string()
+        }
+    };
+    let agent_type = task
+        .agent_type
+        .clone()
+        .unwrap_or_else(|| feature.default_agent.clone());
+
+    let existing_session_id = task.latest_session_id.trim();
+    let (session_mode, target_session_id, prompt) = if !existing_session_id.is_empty() {
+        (
+            WorkflowSessionMode::Existing,
+            existing_session_id.to_string(),
+            build_task_retry_prompt(feature, task, include_prev_output),
+        )
+    } else {
+        (
+            WorkflowSessionMode::New,
+            String::new(),
+            build_task_prompt(feature, task, include_prev_output),
+        )
+    };
+
+    let first_idx = steps.len();
+    let mut doing = status_step(task, "doing");
+    doing.id = doing_id.clone();
+    steps.push(doing);
+
+    steps.push(WorkflowStepSpec {
+        id: prompt_id.clone(),
+        title: truncate_step_title(task.title.trim()),
+        kind: WorkflowStepKind::AgentPrompt,
+        prompt,
+        session_mode: Some(session_mode),
+        target_session_id,
+        agent_type: Some(agent_type),
+        model,
+        task_id: task.id.clone(),
+        depends_on: vec![doing_id],
+        fallback_agents: task.fallback_agents.clone(),
+        worktree_isolated: true,
+        layout: task.layout,
+        ..Default::default()
+    });
+
+    match advance_mode {
+        FeatureAdvanceMode::Auto => {
+            let mut done = status_step(task, "done");
+            done.id = done_id.clone();
+            done.depends_on = vec![prompt_id];
+            steps.push(done);
+        }
+        FeatureAdvanceMode::Confirm => {
+            let review_id = format!("task:{tid}:review");
+            let checkpoint_id = format!("task:{tid}:checkpoint");
+
+            let mut review = status_step(task, "review");
+            review.id = review_id.clone();
+            review.depends_on = vec![prompt_id];
+            steps.push(review);
+
+            steps.push(WorkflowStepSpec {
+                id: checkpoint_id.clone(),
+                title: truncate_step_title(&format!("Confirm task: {}", task.title.trim())),
+                kind: WorkflowStepKind::Checkpoint,
+                task_id: task.id.clone(),
+                depends_on: vec![review_id],
+                ..Default::default()
+            });
+
+            let mut done = status_step(task, "done");
+            done.id = done_id.clone();
+            done.depends_on = vec![checkpoint_id];
+            steps.push(done);
+        }
+    }
+
+    (first_idx, done_id)
+}
+
+fn normalize_unique_deps(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for dep in raw {
+        let trimmed = dep.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn should_append_evaluate_step(feature: &Feature) -> bool {
+    feature
+        .execution_policy
+        .evaluate_commands
+        .iter()
+        .any(|cmd| !cmd.trim().is_empty())
+        || feature.execution_policy.enable_ai_review
+}
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
 fn truncate_step_title(raw: &str) -> String {
     truncate_chars(raw.trim(), MAX_STEP_TITLE_CHARS)
         .trim_end()
@@ -418,7 +702,8 @@ mod tests {
     };
     use crate::models::AgentType;
     use crate::workflow::{
-        MAX_STEP_TITLE_CHARS, MAX_WORKFLOW_NAME_CHARS, WorkflowSessionMode, WorkflowStepKind,
+        ExecutionPolicy, MAX_STEP_TITLE_CHARS, MAX_WORKFLOW_NAME_CHARS, WorkflowNodeLayout,
+        WorkflowSessionMode, WorkflowStepKind, validate_dag,
     };
 
     fn make_task(id: &str, title: &str, status: FeatureTaskStatus, order: usize) -> FeatureTask {
@@ -676,5 +961,156 @@ mod tests {
         assert_eq!(batch.steps[1].target_session_id, "sess-old-1");
         assert_eq!(batch.steps[4].session_mode, Some(WorkflowSessionMode::New));
         assert!(batch.steps[4].target_session_id.is_empty());
+    }
+
+    #[test]
+    fn test_compile_feature_dag_wires_dependencies_and_evaluate_step() {
+        let mut t1 = make_task("t1", "Backend API", FeatureTaskStatus::Todo, 0);
+        t1.fallback_agents = vec![AgentType::OpenCode];
+        t1.layout = Some(WorkflowNodeLayout { x: 10, y: 20 });
+        let t2 = make_task("t2", "Frontend UI", FeatureTaskStatus::Todo, 1);
+        let mut t3 = make_task("t3", "Integration", FeatureTaskStatus::Todo, 2);
+        t3.depends_on = vec!["t1".to_string(), "t2".to_string()];
+
+        let mut feature = make_feature(vec![t1, t2, t3]);
+        feature.execution_policy = ExecutionPolicy {
+            evaluate_commands: vec!["cargo test".to_string()],
+            enable_ai_review: false,
+            ..Default::default()
+        };
+
+        let run = compile_feature_run(&feature, FeatureAdvanceMode::Auto, None).unwrap();
+        validate_dag(&run.steps).expect("compiled DAG must pass validate_dag");
+
+        let t1_prompt = run
+            .steps
+            .iter()
+            .find(|s| s.task_id == "t1" && s.kind == WorkflowStepKind::AgentPrompt)
+            .unwrap();
+        assert!(t1_prompt.worktree_isolated);
+        assert_eq!(t1_prompt.fallback_agents, vec![AgentType::OpenCode]);
+        assert_eq!(t1_prompt.layout, Some(WorkflowNodeLayout { x: 10, y: 20 }));
+
+        for step in run
+            .steps
+            .iter()
+            .filter(|s| s.kind == WorkflowStepKind::AgentPrompt)
+        {
+            assert!(
+                step.worktree_isolated,
+                "DAG AgentPrompt steps must isolate worktree"
+            );
+        }
+
+        let t1_last = run.steps.iter().rfind(|s| s.task_id == "t1").unwrap();
+        let t2_last = run.steps.iter().rfind(|s| s.task_id == "t2").unwrap();
+        let t3_first = run.steps.iter().find(|s| s.task_id == "t3").unwrap();
+        let t3_last = run.steps.iter().rfind(|s| s.task_id == "t3").unwrap();
+
+        assert!(t3_first.depends_on.contains(&t1_last.id));
+        assert!(t3_first.depends_on.contains(&t2_last.id));
+
+        let eval_step = run.steps.last().unwrap();
+        assert_eq!(eval_step.kind, WorkflowStepKind::EvaluateResult);
+        assert_eq!(eval_step.depends_on, vec![t3_last.id.clone()]);
+
+        // When both evaluate_commands is empty and enable_ai_review is false, omit EvaluateResult.
+        feature.execution_policy.evaluate_commands.clear();
+        feature.execution_policy.enable_ai_review = false;
+        let run_no_eval = compile_feature_run(&feature, FeatureAdvanceMode::Auto, None).unwrap();
+        assert!(
+            run_no_eval
+                .steps
+                .iter()
+                .all(|s| s.kind != WorkflowStepKind::EvaluateResult)
+        );
+    }
+
+    #[test]
+    fn test_compile_feature_confirm_mode_gates_downstream_after_checkpoint() {
+        let t1 = make_task("t1", "Schema", FeatureTaskStatus::Todo, 0);
+        let mut t2 = make_task("t2", "API", FeatureTaskStatus::Todo, 1);
+        t2.depends_on = vec!["t1".to_string()];
+
+        let feature = make_feature(vec![t1, t2]);
+        let run = compile_feature_run(&feature, FeatureAdvanceMode::Confirm, None).unwrap();
+        validate_dag(&run.steps).expect("compiled confirm DAG must pass validate_dag");
+
+        let t1_checkpoint = run
+            .steps
+            .iter()
+            .find(|s| s.task_id == "t1" && s.kind == WorkflowStepKind::Checkpoint)
+            .unwrap();
+        let t1_done = run
+            .steps
+            .iter()
+            .find(|s| s.task_id == "t1" && s.target_status == "done")
+            .unwrap();
+        let t2_first = run.steps.iter().find(|s| s.task_id == "t2").unwrap();
+
+        assert!(t1_done.depends_on.contains(&t1_checkpoint.id));
+        assert_eq!(t2_first.depends_on, vec![t1_done.id.clone()]);
+    }
+
+    #[test]
+    fn test_compile_feature_without_depends_on_stays_sequential() {
+        let t1 = make_task("t1", "First", FeatureTaskStatus::Todo, 0);
+        let t2 = make_task("t2", "Second", FeatureTaskStatus::Todo, 1);
+        let feature = make_feature(vec![t1, t2]);
+
+        let run = compile_feature_run(&feature, FeatureAdvanceMode::Auto, None).unwrap();
+        assert_eq!(run.steps.len(), 6);
+        assert!(run.steps.iter().all(|s| s.depends_on.is_empty()));
+        assert!(run.steps.iter().all(|s| !s.worktree_isolated));
+        assert!(
+            run.steps
+                .iter()
+                .all(|s| s.kind != WorkflowStepKind::EvaluateResult)
+        );
+    }
+
+    #[test]
+    fn test_export_feature_as_template_strips_wrapper_steps_and_runtime_ids() {
+        let mut t1 = make_task("t1", "Core", FeatureTaskStatus::Done, 0);
+        t1.agent_type = Some(AgentType::OpenCode);
+        t1.fallback_agents = vec![AgentType::Codex];
+        t1.layout = Some(WorkflowNodeLayout { x: 100, y: 50 });
+        t1.latest_session_id = "sess-runtime-1".to_string();
+        t1.session_ids = vec!["sess-runtime-1".to_string()];
+
+        let mut t2 = make_task("t2", "Server", FeatureTaskStatus::Todo, 1);
+        t2.depends_on = vec!["t1".to_string()];
+        t2.latest_session_id = "sess-runtime-2".to_string();
+
+        let mut feature = make_feature(vec![t1, t2]);
+        feature.execution_policy = ExecutionPolicy {
+            max_concurrency: 4,
+            evaluate_commands: vec!["cargo test".to_string()],
+            ..Default::default()
+        };
+
+        let tpl = export_feature_as_template(&feature, "My DAG Template").unwrap();
+        assert_eq!(tpl.name, "My DAG Template");
+        assert!(!tpl.id.is_empty());
+        assert_eq!(tpl.execution_policy, feature.execution_policy);
+
+        assert!(tpl.steps.iter().all(|s| !matches!(
+            s.kind,
+            WorkflowStepKind::UpdateTaskStatus | WorkflowStepKind::Checkpoint
+        )));
+        assert!(
+            tpl.steps
+                .iter()
+                .all(|s| s.task_id.is_empty() && s.target_session_id.is_empty())
+        );
+
+        let core_step = tpl.steps.iter().find(|s| s.title == "Core").unwrap();
+        let server_step = tpl.steps.iter().find(|s| s.title == "Server").unwrap();
+        assert_eq!(core_step.agent_type, Some(AgentType::OpenCode));
+        assert_eq!(core_step.fallback_agents, vec![AgentType::Codex]);
+        assert_eq!(core_step.layout, Some(WorkflowNodeLayout { x: 100, y: 50 }));
+        assert_eq!(server_step.depends_on, vec![core_step.id.clone()]);
+
+        validate_dag(&tpl.steps).expect("exported template steps must be a valid DAG");
     }
 }
