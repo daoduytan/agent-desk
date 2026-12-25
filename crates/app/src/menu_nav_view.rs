@@ -20,7 +20,8 @@ use crate::inbox_state::{
 use crate::menu_nav::{
     ComposerPlusAction, ComposerThreadAction, HeaderSessionMenuAction, MenuNavKey,
     WorkflowAttachPopoverAction, apply_menu_nav_key, classify_menu_nav_key,
-    composer_plus_menu_entries, cycle_index, move_cherry_pick_branch_index, next_focus_index,
+    composer_plus_menu_entries, cycle_index, header_session_menu_action_for_key,
+    move_cherry_pick_branch_index, next_focus_index,
 };
 use crate::project_manager_state::ProjectManagerTab;
 use crate::remote_access_state::SettingsTab;
@@ -439,6 +440,21 @@ impl AgentDeskView {
             }
         }
 
+        // Quick single-key shortcuts active while the Chat Header Session menu is open.
+        if self.state.active_header_popover == ActiveHeaderPopover::SessionMenu
+            && !ks.modifiers.platform
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.shift
+            && let Some(sess) = self.state.active_session().cloned()
+        {
+            let actions = self.header_session_menu_actions(&sess);
+            if let Some(action) = header_session_menu_action_for_key(&ks.key, &actions) {
+                self.execute_header_session_menu_action(&sess, action, window, cx);
+                return true;
+            }
+        }
+
         let Some(nav_key) = classify_menu_nav_key(ks, true) else {
             return false;
         };
@@ -843,42 +859,6 @@ impl AgentDeskView {
                         true
                     }
                     MenuNavKey::Back | MenuNavKey::TabNext | MenuNavKey::TabPrev => false,
-                }
-            }
-            ActiveHeaderPopover::EditorPicker => {
-                let editors = self.state.editors.editors.clone();
-                let mask = vec![true; editors.len()];
-                match nav_key {
-                    MenuNavKey::MovePrev
-                    | MenuNavKey::MoveNext
-                    | MenuNavKey::MoveFirst
-                    | MenuNavKey::MoveLast => {
-                        self.menu_nav_index =
-                            apply_menu_nav_key(self.menu_nav_index, &mask, nav_key);
-                        cx.notify();
-                        true
-                    }
-                    MenuNavKey::Confirm => {
-                        if let Some(idx) = self.menu_nav_index
-                            && let Some(ed) = editors.get(idx)
-                        {
-                            self.menu_nav_index = None;
-                            self.state.close_header_popover();
-                            self.handle_open_project_in_editor(
-                                sess.workspace_path.clone(),
-                                Some(ed.id.clone()),
-                                cx,
-                            );
-                        }
-                        true
-                    }
-                    MenuNavKey::Back => {
-                        self.state.active_header_popover = ActiveHeaderPopover::SessionMenu;
-                        self.menu_nav_index = None;
-                        cx.notify();
-                        true
-                    }
-                    MenuNavKey::TabNext | MenuNavKey::TabPrev => false,
                 }
             }
             ActiveHeaderPopover::Lifecycle => {

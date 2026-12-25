@@ -2208,7 +2208,7 @@ pub struct AgentDeskView {
     pub(crate) composer_thread_menu_open: bool,
     /// Whether the project selector popover on a plain new-session draft pill is open.
     pub(crate) composer_draft_project_menu_open: bool,
-    /// Window-space anchor position for the open chat header dropdown (`Lifecycle`, `Labels`, `Group`, `SessionMenu`, `EditorPicker`).
+    /// Window-space anchor position for the open chat header dropdown (`Lifecycle`, `Labels`, `Group`, `SessionMenu`).
     pub(crate) header_popover_anchor: Option<Point<Pixels>>,
     /// Active keyboard highlight index for the currently open non-search dropdown/menu.
     pub(crate) menu_nav_index: Option<usize>,
@@ -12367,8 +12367,7 @@ impl AgentDeskView {
             ActiveHeaderPopover::Lifecycle => (216.0, 210.0),
             ActiveHeaderPopover::Labels => (270.0, 320.0),
             ActiveHeaderPopover::Group => (270.0, 320.0),
-            ActiveHeaderPopover::EditorPicker => (228.0, 220.0),
-            ActiveHeaderPopover::SessionMenu => (236.0, 380.0),
+            ActiveHeaderPopover::SessionMenu => (260.0, 380.0),
         };
         let card: Div = match popover_kind {
             ActiveHeaderPopover::None => return None,
@@ -12426,7 +12425,7 @@ impl AgentDeskView {
                 let thinking_hi = next_hdr_hi();
 
                 let mut menu = div()
-                    .w(px(236.0))
+                    .w(px(260.0))
                     .p(px(5.0))
                     .rounded(px(10.0))
                     .border_1()
@@ -12449,7 +12448,8 @@ impl AgentDeskView {
                                 is_pinned,
                                 false,
                                 p,
-                            ),
+                            )
+                            .child(crate::ui_kit::kbd_chip("p", p)),
                             pin_hi,
                             p,
                         )
@@ -12478,7 +12478,8 @@ impl AgentDeskView {
                                 session_direct,
                                 false,
                                 p,
-                            ),
+                            )
+                            .child(crate::ui_kit::kbd_chip("a", p)),
                             auto_approve_hi,
                             p,
                         )
@@ -12509,7 +12510,8 @@ impl AgentDeskView {
                                 self.state.show_all_thinking,
                                 false,
                                 p,
-                            ),
+                            )
+                            .child(crate::ui_kit::kbd_chip("t", p)),
                             thinking_hi,
                             p,
                         )
@@ -12539,7 +12541,8 @@ impl AgentDeskView {
                                 false,
                                 false,
                                 p,
-                            ),
+                            )
+                            .child(crate::ui_kit::kbd_chip("g", p)),
                             next_hdr_hi(),
                             p,
                         )
@@ -12565,7 +12568,8 @@ impl AgentDeskView {
                                 false,
                                 false,
                                 p,
-                            ),
+                            )
+                            .child(crate::ui_kit::kbd_chip("n", p)),
                             next_hdr_hi(),
                             p,
                         )
@@ -12593,7 +12597,8 @@ impl AgentDeskView {
                                     false,
                                     false,
                                     p,
-                                ),
+                                )
+                                .child(crate::ui_kit::kbd_chip("o", p)),
                                 next_hdr_hi(),
                                 p,
                             )
@@ -12618,7 +12623,8 @@ impl AgentDeskView {
                                     false,
                                     false,
                                     p,
-                                ),
+                                )
+                                .child(crate::ui_kit::kbd_chip("u", p)),
                                 next_hdr_hi(),
                                 p,
                             )
@@ -12648,7 +12654,8 @@ impl AgentDeskView {
                                 false,
                                 false,
                                 p,
-                            ),
+                            )
+                            .child(crate::ui_kit::kbd_chip("l", p)),
                             next_hdr_hi(),
                             p,
                         )
@@ -12679,7 +12686,8 @@ impl AgentDeskView {
                                 voice_on,
                                 false,
                                 p,
-                            ),
+                            )
+                            .child(crate::ui_kit::kbd_chip("v", p)),
                             next_hdr_hi(),
                             p,
                         )
@@ -12701,7 +12709,8 @@ impl AgentDeskView {
                                 false,
                                 false,
                                 p,
-                            ),
+                            )
+                            .child(crate::ui_kit::kbd_chip("s", p)),
                             next_hdr_hi(),
                             p,
                         )
@@ -12719,23 +12728,18 @@ impl AgentDeskView {
                     let ws_for_fd = sess.workspace_path.clone();
                     menu = menu.child(menu_divider(p));
                     if !self.state.editors.editors.is_empty() {
-                        let default_ed_name =
-                            crate::project_manager_state::ProjectManagerState::resolve_default_editor(
-                                &self.state.editors,
-                            )
-                                .map(|e| e.name.as_str())
-                                .unwrap_or("Editor");
                         menu = menu.child(
                             crate::ui_kit::with_menu_focus_highlight(
                                 menu_item_row(
                                     "hdr-menu-open-editor",
-                                    Some(IconName::ExternalLink),
-                                    format!("Open in {default_ed_name}"),
+                                    Some(IconName::Code),
+                                    "Open with editor",
                                     false,
                                     false,
                                     false,
                                     p,
-                                ),
+                                )
+                                .child(crate::ui_kit::kbd_chip("e", p)),
                                 next_hdr_hi(),
                                 p,
                             )
@@ -12758,7 +12762,8 @@ impl AgentDeskView {
                                 false,
                                 false,
                                 p,
-                            ),
+                            )
+                            .child(crate::ui_kit::kbd_chip("f", p)),
                             next_hdr_hi(),
                             p,
                         )
@@ -12785,7 +12790,8 @@ impl AgentDeskView {
                                 false,
                                 false,
                                 p,
-                            ),
+                            )
+                            .child(crate::ui_kit::kbd_chip("m", p)),
                             next_hdr_hi(),
                             p,
                         )
@@ -12807,7 +12813,8 @@ impl AgentDeskView {
                                 false,
                                 false,
                                 p,
-                            ),
+                            )
+                            .child(crate::ui_kit::kbd_chip("d", p)),
                             next_hdr_hi(),
                             p,
                         )
@@ -12819,59 +12826,6 @@ impl AgentDeskView {
                             },
                         )),
                     )
-            }
-            ActiveHeaderPopover::EditorPicker => {
-                use crate::ui_kit::menu_item_row;
-
-                let ws_path = sess.workspace_path.clone();
-                let ed_hi = self.menu_nav_index;
-                let mut col = div().flex().flex_col().gap(px(2.0));
-                for (ed_idx, ed) in self.state.editors.editors.iter().enumerate() {
-                    let ed_id = ed.id.clone();
-                    let ws_open = ws_path.clone();
-                    let is_def = self.state.editors.default_editor == ed.id;
-                    col = col.child(
-                        crate::ui_kit::with_menu_focus_highlight(
-                            menu_item_row(
-                                SharedString::from(format!("hdr-ed-opt-{}", ed.id)),
-                                Some(crate::icons::IconName::ExternalLink),
-                                if is_def {
-                                    format!("{} (default)", ed.name)
-                                } else {
-                                    ed.name.clone()
-                                },
-                                false,
-                                is_def,
-                                is_def,
-                                p,
-                            ),
-                            ed_hi == Some(ed_idx),
-                            p,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _event, _window, cx| {
-                                this.menu_nav_index = None;
-                                this.state.close_header_popover();
-                                this.handle_open_project_in_editor(
-                                    ws_open.clone(),
-                                    Some(ed_id.clone()),
-                                    cx,
-                                );
-                            },
-                        )),
-                    );
-                }
-                div()
-                    .w(px(228.0))
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(p.menu_border)
-                    .bg(p.menu_bg)
-                    .p(px(5.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(col)
             }
             ActiveHeaderPopover::Group => {
                 let project_groups = self.state.groups_for_session(sess);

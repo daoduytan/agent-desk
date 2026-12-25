@@ -578,7 +578,6 @@ pub enum ActiveHeaderPopover {
     Lifecycle,
     Labels,
     Group,
-    EditorPicker,
     SessionMenu,
 }
 

@@ -269,10 +269,44 @@ pub enum HeaderSessionMenuAction {
     ToggleVoice,
     OpenVoiceSettings,
     OpenDefaultEditor(String),
-    OpenEditorPicker,
     OpenInFinder(String),
     MoveProject,
     DeleteSession,
+}
+
+impl HeaderSessionMenuAction {
+    /// Single-key quick shortcut active while the Chat Header Session menu is open.
+    pub fn shortcut_key(&self) -> &'static str {
+        match self {
+            Self::TogglePin => "p",
+            Self::ToggleAutoApprove => "a",
+            Self::ToggleThinking => "t",
+            Self::OpenGroupPicker => "g",
+            Self::CreateSubSession => "n",
+            Self::OpenParent(_) => "o",
+            Self::DetachFromParent => "u",
+            Self::AttachParent => "l",
+            Self::ToggleVoice => "v",
+            Self::OpenVoiceSettings => "s",
+            Self::OpenDefaultEditor(_) => "e",
+            Self::OpenInFinder(_) => "f",
+            Self::MoveProject => "m",
+            Self::DeleteSession => "d",
+        }
+    }
+}
+
+/// Resolves a single-key quick shortcut against the currently rendered, enabled
+/// actions of the Chat Header Session menu.
+pub fn header_session_menu_action_for_key(
+    key: &str,
+    actions: &[(HeaderSessionMenuAction, bool)],
+) -> Option<HeaderSessionMenuAction> {
+    let lower = key.to_ascii_lowercase();
+    actions
+        .iter()
+        .find(|(action, enabled)| *enabled && action.shortcut_key() == lower)
+        .map(|(action, _)| action.clone())
 }
 
 #[cfg(test)]
@@ -500,5 +534,49 @@ mod tests {
             move_cherry_pick_branch_index("main", &[("main", false)], 1),
             None
         );
+    }
+
+    #[test]
+    fn header_session_menu_shortcuts_are_unique_case_insensitive_and_respect_enabled() {
+        use std::collections::HashSet;
+
+        let actions = vec![
+            (HeaderSessionMenuAction::TogglePin, true),
+            (HeaderSessionMenuAction::ToggleAutoApprove, false),
+            (HeaderSessionMenuAction::ToggleThinking, true),
+            (HeaderSessionMenuAction::OpenGroupPicker, true),
+            (HeaderSessionMenuAction::CreateSubSession, true),
+            (HeaderSessionMenuAction::OpenParent("p1".to_string()), true),
+            (HeaderSessionMenuAction::DetachFromParent, true),
+            (HeaderSessionMenuAction::AttachParent, true),
+            (HeaderSessionMenuAction::ToggleVoice, true),
+            (HeaderSessionMenuAction::OpenVoiceSettings, true),
+            (
+                HeaderSessionMenuAction::OpenDefaultEditor("/tmp".to_string()),
+                true,
+            ),
+            (
+                HeaderSessionMenuAction::OpenInFinder("/tmp".to_string()),
+                true,
+            ),
+            (HeaderSessionMenuAction::MoveProject, true),
+            (HeaderSessionMenuAction::DeleteSession, true),
+        ];
+
+        let mut seen = HashSet::new();
+        for (action, enabled) in &actions {
+            let key = action.shortcut_key();
+            assert!(
+                seen.insert(key),
+                "duplicate header session menu shortcut key {key}"
+            );
+            let expected = (*enabled).then(|| action.clone());
+            assert_eq!(header_session_menu_action_for_key(key, &actions), expected);
+            assert_eq!(
+                header_session_menu_action_for_key(&key.to_ascii_uppercase(), &actions),
+                expected
+            );
+        }
+        assert_eq!(header_session_menu_action_for_key("z", &actions), None);
     }
 }
