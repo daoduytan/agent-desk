@@ -536,14 +536,12 @@ pub(crate) fn clamp_composer_popover_width(
 pub(crate) fn should_render_composer_popovers(
     active_modal_open: bool,
     image_lightbox_open: bool,
-    tools_dropdown_open: bool,
     sidebar_popover_open: bool,
     session_context_menu_open: bool,
     header_popover_visible: bool,
 ) -> bool {
     !(active_modal_open
         || image_lightbox_open
-        || tools_dropdown_open
         || sidebar_popover_open
         || session_context_menu_open
         || header_popover_visible)
@@ -6312,17 +6310,35 @@ impl AgentDeskView {
             let view = input.read(cx);
             view.focus_handle().is_focused(window) && view.is_composing_ime()
         });
+        let focused_input_has_selection = self.all_text_inputs().into_iter().any(|input| {
+            let view = input.read(cx);
+            view.focus_handle().is_focused(window) && !view.selected_text().is_empty()
+        });
+        let any_input_focused = self
+            .all_text_inputs()
+            .into_iter()
+            .any(|input| input.read(cx).focus_handle().is_focused(window));
         let mods = event.keystroke.modifiers;
-        // Cmd+C copies active chat text selection when no text input is focused.
-        if mods.platform
-            && !mods.control
-            && !mods.alt
-            && !mods.shift
-            && event.keystroke.key.eq_ignore_ascii_case("c")
-            && !focused_composing
+        // Cmd+C / Ctrl+C copies active chat text selection when no focused text input has its own selection.
+        if crate::text_select::is_copy_shortcut(
+            &event.keystroke.key,
+            mods.platform,
+            mods.control,
+            mods.alt,
+            mods.shift,
+        ) && !focused_composing
+            && !focused_input_has_selection
             && self.chat_selection.as_ref().is_some_and(|s| !s.is_empty())
-            && !self.composer.read(cx).focus_handle().is_focused(window)
             && self.copy_active_chat_selection(cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
+        // Shift+Arrow / Shift+Home / Shift+End / Shift+Alt+Arrow / Shift+Cmd+Arrow
+        // extends the active chat text selection when no text input is focused.
+        if !focused_composing
+            && !any_input_focused
+            && self.handle_chat_selection_nav_key(&event.keystroke, cx)
         {
             cx.stop_propagation();
             return;
@@ -6360,16 +6376,6 @@ impl AgentDeskView {
             if !focused_composing {
                 if self.chat_selection.is_some() {
                     self.clear_chat_text_selection(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if crate::top_bar::should_dismiss_tools_dropdown_on_escape(
-                    &self.state.active_modal,
-                    self.state.tools_dropdown_open,
-                ) {
-                    self.state.tools_dropdown_open = false;
-                    self.menu_nav_index = None;
-                    cx.notify();
                     cx.stop_propagation();
                     return;
                 }
@@ -16560,7 +16566,6 @@ impl AgentDeskView {
         let allow_composer_popovers = should_render_composer_popovers(
             self.state.active_modal != ActiveModal::None,
             self.state.image_lightbox.is_some(),
-            self.state.tools_dropdown_open,
             self.sidebar_popover.is_some() || self.inbox_view_switcher_open,
             self.session_context_menu.is_some(),
             header_popover_visible,
@@ -20802,14 +20807,9 @@ impl Render for AgentDeskView {
                         || this.state.model_picker_open
                         || this.state.skill_picker_open
                         || this.state.workflows.attach_popover_open;
-                    if this.state.tools_dropdown_open || any_composer_popover {
-                        this.state.tools_dropdown_open = false;
+                    if any_composer_popover {
                         this.menu_nav_index = None;
-                        if any_composer_popover {
-                            this.handle_close_composer_pickers(cx);
-                        } else {
-                            cx.notify();
-                        }
+                        this.handle_close_composer_pickers(cx);
                     }
                 }),
             )
@@ -21000,9 +21000,6 @@ impl Render for AgentDeskView {
         // Floating overlays sit above the columns but below modals/lightbox.
         // Never render them over an open modal, even if state is stale.
         if self.state.active_modal == ActiveModal::None {
-            if self.state.tools_dropdown_open {
-                root = root.child(self.render_tools_dropdown_overlay(p, cx));
-            }
             if let Some(popover) = self.sidebar_popover.clone() {
                 root = root.child(self.render_sidebar_popover(&popover, window, cx));
             }
@@ -24269,25 +24266,22 @@ mod tests {
     #[test]
     fn should_render_composer_popovers_hides_behind_modals_and_root_overlays() {
         assert!(should_render_composer_popovers(
-            false, false, false, false, false, false,
+            false, false, false, false, false,
         ));
         assert!(!should_render_composer_popovers(
-            true, false, false, false, false, false,
+            true, false, false, false, false,
         ));
         assert!(!should_render_composer_popovers(
-            false, true, false, false, false, false,
+            false, true, false, false, false,
         ));
         assert!(!should_render_composer_popovers(
-            false, false, true, false, false, false,
+            false, false, true, false, false,
         ));
         assert!(!should_render_composer_popovers(
-            false, false, false, true, false, false,
+            false, false, false, true, false,
         ));
         assert!(!should_render_composer_popovers(
-            false, false, false, false, true, false,
-        ));
-        assert!(!should_render_composer_popovers(
-            false, false, false, false, false, true,
+            false, false, false, false, true,
         ));
     }
 

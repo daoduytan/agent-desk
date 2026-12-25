@@ -694,12 +694,16 @@ impl AgentDeskView {
                 doc.content.clone()
             };
             actions = actions.child(
-                icon_button(
-                    "md-panel-copy-btn",
-                    IconName::Copy,
-                    px(24.0),
-                    px(13.0),
-                    false,
+                crate::ui_kit::with_tooltip(
+                    icon_button(
+                        "md-panel-copy-btn",
+                        IconName::Copy,
+                        px(24.0),
+                        px(13.0),
+                        false,
+                        p,
+                    ),
+                    "Copy content",
                     p,
                 )
                 .on_click(cx.listener(move |this, _e, _w, cx| {
@@ -711,12 +715,16 @@ impl AgentDeskView {
         }
 
         actions = actions.child(
-            icon_button(
-                "md-panel-reload-btn",
-                IconName::RefreshCw,
-                px(24.0),
-                px(13.0),
-                false,
+            crate::ui_kit::with_tooltip(
+                icon_button(
+                    "md-panel-reload-btn",
+                    IconName::RefreshCw,
+                    px(24.0),
+                    px(13.0),
+                    false,
+                    p,
+                ),
+                "Reload file",
                 p,
             )
             .on_click(cx.listener(|this, _e, _w, cx| {
@@ -733,12 +741,16 @@ impl AgentDeskView {
             let rel = doc.path.clone();
             let line_opt = self.markdown_panel.active_line;
             actions = actions.child(
-                icon_button(
-                    "md-panel-open-editor-btn",
-                    IconName::ExternalLink,
-                    px(24.0),
-                    px(13.0),
-                    false,
+                crate::ui_kit::with_tooltip(
+                    icon_button(
+                        "md-panel-open-editor-btn",
+                        IconName::ExternalLink,
+                        px(24.0),
+                        px(13.0),
+                        false,
+                        p,
+                    ),
+                    "Open in editor",
                     p,
                 )
                 .on_click(cx.listener(move |this, _e, _w, cx| {
@@ -748,12 +760,16 @@ impl AgentDeskView {
         }
 
         actions = actions.child(
-            icon_button(
-                "md-panel-close-btn",
-                IconName::X,
-                px(24.0),
-                px(14.0),
-                false,
+            crate::ui_kit::with_tooltip(
+                icon_button(
+                    "md-panel-close-btn",
+                    IconName::X,
+                    px(24.0),
+                    px(14.0),
+                    false,
+                    p,
+                ),
+                "Close panel",
                 p,
             )
             .on_click(cx.listener(|this, _e, _w, cx| {
@@ -1830,12 +1846,16 @@ impl AgentDeskView {
                             .items_center()
                             .gap(px(4.0))
                             .child(
-                                icon_button(
-                                    SharedString::from(format!("rc-edit-{}", comment.id)),
-                                    IconName::Pencil,
-                                    px(22.0),
-                                    px(11.5),
-                                    false,
+                                crate::ui_kit::with_tooltip(
+                                    icon_button(
+                                        SharedString::from(format!("rc-edit-{}", comment.id)),
+                                        IconName::Pencil,
+                                        px(22.0),
+                                        px(11.5),
+                                        false,
+                                        p,
+                                    ),
+                                    "Edit comment",
                                     p,
                                 )
                                 .on_click(cx.listener(
@@ -1850,12 +1870,16 @@ impl AgentDeskView {
                                 )),
                             )
                             .child(
-                                icon_button(
-                                    SharedString::from(format!("rc-del-{}", comment.id)),
-                                    IconName::Trash,
-                                    px(22.0),
-                                    px(11.5),
-                                    false,
+                                crate::ui_kit::with_tooltip(
+                                    icon_button(
+                                        SharedString::from(format!("rc-del-{}", comment.id)),
+                                        IconName::Trash,
+                                        px(22.0),
+                                        px(11.5),
+                                        false,
+                                        p,
+                                    ),
+                                    "Delete comment",
                                     p,
                                 )
                                 .on_click(cx.listener(
@@ -2068,12 +2092,16 @@ impl AgentDeskView {
                                 ),
                         )
                         .child(
-                            icon_button(
-                                SharedString::from(format!("md-tray-del-{idx}")),
-                                IconName::Trash,
-                                px(20.0),
-                                px(11.0),
-                                false,
+                            crate::ui_kit::with_tooltip(
+                                icon_button(
+                                    SharedString::from(format!("md-tray-del-{idx}")),
+                                    IconName::Trash,
+                                    px(20.0),
+                                    px(11.0),
+                                    false,
+                                    p,
+                                ),
+                                "Delete comment",
                                 p,
                             )
                             .on_click(cx.listener(

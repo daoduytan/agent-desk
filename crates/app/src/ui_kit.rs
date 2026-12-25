@@ -15,8 +15,9 @@ use std::sync::Arc;
 
 use agent_desk_core::models::{SessionStatus, SubagentInfo};
 use gpui::{
-    AnimationExt, AnyElement, CursorStyle, Div, ElementId, FontFeatures, FontWeight, Pixels, Point,
-    Rgba, SharedString, Size, Stateful, Styled, Transformation, div, prelude::*, px, radians,
+    AnimationExt, AnyElement, Context, CursorStyle, Div, ElementId, FontFeatures, FontWeight,
+    Pixels, Point, Rgba, SharedString, Size, Stateful, Styled, Transformation, Window, div,
+    prelude::*, px, radians,
 };
 
 use crate::icons::{IconName, icon};
@@ -243,6 +244,64 @@ pub fn session_status_indicator(
         }
         SessionStatusIndicator::Hidden => None,
     }
+}
+
+/// Formats a tooltip label with an optional keyboard shortcut suffix,
+/// e.g. `"Hide sidebar (⌘B)"`.
+pub fn format_tooltip_with_shortcut(label: &str, shortcut: Option<&str>) -> String {
+    let trimmed_label = label.trim();
+    match shortcut.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sc) => format!("{trimmed_label} ({sc})"),
+        None => trimmed_label.to_string(),
+    }
+}
+
+struct TooltipView {
+    text: SharedString,
+    bg: Rgba,
+    border: Rgba,
+    fg: Rgba,
+}
+
+impl Render for TooltipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.5))
+            .rounded(px(6.0))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.border)
+            .shadow_md()
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(self.fg)
+            .whitespace_nowrap()
+            .child(self.text.clone())
+    }
+}
+
+/// Attaches a themed single-line tooltip to any stateful element (typically an
+/// icon-only action button).
+pub fn with_tooltip(
+    el: Stateful<Div>,
+    label: impl Into<SharedString>,
+    p: &ThemeTokens,
+) -> Stateful<Div> {
+    let text: SharedString = label.into();
+    let bg = p.bg_card;
+    let border = p.border_strong;
+    let fg = p.text_primary;
+    el.tooltip(move |_window, cx| {
+        let text = text.clone();
+        cx.new(move |_| TooltipView {
+            text,
+            bg,
+            border,
+            fg,
+        })
+        .into()
+    })
 }
 
 /// Square icon button. `size` is the button edge (32 header / 28 footer /
@@ -835,5 +894,21 @@ mod tests {
                 status_spinner_color(StatusSpinnerTone::Warn, p)
             );
         }
+    }
+
+    #[test]
+    fn format_tooltip_with_shortcut_handles_present_and_empty_shortcuts() {
+        assert_eq!(
+            format_tooltip_with_shortcut("Hide sidebar", Some("⌘B")),
+            "Hide sidebar (⌘B)"
+        );
+        assert_eq!(
+            format_tooltip_with_shortcut("More tools", None),
+            "More tools"
+        );
+        assert_eq!(
+            format_tooltip_with_shortcut("  Refresh diff  ", Some("   ")),
+            "Refresh diff"
+        );
     }
 }

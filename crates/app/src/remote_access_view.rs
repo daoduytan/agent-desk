@@ -658,12 +658,16 @@ impl AgentDeskView {
                     .gap(px(10.0))
                     .child(host_pill)
                     .child(
-                        ui_kit::icon_button(
-                            "settings-close-btn",
-                            IconName::X,
-                            px(28.0),
-                            px(15.0),
-                            false,
+                        ui_kit::with_tooltip(
+                            ui_kit::icon_button(
+                                "settings-close-btn",
+                                IconName::X,
+                                px(28.0),
+                                px(15.0),
+                                false,
+                                p,
+                            ),
+                            "Close settings",
                             p,
                         )
                         .on_click(cx.listener(
@@ -4672,12 +4676,16 @@ impl AgentDeskView {
                                     )),
                             )
                             .child(
-                                ui_kit::icon_button(
-                                    ("s-gf-del-repo", idx),
-                                    IconName::Trash,
-                                    px(28.0),
-                                    px(14.0),
-                                    false,
+                                ui_kit::with_tooltip(
+                                    ui_kit::icon_button(
+                                        ("s-gf-del-repo", idx),
+                                        IconName::Trash,
+                                        px(28.0),
+                                        px(14.0),
+                                        false,
+                                        p,
+                                    ),
+                                    "Remove watched repository",
                                     p,
                                 )
                                 .on_click(cx.listener(
@@ -4880,12 +4888,16 @@ impl AgentDeskView {
                     .child(record_btn);
                 if is_modified {
                     controls = controls.child(
-                        ui_kit::icon_button(
-                            SharedString::from(format!("s-sc-rst-{action_id:?}")),
-                            IconName::RotateCcw,
-                            px(28.0),
-                            px(13.0),
-                            false,
+                        ui_kit::with_tooltip(
+                            ui_kit::icon_button(
+                                SharedString::from(format!("s-sc-rst-{action_id:?}")),
+                                IconName::RotateCcw,
+                                px(28.0),
+                                px(13.0),
+                                false,
+                                p,
+                            ),
+                            "Reset shortcut to default",
                             p,
                         )
                         .on_click(cx.listener(move |this, _e, _w, cx| {
@@ -4912,7 +4924,7 @@ impl AgentDeskView {
                 ));
             }
             body = body.child(self.settings_section(
-                category.label_vi(),
+                category.label(),
                 None,
                 None,
                 card.into_any_element(),

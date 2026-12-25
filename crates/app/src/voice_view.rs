@@ -1002,7 +1002,14 @@ impl AgentDeskView {
                     text
                 });
         } else {
-            btn = btn.w(px(size_px));
+            let tip = if is_listening_here {
+                "Stop voice listening"
+            } else if is_starting_here {
+                "Starting voice..."
+            } else {
+                "Start voice input"
+            };
+            btn = crate::ui_kit::with_tooltip(btn.w(px(size_px)), tip, p);
         }
 
         btn

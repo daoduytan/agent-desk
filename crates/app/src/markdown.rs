@@ -1373,11 +1373,7 @@ fn wrap_selectable_text_sized(
             .into_any_element();
     };
 
-    let active_range = ctx
-        .selection
-        .filter(|sel| sel.block_id == block_id)
-        .map(ChatTextSelection::ordered_range)
-        .filter(|r| r.start < r.end);
+    let active_range = ctx.selection.and_then(|sel| sel.range_for_block(block_id));
 
     let merged_highlights = match active_range {
         Some(range) => {
@@ -1391,7 +1387,13 @@ fn wrap_selectable_text_sized(
     } else {
         StyledText::new(text.clone()).with_highlights(merged_highlights)
     };
-    let selectable = SelectableText::new(styled, block_id.to_string(), ctx.registry.clone());
+    let selectable = SelectableText::new(
+        styled,
+        block_id.to_string(),
+        ctx.session_id.to_string(),
+        text.clone(),
+        ctx.registry.clone(),
+    );
 
     let bid = block_id.to_string();
     let sid = ctx.session_id.to_string();
@@ -1408,7 +1410,7 @@ fn wrap_selectable_text_sized(
         .text_color(base_color)
         .on_mouse_down(
             MouseButton::Left,
-            move |event: &MouseDownEvent, _window, cx| {
+            move |event: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 let bid = bid.clone();
                 let sid = sid.clone();
@@ -1416,8 +1418,10 @@ fn wrap_selectable_text_sized(
                 let author = author.clone();
                 let full_text = full_text.clone();
                 let pos = event.position;
+                let click_count = event.click_count;
+                let shift = event.modifiers.shift;
                 view_down.update(cx, |this, cx| {
-                    this.begin_chat_text_selection(
+                    this.begin_chat_text_selection_with_click(
                         SelectionTarget {
                             block_id: bid,
                             session_id: sid,
@@ -1426,6 +1430,9 @@ fn wrap_selectable_text_sized(
                             full_text,
                         },
                         pos,
+                        click_count,
+                        shift,
+                        window,
                         cx,
                     );
                 });

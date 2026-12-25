@@ -590,7 +590,7 @@ impl AgentDeskView {
 
         let help_tab = header_button(
             "shortcuts-tab-help",
-            "Bảng phím tắt",
+            "Shortcuts",
             modal_state.tab == ShortcutsModalTab::Help,
             p,
         )
@@ -600,7 +600,7 @@ impl AgentDeskView {
         }));
         let customize_tab = header_button(
             "shortcuts-tab-customize",
-            "Tùy chỉnh",
+            "Customize",
             modal_state.tab == ShortcutsModalTab::Customize,
             p,
         )
@@ -631,17 +631,17 @@ impl AgentDeskView {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .child("Phím tắt Desktop"),
+                            .child("Desktop Shortcuts"),
                     )
                     .child(help_tab)
                     .child(customize_tab),
             )
             .child(
-                header_button("shortcuts-modal-close-btn", "Đóng", false, p).on_click(cx.listener(
-                    |this, _event, window, cx| {
+                header_button("shortcuts-modal-close-btn", "Close", false, p).on_click(
+                    cx.listener(|this, _event, window, cx| {
                         this.close_active_modal(window, cx);
-                    },
-                )),
+                    }),
+                ),
             );
 
         let mut content = div().w_full().flex().flex_col().gap(px(12.0));
@@ -658,7 +658,7 @@ impl AgentDeskView {
                     .bg(p.bg_card)
                     .text_xs()
                     .text_color(p.text_muted)
-                    .child("Mẹo: Nhấn Esc khi đang ở ô soạn prompt để thoát focus và dùng các phím tắt đơn."),
+                    .child("Tip: Press Esc while focused in the prompt composer to exit and use single-key shortcuts."),
             );
 
             for category in SHORTCUT_CATEGORY_ORDER {
@@ -691,7 +691,7 @@ impl AgentDeskView {
                             .border_color(p.border_hairline)
                             .text_xs()
                             .text_color(p.text_muted)
-                            .child("Chưa gán")
+                            .child("Unassigned")
                     };
                     rows = rows.child(
                         div()
@@ -742,7 +742,7 @@ impl AgentDeskView {
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_muted)
-                                .child(category.label_vi()),
+                                .child(category.label()),
                         )
                         .child(rows),
                 );
@@ -762,7 +762,7 @@ impl AgentDeskView {
                     .border_color(p.border_hairline)
                     .bg(p.bg_raised)
                     .text_color(p.text_muted)
-                    .child("Khôi phục mặc định");
+                    .child("Reset defaults");
             } else {
                 reset_all_btn = reset_all_btn
                     .border_color(p.border_strong)
@@ -777,7 +777,7 @@ impl AgentDeskView {
                         this.persist_shortcuts();
                         cx.notify();
                     }))
-                    .child(format!("Khôi phục mặc định ({override_count})"));
+                    .child(format!("Reset defaults ({override_count})"));
             }
 
             content = content.child(
@@ -793,7 +793,7 @@ impl AgentDeskView {
                             .min_w(px(0.0))
                             .text_xs()
                             .text_color(p.text_muted)
-                            .child("Nhấn vào ô phím để ghi tổ hợp mới. Nhấn Backspace khi đang ghi để bỏ gán, hoặc Esc để hủy."),
+                            .child("Click any key chip to record a new shortcut. Press Backspace while recording to unassign, or Esc to cancel."),
                     )
                     .child(reset_all_btn),
             );
@@ -823,7 +823,7 @@ impl AgentDeskView {
                                 .text_xs()
                                 .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
                                 .child(format!(
-                                    "Phím {key_text} đang được gán cho \"{conflict_label}\". Chuyển sang \"{target_label}\"?"
+                                    "{key_text} is already assigned to \"{conflict_label}\". Reassign to \"{target_label}\"?"
                                 )),
                         )
                         .child(
@@ -854,10 +854,10 @@ impl AgentDeskView {
                                             }
                                             cx.notify();
                                         }))
-                                        .child("Gán lại"),
+                                        .child("Reassign"),
                                 )
                                 .child(
-                                    header_button("shortcuts-conflict-cancel-btn", "Hủy", false, p)
+                                    header_button("shortcuts-conflict-cancel-btn", "Cancel", false, p)
                                         .on_click(cx.listener(|this, _event, _window, cx| {
                                             this.state.shortcuts_modal.cancel_conflict();
                                             cx.notify();
@@ -904,7 +904,7 @@ impl AgentDeskView {
                             div()
                                 .text_size(px(11.0))
                                 .text_color(crate::theme::status_ink_for_hex(0xfbbf24, p))
-                                .child("Cảnh báo: Tổ hợp này trùng phím hệ thống macOS."),
+                                .child("Warning: This shortcut may be intercepted by macOS."),
                         );
                     }
 
@@ -944,9 +944,9 @@ impl AgentDeskView {
                             cx.notify();
                         }))
                         .child(if is_recording {
-                            "Nhấn phím...".to_string()
+                            "Press a key...".to_string()
                         } else {
-                            display.unwrap_or_else(|| "Chưa gán".to_string())
+                            display.unwrap_or_else(|| "Unassigned".to_string())
                         });
 
                     let mut reset_btn = div()
@@ -1016,7 +1016,7 @@ impl AgentDeskView {
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_muted)
-                                .child(category.label_vi()),
+                                .child(category.label()),
                         )
                         .child(rows),
                 );
@@ -1036,7 +1036,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .text_color(p.text_muted)
-                    .child("Esc để đóng · Tự động lưu vào state.db"),
+                    .child("Esc to close · Auto-saved to state.db"),
             )
             .when(modal_state.tab == ShortcutsModalTab::Help, |el| {
                 el.child(
@@ -1057,7 +1057,7 @@ impl AgentDeskView {
                                 .set_tab(ShortcutsModalTab::Customize);
                             cx.notify();
                         }))
-                        .child("Tùy chỉnh phím tắt"),
+                        .child("Customize Shortcuts"),
                 )
             });
 
@@ -1827,6 +1827,8 @@ impl AgentDeskView {
                 && !s.workspace_path.trim().is_empty()
         });
 
+        let split_right_tip = self.shortcut_tooltip("Split right", ShortcutActionId::SplitRight);
+        let split_down_tip = self.shortcut_tooltip("Split down", ShortcutActionId::SplitDown);
         let mut row = div()
             .flex()
             .items_center()
@@ -1834,12 +1836,16 @@ impl AgentDeskView {
             .flex_shrink_0()
             .when(can_sub_split, |el| {
                 el.child(
-                    crate::ui_kit::icon_button(
-                        "new-sub-in-split-btn",
-                        crate::icons::IconName::GitBranchPlus,
-                        px(26.0),
-                        px(14.0),
-                        false,
+                    crate::ui_kit::with_tooltip(
+                        crate::ui_kit::icon_button(
+                            "new-sub-in-split-btn",
+                            crate::icons::IconName::GitBranchPlus,
+                            px(26.0),
+                            px(14.0),
+                            false,
+                            p,
+                        ),
+                        "New sub-session in split",
                         p,
                     )
                     .on_click(cx.listener(move |this, _event, window, cx| {
@@ -1850,12 +1856,16 @@ impl AgentDeskView {
                 )
             })
             .child(
-                crate::ui_kit::icon_button(
-                    "split-right-btn",
-                    crate::icons::IconName::Columns2,
-                    px(26.0),
-                    px(14.0),
-                    false,
+                crate::ui_kit::with_tooltip(
+                    crate::ui_kit::icon_button(
+                        "split-right-btn",
+                        crate::icons::IconName::Columns2,
+                        px(26.0),
+                        px(14.0),
+                        false,
+                        p,
+                    ),
+                    split_right_tip,
                     p,
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
@@ -1863,12 +1873,16 @@ impl AgentDeskView {
                 })),
             )
             .child(
-                crate::ui_kit::icon_button(
-                    "split-down-btn",
-                    crate::icons::IconName::Rows2,
-                    px(26.0),
-                    px(14.0),
-                    false,
+                crate::ui_kit::with_tooltip(
+                    crate::ui_kit::icon_button(
+                        "split-down-btn",
+                        crate::icons::IconName::Rows2,
+                        px(26.0),
+                        px(14.0),
+                        false,
+                        p,
+                    ),
+                    split_down_tip,
                     p,
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
@@ -1876,12 +1890,16 @@ impl AgentDeskView {
                 })),
             )
             .child(
-                crate::ui_kit::icon_button(
-                    "open-session-new-window-btn",
-                    crate::icons::IconName::ExternalLink,
-                    px(26.0),
-                    px(14.0),
-                    false,
+                crate::ui_kit::with_tooltip(
+                    crate::ui_kit::icon_button(
+                        "open-session-new-window-btn",
+                        crate::icons::IconName::ExternalLink,
+                        px(26.0),
+                        px(14.0),
+                        false,
+                        p,
+                    ),
+                    "Open in new window",
                     p,
                 )
                 .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -1894,12 +1912,16 @@ impl AgentDeskView {
             let close_pid = pid;
             row = row
                 .child(
-                    crate::ui_kit::icon_button(
-                        "split-maximize-btn",
-                        crate::icons::IconName::Maximize2,
-                        px(26.0),
-                        px(13.0),
-                        false,
+                    crate::ui_kit::with_tooltip(
+                        crate::ui_kit::icon_button(
+                            "split-maximize-btn",
+                            crate::icons::IconName::Maximize2,
+                            px(26.0),
+                            px(13.0),
+                            false,
+                            p,
+                        ),
+                        "Maximize pane",
                         p,
                     )
                     .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -1907,12 +1929,16 @@ impl AgentDeskView {
                     })),
                 )
                 .child(
-                    crate::ui_kit::icon_button(
-                        "split-close-btn",
-                        crate::icons::IconName::X,
-                        px(26.0),
-                        px(14.0),
-                        false,
+                    crate::ui_kit::with_tooltip(
+                        crate::ui_kit::icon_button(
+                            "split-close-btn",
+                            crate::icons::IconName::X,
+                            px(26.0),
+                            px(14.0),
+                            false,
+                            p,
+                        ),
+                        "Close pane",
                         p,
                     )
                     .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -2266,12 +2292,16 @@ impl AgentDeskView {
             .gap(px(2.0))
             .flex_shrink_0()
             .child(
-                crate::ui_kit::icon_button(
-                    SharedString::from(format!("sec-split-r-{pane_id}")),
-                    crate::icons::IconName::Columns2,
-                    px(24.0),
-                    px(13.0),
-                    false,
+                crate::ui_kit::with_tooltip(
+                    crate::ui_kit::icon_button(
+                        SharedString::from(format!("sec-split-r-{pane_id}")),
+                        crate::icons::IconName::Columns2,
+                        px(24.0),
+                        px(13.0),
+                        false,
+                        p,
+                    ),
+                    "Split right",
                     p,
                 )
                 .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
@@ -2285,12 +2315,16 @@ impl AgentDeskView {
                 })),
             )
             .child(
-                crate::ui_kit::icon_button(
-                    SharedString::from(format!("sec-split-d-{pane_id}")),
-                    crate::icons::IconName::Rows2,
-                    px(24.0),
-                    px(13.0),
-                    false,
+                crate::ui_kit::with_tooltip(
+                    crate::ui_kit::icon_button(
+                        SharedString::from(format!("sec-split-d-{pane_id}")),
+                        crate::icons::IconName::Rows2,
+                        px(24.0),
+                        px(13.0),
+                        false,
+                        p,
+                    ),
+                    "Split down",
                     p,
                 )
                 .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
@@ -2300,12 +2334,16 @@ impl AgentDeskView {
                 })),
             )
             .child(
-                crate::ui_kit::icon_button(
-                    SharedString::from(format!("sec-max-{pane_id}")),
-                    crate::icons::IconName::Maximize2,
-                    px(24.0),
-                    px(12.0),
-                    false,
+                crate::ui_kit::with_tooltip(
+                    crate::ui_kit::icon_button(
+                        SharedString::from(format!("sec-max-{pane_id}")),
+                        crate::icons::IconName::Maximize2,
+                        px(24.0),
+                        px(12.0),
+                        false,
+                        p,
+                    ),
+                    "Maximize pane",
                     p,
                 )
                 .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
@@ -2315,12 +2353,16 @@ impl AgentDeskView {
                 })),
             )
             .child(
-                crate::ui_kit::icon_button(
-                    SharedString::from(format!("sec-close-{pane_id}")),
-                    crate::icons::IconName::X,
-                    px(24.0),
-                    px(13.0),
-                    false,
+                crate::ui_kit::with_tooltip(
+                    crate::ui_kit::icon_button(
+                        SharedString::from(format!("sec-close-{pane_id}")),
+                        crate::icons::IconName::X,
+                        px(24.0),
+                        px(13.0),
+                        false,
+                        p,
+                    ),
+                    "Close pane",
                     p,
                 )
                 .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
@@ -2649,12 +2691,16 @@ impl AgentDeskView {
             .gap(px(3.0))
             .flex_shrink_0()
             .child(
-                crate::ui_kit::icon_button(
-                    SharedString::from(format!("sub-split-refresh-{pane_id}")),
-                    crate::icons::IconName::RefreshCw,
-                    px(24.0),
-                    px(13.0),
-                    false,
+                crate::ui_kit::with_tooltip(
+                    crate::ui_kit::icon_button(
+                        SharedString::from(format!("sub-split-refresh-{pane_id}")),
+                        crate::icons::IconName::RefreshCw,
+                        px(24.0),
+                        px(13.0),
+                        false,
+                        p,
+                    ),
+                    "Refresh subagent",
                     p,
                 )
                 .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
@@ -2718,12 +2764,16 @@ impl AgentDeskView {
             controls = controls.child(stop_btn);
         }
         controls = controls.child(
-            crate::ui_kit::icon_button(
-                SharedString::from(format!("sub-split-close-{pane_id}")),
-                crate::icons::IconName::X,
-                px(24.0),
-                px(13.0),
-                false,
+            crate::ui_kit::with_tooltip(
+                crate::ui_kit::icon_button(
+                    SharedString::from(format!("sub-split-close-{pane_id}")),
+                    crate::icons::IconName::X,
+                    px(24.0),
+                    px(13.0),
+                    false,
+                    p,
+                ),
+                "Close subagent pane",
                 p,
             )
             .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())

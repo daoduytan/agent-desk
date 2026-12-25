@@ -1470,7 +1470,7 @@ impl AgentDeskView {
             let scroll_y = -f32::from(self.chat_list.scroll_px_offset_for_scrollbar().y);
             if should_show_scroll_to_bottom(max_scroll_y, scroll_y, SCROLL_TO_BOTTOM_THRESHOLD_PX) {
                 let hover_bg = p.bg_hover;
-                body_container = body_container.child(
+                body_container = body_container.child(crate::ui_kit::with_tooltip(
                     div()
                         .id("chat-scroll-to-bottom-btn")
                         .absolute()
@@ -1500,7 +1500,9 @@ impl AgentDeskView {
                             cx.notify();
                         }))
                         .child(icon(IconName::ChevronDown, p.text_primary, px(16.0))),
-                );
+                    "Scroll to bottom",
+                    p,
+                ));
             }
         }
 
@@ -1711,12 +1713,16 @@ impl AgentDeskView {
                     .gap(px(4.0))
                     .flex_shrink_0()
                     .child(
-                        crate::ui_kit::icon_button(
-                            "diff-split-refresh-btn",
-                            IconName::RefreshCw,
-                            px(26.0),
-                            px(13.5),
-                            false,
+                        crate::ui_kit::with_tooltip(
+                            crate::ui_kit::icon_button(
+                                "diff-split-refresh-btn",
+                                IconName::RefreshCw,
+                                px(26.0),
+                                px(13.5),
+                                false,
+                                p,
+                            ),
+                            "Refresh diff",
                             p,
                         )
                         .on_click(cx.listener(
@@ -1726,12 +1732,16 @@ impl AgentDeskView {
                         )),
                     )
                     .child(
-                        crate::ui_kit::icon_button(
-                            "diff-split-close-btn",
-                            IconName::X,
-                            px(26.0),
-                            px(13.5),
-                            false,
+                        crate::ui_kit::with_tooltip(
+                            crate::ui_kit::icon_button(
+                                "diff-split-close-btn",
+                                IconName::X,
+                                px(26.0),
+                                px(13.5),
+                                false,
+                                p,
+                            ),
+                            "Close diff",
                             p,
                         )
                         .on_click(cx.listener(
@@ -2281,7 +2291,7 @@ impl AgentDeskView {
                     .child(div().min_w(px(0.0)).truncate().child(branch)),
             );
             if !sess.workspace_path.trim().is_empty() {
-                left = left.child(
+                left = left.child(crate::ui_kit::with_tooltip(
                     div()
                         .id("bottom-bar-git-refresh")
                         .h_full()
@@ -2296,7 +2306,9 @@ impl AgentDeskView {
                             this.request_diff_summary_load(sid_refresh.clone(), true, cx);
                         }))
                         .child(icon(IconName::RefreshCw, p.text_muted, px(11.5))),
-                );
+                    "Refresh git status",
+                    p,
+                ));
             }
         }
 
@@ -3513,30 +3525,38 @@ impl AgentDeskView {
                 if submitting {
                     save_btn = save_btn.child(icon(IconName::Check, p.text_muted, px(13.0)));
                 } else {
-                    save_btn = save_btn
+                    save_btn = crate::ui_kit::with_tooltip(
+                        save_btn
+                            .hover(move |style| style.bg(hover_bg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                let next_title = this.rename_input.read(cx).content().to_string();
+                                this.submit_inline_rename(next_title, window, cx);
+                            }))
+                            .child(icon(IconName::Check, p.accent_primary, px(13.0))),
+                        "Save title",
+                        p,
+                    );
+                }
+                let cancel_btn = crate::ui_kit::with_tooltip(
+                    div()
+                        .id("chat-rename-cancel-btn")
+                        .flex_shrink_0()
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded(px(5.0))
                         .hover(move |style| style.bg(hover_bg))
                         .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .on_click(cx.listener(|this, _event, window, cx| {
-                            let next_title = this.rename_input.read(cx).content().to_string();
-                            this.submit_inline_rename(next_title, window, cx);
+                            this.cancel_inline_rename(window, cx);
                         }))
-                        .child(icon(IconName::Check, p.accent_primary, px(13.0)));
-                }
-                let cancel_btn = div()
-                    .id("chat-rename-cancel-btn")
-                    .flex_shrink_0()
-                    .w(px(24.0))
-                    .h(px(24.0))
-                    .rounded(px(5.0))
-                    .hover(move |style| style.bg(hover_bg))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.cancel_inline_rename(window, cx);
-                    }))
-                    .child(icon(IconName::X, p.text_muted, px(13.0)));
+                        .child(icon(IconName::X, p.text_muted, px(13.0))),
+                    "Cancel rename",
+                    p,
+                );
                 row = row.child(save_btn).child(cancel_btn);
                 row
             } else {
@@ -3897,12 +3917,16 @@ impl AgentDeskView {
             }
 
             let menu_open = self.state.active_header_popover == ActiveHeaderPopover::SessionMenu;
-            let actions_menu_btn = crate::ui_kit::icon_button(
-                "chat-header-actions-menu-btn",
-                IconName::MoreHorizontal,
-                px(28.0),
-                px(16.0),
-                menu_open,
+            let actions_menu_btn = crate::ui_kit::with_tooltip(
+                crate::ui_kit::icon_button(
+                    "chat-header-actions-menu-btn",
+                    IconName::MoreHorizontal,
+                    px(28.0),
+                    px(16.0),
+                    menu_open,
+                    p,
+                ),
+                "Session actions",
                 p,
             )
             .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {

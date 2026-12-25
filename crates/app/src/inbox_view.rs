@@ -273,7 +273,6 @@ impl AgentDeskView {
             self.close_sidebar_popover(cx);
             self.inbox_filter_open = false;
             self.session_context_menu = None;
-            self.state.tools_dropdown_open = false;
             self.state.close_header_popover();
             self.handle_close_composer_pickers(cx);
             self.inbox_view_switcher_anchor = anchor;
@@ -769,12 +768,20 @@ impl AgentDeskView {
             }))
             .child(title_btn_inner);
 
-        let new_btn = ui_kit::icon_button(
-            "inbox-new-session-btn",
-            IconName::Plus,
-            px(28.0),
-            px(16.0),
-            self.state.new_session_draft.is_some(),
+        let new_session_tip = self.shortcut_tooltip(
+            "New session",
+            crate::shortcuts::ShortcutActionId::NewSession,
+        );
+        let new_btn = ui_kit::with_tooltip(
+            ui_kit::icon_button(
+                "inbox-new-session-btn",
+                IconName::Plus,
+                px(28.0),
+                px(16.0),
+                self.state.new_session_draft.is_some(),
+                p,
+            ),
+            new_session_tip,
             p,
         )
         .on_click(cx.listener(|this, _event, window, cx| {
@@ -1992,7 +1999,6 @@ impl AgentDeskView {
         self.close_sidebar_popover(cx);
         self.inbox_view_switcher_open = false;
         self.inbox_filter_open = false;
-        self.state.tools_dropdown_open = false;
         self.state.close_header_popover();
         self.handle_close_composer_pickers(cx);
         self.menu_nav_index = None;
@@ -2804,7 +2810,60 @@ impl AgentDeskView {
             );
         }
 
-        card.child(meta_row)
+        let hover_title = if sess.title.trim().is_empty() {
+            sess.id.as_str()
+        } else {
+            sess.title.as_str()
+        };
+        let hover_detail = build_session_hover_detail(
+            sess,
+            effective_status,
+            hover_title,
+            now_ms,
+            self.state.context_usage_for_session(sess),
+            self.state
+                .snapshot
+                .groups
+                .iter()
+                .find(|g| g.id == sess.group_id)
+                .map(|g| g.name.as_str()),
+        );
+        let popover_bg = p.bg_card;
+        let popover_border = p.border_strong;
+        let popover_text = p.text_primary;
+        let popover_secondary = p.text_secondary;
+        let popover_muted = p.text_muted;
+        let popover_track = p.border_hairline;
+        let popover_status_color = match effective_status {
+            SessionStatus::Running => p.status_positive,
+            SessionStatus::WaitingPermission => p.accent_amber_ink,
+            SessionStatus::Error => p.status_negative_ink,
+            SessionStatus::Idle => p.text_muted,
+        };
+        let popover_bar_color = match hover_detail.context_percent {
+            Some(pct) if pct >= 95 => p.status_negative,
+            Some(pct) if pct >= 80 => p.accent_amber,
+            _ => p.status_positive,
+        };
+        let hover_agent = sess.agent_type.clone();
+
+        card.child(meta_row).tooltip(move |_window, cx| {
+            let detail = hover_detail.clone();
+            let agent = hover_agent.clone();
+            cx.new(move |_| SessionHoverPopover {
+                detail,
+                agent,
+                bg: popover_bg,
+                border: popover_border,
+                fg: popover_text,
+                secondary: popover_secondary,
+                muted: popover_muted,
+                track: popover_track,
+                status_color: popover_status_color,
+                bar_color: popover_bar_color,
+            })
+            .into()
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3417,5 +3476,333 @@ mod tests {
                 session_id: "s1".into(),
             }
         );
+    }
+
+    #[test]
+    fn build_session_hover_detail_populates_fields_without_quota_or_folder() {
+        use agent_desk_core::context_usage::{ContextUsageSource, SessionContextUsage};
+
+        let sess = Session {
+            id: "s-hover".into(),
+            agent_type: agent_desk_core::models::AgentType::Codex,
+            title: "Command Palette UX".into(),
+            model: "gpt-5-codex".into(),
+            project_name: "agent-desk".into(),
+            group_id: "grp-1".into(),
+            workspace_path: "/Users/dev/secret-folder".into(),
+            updated_at_ms: 1_700_000_000_000,
+            ..Session::default()
+        };
+        let exact = SessionContextUsage {
+            source: ContextUsageSource::Exact,
+            input_tokens: 80_000,
+            output_tokens: 10_000,
+            total_tokens: 90_000,
+            context_window_limit: Some(200_000),
+            ..SessionContextUsage::default()
+        };
+        let detail = build_session_hover_detail(
+            &sess,
+            SessionStatus::Running,
+            "Command Palette UX",
+            1_700_000_055_000,
+            Some(exact),
+            Some("Core UX"),
+        );
+        assert_eq!(detail.title, "Command Palette UX");
+        assert!(detail.status_line.starts_with("Running"));
+        assert_eq!(detail.agent_label, "Codex");
+        assert_eq!(detail.model_label, "gpt-5-codex");
+        assert_eq!(detail.context_percent, Some(45));
+        assert_eq!(detail.context_text, "90k / 200k tokens (45% full)");
+        assert_eq!(detail.context_note, None);
+        assert_eq!(detail.project_label, "agent-desk");
+        assert_eq!(detail.group_label, "Core UX");
+
+        let est = SessionContextUsage {
+            source: ContextUsageSource::Estimated,
+            total_tokens: 18_400,
+            context_window_limit: None,
+            ..SessionContextUsage::default()
+        };
+        let est_detail = build_session_hover_detail(
+            &sess,
+            SessionStatus::Idle,
+            "Command Palette UX",
+            1_700_000_055_000,
+            Some(est),
+            None,
+        );
+        assert_eq!(est_detail.context_percent, None);
+        assert_eq!(est_detail.context_text, "~18.4k tokens");
+        assert_eq!(
+            est_detail.context_note.as_deref(),
+            Some("Estimated from loaded messages")
+        );
+        assert_eq!(est_detail.group_label, "—");
+    }
+}
+
+/// Pure display model for the desktop sidebar session hover popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionHoverDetail {
+    title: String,
+    status_line: String,
+    agent_label: String,
+    model_label: String,
+    context_text: String,
+    context_percent: Option<u8>,
+    context_note: Option<String>,
+    project_label: String,
+    group_label: String,
+}
+
+fn build_session_hover_detail(
+    sess: &Session,
+    effective_status: SessionStatus,
+    title: &str,
+    now_ms: i64,
+    context_usage: Option<agent_desk_core::context_usage::SessionContextUsage>,
+    group_name: Option<&str>,
+) -> SessionHoverDetail {
+    use agent_desk_core::context_usage::{ContextUsageSource, format_token_count};
+
+    let status_name = match effective_status {
+        SessionStatus::Running => "Running",
+        SessionStatus::WaitingPermission => "Waiting permission",
+        SessionStatus::Error => "Error",
+        SessionStatus::Idle => "Idle",
+    };
+    let rel = format_relative_time(sess.updated_at_ms, now_ms);
+    let status_line = if rel.is_empty() {
+        status_name.to_string()
+    } else {
+        format!("{status_name} · {rel}")
+    };
+
+    let model_trimmed = sess.model.trim();
+    let model_label = if model_trimmed.is_empty() {
+        "—".to_string()
+    } else {
+        model_trimmed.to_string()
+    };
+
+    let (context_text, context_percent, context_note) = match context_usage {
+        Some(usage) => {
+            let is_est = usage.source == ContextUsageSource::Estimated;
+            let prefix = if is_est { "~" } else { "" };
+            let note = is_est.then(|| "Estimated from loaded messages".to_string());
+            match usage.context_window_limit {
+                Some(limit) if limit > 0 => {
+                    let pct_raw = (usage.total_tokens as f64 / limit as f64 * 100.0).round();
+                    let pct = pct_raw.clamp(0.0, 100.0) as u8;
+                    let text = format!(
+                        "{prefix}{} / {prefix}{} tokens ({prefix}{pct}% full)",
+                        format_token_count(usage.total_tokens),
+                        format_token_count(limit)
+                    );
+                    (text, Some(pct), note)
+                }
+                _ => (
+                    format!("{prefix}{} tokens", format_token_count(usage.total_tokens)),
+                    None,
+                    note,
+                ),
+            }
+        }
+        None => ("Not loaded yet".to_string(), None, None),
+    };
+
+    let proj_trimmed = sess.project_name.trim();
+    let project_label = if proj_trimmed.is_empty() {
+        "—".to_string()
+    } else {
+        proj_trimmed.to_string()
+    };
+    let group_label = group_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("—")
+        .to_string();
+
+    SessionHoverDetail {
+        title: title.to_string(),
+        status_line,
+        agent_label: sess.agent_type.display_name().to_string(),
+        model_label,
+        context_text,
+        context_percent,
+        context_note,
+        project_label,
+        group_label,
+    }
+}
+
+struct SessionHoverPopover {
+    detail: SessionHoverDetail,
+    agent: agent_desk_core::models::AgentType,
+    bg: gpui::Rgba,
+    border: gpui::Rgba,
+    fg: gpui::Rgba,
+    secondary: gpui::Rgba,
+    muted: gpui::Rgba,
+    track: gpui::Rgba,
+    status_color: gpui::Rgba,
+    bar_color: gpui::Rgba,
+}
+
+impl Render for SessionHoverPopover {
+    fn render(&mut self, _window: &mut gpui::Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let detail = &self.detail;
+        let kv_row = |label: &'static str, value: String, muted: gpui::Rgba, fg: gpui::Rgba| {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(10.0))
+                .w_full()
+                .child(
+                    div()
+                        .w(px(52.0))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(muted)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(fg)
+                        .child(value),
+                )
+        };
+
+        let mut context_col = div().flex_1().min_w(px(0.0)).flex().flex_col().gap(px(3.0));
+        if let Some(pct) = detail.context_percent {
+            let ratio = f32::from(pct) / 100.0;
+            context_col = context_col.child(
+                div()
+                    .w_full()
+                    .h(px(3.0))
+                    .rounded_full()
+                    .bg(self.track)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(ratio))
+                            .rounded_full()
+                            .bg(self.bar_color),
+                    ),
+            );
+        }
+        context_col = context_col.child(
+            div()
+                .text_size(px(11.5))
+                .text_color(self.fg)
+                .child(detail.context_text.clone()),
+        );
+        if let Some(note) = &detail.context_note {
+            context_col = context_col.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(self.muted)
+                    .child(note.clone()),
+            );
+        }
+
+        div()
+            .w(px(300.0))
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.border)
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.0))
+                    .w_full()
+                    .child(div().flex_shrink_0().pt(px(2.0)).child(agent_logo(
+                        &self.agent,
+                        self.secondary,
+                        px(18.0),
+                    )))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(self.fg)
+                                    .child(detail.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(self.status_color)
+                                    .child(detail.status_line.clone()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(kv_row(
+                        "Agent",
+                        detail.agent_label.clone(),
+                        self.muted,
+                        self.fg,
+                    ))
+                    .child(kv_row(
+                        "Model",
+                        detail.model_label.clone(),
+                        self.muted,
+                        self.fg,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(10.0))
+                            .w_full()
+                            .child(
+                                div()
+                                    .w(px(52.0))
+                                    .flex_shrink_0()
+                                    .text_size(px(11.5))
+                                    .text_color(self.muted)
+                                    .child("Context"),
+                            )
+                            .child(context_col),
+                    )
+                    .child(kv_row(
+                        "Project",
+                        detail.project_label.clone(),
+                        self.muted,
+                        self.fg,
+                    ))
+                    .child(kv_row(
+                        "Group",
+                        detail.group_label.clone(),
+                        self.muted,
+                        self.fg,
+                    )),
+            )
     }
 }

@@ -719,6 +719,54 @@ impl ComposerState {
         self.set_selection_from_anchor_focus(anchor, self.content.len());
     }
 
+    pub fn move_word_left(&mut self) {
+        let cursor = if !self.selected_range.is_empty() {
+            clamp_char_boundary(&self.content, self.selected_range.start)
+        } else {
+            self.selected_range.start
+        };
+        let next = crate::text_select::prev_word_boundary(&self.content, cursor);
+        self.selection_anchor = None;
+        self.selected_range = next..next;
+    }
+
+    pub fn move_word_right(&mut self) {
+        let cursor = if !self.selected_range.is_empty() {
+            clamp_char_boundary(&self.content, self.selected_range.end)
+        } else {
+            self.selected_range.end
+        };
+        let next = crate::text_select::next_word_boundary(&self.content, cursor);
+        self.selection_anchor = None;
+        self.selected_range = next..next;
+    }
+
+    pub fn extend_selection_word_left(&mut self) {
+        let (anchor, focus) = self.current_selection_anchor_and_focus();
+        let next_focus = crate::text_select::prev_word_boundary(&self.content, focus);
+        self.set_selection_from_anchor_focus(anchor, next_focus);
+    }
+
+    pub fn extend_selection_word_right(&mut self) {
+        let (anchor, focus) = self.current_selection_anchor_and_focus();
+        let next_focus = crate::text_select::next_word_boundary(&self.content, focus);
+        self.set_selection_from_anchor_focus(anchor, next_focus);
+    }
+
+    pub fn extend_selection_up(&mut self) {
+        let (anchor, focus) = self.current_selection_anchor_and_focus();
+        let next_focus =
+            crate::text_select::move_vertical_in_text(&self.content, focus, -1).unwrap_or(0);
+        self.set_selection_from_anchor_focus(anchor, next_focus);
+    }
+
+    pub fn extend_selection_down(&mut self) {
+        let (anchor, focus) = self.current_selection_anchor_and_focus();
+        let next_focus = crate::text_select::move_vertical_in_text(&self.content, focus, 1)
+            .unwrap_or(self.content.len());
+        self.set_selection_from_anchor_focus(anchor, next_focus);
+    }
+
     pub fn move_up(&mut self) {
         if !self.selected_range.is_empty() {
             let start = clamp_char_boundary(&self.content, self.selected_range.start);
@@ -2186,6 +2234,10 @@ impl ComposerView {
         self.state.is_composing_ime()
     }
 
+    pub fn selected_text(&self) -> &str {
+        self.state.selected_text()
+    }
+
     fn byte_index_for_point(&self, target: Point<Pixels>) -> Option<usize> {
         let bounds = self.last_bounds?;
         if !bounds.contains(&target) {
@@ -2541,9 +2593,10 @@ impl ComposerView {
                 cx.notify();
                 cx.stop_propagation();
             }
-            "left" if !mods.control && !mods.alt && not_composing => {
+            "left" if !mods.control && not_composing => {
                 if !mods.shift
                     && !mods.platform
+                    && !mods.alt
                     && self.capture_left_arrow
                     && let Some(on_left_capture) = self.on_left_capture.clone()
                 {
@@ -2556,11 +2609,15 @@ impl ComposerView {
                 if mods.shift {
                     if mods.platform {
                         self.state.extend_selection_home();
+                    } else if mods.alt {
+                        self.state.extend_selection_word_left();
                     } else {
                         self.state.extend_selection_left();
                     }
                 } else if mods.platform {
                     self.state.move_home();
+                } else if mods.alt {
+                    self.state.move_word_left();
                 } else {
                     self.state.move_left();
                 }
@@ -2568,9 +2625,10 @@ impl ComposerView {
                 cx.notify();
                 cx.stop_propagation();
             }
-            "right" if !mods.control && !mods.alt && not_composing => {
+            "right" if !mods.control && not_composing => {
                 if !mods.shift
                     && !mods.platform
+                    && !mods.alt
                     && self.state.selected_range().is_empty()
                     && self.state.cursor_offset() == self.state.content().len()
                     && let Some(on_right_at_end) = self.on_right_at_end.clone()
@@ -2584,11 +2642,15 @@ impl ComposerView {
                 if mods.shift {
                     if mods.platform {
                         self.state.extend_selection_end();
+                    } else if mods.alt {
+                        self.state.extend_selection_word_right();
                     } else {
                         self.state.extend_selection_right();
                     }
                 } else if mods.platform {
                     self.state.move_end();
+                } else if mods.alt {
+                    self.state.move_word_right();
                 } else {
                     self.state.move_right();
                 }
@@ -2616,13 +2678,21 @@ impl ComposerView {
                 cx.notify();
                 cx.stop_propagation();
             }
-            "up" if !self.single_line && no_cmd_ctrl_alt && !mods.shift && not_composing => {
-                self.move_cursor_vertical(-1);
+            "up" if !self.single_line && no_cmd_ctrl_alt && not_composing => {
+                if mods.shift {
+                    self.state.extend_selection_up();
+                } else {
+                    self.move_cursor_vertical(-1);
+                }
                 cx.notify();
                 cx.stop_propagation();
             }
-            "down" if !self.single_line && no_cmd_ctrl_alt && !mods.shift && not_composing => {
-                self.move_cursor_vertical(1);
+            "down" if !self.single_line && no_cmd_ctrl_alt && not_composing => {
+                if mods.shift {
+                    self.state.extend_selection_down();
+                } else {
+                    self.move_cursor_vertical(1);
+                }
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -2631,12 +2701,20 @@ impl ComposerView {
                 cx.notify();
                 cx.stop_propagation();
             }
-            "c" | "C" if cmd_only => {
+            "c" | "C"
+                if crate::text_select::is_copy_shortcut(
+                    key,
+                    mods.platform,
+                    mods.control,
+                    mods.alt,
+                    mods.shift,
+                ) =>
+            {
                 let selected = self.state.selected_text().to_owned();
                 if !selected.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                    cx.stop_propagation();
                 }
-                cx.stop_propagation();
             }
             "x" | "X" if cmd_only => {
                 let selected = self.state.selected_text().to_owned();

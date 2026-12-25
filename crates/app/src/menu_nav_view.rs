@@ -425,36 +425,32 @@ impl AgentDeskView {
             return false;
         }
 
+        // Quick single-key shortcuts active while the Sidebar Project `…` menu is open.
+        if let Some(popover) = self.sidebar_popover.as_ref()
+            && let SidebarPopoverTarget::Project { project_name } = &popover.target
+            && !ks.modifiers.platform
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.shift
+            && let Some(action) = crate::sidebar_view::project_menu_action_for_key(&ks.key)
+        {
+            let target_project = project_name.clone();
+            let items = self.sidebar_project_menu_items(&target_project);
+            let available = items.iter().any(|item| {
+                matches!(item, ProjectMenuItem::Action { action: item_action, .. } if *item_action == action)
+            });
+            if available {
+                self.menu_nav_index = None;
+                self.sidebar_project_menu_action(target_project, action, window, cx);
+                return true;
+            }
+        }
+
         let Some(nav_key) = classify_menu_nav_key(ks, true) else {
             return false;
         };
 
-        // 1. Top-bar Tools dropdown
-        if self.state.tools_dropdown_open {
-            let model = self.top_bar_tools_model();
-            let mask = [true; 3];
-            match nav_key {
-                MenuNavKey::MovePrev
-                | MenuNavKey::MoveNext
-                | MenuNavKey::MoveFirst
-                | MenuNavKey::MoveLast => {
-                    self.menu_nav_index = apply_menu_nav_key(self.menu_nav_index, &mask, nav_key);
-                    cx.notify();
-                    return true;
-                }
-                MenuNavKey::Confirm => {
-                    if let Some(idx) = self.menu_nav_index
-                        && let Some(item) = model.items.get(idx)
-                    {
-                        self.activate_top_bar_tool(item.id, window, cx);
-                    }
-                    return true;
-                }
-                MenuNavKey::Back | MenuNavKey::TabNext | MenuNavKey::TabPrev => return false,
-            }
-        }
-
-        // 2. Agent / Model picker (when search input isn't focused, e.g. locked/empty model list)
+        // 1. Agent / Model picker (when search input isn't focused, e.g. locked/empty model list)
         if self.state.agent_picker_open || self.state.model_picker_open {
             match nav_key {
                 MenuNavKey::TabNext => {

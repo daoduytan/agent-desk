@@ -519,12 +519,16 @@ impl AgentDeskView {
                                 .child("Details"),
                         )
                         .child(
-                            ui_kit::icon_button(
-                                "update-banner-dismiss-btn",
-                                IconName::X,
-                                px(24.0),
-                                px(13.0),
-                                false,
+                            ui_kit::with_tooltip(
+                                ui_kit::icon_button(
+                                    "update-banner-dismiss-btn",
+                                    IconName::X,
+                                    px(24.0),
+                                    px(13.0),
+                                    false,
+                                    p,
+                                ),
+                                "Dismiss",
                                 p,
                             )
                             .on_click(cx.listener(

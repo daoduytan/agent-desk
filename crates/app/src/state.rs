@@ -1141,8 +1141,6 @@ pub struct WorkspaceState {
     pub messages_by_session: HashMap<String, Vec<ChatMessage>>,
     pub load_error: Option<String>,
     pub sidebar_collapsed: bool,
-    /// Whether the top-bar Tools dropdown menu is open.
-    pub tools_dropdown_open: bool,
     pub selected_project: Option<String>,
     pub selected_group_id: Option<String>,
     pub selected_lifecycle: Option<SessionLifecycleState>,
@@ -1303,7 +1301,6 @@ impl WorkspaceState {
             messages_by_session: HashMap::new(),
             load_error,
             sidebar_collapsed: false,
-            tools_dropdown_open: false,
             selected_project: None,
             selected_group_id: None,
             selected_lifecycle: None,
@@ -2644,17 +2641,14 @@ impl WorkspaceState {
             .or_else(|| self.synthetic_sessions.get(session_id))
     }
 
-    /// Resolves the context usage snapshot for the currently selected session.
+    /// Resolves the context usage snapshot for any given session.
     ///
     /// Prefers backend-reported `Exact` usage on the session when present;
-    /// otherwise estimates locally from loaded [`ChatMessage`] entries.
-    pub fn active_context_usage(
+    /// otherwise estimates locally from cached [`ChatMessage`] entries.
+    pub fn context_usage_for_session(
         &self,
+        session: &Session,
     ) -> Option<agent_desk_core::context_usage::SessionContextUsage> {
-        if self.new_session_draft.is_some() {
-            return None;
-        }
-        let session = self.active_session_or_synthetic()?;
         if let Some(usage) = session.context_usage.as_ref()
             && usage.total_tokens > 0
         {
@@ -2668,7 +2662,22 @@ impl WorkspaceState {
         (estimated.total_tokens > 0).then_some(estimated)
     }
 
+    /// Resolves the context usage snapshot for the currently selected session.
+    // Kept while the top-bar context usage pill is temporarily removed.
+    #[allow(dead_code)]
+    pub fn active_context_usage(
+        &self,
+    ) -> Option<agent_desk_core::context_usage::SessionContextUsage> {
+        if self.new_session_draft.is_some() {
+            return None;
+        }
+        let session = self.active_session_or_synthetic()?;
+        self.context_usage_for_session(session)
+    }
+
     /// Formats a concise multi-line breakdown label for a [`SessionContextUsage`] pill.
+    // Kept while the top-bar context usage pill is temporarily removed.
+    #[allow(dead_code)]
     pub fn format_context_usage_breakdown(
         usage: &agent_desk_core::context_usage::SessionContextUsage,
     ) -> String {
@@ -2973,7 +2982,6 @@ impl WorkspaceState {
     /// Toggles sidebar visibility.
     pub fn toggle_sidebar(&mut self) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
-        self.tools_dropdown_open = false;
     }
 
     /// Clears all active filters and reconciles the default session selection.
@@ -4773,7 +4781,6 @@ impl WorkspaceState {
     /// Switches Column 3 between Chat stream, Git diff viewer, and read-only subagent viewer modes.
     pub fn set_chat_view_mode(&mut self, mode: ChatViewMode) {
         self.chat_view_mode = mode;
-        self.tools_dropdown_open = false;
         if !matches!(self.chat_view_mode, ChatViewMode::Subagent { .. }) {
             self.subagent_loading = None;
             self.subagent_error = None;
@@ -5749,7 +5756,6 @@ impl WorkspaceState {
             self.workflows.cancel_attach_editor();
         }
         self.active_modal = modal;
-        self.tools_dropdown_open = false;
         self.close_composer_pickers();
         self.active_header_popover = ActiveHeaderPopover::None;
         self.inline_rename = None;
@@ -7538,8 +7544,8 @@ fn spotlight_quick_actions(
         ),
         (
             SpotlightActionKind::OpenShortcuts,
-            "Phím tắt & Tùy chỉnh".to_string(),
-            "Xem bảng phím tắt và tùy chỉnh tổ hợp phím Desktop".to_string(),
+            "Keyboard Shortcuts & Customize".to_string(),
+            "View keyboard shortcuts and customize Desktop keybindings".to_string(),
             &["shortcuts", "phim tat", "hotkeys", "keybindings", "split"],
         ),
         (

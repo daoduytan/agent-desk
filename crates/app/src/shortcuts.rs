@@ -19,12 +19,12 @@ pub enum ShortcutCategory {
 }
 
 impl ShortcutCategory {
-    pub fn label_vi(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Navigation => "Điều hướng",
-            Self::Chat => "Hội thoại",
-            Self::Workspace => "Không gian làm việc",
-            Self::Help => "Trợ giúp",
+            Self::Navigation => "Navigation",
+            Self::Chat => "Chat",
+            Self::Workspace => "Workspace",
+            Self::Help => "Help",
         }
     }
 }
@@ -78,155 +78,155 @@ pub const SHORTCUT_DEFINITIONS: &[ShortcutDefinition] = &[
     ShortcutDefinition {
         id: ShortcutActionId::ToggleSidebar,
         category: ShortcutCategory::Navigation,
-        label: "Ẩn/hiện thanh bên",
-        description: "Thu gọn hoặc mở rộng cột dự án bên trái",
+        label: "Toggle Sidebar",
+        description: "Collapse or expand the left project sidebar",
         default_binding: "[",
     },
     ShortcutDefinition {
         id: ShortcutActionId::FocusSidebar,
         category: ShortcutCategory::Navigation,
-        label: "Focus cột 1 (Sidebar)",
-        description: "Chuyển focus sang thanh bên dự án (tự mở nếu đang thu gọn)",
+        label: "Focus Column 1 (Sidebar)",
+        description: "Move keyboard focus to the sidebar (expands it if collapsed)",
         default_binding: "Mod+1",
     },
     ShortcutDefinition {
         id: ShortcutActionId::FocusInbox,
         category: ShortcutCategory::Navigation,
-        label: "Focus cột 2 (Inbox)",
-        description: "Chuyển focus sang danh sách phiên làm việc",
+        label: "Focus Column 2 (Inbox)",
+        description: "Move keyboard focus to the session list",
         default_binding: "Mod+2",
     },
     ShortcutDefinition {
         id: ShortcutActionId::FocusChat,
         category: ShortcutCategory::Navigation,
-        label: "Focus cột 3 (Chat)",
-        description: "Chuyển focus sang khu vực hội thoại và ô nhập prompt",
+        label: "Focus Column 3 (Chat)",
+        description: "Move keyboard focus to the chat panel and prompt composer",
         default_binding: "Mod+3",
     },
     ShortcutDefinition {
         id: ShortcutActionId::OpenSpotlight,
         category: ShortcutCategory::Navigation,
-        label: "Tìm kiếm nhanh (Spotlight)",
-        description: "Mở hộp thoại tìm nhanh phiên, dự án, nhãn và lệnh",
+        label: "Quick Search (Spotlight)",
+        description: "Open quick search for sessions, projects, labels, and commands",
         default_binding: "Mod+K",
     },
     ShortcutDefinition {
         id: ShortcutActionId::ShowAllSessions,
         category: ShortcutCategory::Navigation,
-        label: "Tất cả phiên",
-        description: "Xóa bộ lọc và hiển thị toàn bộ danh sách phiên",
+        label: "All Sessions",
+        description: "Clear filters and show all sessions",
         default_binding: "a",
     },
     ShortcutDefinition {
         id: ShortcutActionId::ToggleRunningFilter,
         category: ShortcutCategory::Navigation,
-        label: "Lọc phiên đang chạy",
-        description: "Chuyển đổi giữa xem tất cả phiên và chỉ phiên đang chạy",
+        label: "Filter Running Sessions",
+        description: "Toggle between all sessions and running sessions only",
         default_binding: "r",
     },
     ShortcutDefinition {
         id: ShortcutActionId::ShowRecentlyFinished,
         category: ShortcutCategory::Navigation,
-        label: "Phiên vừa hoàn thành",
-        description: "Lọc các phiên làm việc vừa hoàn thành gần đây",
+        label: "Recently Finished",
+        description: "Filter sessions that finished recently",
         default_binding: "f",
     },
     ShortcutDefinition {
         id: ShortcutActionId::OpenFeatures,
         category: ShortcutCategory::Navigation,
-        label: "Mở Features",
-        description: "Chuyển đổi giữa chế độ hội thoại và bảng Features",
+        label: "Open Features",
+        description: "Toggle between chat view and Features",
         default_binding: "Shift+F",
     },
     ShortcutDefinition {
         id: ShortcutActionId::OpenWorkflows,
         category: ShortcutCategory::Navigation,
-        label: "Mở Workflows",
-        description: "Chuyển đổi giữa chế độ hội thoại và bảng Workflows",
+        label: "Open Workflows",
+        description: "Toggle between chat view and Workflows",
         default_binding: "w",
     },
     ShortcutDefinition {
         id: ShortcutActionId::OpenExtensions,
         category: ShortcutCategory::Navigation,
-        label: "Mở Extensions",
-        description: "Chuyển đổi giữa chế độ hội thoại và bảng Extensions",
+        label: "Open Extensions",
+        description: "Toggle between chat view and Extensions",
         default_binding: "e",
     },
     ShortcutDefinition {
         id: ShortcutActionId::OpenPullRequests,
         category: ShortcutCategory::Navigation,
-        label: "Mở Merge / Pull Request",
-        description: "Chuyển đổi giữa chế độ hội thoại và bảng Merge / Pull Request",
+        label: "Open Merge / Pull Request",
+        description: "Toggle between chat view and Merge / Pull Request",
         default_binding: "p",
     },
     ShortcutDefinition {
         id: ShortcutActionId::ToggleDiffView,
         category: ShortcutCategory::Chat,
-        label: "Ẩn/hiện Git Diff",
-        description: "Chuyển đổi giữa hội thoại và xem thay đổi Git của phiên",
+        label: "Toggle Git Diff",
+        description: "Toggle between chat and Git diff for the current session",
         default_binding: "d",
     },
     ShortcutDefinition {
         id: ShortcutActionId::FocusPrompt,
         category: ShortcutCategory::Chat,
-        label: "Đặt con trỏ vào ô nhập",
-        description: "Chuyển về chế độ chat và focus ô soạn prompt",
+        label: "Focus Prompt Input",
+        description: "Switch to chat view and focus the prompt composer",
         default_binding: "/",
     },
     ShortcutDefinition {
         id: ShortcutActionId::NewSession,
         category: ShortcutCategory::Workspace,
-        label: "Tạo phiên mới",
-        description: "Mở bản nháp để tạo một phiên làm việc mới",
+        label: "New Session",
+        description: "Open a draft to create a new session",
         default_binding: "n",
     },
     ShortcutDefinition {
         id: ShortcutActionId::SplitRight,
         category: ShortcutCategory::Workspace,
-        label: "Chia pane sang phải",
-        description: "Chia đôi pane đang focus theo chiều ngang",
+        label: "Split Pane Right",
+        description: "Split the focused pane horizontally",
         default_binding: "\\",
     },
     ShortcutDefinition {
         id: ShortcutActionId::SplitDown,
         category: ShortcutCategory::Workspace,
-        label: "Chia pane xuống dưới",
-        description: "Chia đôi pane đang focus theo chiều dọc",
+        label: "Split Pane Down",
+        description: "Split the focused pane vertically",
         default_binding: "-",
     },
     ShortcutDefinition {
         id: ShortcutActionId::FocusNextPane,
         category: ShortcutCategory::Workspace,
-        label: "Chuyển sang pane tiếp theo",
-        description: "Đổi focus tuần tự giữa các pane đang mở song song",
+        label: "Focus Next Pane",
+        description: "Cycle focus across open split panes",
         default_binding: "]",
     },
     ShortcutDefinition {
         id: ShortcutActionId::ClosePane,
         category: ShortcutCategory::Workspace,
-        label: "Đóng pane hiện tại",
-        description: "Đóng pane đang focus mà không xóa phiên",
+        label: "Close Current Pane",
+        description: "Close the focused pane without deleting the session",
         default_binding: "x",
     },
     ShortcutDefinition {
         id: ShortcutActionId::OpenSettings,
         category: ShortcutCategory::Workspace,
-        label: "Mở Cài đặt",
-        description: "Mở hoặc đóng hộp thoại Cài đặt ứng dụng",
+        label: "Open Settings",
+        description: "Open or close the Settings dialog",
         default_binding: "Mod+,",
     },
     ShortcutDefinition {
         id: ShortcutActionId::ToggleTheme,
         category: ShortcutCategory::Workspace,
-        label: "Đổi giao diện sáng/tối",
-        description: "Chuyển đổi nhanh giữa chế độ Dark và Light",
+        label: "Toggle Theme",
+        description: "Switch between Dark and Light mode",
         default_binding: "t",
     },
     ShortcutDefinition {
         id: ShortcutActionId::OpenShortcutsHelp,
         category: ShortcutCategory::Help,
-        label: "Mở bảng phím tắt",
-        description: "Hiển thị hoặc đóng hộp thoại tra cứu phím tắt",
+        label: "Keyboard Shortcuts Help",
+        description: "Show or close the keyboard shortcuts dialog",
         default_binding: "?",
     },
 ];
@@ -617,10 +617,10 @@ pub fn save_shortcut_overrides(
     overrides: &ShortcutOverrides,
 ) -> Result<(), String> {
     let payload = serde_json::to_string(overrides)
-        .map_err(|err| format!("Không thể serialize phím tắt: {err}"))?;
+        .map_err(|err| format!("Failed to serialize shortcuts: {err}"))?;
     store
         .set_kv(SHORTCUTS_SETTING_BUCKET, SHORTCUTS_SETTING_KEY, &payload)
-        .map_err(|err| format!("Không thể lưu phím tắt: {err}"))
+        .map_err(|err| format!("Failed to save shortcuts: {err}"))
 }
 
 /// Active tab inside the shortcuts modal dialog.

@@ -517,6 +517,33 @@ pub enum ProjectMenuAction {
     Hide,
 }
 
+impl ProjectMenuAction {
+    /// Single-key quick shortcut active while the Project `…` menu is open.
+    pub fn shortcut_key(self) -> &'static str {
+        match self {
+            Self::NewSession => "n",
+            Self::OpenInEditor => "e",
+            Self::OpenInFinder => "f",
+            Self::Groups => "g",
+            Self::AutoApprove => "a",
+            Self::Hide => "h",
+        }
+    }
+}
+
+/// Maps an unmodified single-letter key to its Project menu action.
+pub fn project_menu_action_for_key(key: &str) -> Option<ProjectMenuAction> {
+    match key.to_ascii_lowercase().as_str() {
+        "n" => Some(ProjectMenuAction::NewSession),
+        "e" => Some(ProjectMenuAction::OpenInEditor),
+        "f" => Some(ProjectMenuAction::OpenInFinder),
+        "g" => Some(ProjectMenuAction::Groups),
+        "a" => Some(ProjectMenuAction::AutoApprove),
+        "h" => Some(ProjectMenuAction::Hide),
+        _ => None,
+    }
+}
+
 /// One row of the project context menu.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProjectMenuItem {
@@ -1126,7 +1153,6 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) {
         self.close_inbox_overlays(cx);
-        self.state.tools_dropdown_open = false;
         self.state.close_header_popover();
         self.handle_close_composer_pickers(cx);
         self.menu_nav_index = None;
@@ -1148,7 +1174,6 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) {
         self.close_inbox_overlays(cx);
-        self.state.tools_dropdown_open = false;
         self.state.close_header_popover();
         self.handle_close_composer_pickers(cx);
         self.menu_nav_index = None;
@@ -1828,12 +1853,16 @@ impl AgentDeskView {
         } else {
             None
         };
-        let add_button = ui_kit::icon_button(
-            "sidebar-projects-add",
-            IconName::Plus,
-            px(22.0),
-            px(13.0),
-            false,
+        let add_button = ui_kit::with_tooltip(
+            ui_kit::icon_button(
+                "sidebar-projects-add",
+                IconName::Plus,
+                px(22.0),
+                px(13.0),
+                false,
+                p,
+            ),
+            "Add or import project",
             p,
         )
         .on_click(cx.listener(|this, _event, window, cx| {
@@ -1950,12 +1979,16 @@ impl AgentDeskView {
                 )
             });
             let menu_name = entry.name.clone();
-            let more_button = ui_kit::icon_button(
-                ElementId::named_usize("sidebar-project-menu", idx),
-                IconName::MoreHorizontal,
-                px(22.0),
-                px(14.0),
-                is_menu_open,
+            let more_button = ui_kit::with_tooltip(
+                ui_kit::icon_button(
+                    ElementId::named_usize("sidebar-project-menu", idx),
+                    IconName::MoreHorizontal,
+                    px(22.0),
+                    px(14.0),
+                    is_menu_open,
+                    p,
+                ),
+                "Project actions",
                 p,
             )
             .opacity(if is_menu_open { 1.0 } else { 0.0 })
@@ -2108,12 +2141,16 @@ impl AgentDeskView {
                 fallback_project_id.clone()
             };
             let menu_group_id = grp.id.clone();
-            let more_button = ui_kit::icon_button(
-                ElementId::from(SharedString::from(format!("sidebar-group-menu-{}", grp.id))),
-                IconName::MoreHorizontal,
-                px(22.0),
-                px(14.0),
-                is_menu_open,
+            let more_button = ui_kit::with_tooltip(
+                ui_kit::icon_button(
+                    ElementId::from(SharedString::from(format!("sidebar-group-menu-{}", grp.id))),
+                    IconName::MoreHorizontal,
+                    px(22.0),
+                    px(14.0),
+                    is_menu_open,
+                    p,
+                ),
+                "Group actions",
                 p,
             )
             .opacity(if is_menu_open { 1.0 } else { 0.0 })
@@ -2460,12 +2497,16 @@ impl AgentDeskView {
                 .relative()
                 .flex_shrink_0()
                 .child(
-                    ui_kit::icon_button(
-                        "sidebar-footer-update",
-                        IconName::Download,
-                        px(28.0),
-                        px(15.0),
-                        false,
+                    ui_kit::with_tooltip(
+                        ui_kit::icon_button(
+                            "sidebar-footer-update",
+                            IconName::Download,
+                            px(28.0),
+                            px(15.0),
+                            false,
+                            p,
+                        ),
+                        "Update available — open settings",
                         p,
                     )
                     .on_click(cx.listener(|this, _event, window, cx| {
@@ -2481,28 +2522,39 @@ impl AgentDeskView {
                 )
         });
 
-        let shortcuts_button = ui_kit::icon_button(
-            "sidebar-footer-shortcuts",
-            IconName::Command,
-            px(28.0),
-            px(15.0),
-            false,
+        let shortcuts_tip =
+            self.shortcut_tooltip("Keyboard shortcuts", ShortcutActionId::OpenShortcutsHelp);
+        let shortcuts_button = ui_kit::with_tooltip(
+            ui_kit::icon_button(
+                "sidebar-footer-shortcuts",
+                IconName::Command,
+                px(28.0),
+                px(15.0),
+                false,
+                p,
+            ),
+            shortcuts_tip,
             p,
         )
         .on_click(cx.listener(|this, _event, window, cx| {
             this.open_shortcuts_modal(ShortcutsModalTab::Help, window, cx);
         }));
 
-        let theme_icon = match self.state.theme.mode {
-            ThemeMode::Dark => IconName::Sun,
-            ThemeMode::Light => IconName::Moon,
+        let (theme_icon, theme_label) = match self.state.theme.mode {
+            ThemeMode::Dark => (IconName::Sun, "Switch to light mode"),
+            ThemeMode::Light => (IconName::Moon, "Switch to dark mode"),
         };
-        let theme_button = ui_kit::icon_button(
-            "sidebar-footer-theme",
-            theme_icon,
-            px(28.0),
-            px(15.0),
-            false,
+        let theme_tip = self.shortcut_tooltip(theme_label, ShortcutActionId::ToggleTheme);
+        let theme_button = ui_kit::with_tooltip(
+            ui_kit::icon_button(
+                "sidebar-footer-theme",
+                theme_icon,
+                px(28.0),
+                px(15.0),
+                false,
+                p,
+            ),
+            theme_tip,
             p,
         )
         .on_click(cx.listener(|this, _event, _window, cx| {
@@ -2845,7 +2897,8 @@ impl AgentDeskView {
                         *checked,
                         false,
                         p,
-                    ),
+                    )
+                    .child(ui_kit::kbd_chip(action.shortcut_key(), p)),
                     highlighted,
                     p,
                 )
@@ -3792,5 +3845,31 @@ mod tests {
                 .iter()
                 .any(|item| matches!(item, SidebarNavItem::Lifecycle(_)))
         );
+    }
+
+    #[test]
+    fn project_menu_shortcuts_are_unique_and_roundtrip() {
+        let all = [
+            ProjectMenuAction::NewSession,
+            ProjectMenuAction::OpenInEditor,
+            ProjectMenuAction::OpenInFinder,
+            ProjectMenuAction::Groups,
+            ProjectMenuAction::AutoApprove,
+            ProjectMenuAction::Hide,
+        ];
+        let mut seen = HashSet::new();
+        for action in all {
+            let key = action.shortcut_key();
+            assert!(
+                seen.insert(key),
+                "duplicate project menu shortcut key {key}"
+            );
+            assert_eq!(project_menu_action_for_key(key), Some(action));
+            assert_eq!(
+                project_menu_action_for_key(&key.to_ascii_uppercase()),
+                Some(action)
+            );
+        }
+        assert_eq!(project_menu_action_for_key("z"), None);
     }
 }

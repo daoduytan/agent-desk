@@ -42,13 +42,17 @@ This atomically updates and validates:
 - `web/package.json` (`version`)
 - `web/src/App.tsx` (`DEFAULT_APP_INFO.version`)
 
-### 3. Rebuild Embedded PWA & Run Verification Gate
+### 3. Clean Old Workspace Dev Artifacts, Rebuild PWA & Run Verification Gate
 
-1. Rebuild `web/dist` so the embedded mobile PWA reflects the new version:
+1. Prune previous-version workspace artifacts in `target/debug/` before rebuilding (keeps external dependencies like `gpui` cached; zero extra compile time since bumping the version already invalidates workspace crate hashes):
+   ```bash
+   cargo clean --workspace --profile dev
+   ```
+2. Rebuild `web/dist` so the embedded mobile PWA reflects the new version:
    ```bash
    (cd web && npm run build)
    ```
-2. Run the full `AGENTS.md` gate (also updates `Cargo.lock` for the 3 workspace crates):
+3. Run the full `AGENTS.md` gate (also updates `Cargo.lock` for the 3 workspace crates):
    ```bash
    cargo fmt --all -- --check
    DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo clippy --workspace --all-targets -- -D warnings

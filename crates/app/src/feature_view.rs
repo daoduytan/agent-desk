@@ -1011,12 +1011,16 @@ impl AgentDeskView {
                     .text_color(p.status_negative_ink)
                     .child(div().flex_1().min_w(px(0.0)).child(err.clone()))
                     .child(
-                        ui_kit::icon_button(
-                            "feat-dismiss-error-btn",
-                            IconName::X,
-                            px(22.0),
-                            px(13.0),
-                            false,
+                        ui_kit::with_tooltip(
+                            ui_kit::icon_button(
+                                "feat-dismiss-error-btn",
+                                IconName::X,
+                                px(22.0),
+                                px(13.0),
+                                false,
+                                p,
+                            ),
+                            "Dismiss error",
                             p,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1122,12 +1126,16 @@ impl AgentDeskView {
             .gap(px(8.0))
             .flex_shrink_0()
             .child(
-                ui_kit::icon_button(
-                    "feat-refresh-btn",
-                    IconName::RefreshCw,
-                    px(28.0),
-                    px(14.0),
-                    false,
+                ui_kit::with_tooltip(
+                    ui_kit::icon_button(
+                        "feat-refresh-btn",
+                        IconName::RefreshCw,
+                        px(28.0),
+                        px(14.0),
+                        false,
+                        p,
+                    ),
+                    "Refresh features",
                     p,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1702,12 +1710,16 @@ impl AgentDeskView {
                             .child("New Feature"),
                     )
                     .child(
-                        ui_kit::icon_button(
-                            "feat-new-close-btn",
-                            IconName::X,
-                            px(24.0),
-                            px(14.0),
-                            false,
+                        ui_kit::with_tooltip(
+                            ui_kit::icon_button(
+                                "feat-new-close-btn",
+                                IconName::X,
+                                px(24.0),
+                                px(14.0),
+                                false,
+                                p,
+                            ),
+                            "Close",
                             p,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -3318,12 +3330,16 @@ impl AgentDeskView {
                             .child(if is_edit { "Edit Task" } else { "Add Task" }),
                     )
                     .child(
-                        ui_kit::icon_button(
-                            "feat-task-close-btn",
-                            IconName::X,
-                            px(22.0),
-                            px(13.0),
-                            false,
+                        ui_kit::with_tooltip(
+                            ui_kit::icon_button(
+                                "feat-task-close-btn",
+                                IconName::X,
+                                px(22.0),
+                                px(13.0),
+                                false,
+                                p,
+                            ),
+                            "Close",
                             p,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -3605,12 +3621,16 @@ impl AgentDeskView {
         // Single overflow `⋯` button per task row.
         let menu_tid = tid.clone();
         actions = actions.child(
-            ui_kit::icon_button(
-                gpui::ElementId::Name(format!("feat-task-more-{tid}").into()),
-                IconName::MoreHorizontal,
-                px(26.0),
-                px(14.0),
-                menu_open,
+            ui_kit::with_tooltip(
+                ui_kit::icon_button(
+                    gpui::ElementId::Name(format!("feat-task-more-{tid}").into()),
+                    IconName::MoreHorizontal,
+                    px(26.0),
+                    px(14.0),
+                    menu_open,
+                    p,
+                ),
+                "Task actions",
                 p,
             )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
