@@ -904,50 +904,55 @@ impl AgentDeskView {
 
         for (idx, item) in result.suggestions.iter().enumerate() {
             let text = item.text.clone();
+            let tooltip_text = item.text.clone();
             let label = item.label.clone();
             let id_str = format!("reply-suggestion-chip-{idx}");
-            chips = chips.child(
-                div()
-                    .id(SharedString::from(id_str))
-                    .cursor_pointer()
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(999.0))
-                    .border_1()
-                    .border_color(p.border_hairline)
-                    .bg(p.bg_raised)
-                    .hover(|s| s.border_color(p.link_ink).bg(p.bg_hover))
-                    .text_size(px(12.0))
-                    .text_color(p.text_primary)
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.submit_prompt(text.clone(), window, cx);
-                    }))
-                    .child(label),
-            );
+            let chip = div()
+                .id(SharedString::from(id_str))
+                .cursor_pointer()
+                .max_w_full()
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(999.0))
+                .border_1()
+                .border_color(p.border_hairline)
+                .bg(p.bg_raised)
+                .hover(|s| s.border_color(p.link_ink).bg(p.bg_hover))
+                .text_size(px(12.0))
+                .text_color(p.text_primary)
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.submit_prompt(text.clone(), window, cx);
+                }))
+                .child(label);
+            chips = chips.child(crate::ui_kit::with_tooltip(chip, tooltip_text, p));
         }
 
         let sid = session_id.to_string();
-        let dismiss_btn = div()
-            .id("reply-suggestion-dismiss")
-            .cursor_pointer()
-            .flex_shrink_0()
-            .px(px(6.0))
-            .py(px(2.0))
-            .rounded(px(6.0))
-            .text_size(px(12.0))
-            .text_color(p.text_muted)
-            .hover(|s| s.bg(p.bg_hover).text_color(p.text_primary))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _window, cx| {
-                this.state
-                    .dismiss_reply_suggestions(&sid, message_key.clone());
-                cx.notify();
-            }))
-            .child("×");
+        let dismiss_btn = crate::ui_kit::with_tooltip(
+            div()
+                .id("reply-suggestion-dismiss")
+                .cursor_pointer()
+                .flex_shrink_0()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(6.0))
+                .text_size(px(12.0))
+                .text_color(p.text_muted)
+                .hover(|s| s.bg(p.bg_hover).text_color(p.text_primary))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.state
+                        .dismiss_reply_suggestions(&sid, message_key.clone());
+                    cx.notify();
+                }))
+                .child("×"),
+            "Dismiss suggestions",
+            p,
+        );
 
         row = row.child(chips).child(dismiss_btn);
         row

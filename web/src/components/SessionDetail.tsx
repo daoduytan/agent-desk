@@ -725,7 +725,9 @@ export function SessionDetail({
   const [replySuggestions, setReplySuggestions] = useState<
     import("../types").ReplySuggestionResult | null
   >(null);
-  const [dismissedSuggestionKey, setDismissedSuggestionKey] = useState("");
+  const [dismissedSuggestionKeys, setDismissedSuggestionKeys] = useState<
+    Record<string, string>
+  >({});
   const [decidingPermIds, setDecidingPermIds] = useState<Record<string, boolean>>({});
   const [questionDrafts, setQuestionDrafts] = useState<
     Record<string, QuestionWizardDraft>
@@ -882,7 +884,6 @@ export function SessionDetail({
     setHasMore(false);
     setNextBeforeStep(null);
     setReplySuggestions(null);
-    setDismissedSuggestionKey("");
     setLocalError(null);
     setSubagentWarning(null);
     setStoppingSubagentIds({});
@@ -3070,7 +3071,7 @@ export function SessionDetail({
               voiceListening: voice.listening,
               pickerOpen: skillSheetOpen || composerMention.isOpen,
               messageKey: suggestionMessageKey,
-              dismissedMessageKey: dismissedSuggestionKey,
+              dismissedMessageKey: dismissedSuggestionKeys[session.id] ?? "",
               result: replySuggestions,
             });
             return showReplySuggestions && replySuggestions ? (
@@ -3078,7 +3079,12 @@ export function SessionDetail({
                 suggestions={replySuggestions.suggestions}
                 disabled={sending}
                 onSelect={(suggestion) => void handleSend(suggestion.text)}
-                onDismiss={() => setDismissedSuggestionKey(suggestionMessageKey)}
+                onDismiss={() =>
+                  setDismissedSuggestionKeys((prev) => ({
+                    ...prev,
+                    [session.id]: suggestionMessageKey,
+                  }))
+                }
               />
             ) : null;
           })()}
