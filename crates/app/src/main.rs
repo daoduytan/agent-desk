@@ -77,7 +77,10 @@ use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions,
     WindowBounds, WindowOptions, point, px, size,
 };
-use view::{AgentDeskView, CloseWindow, Quit, ReloadWorkspace, ToggleSidebar, ToggleSpotlight};
+use view::{
+    AgentDeskView, CloseWindow, Quit, ReloadWorkspace, ToggleRightPane, ToggleSidebar,
+    ToggleSpotlight,
+};
 
 fn app_keybindings() -> Vec<KeyBinding> {
     vec![
@@ -85,6 +88,7 @@ fn app_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-r", ReloadWorkspace, None),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
+        KeyBinding::new("cmd-alt-b", ToggleRightPane, None),
         KeyBinding::new("cmd-k", ToggleSpotlight, None),
     ]
 }
@@ -95,6 +99,7 @@ fn app_menus() -> Vec<Menu> {
         items: vec![
             MenuItem::action("Reload Workspace", ReloadWorkspace),
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
+            MenuItem::action("Toggle Right Sidebar", ToggleRightPane),
             MenuItem::action("Quick Search (Spotlight)", ToggleSpotlight),
             MenuItem::separator(),
             MenuItem::action("Close Window", CloseWindow),
@@ -554,6 +559,7 @@ mod tests {
             ("cmd-w", CloseWindow::name_for_type()),
             ("cmd-r", ReloadWorkspace::name_for_type()),
             ("cmd-b", ToggleSidebar::name_for_type()),
+            ("cmd-alt-b", ToggleRightPane::name_for_type()),
             ("cmd-k", ToggleSpotlight::name_for_type()),
         ];
 
@@ -582,6 +588,7 @@ mod tests {
         let expected = [
             Some(("Reload Workspace", ReloadWorkspace::name_for_type())),
             Some(("Toggle Sidebar", ToggleSidebar::name_for_type())),
+            Some(("Toggle Right Sidebar", ToggleRightPane::name_for_type())),
             Some(("Quick Search (Spotlight)", ToggleSpotlight::name_for_type())),
             None,
             Some(("Close Window", CloseWindow::name_for_type())),

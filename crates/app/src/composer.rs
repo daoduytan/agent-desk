@@ -1356,8 +1356,8 @@ pub fn apply_markdown_paste_url(
     Some((next, cursor..cursor))
 }
 
-/// Returns `true` for app-global shortcuts (`Cmd+Q`, `Cmd+W`, `Cmd+R`, `Cmd+B`, `Cmd+K`,
-/// `Cmd+1`, `Cmd+2`, `Cmd+3`, `Cmd+,`) that `ComposerView::on_key_down` must let propagate
+/// Returns `true` for app-global shortcuts (`Cmd+Q`, `Cmd+W`, `Cmd+R`, `Cmd+B`, `Cmd+Alt+B`,
+/// `Cmd+K`, `Cmd+1`, `Cmd+2`, `Cmd+3`, `Cmd+,`) that `ComposerView::on_key_down` must let propagate
 /// to GPUI's global keybindings and root shortcut dispatcher.
 pub fn should_propagate_global_shortcut(
     key: &str,
@@ -1366,14 +1366,16 @@ pub fn should_propagate_global_shortcut(
     control: bool,
     alt: bool,
 ) -> bool {
-    platform
-        && !shift
-        && !control
-        && !alt
-        && matches!(
-            key.to_ascii_lowercase().as_str(),
-            "q" | "w" | "r" | "b" | "k" | "1" | "2" | "3" | ","
-        )
+    if !platform || shift || control {
+        return false;
+    }
+    if alt {
+        return key.eq_ignore_ascii_case("b");
+    }
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "q" | "w" | "r" | "b" | "k" | "1" | "2" | "3" | ","
+    )
 }
 
 /// Normalizes pasted or inserted text for single-line inputs by replacing line breaks with spaces.
@@ -3634,6 +3636,13 @@ mod tests {
             assert!(
                 should_propagate_global_shortcut(key, true, false, false, false),
                 "expected cmd-{key} to propagate"
+            );
+        }
+
+        for key in ["b", "B"] {
+            assert!(
+                should_propagate_global_shortcut(key, true, false, false, true),
+                "expected cmd-alt-{key} to propagate"
             );
         }
 

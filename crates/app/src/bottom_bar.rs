@@ -555,11 +555,14 @@ impl AgentDeskView {
         right = right.child(version_btn);
 
         if model.right_pane_available {
-            let right_tip = if model.right_pane_open {
-                "Hide right pane"
-            } else {
-                "Show Diff / Files pane"
-            };
+            let right_tip = self.shortcut_tooltip(
+                if model.right_pane_open {
+                    "Hide right pane"
+                } else {
+                    "Show Diff / Files pane"
+                },
+                ShortcutActionId::ToggleRightPane,
+            );
             right = right.child(
                 ui_kit::with_tooltip(
                     ui_kit::icon_button(

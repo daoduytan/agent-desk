@@ -41,6 +41,7 @@ pub const SHORTCUT_CATEGORY_ORDER: &[ShortcutCategory] = &[
 #[serde(rename_all = "camelCase")]
 pub enum ShortcutActionId {
     ToggleSidebar,
+    ToggleRightPane,
     FocusSidebar,
     FocusInbox,
     FocusChat,
@@ -81,6 +82,13 @@ pub const SHORTCUT_DEFINITIONS: &[ShortcutDefinition] = &[
         label: "Toggle Sidebar",
         description: "Collapse or expand the left project sidebar",
         default_binding: "Mod+B",
+    },
+    ShortcutDefinition {
+        id: ShortcutActionId::ToggleRightPane,
+        category: ShortcutCategory::Navigation,
+        label: "Toggle Right Sidebar",
+        description: "Show or hide the right Diff / Files pane",
+        default_binding: "Mod+Alt+B",
     },
     ShortcutDefinition {
         id: ShortcutActionId::FocusSidebar,
