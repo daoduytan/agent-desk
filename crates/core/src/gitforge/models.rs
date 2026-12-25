@@ -457,6 +457,39 @@ pub struct PRMergeInput {
 }
 
 /// Outcome returned after merging a PR/MR.
+/// Input payload for opening a new Pull Request (GitHub) or Merge Request (GitLab).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PRCreateInput {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub title: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub body: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub head_branch: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub base_branch: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub draft: bool,
+}
+
+/// Result returned after opening a new Pull Request / Merge Request.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PRCreateResult {
+    pub number: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub title: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub html_url: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub head_branch: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub base_branch: String,
+    #[serde(default)]
+    pub draft: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PRMergeResult {
