@@ -278,7 +278,7 @@ pub fn compile_feature_run(
 
         if should_append_evaluate_step(feature) && !leaf_step_ids.is_empty() {
             steps.push(WorkflowStepSpec {
-                id: "evaluate::result".to_string(),
+                id: "evaluate-result".to_string(),
                 title: truncate_step_title("Evaluate feature result"),
                 kind: WorkflowStepKind::EvaluateResult,
                 depends_on: leaf_step_ids,
@@ -556,9 +556,9 @@ fn append_dag_task_steps(
     include_prev_output: bool,
 ) -> (usize, String) {
     let tid = task.id.trim();
-    let doing_id = format!("task:{tid}:doing");
-    let prompt_id = format!("task:{tid}:prompt");
-    let done_id = format!("task:{tid}:done");
+    let doing_id = format!("task-{tid}-doing");
+    let prompt_id = format!("task-{tid}-prompt");
+    let done_id = format!("task-{tid}-done");
 
     let model = {
         let task_model = task.model.trim();
@@ -574,18 +574,10 @@ fn append_dag_task_steps(
         .unwrap_or_else(|| feature.default_agent.clone());
 
     let existing_session_id = task.latest_session_id.trim();
-    let (session_mode, target_session_id, prompt) = if !existing_session_id.is_empty() {
-        (
-            WorkflowSessionMode::Existing,
-            existing_session_id.to_string(),
-            build_task_retry_prompt(feature, task, include_prev_output),
-        )
+    let prompt = if !existing_session_id.is_empty() {
+        build_task_retry_prompt(feature, task, include_prev_output)
     } else {
-        (
-            WorkflowSessionMode::New,
-            String::new(),
-            build_task_prompt(feature, task, include_prev_output),
-        )
+        build_task_prompt(feature, task, include_prev_output)
     };
 
     let first_idx = steps.len();
@@ -598,8 +590,8 @@ fn append_dag_task_steps(
         title: truncate_step_title(task.title.trim()),
         kind: WorkflowStepKind::AgentPrompt,
         prompt,
-        session_mode: Some(session_mode),
-        target_session_id,
+        session_mode: Some(WorkflowSessionMode::New),
+        target_session_id: String::new(),
         agent_type: Some(agent_type),
         model,
         task_id: task.id.clone(),
@@ -618,8 +610,8 @@ fn append_dag_task_steps(
             steps.push(done);
         }
         FeatureAdvanceMode::Confirm => {
-            let review_id = format!("task:{tid}:review");
-            let checkpoint_id = format!("task:{tid}:checkpoint");
+            let review_id = format!("task-{tid}-review");
+            let checkpoint_id = format!("task-{tid}-checkpoint");
 
             let mut review = status_step(task, "review");
             review.id = review_id.clone();
@@ -1014,7 +1006,15 @@ mod tests {
 
         let eval_step = run.steps.last().unwrap();
         assert_eq!(eval_step.kind, WorkflowStepKind::EvaluateResult);
+        assert_eq!(eval_step.id, "evaluate-result");
         assert_eq!(eval_step.depends_on, vec![t3_last.id.clone()]);
+        for step in &run.steps {
+            assert!(
+                crate::worktree::sanitize_segment(&step.id).is_ok(),
+                "compiled DAG step id '{}' must pass sanitize_segment",
+                step.id
+            );
+        }
 
         // When both evaluate_commands is empty and enable_ai_review is false, omit EvaluateResult.
         feature.execution_policy.evaluate_commands.clear();
@@ -1052,6 +1052,37 @@ mod tests {
 
         assert!(t1_done.depends_on.contains(&t1_checkpoint.id));
         assert_eq!(t2_first.depends_on, vec![t1_done.id.clone()]);
+        for step in &run.steps {
+            assert!(
+                crate::worktree::sanitize_segment(&step.id).is_ok(),
+                "compiled confirm DAG step id '{}' must pass sanitize_segment",
+                step.id
+            );
+        }
+    }
+
+    #[test]
+    fn test_compile_feature_dag_retry_uses_new_session_and_preserves_agent_model() {
+        let mut t1 = make_task("t1", "Retry Task", FeatureTaskStatus::Failed, 0);
+        t1.latest_session_id = "sess-legacy-1".to_string();
+        t1.last_error = "compile failed".to_string();
+        t1.agent_type = Some(AgentType::OpenCode);
+        t1.model = "claude-sonnet".to_string();
+        let mut t2 = make_task("t2", "Dependent Task", FeatureTaskStatus::Todo, 1);
+        t2.depends_on = vec!["t1".to_string()];
+
+        let feature = make_feature(vec![t1, t2]);
+        let run = compile_feature_run(&feature, FeatureAdvanceMode::Auto, None).unwrap();
+        let t1_prompt = run
+            .steps
+            .iter()
+            .find(|s| s.task_id == "t1" && s.kind == WorkflowStepKind::AgentPrompt)
+            .unwrap();
+        assert_eq!(t1_prompt.session_mode, Some(WorkflowSessionMode::New));
+        assert!(t1_prompt.target_session_id.is_empty());
+        assert_eq!(t1_prompt.agent_type, Some(AgentType::OpenCode));
+        assert_eq!(t1_prompt.model, "claude-sonnet");
+        assert!(t1_prompt.prompt.contains("compile failed"));
     }
 
     #[test]

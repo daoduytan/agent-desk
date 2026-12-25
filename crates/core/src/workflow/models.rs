@@ -1102,6 +1102,7 @@ pub fn validate_workflow_step_specs(
                         ),
                     });
                 }
+                out.model = sp.model.trim().to_string();
             }
         }
 
@@ -1824,5 +1825,18 @@ mod tests {
         assert_eq!(serialized, "\"evaluate_result\"");
         let deserialized: WorkflowStepKind = serde_json::from_str(&serialized).unwrap();
         assert_eq!(deserialized, WorkflowStepKind::EvaluateResult);
+    }
+
+    #[test]
+    fn test_validate_workflow_step_specs_preserves_evaluate_result_model() {
+        let specs = vec![WorkflowStepSpec {
+            id: "eval".into(),
+            title: "Evaluate".into(),
+            kind: WorkflowStepKind::EvaluateResult,
+            model: "  gpt-5-mini  ".into(),
+            ..Default::default()
+        }];
+        let normalized = validate_workflow_step_specs(&specs, false, false, false).unwrap();
+        assert_eq!(normalized[0].model, "gpt-5-mini");
     }
 }
