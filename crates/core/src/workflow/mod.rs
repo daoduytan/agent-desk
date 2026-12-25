@@ -1,4 +1,5 @@
 pub mod controls;
+pub mod dag;
 pub mod engine;
 pub mod models;
 pub mod store;
@@ -6,6 +7,7 @@ pub mod store;
 use std::fmt;
 
 pub use controls::*;
+pub use dag::*;
 pub use engine::*;
 pub use models::*;
 pub use store::*;
