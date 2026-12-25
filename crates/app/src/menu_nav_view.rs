@@ -98,9 +98,6 @@ impl AgentDeskView {
                     HeaderSessionMenuAction::OpenDefaultEditor(sess.workspace_path.clone()),
                     true,
                 ));
-                if self.state.editors.editors.len() > 1 {
-                    actions.push((HeaderSessionMenuAction::OpenEditorPicker, true));
-                }
             }
             actions.push((
                 HeaderSessionMenuAction::OpenInFinder(sess.workspace_path.clone()),
@@ -189,10 +186,6 @@ impl AgentDeskView {
             HeaderSessionMenuAction::OpenDefaultEditor(ws_path) => {
                 self.state.close_header_popover();
                 self.handle_open_project_in_editor(ws_path, None, cx);
-            }
-            HeaderSessionMenuAction::OpenEditorPicker => {
-                self.state.active_header_popover = ActiveHeaderPopover::EditorPicker;
-                cx.notify();
             }
             HeaderSessionMenuAction::OpenInFinder(ws_path) => {
                 self.state.close_header_popover();
@@ -889,14 +882,24 @@ impl AgentDeskView {
                 }
             }
             ActiveHeaderPopover::Lifecycle => {
-                let options = [
-                    Some(SessionLifecycleState::Active),
-                    Some(SessionLifecycleState::OnHold),
-                    Some(SessionLifecycleState::Complete),
-                    Some(SessionLifecycleState::Dropped),
-                    None, // Reset to Active
-                ];
-                let mask = [true; 5];
+                let options: Vec<Option<SessionLifecycleState>> = if sess.lifecycle_state.is_some()
+                {
+                    vec![
+                        Some(SessionLifecycleState::Active),
+                        Some(SessionLifecycleState::OnHold),
+                        Some(SessionLifecycleState::Complete),
+                        Some(SessionLifecycleState::Dropped),
+                        None, // Clear state
+                    ]
+                } else {
+                    vec![
+                        Some(SessionLifecycleState::Active),
+                        Some(SessionLifecycleState::OnHold),
+                        Some(SessionLifecycleState::Complete),
+                        Some(SessionLifecycleState::Dropped),
+                    ]
+                };
+                let mask = vec![true; options.len()];
                 match nav_key {
                     MenuNavKey::MovePrev
                     | MenuNavKey::MoveNext
@@ -912,7 +915,7 @@ impl AgentDeskView {
                             && let Some(opt) = options.get(idx)
                         {
                             self.menu_nav_index = None;
-                            let raw_val = opt.map(lifecycle_api_value).unwrap_or("");
+                            let raw_val = lifecycle_api_value(*opt);
                             self.mutate_session_lifecycle(sess.id.clone(), raw_val, window, cx);
                         }
                         true

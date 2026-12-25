@@ -1,4 +1,4 @@
-const RAW_CACHE_VERSION = "vmy2s9ws0";
+const RAW_CACHE_VERSION = "vmy30c52d";
 const CACHE_VERSION = RAW_CACHE_VERSION.includes("__VITE_CACHE_VERSION__")
   ? "dev"
   : RAW_CACHE_VERSION;

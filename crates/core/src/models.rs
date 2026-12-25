@@ -485,7 +485,8 @@ pub struct Session {
         deserialize_with = "deserialize_opt_timestamp_ms"
     )]
     pub pinned_at_ms: Option<i64>,
-    pub lifecycle_state: SessionLifecycleState,
+    #[serde(default)]
+    pub lifecycle_state: Option<SessionLifecycleState>,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub model: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -793,8 +794,19 @@ mod tests {
         assert_eq!(sess.id, "s1");
         assert_eq!(sess.agent_type, AgentType::Cursor);
         assert_eq!(sess.status, SessionStatus::Idle);
-        assert_eq!(sess.lifecycle_state, SessionLifecycleState::Active);
+        assert_eq!(sess.lifecycle_state, None);
         assert!(!sess.is_multi_agent);
+
+        let null_lc: Session =
+            serde_json::from_str(r#"{"id":"s-lc-null","lifecycleState":null}"#).unwrap();
+        assert_eq!(null_lc.lifecycle_state, None);
+
+        let active_lc: Session =
+            serde_json::from_str(r#"{"id":"s-lc-active","lifecycleState":"active"}"#).unwrap();
+        assert_eq!(
+            active_lc.lifecycle_state,
+            Some(SessionLifecycleState::Active)
+        );
 
         let multi_sess: Session =
             serde_json::from_str(r#"{"id":"s-m","isMultiAgent":true}"#).unwrap();

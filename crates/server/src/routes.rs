@@ -7717,7 +7717,7 @@ mod tests {
         let synth = &merged[1];
         assert_eq!(synth.title, "Base Synth Title");
         assert_eq!(synth.pinned_at_ms, Some(999));
-        assert_eq!(synth.lifecycle_state, SessionLifecycleState::OnHold);
+        assert_eq!(synth.lifecycle_state, Some(SessionLifecycleState::OnHold));
         assert_eq!(synth.label_ids, vec!["lbl_keep"]);
         assert_eq!(synth.workspace_path, "/ws/new");
         assert_eq!(synth.project_name, "New");

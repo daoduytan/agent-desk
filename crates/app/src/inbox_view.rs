@@ -694,16 +694,10 @@ impl AgentDeskView {
     ) -> Div {
         let header_model = build_inbox_header_model(&self.state, now_ms);
 
-        let mut title_btn_inner = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex()
-            .items_center()
-            .gap(px(7.0));
+        let mut title_btn_inner = div().min_w(px(0.0)).flex().items_center().gap(px(6.0));
 
         match header_model.leading {
-            InboxHeaderLeading::None => {}
-            InboxHeaderLeading::ProjectIcon {
+            InboxHeaderLeading::Icon {
                 icon: icon_name,
                 color,
             } => {
@@ -712,20 +706,22 @@ impl AgentDeskView {
                     .map(|c| label_color_tokens(c, self.state.theme.mode).dot)
                     .unwrap_or(p.text_muted);
                 title_btn_inner =
-                    title_btn_inner.child(icon(icon_name, tint, px(15.0)).flex_shrink_0());
+                    title_btn_inner.child(icon(icon_name, tint, px(14.0)).flex_shrink_0());
             }
-            InboxHeaderLeading::StatusDot {
+            InboxHeaderLeading::StatusIcon {
+                icon: icon_name,
                 active,
                 is_finished,
             } => {
-                let dot_color = if !active {
+                let tint = if !active {
                     p.text_muted
                 } else if is_finished {
                     p.accent_primary
                 } else {
                     p.status_positive
                 };
-                title_btn_inner = title_btn_inner.child(ui_kit::status_dot(dot_color, px(7.0)));
+                title_btn_inner =
+                    title_btn_inner.child(icon(icon_name, tint, px(14.0)).flex_shrink_0());
             }
         }
 
@@ -744,7 +740,7 @@ impl AgentDeskView {
         let switcher_open = self.inbox_view_switcher_open;
         let title_wrap = div()
             .id("inbox-view-switcher-btn")
-            .flex_1()
+            .max_w_full()
             .min_w(px(0.0))
             .h(px(30.0))
             .px(px(7.0))
@@ -798,7 +794,14 @@ impl AgentDeskView {
             .justify_between()
             .gap(px(8.0))
             .flex_shrink_0()
-            .child(title_wrap)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .child(title_wrap),
+            )
             .child(
                 div()
                     .flex()
@@ -1693,6 +1696,7 @@ impl AgentDeskView {
 
         let mut card = div()
             .id("inbox-view-switcher-card")
+            .occlude()
             .absolute()
             .left(x)
             .top(y)
@@ -1901,7 +1905,7 @@ impl AgentDeskView {
                             )))
                             .w_full()
                             .h(px(26.0))
-                            .pl(px(22.0))
+                            .pl(px(14.5))
                             .pr(px(8.0))
                             .rounded(px(6.0))
                             .border_1()
@@ -1930,12 +1934,13 @@ impl AgentDeskView {
                                 div()
                                     .flex_1()
                                     .min_w(px(0.0))
+                                    .h_full()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
                                     .border_l_1()
                                     .border_color(p.border_hairline)
-                                    .pl(px(8.0))
+                                    .pl(px(14.5))
                                     .child(
                                         icon(
                                             IconName::Layers,
@@ -1977,6 +1982,7 @@ impl AgentDeskView {
 
         div()
             .id("inbox-view-switcher-overlay")
+            .occlude()
             .absolute()
             .inset_0()
             .on_click(cx.listener(|this, _event, _window, cx| {
@@ -2037,6 +2043,11 @@ impl AgentDeskView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let menu_anchor = self
+            .session_context_menu
+            .as_ref()
+            .map(|m| m.position)
+            .unwrap_or_default();
         self.session_context_menu = None;
         match action {
             SessionMenuAction::Open => {
@@ -2075,6 +2086,9 @@ impl AgentDeskView {
                         cx,
                     );
                 }
+            }
+            SessionMenuAction::Status => {
+                self.open_session_lifecycle_popover(session_id, menu_anchor, window, cx);
             }
             SessionMenuAction::Rename => {
                 self.open_session_and_start_rename(session_id, window, cx);
@@ -2314,8 +2328,6 @@ impl AgentDeskView {
         };
         let rel_time = format_relative_time(sess.updated_at_ms, now_ms);
         let active_subagents_summary = inbox_active_subagents_summary(&sess.subagents);
-        let lc_meta = lifecycle_meta_en(sess.lifecycle_state);
-        let lc_color = lifecycle_ink(lc_meta.color_key, p);
         let emphasize_title = is_selected
             || is_unread
             || effective_status == SessionStatus::Running
@@ -2327,13 +2339,43 @@ impl AgentDeskView {
             .flex()
             .items_center()
             .gap(px(7.0));
-        if sess.lifecycle_state != SessionLifecycleState::Active {
-            top_left = top_left.child(icon(lc_meta.icon, lc_color, px(13.0)).flex_shrink_0());
+        if let Some(lc_state) = sess.lifecycle_state {
+            let lc_meta = lifecycle_meta_en(lc_state);
+            let lc_color = lifecycle_ink(lc_meta.color_key, p);
+            let lc_sid = sess.id.clone();
+            let lc_entity = view_entity.clone();
+            let lc_hover_bg = p.bg_hover;
+            top_left = top_left.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "session-lc-btn-{section_prefix}-{idx}-{}",
+                        sess.id
+                    )))
+                    .flex_shrink_0()
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(lc_hover_bg))
+                    .on_click(move |event: &gpui::ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        let sid = lc_sid.clone();
+                        let pos = event.position();
+                        lc_entity.update(cx, |this, cx| {
+                            this.open_session_lifecycle_popover(sid, pos, window, cx);
+                        });
+                    })
+                    .child(icon(lc_meta.icon, lc_color, px(13.0)).flex_shrink_0()),
+            );
         }
         if is_unread {
             top_left = top_left.child(ui_kit::status_dot(p.status_positive, px(7.0)));
         }
         let (title_size, title_line_height) = session_title_typography(false);
+        let is_dropped = sess.lifecycle_state == Some(SessionLifecycleState::Dropped);
         top_left = top_left.child(
             div()
                 .flex_1()
@@ -2346,15 +2388,12 @@ impl AgentDeskView {
                 } else {
                     FontWeight::MEDIUM
                 })
-                .text_color(if sess.lifecycle_state == SessionLifecycleState::Dropped {
+                .text_color(if is_dropped {
                     p.text_muted
                 } else {
                     p.text_primary
                 })
-                .when(
-                    sess.lifecycle_state == SessionLifecycleState::Dropped,
-                    |el| el.line_through(),
-                )
+                .when(is_dropped, |el| el.line_through())
                 .child(title),
         );
 
@@ -2700,7 +2739,7 @@ impl AgentDeskView {
                 )
             })
             .when(
-                sess.lifecycle_state == SessionLifecycleState::Dropped,
+                sess.lifecycle_state == Some(SessionLifecycleState::Dropped),
                 |el| el.opacity(0.65),
             )
             .hover(move |style| style.bg(hover_bg))
@@ -2972,8 +3011,8 @@ impl AgentDeskView {
                 )
                 .flex_shrink_0(),
             );
-        if sess.lifecycle_state != SessionLifecycleState::Active {
-            let lc_meta = lifecycle_meta_en(sess.lifecycle_state);
+        if let Some(lc_state) = sess.lifecycle_state {
+            let lc_meta = lifecycle_meta_en(lc_state);
             top_left = top_left.child(
                 icon(lc_meta.icon, lifecycle_ink(lc_meta.color_key, p), px(12.0)).flex_shrink_0(),
             );
@@ -2982,6 +3021,7 @@ impl AgentDeskView {
             top_left = top_left.child(ui_kit::status_dot(p.status_positive, px(6.5)));
         }
         let (sub_title_size, sub_title_line_height) = session_title_typography(true);
+        let is_sub_dropped = sess.lifecycle_state == Some(SessionLifecycleState::Dropped);
         top_left = top_left.child(
             div()
                 .flex_1()
@@ -2994,15 +3034,12 @@ impl AgentDeskView {
                 } else {
                     FontWeight::MEDIUM
                 })
-                .text_color(if sess.lifecycle_state == SessionLifecycleState::Dropped {
+                .text_color(if is_sub_dropped {
                     p.text_muted
                 } else {
                     p.text_primary
                 })
-                .when(
-                    sess.lifecycle_state == SessionLifecycleState::Dropped,
-                    |el| el.line_through(),
-                )
+                .when(is_sub_dropped, |el| el.line_through())
                 .child(title),
         );
 
@@ -3198,7 +3235,7 @@ impl AgentDeskView {
                 )
             })
             .when(
-                sess.lifecycle_state == SessionLifecycleState::Dropped,
+                sess.lifecycle_state == Some(SessionLifecycleState::Dropped),
                 |el| el.opacity(0.65),
             )
             .hover(move |style| style.bg(hover_bg))

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { setSessionLifecycle } from "../api";
 import { matchesSearchQuery } from "../lib/search";
 import {
   isRecentlyFinishedSession,
@@ -202,11 +203,66 @@ export function SessionInbox({
     () => new Set()
   );
   const [finishedClockMs, setFinishedClockMs] = useState(() => Date.now());
+  const [lifecyclePopover, setLifecyclePopover] = useState<{
+    sessionId: string;
+    mode: "picker" | "menu";
+  } | null>(null);
+  const [lifecycleBusyId, setLifecycleBusyId] = useState<string | null>(null);
 
   useEffect(() => {
     const id = window.setInterval(() => setFinishedClockMs(Date.now()), 60_000);
     return () => window.clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    if (!lifecyclePopover) return;
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".session-lifecycle-popover-wrap")) return;
+      setLifecyclePopover(null);
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setLifecyclePopover(null);
+      }
+    };
+    document.addEventListener("mousedown", handleOutside);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [lifecyclePopover]);
+
+  const handleSelectSessionLifecycle = async (
+    sessionId: string,
+    currentState: SessionLifecycleState | null,
+    nextState: SessionLifecycleState | ""
+  ) => {
+    setLifecyclePopover(null);
+    const normalized = nextState === "" ? null : nextState;
+    if (normalized === currentState) return;
+    setLifecycleBusyId(sessionId);
+    try {
+      await setSessionLifecycle(sessionId, nextState);
+      onRefresh();
+    } finally {
+      setLifecycleBusyId(null);
+    }
+  };
+
+  const lifecycleGlyph = (state: SessionLifecycleState): string => {
+    switch (state) {
+      case "active":
+        return "◉";
+      case "on_hold":
+        return "⏸";
+      case "complete":
+        return "✓";
+      case "dropped":
+        return "✕";
+    }
+  };
 
   const activeSecondaryFilterCount =
     (selectedLifecycle !== "all" ? 1 : 0) +
@@ -319,8 +375,8 @@ export function SessionInbox({
       ) {
         finished += 1;
       }
-      const lc = sess.lifecycleState ?? "active";
-      if (lc in lifecycle) {
+      const lc = sess.lifecycleState;
+      if (lc && lc in lifecycle) {
         lifecycle[lc] += 1;
       }
     }
@@ -666,13 +722,105 @@ export function SessionInbox({
         }}
       >
         <div className="session-card-top">
-          <button
-            type="button"
-            className="session-card-title-btn"
-            onClick={() => onSelectSession(session.id)}
-          >
-            <h2 className="session-card-title">{title}</h2>
-          </button>
+          <div className="session-card-title-row">
+            {!opts.isChild && session.lifecycleState ? (
+              <div className="session-lifecycle-popover-wrap">
+                <button
+                  type="button"
+                  className={`session-lc-icon-btn session-lc-icon-btn--${session.lifecycleState}`}
+                  aria-label={`Trạng thái phiên: ${getLifecycleLabel(session.lifecycleState)}`}
+                  title={`Trạng thái: ${getLifecycleLabel(session.lifecycleState)} — Nhấn để đổi`}
+                  disabled={lifecycleBusyId === session.id}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setLifecyclePopover((prev) =>
+                      prev?.sessionId === session.id && prev.mode === "picker"
+                        ? null
+                        : { sessionId: session.id, mode: "picker" }
+                    );
+                  }}
+                >
+                  <span aria-hidden="true">
+                    {lifecycleGlyph(session.lifecycleState)}
+                  </span>
+                </button>
+                {lifecyclePopover?.sessionId === session.id &&
+                  lifecyclePopover.mode === "picker" && (
+                    <div
+                      className="session-lc-popover"
+                      role="menu"
+                      aria-label="Chọn trạng thái phiên"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {SESSION_LIFECYCLE_ORDER.map((lc) => {
+                        const active = session.lifecycleState === lc;
+                        return (
+                          <button
+                            key={lc}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={active}
+                            className={`session-lc-option session-lc-option--${lc} ${
+                              active ? "is-selected" : ""
+                            }`}
+                            onClick={() =>
+                              void handleSelectSessionLifecycle(
+                                session.id,
+                                session.lifecycleState,
+                                lc
+                              )
+                            }
+                          >
+                            <span className="session-lc-option-glyph" aria-hidden="true">
+                              {lifecycleGlyph(lc)}
+                            </span>
+                            <span>{getLifecycleLabel(lc)}</span>
+                            {active && (
+                              <span className="session-lc-option-check" aria-hidden="true">
+                                ✓
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                      <div className="session-lc-divider" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="session-lc-option session-lc-option--clear"
+                        onClick={() =>
+                          void handleSelectSessionLifecycle(
+                            session.id,
+                            session.lifecycleState,
+                            ""
+                          )
+                        }
+                      >
+                        <span className="session-lc-option-glyph" aria-hidden="true">
+                          ×
+                        </span>
+                        <span>Bỏ trạng thái (None)</span>
+                      </button>
+                    </div>
+                  )}
+              </div>
+            ) : opts.isChild && session.lifecycleState ? (
+              <span
+                className={`session-lc-static-icon session-lc-icon-btn--${session.lifecycleState}`}
+                title={`Trạng thái: ${getLifecycleLabel(session.lifecycleState)}`}
+                aria-label={`Trạng thái: ${getLifecycleLabel(session.lifecycleState)}`}
+              >
+                {lifecycleGlyph(session.lifecycleState)}
+              </span>
+            ) : null}
+            <button
+              type="button"
+              className="session-card-title-btn"
+              onClick={() => onSelectSession(session.id)}
+            >
+              <h2 className="session-card-title">{title}</h2>
+            </button>
+          </div>
 
           <div className="session-card-top-right">
             {!opts.isChild && opts.childCount > 0 && (
@@ -701,6 +849,95 @@ export function SessionInbox({
                 <span className="session-done-dot" aria-hidden="true" />
                 Vừa xong
               </span>
+            )}
+            {!opts.isChild && (
+              <div className="session-lifecycle-popover-wrap">
+                <button
+                  type="button"
+                  className="session-card-menu-btn"
+                  aria-label={`Tác vụ cho ${title}`}
+                  aria-haspopup="menu"
+                  aria-expanded={
+                    lifecyclePopover?.sessionId === session.id &&
+                    lifecyclePopover.mode === "menu"
+                  }
+                  title="Tác vụ phiên"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setLifecyclePopover((prev) =>
+                      prev?.sessionId === session.id && prev.mode === "menu"
+                        ? null
+                        : { sessionId: session.id, mode: "menu" }
+                    );
+                  }}
+                >
+                  ⋯
+                </button>
+                {lifecyclePopover?.sessionId === session.id &&
+                  lifecyclePopover.mode === "menu" && (
+                    <div
+                      className="session-lc-popover session-lc-popover--right"
+                      role="menu"
+                      aria-label="Trạng thái phiên"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="session-lc-popover-heading">Trạng thái</div>
+                      {SESSION_LIFECYCLE_ORDER.map((lc) => {
+                        const active = session.lifecycleState === lc;
+                        return (
+                          <button
+                            key={lc}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={active}
+                            className={`session-lc-option session-lc-option--${lc} ${
+                              active ? "is-selected" : ""
+                            }`}
+                            onClick={() =>
+                              void handleSelectSessionLifecycle(
+                                session.id,
+                                session.lifecycleState,
+                                lc
+                              )
+                            }
+                          >
+                            <span className="session-lc-option-glyph" aria-hidden="true">
+                              {lifecycleGlyph(lc)}
+                            </span>
+                            <span>{getLifecycleLabel(lc)}</span>
+                            {active && (
+                              <span className="session-lc-option-check" aria-hidden="true">
+                                ✓
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                      {session.lifecycleState !== null && (
+                        <>
+                          <div className="session-lc-divider" />
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="session-lc-option session-lc-option--clear"
+                            onClick={() =>
+                              void handleSelectSessionLifecycle(
+                                session.id,
+                                session.lifecycleState,
+                                ""
+                              )
+                            }
+                          >
+                            <span className="session-lc-option-glyph" aria-hidden="true">
+                              ×
+                            </span>
+                            <span>Bỏ trạng thái (None)</span>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+              </div>
             )}
             <StatusSpinner
               status={st}
@@ -735,7 +972,7 @@ export function SessionInbox({
           {session.projectName && (
             <span className="project-tag">{session.projectName}</span>
           )}
-          {session.lifecycleState !== "active" && (
+          {session.lifecycleState && (
             <span
               className={`lifecycle-tag lifecycle-tag--${session.lifecycleState}`}
             >

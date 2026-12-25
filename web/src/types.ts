@@ -114,7 +114,7 @@ export function getLifecycleLabel(
     case "dropped":
       return LIFECYCLE_LABELS[state];
     default:
-      return LIFECYCLE_LABELS.active;
+      return "Chưa đặt";
   }
 }
 
@@ -428,7 +428,7 @@ export interface Session {
   labelIds: string[];
   groupId: string;
   pinnedAt: number | null;
-  lifecycleState: SessionLifecycleState;
+  lifecycleState: SessionLifecycleState | null;
   model: string;
   isMultiAgent: boolean;
   contextUsage?: SessionContextUsage;

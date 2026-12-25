@@ -8,9 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::acp::{AcpEvent, AcpUpdateKind};
 use crate::antigravity::{clean_session_summary, extract_summary_from_messages};
-use crate::models::{
-    AgentType, ChatMessage, CoreError, Session, SessionLifecycleState, SessionStatus,
-};
+use crate::models::{AgentType, ChatMessage, CoreError, Session, SessionStatus};
 use crate::settings_store::SettingsStore;
 
 /// Summary shown when a user stops/cancels an active turn.
@@ -271,7 +269,7 @@ pub fn record_agent_session_created(
         agent_type: agent_type.clone(),
         title: title_from_prompt(prompt, agent_type),
         summary: clean_session_summary(prompt),
-        lifecycle_state: SessionLifecycleState::Active,
+        lifecycle_state: None,
         ..Session::default()
     });
     if session.title.trim().is_empty() {

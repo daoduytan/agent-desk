@@ -21,8 +21,8 @@ use crate::metadata::{
     resolve_base_title_or_fallback,
 };
 use crate::models::{
-    AgentType, ChatMessage, CoreError, PROJECT_SOURCE_INFERRED, Project, Session,
-    SessionLifecycleState, SessionStatus, SubagentInfo, WorkspaceSnapshot,
+    AgentType, ChatMessage, CoreError, PROJECT_SOURCE_INFERRED, Project, Session, SessionStatus,
+    SubagentInfo, WorkspaceSnapshot,
 };
 use crate::projects::{effective_hidden_projects, merge_effective_projects};
 use crate::settings_store::SettingsStore;
@@ -1026,7 +1026,7 @@ fn merge_sessions(
                     project_name: summary.primary_project_name,
                     title: summary.title,
                     status: summary.status,
-                    lifecycle_state: SessionLifecycleState::Active,
+                    lifecycle_state: None,
                     updated_at_ms: summary.updated_at_ms,
                     ..Session::default()
                 },
@@ -1109,7 +1109,7 @@ fn apply_session_overlays(sess: &mut Session, hub_data: &HubData) {
     }
 
     if let Some(&lifecycle) = hub_data.session_lifecycles.get(&sess.id) {
-        sess.lifecycle_state = lifecycle;
+        sess.lifecycle_state = Some(lifecycle);
     }
 
     if let Some(parent_id) = hub_data.session_parents.get(&sess.id)
@@ -1615,7 +1615,7 @@ mod tests {
         assert_eq!(s_agy.title, "Custom Agy Title");
         assert_eq!(s_agy.pinned_at_ms, Some(1_796_815_990_000));
         assert_eq!(s_agy.label_ids, vec!["lbl-1"]);
-        assert_eq!(s_agy.lifecycle_state, SessionLifecycleState::OnHold);
+        assert_eq!(s_agy.lifecycle_state, Some(SessionLifecycleState::OnHold));
         assert_eq!(s_agy.last_completed_at_ms, Some(1_796_815_920_000));
         assert_eq!(s_agy.updated_at_ms, 1_796_815_900_000);
 
@@ -3819,7 +3819,7 @@ mod tests {
             project_name: "cline-proj".to_string(),
             title: "Cline title".to_string(),
             status: SessionStatus::Idle,
-            lifecycle_state: SessionLifecycleState::Active,
+            lifecycle_state: None,
             updated_at_ms: 1_700_000_000_000,
             ..Session::default()
         };
@@ -3839,7 +3839,10 @@ mod tests {
         assert_eq!(merged.agent_type, AgentType::Cline);
         assert_eq!(merged.project_name, "cline-proj");
         assert_eq!(merged.title, "Renamed by user");
-        assert_eq!(merged.lifecycle_state, SessionLifecycleState::Complete);
+        assert_eq!(
+            merged.lifecycle_state,
+            Some(SessionLifecycleState::Complete)
+        );
 
         // Messages for Cline sessions come from agent_store.
         let msgs = vec![
@@ -3898,7 +3901,7 @@ mod tests {
                 project_name: "p".to_string(),
                 title: title.to_string(),
                 status: SessionStatus::Idle,
-                lifecycle_state: SessionLifecycleState::Active,
+                lifecycle_state: None,
                 updated_at_ms: 1_700_000_000_000,
                 ..Session::default()
             };

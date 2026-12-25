@@ -213,7 +213,7 @@ pub fn apply_state_overrides_to_session(
     }
 
     if let Some(&lifecycle_opt) = overrides.session_lifecycles.get(&sess.id) {
-        sess.lifecycle_state = lifecycle_opt.unwrap_or(SessionLifecycleState::Active);
+        sess.lifecycle_state = lifecycle_opt;
     }
 
     if let Some(label_ids) = overrides.session_labels.get(&sess.id) {
@@ -567,32 +567,20 @@ pub fn set_session_completed_at(
 }
 
 /// Persists a session workflow lifecycle state in `state.db`, mapping `""` to `{"state": null}`
-/// (`Active`) to override any non-active lifecycle in `hub.db`.
+/// (`None`) to override any lifecycle state in `hub.db`.
 pub fn set_session_lifecycle(
     store: &SettingsStore,
     session_id: &str,
     raw_state: &str,
-) -> Result<SessionLifecycleState, MetadataError> {
+) -> Result<Option<SessionLifecycleState>, MetadataError> {
     let sid = validate_session_id(session_id)?;
     let normalized = raw_state.trim().to_ascii_lowercase();
-    let (stored_state, effective_state) = match normalized.as_str() {
-        "" => (None, SessionLifecycleState::Active),
-        "active" => (
-            Some(SessionLifecycleState::Active),
-            SessionLifecycleState::Active,
-        ),
-        "on_hold" => (
-            Some(SessionLifecycleState::OnHold),
-            SessionLifecycleState::OnHold,
-        ),
-        "complete" => (
-            Some(SessionLifecycleState::Complete),
-            SessionLifecycleState::Complete,
-        ),
-        "dropped" => (
-            Some(SessionLifecycleState::Dropped),
-            SessionLifecycleState::Dropped,
-        ),
+    let stored_state = match normalized.as_str() {
+        "" => None,
+        "active" => Some(SessionLifecycleState::Active),
+        "on_hold" => Some(SessionLifecycleState::OnHold),
+        "complete" => Some(SessionLifecycleState::Complete),
+        "dropped" => Some(SessionLifecycleState::Dropped),
         _ => {
             return Err(MetadataError::InvalidInput {
                 code: "invalid_lifecycle",
@@ -608,7 +596,7 @@ pub fn set_session_lifecycle(
         BUCKET_SESSION_LIFECYCLE,
     )?;
     store.set_kv(BUCKET_SESSION_LIFECYCLE, sid, &payload)?;
-    Ok(effective_state)
+    Ok(stored_state)
 }
 
 /// Replaces the assigned labels for `session_id` in `state.db`, deduplicating while preserving
@@ -3344,20 +3332,17 @@ mod tests {
             Some(1_796_816_111_000)
         );
 
-        // Lifecycle reset "" overrides hub.db OnHold back to Active; invalid strings rejected.
+        // Lifecycle reset "" overrides hub.db OnHold back to None; invalid strings rejected.
         assert_eq!(
             set_session_lifecycle(&store, "s-agy", "unknown_state")
                 .unwrap_err()
                 .code(),
             Some("invalid_lifecycle")
         );
-        assert_eq!(
-            set_session_lifecycle(&store, "s-agy", "").unwrap(),
-            SessionLifecycleState::Active
-        );
+        assert_eq!(set_session_lifecycle(&store, "s-agy", "").unwrap(), None);
         assert_eq!(
             set_session_lifecycle(&store, "s-blank-123456", "complete").unwrap(),
-            SessionLifecycleState::Complete
+            Some(SessionLifecycleState::Complete)
         );
 
         // Labels: dedupe, max 10, unknown ID error, and [] masking hub.db labels.
@@ -3396,7 +3381,7 @@ mod tests {
         let s_agy = snap2.sessions.iter().find(|s| s.id == "s-agy").unwrap();
         assert_eq!(s_agy.title, "Original Summary Title");
         assert_eq!(s_agy.pinned_at_ms, None);
-        assert_eq!(s_agy.lifecycle_state, SessionLifecycleState::Active);
+        assert_eq!(s_agy.lifecycle_state, None);
         assert!(s_agy.label_ids.is_empty());
 
         let s_blank = snap2
@@ -3406,7 +3391,10 @@ mod tests {
             .unwrap();
         assert_eq!(s_blank.title, "Session #s-blank-");
         assert_eq!(s_blank.pinned_at_ms, Some(1_796_816_111_000));
-        assert_eq!(s_blank.lifecycle_state, SessionLifecycleState::Complete);
+        assert_eq!(
+            s_blank.lifecycle_state,
+            Some(SessionLifecycleState::Complete)
+        );
         assert_eq!(s_blank.label_ids, vec!["lbl_3", "lbl_1"]);
 
         // hub.db remained completely untouched on disk.
@@ -3712,7 +3700,7 @@ mod tests {
             id: "s-synth".to_string(),
             title: "Temporary".to_string(),
             group_id: "grp-stale".to_string(),
-            lifecycle_state: SessionLifecycleState::OnHold,
+            lifecycle_state: Some(SessionLifecycleState::OnHold),
             parent_session_id: "s-deleted".to_string(),
             ..Session::default()
         };
@@ -3721,7 +3709,7 @@ mod tests {
 
         assert_eq!(synth.title, "Base Synthetic");
         assert_eq!(synth.pinned_at_ms, Some(999_000));
-        assert_eq!(synth.lifecycle_state, SessionLifecycleState::Active);
+        assert_eq!(synth.lifecycle_state, None);
         assert_eq!(synth.workspace_path, "/ws/moved");
         assert_eq!(synth.project_name, "Moved");
         assert!(synth.group_id.is_empty());

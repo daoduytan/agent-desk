@@ -9593,3 +9593,165 @@ button:disabled {
   background: var(--bg-hover, rgba(148, 163, 184, 0.2));
   color: var(--text-primary, inherit);
 }
+
+/* Session item lifecycle status picker & menu */
+.session-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.session-lifecycle-popover-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.session-lc-icon-btn,
+.session-lc-static-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  font-size: 12px;
+  line-height: 1;
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 0;
+}
+
+.session-lc-icon-btn {
+  cursor: pointer;
+}
+
+.session-lc-icon-btn:hover {
+  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+}
+
+.session-lc-icon-btn--active {
+  color: var(--accent, #60a5fa);
+}
+
+.session-lc-icon-btn--on_hold {
+  color: var(--accent-amber, #f59e0b);
+}
+
+.session-lc-icon-btn--complete {
+  color: var(--status-positive, #22c55e);
+}
+
+.session-lc-icon-btn--dropped {
+  color: var(--status-negative, #ef4444);
+}
+
+.session-card-menu-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted, #a1a1aa);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+}
+
+.session-card-menu-btn:hover {
+  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  color: var(--text-primary, #f4f4f5);
+}
+
+.session-lc-popover {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 60;
+  min-width: 184px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.14));
+  background: var(--bg-elevated, #18181b);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.session-lc-popover--right {
+  left: auto;
+  right: 0;
+}
+
+.session-lc-popover-heading {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted, #a1a1aa);
+  padding: 4px 8px 3px;
+}
+
+.session-lc-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary, #f4f4f5);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.session-lc-option:hover,
+.session-lc-option.is-selected {
+  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+}
+
+.session-lc-option-glyph {
+  width: 14px;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.session-lc-option--active .session-lc-option-glyph {
+  color: var(--accent, #60a5fa);
+}
+
+.session-lc-option--on_hold .session-lc-option-glyph {
+  color: var(--accent-amber, #f59e0b);
+}
+
+.session-lc-option--complete .session-lc-option-glyph {
+  color: var(--status-positive, #22c55e);
+}
+
+.session-lc-option--dropped .session-lc-option-glyph {
+  color: var(--status-negative, #ef4444);
+}
+
+.session-lc-option--clear {
+  color: var(--text-muted, #a1a1aa);
+}
+
+.session-lc-option-check {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--accent, #60a5fa);
+}
+
+.session-lc-divider {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--border-subtle, rgba(255, 255, 255, 0.1));
+}

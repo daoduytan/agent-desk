@@ -12,7 +12,7 @@ use agent_desk_core::coding_agent_quota::CodingAgentQuota;
 use agent_desk_core::coding_agents::{AgentDiscoveryStatus, CodingAgentSettings};
 use agent_desk_core::model_catalog::AgentModelCatalog;
 use agent_desk_core::models::{
-    AgentType, ProjectCloneJob, PromptAttachment, Session, SessionLifecycleState, SessionStatus,
+    AgentType, ProjectCloneJob, PromptAttachment, Session, SessionStatus,
 };
 use agent_desk_core::network::AccessEndpoint;
 use agent_desk_core::streaming::{StreamingBlock, apply_streaming_update};
@@ -220,7 +220,7 @@ impl ServerLiveState {
                     title: title_from_prompt_or_attachments(prompt, attachments),
                     summary: clean_session_summary(prompt),
                     status: SessionStatus::Running,
-                    lifecycle_state: SessionLifecycleState::Active,
+                    lifecycle_state: None,
                     is_multi_agent: false,
                     updated_at_ms: now_ms,
                     ..Session::default()
@@ -698,7 +698,7 @@ fn project_name_from_path(path: &str) -> String {
 mod tests {
     use super::*;
     use agent_desk_core::acp::AcpUpdateKind;
-    use agent_desk_core::models::{AgentType, SessionLifecycleState, SessionStatus};
+    use agent_desk_core::models::{AgentType, SessionStatus};
     use serde_json::Value;
 
     fn make_perm(id: &str, session_id: &str, created_at_ms: i64) -> PendingPermissionInfo {
@@ -723,7 +723,7 @@ mod tests {
             project_name: "repo".to_string(),
             title: format!("Session {id}"),
             status,
-            lifecycle_state: SessionLifecycleState::Active,
+            lifecycle_state: None,
             updated_at_ms,
             ..Session::default()
         }
@@ -755,7 +755,7 @@ mod tests {
         assert_eq!(synth.workspace_path, "/Users/dev/my-workspace");
         assert_eq!(synth.project_name, "my-workspace");
         assert_eq!(synth.status, SessionStatus::Running);
-        assert_eq!(synth.lifecycle_state, SessionLifecycleState::Active);
+        assert_eq!(synth.lifecycle_state, None);
         assert!(!synth.is_multi_agent);
         assert_eq!(synth.updated_at_ms, 1_000);
         assert!(synth.title.ends_with('…'));

@@ -619,7 +619,7 @@ pub enum SpotlightItemKind {
         session_id: String,
         is_pinned: bool,
         status: SessionStatus,
-        lifecycle_state: SessionLifecycleState,
+        lifecycle_state: Option<SessionLifecycleState>,
         label_ids: Vec<String>,
     },
     Project {
@@ -2014,10 +2014,11 @@ impl WorkspaceState {
 
         for session in self.project_scoped_sessions() {
             match session.lifecycle_state {
-                SessionLifecycleState::Active => active = active.saturating_add(1),
-                SessionLifecycleState::OnHold => on_hold = on_hold.saturating_add(1),
-                SessionLifecycleState::Complete => complete = complete.saturating_add(1),
-                SessionLifecycleState::Dropped => dropped = dropped.saturating_add(1),
+                Some(SessionLifecycleState::Active) => active = active.saturating_add(1),
+                Some(SessionLifecycleState::OnHold) => on_hold = on_hold.saturating_add(1),
+                Some(SessionLifecycleState::Complete) => complete = complete.saturating_add(1),
+                Some(SessionLifecycleState::Dropped) => dropped = dropped.saturating_add(1),
+                None => {}
             }
         }
 
@@ -2240,7 +2241,7 @@ impl WorkspaceState {
                     return false;
                 }
                 if let Some(lifecycle) = self.selected_lifecycle
-                    && session.lifecycle_state != lifecycle
+                    && session.lifecycle_state != Some(lifecycle)
                 {
                     return false;
                 }
@@ -4254,7 +4255,7 @@ impl WorkspaceState {
                     group_id: draft_group_id,
                     model: transferred_model.clone().unwrap_or_default(),
                     status: SessionStatus::Running,
-                    lifecycle_state: SessionLifecycleState::Active,
+                    lifecycle_state: None,
                     updated_at_ms: now_ms,
                     ..Session::default()
                 };
@@ -6378,8 +6379,7 @@ pub fn build_spotlight_preview(state: &WorkspaceState, item: &SpotlightItem) -> 
                 status_dot,
                 badges,
                 label_ids: label_ids.clone(),
-                lifecycle_state: (*lifecycle_state != SessionLifecycleState::Active)
-                    .then_some(*lifecycle_state),
+                lifecycle_state: *lifecycle_state,
                 project_name_for_color,
                 is_sub_session,
                 summary_text,
@@ -8410,22 +8410,22 @@ mod tests {
 
         let mut s1 = make_session("s1");
         s1.project_name = "alpha".into();
-        s1.lifecycle_state = SessionLifecycleState::Active;
+        s1.lifecycle_state = Some(SessionLifecycleState::Active);
         s1.label_ids = vec!["l1".into(), "l2".into()];
 
         let mut s2 = make_session("s2");
         s2.project_name = "Alpha".into();
-        s2.lifecycle_state = SessionLifecycleState::OnHold;
+        s2.lifecycle_state = Some(SessionLifecycleState::OnHold);
         s2.label_ids = vec!["l1".into()];
 
         let mut s3 = make_session("s3");
         s3.project_name = "Gamma".into();
-        s3.lifecycle_state = SessionLifecycleState::Complete;
+        s3.lifecycle_state = Some(SessionLifecycleState::Complete);
         s3.label_ids = vec!["l2".into()];
 
         let mut s4 = make_session("s4");
         s4.project_name = "   ".into();
-        s4.lifecycle_state = SessionLifecycleState::Dropped;
+        s4.lifecycle_state = Some(SessionLifecycleState::Dropped);
         s4.label_ids = vec!["l1".into()];
 
         let snapshot = WorkspaceSnapshot {
@@ -8690,13 +8690,13 @@ mod tests {
     fn toggles_filters_thinking_tools_and_formats_relative_time() {
         let mut s1 = make_session("s1");
         s1.project_name = "p1".into();
-        s1.lifecycle_state = SessionLifecycleState::OnHold;
+        s1.lifecycle_state = Some(SessionLifecycleState::OnHold);
         s1.label_ids = vec!["lbl-a".into()];
         s1.status = SessionStatus::Running;
 
         let mut s2 = make_session("s2");
         s2.project_name = "p2".into();
-        s2.lifecycle_state = SessionLifecycleState::Complete;
+        s2.lifecycle_state = Some(SessionLifecycleState::Complete);
         s2.status = SessionStatus::Idle;
 
         let mut state = WorkspaceState::new(WorkspaceSnapshot {
@@ -13883,7 +13883,7 @@ mod tests {
             .expect("synthetic session exists");
         assert_eq!(synth.title, "Tiêu đề mới");
         assert_eq!(synth.pinned_at_ms, Some(7777));
-        assert_eq!(synth.lifecycle_state, SessionLifecycleState::OnHold);
+        assert_eq!(synth.lifecycle_state, Some(SessionLifecycleState::OnHold));
         assert_eq!(synth.label_ids, vec!["lbl-2".to_string()]);
         let snap_synth = state
             .snapshot
@@ -13893,7 +13893,10 @@ mod tests {
             .expect("snapshot contains updated synthetic");
         assert_eq!(snap_synth.title, "Tiêu đề mới");
         assert_eq!(snap_synth.pinned_at_ms, Some(7777));
-        assert_eq!(snap_synth.lifecycle_state, SessionLifecycleState::OnHold);
+        assert_eq!(
+            snap_synth.lifecycle_state,
+            Some(SessionLifecycleState::OnHold)
+        );
         assert_eq!(snap_synth.label_ids, vec!["lbl-2".to_string()]);
 
         // Clearing title override restores original synthetic base title.
@@ -13929,21 +13932,21 @@ mod tests {
     fn spotlight_session_project_and_label_jumps_clear_incompatible_filters() {
         let mut s_alpha_1 = make_session("s-alpha-1");
         s_alpha_1.project_name = "Alpha".into();
-        s_alpha_1.lifecycle_state = SessionLifecycleState::OnHold;
+        s_alpha_1.lifecycle_state = Some(SessionLifecycleState::OnHold);
         s_alpha_1.label_ids = vec!["lbl-1".into()];
         s_alpha_1.status = SessionStatus::Running;
         s_alpha_1.updated_at_ms = 300;
 
         let mut s_alpha_2 = make_session("s-alpha-2");
         s_alpha_2.project_name = "Alpha".into();
-        s_alpha_2.lifecycle_state = SessionLifecycleState::OnHold;
+        s_alpha_2.lifecycle_state = Some(SessionLifecycleState::OnHold);
         s_alpha_2.label_ids = vec!["lbl-1".into()];
         s_alpha_2.status = SessionStatus::Running;
         s_alpha_2.updated_at_ms = 250;
 
         let mut s_beta = make_session("s-beta");
         s_beta.project_name = "Beta".into();
-        s_beta.lifecycle_state = SessionLifecycleState::Active;
+        s_beta.lifecycle_state = Some(SessionLifecycleState::Active);
         s_beta.label_ids = vec!["lbl-2".into()];
         s_beta.status = SessionStatus::Idle;
         s_beta.updated_at_ms = 200;
@@ -14133,14 +14136,14 @@ mod tests {
         let mut p_run = make_session("p-run");
         p_run.project_name = "Alpha".into();
         p_run.status = SessionStatus::Idle;
-        p_run.lifecycle_state = SessionLifecycleState::Active;
+        p_run.lifecycle_state = Some(SessionLifecycleState::Active);
         p_run.updated_at_ms = 100;
 
         let mut c_run = make_session("c-run");
         c_run.project_name = "Alpha".into();
         c_run.parent_session_id = "p-run".into();
         c_run.status = SessionStatus::Running;
-        c_run.lifecycle_state = SessionLifecycleState::OnHold;
+        c_run.lifecycle_state = Some(SessionLifecycleState::OnHold);
         c_run.label_ids = vec!["lbl-bug".into()];
         c_run.updated_at_ms = 400;
 
@@ -14521,7 +14524,7 @@ mod tests {
         let mut other_s = make_session("other-s");
         other_s.title = "Khác".into();
         other_s.project_name = "Beta".into();
-        other_s.lifecycle_state = SessionLifecycleState::OnHold;
+        other_s.lifecycle_state = Some(SessionLifecycleState::OnHold);
         other_s.label_ids = vec!["lbl-1".into()];
         other_s.status = SessionStatus::Running;
         other_s.updated_at_ms = 100;

@@ -140,6 +140,7 @@ gpui::actions!(
         CloseWindow,
         ReloadWorkspace,
         ToggleSidebar,
+        ToggleRightPane,
         ToggleSpotlight
     ]
 );
@@ -351,12 +352,13 @@ pub fn split_diff_path(path: &str) -> (&str, &str) {
 }
 
 /// Returns the English display label for a session lifecycle state.
-pub fn lifecycle_label(state: SessionLifecycleState) -> &'static str {
+pub fn lifecycle_label(state: Option<SessionLifecycleState>) -> &'static str {
     match state {
-        SessionLifecycleState::Active => "Active",
-        SessionLifecycleState::OnHold => "On Hold",
-        SessionLifecycleState::Complete => "Complete",
-        SessionLifecycleState::Dropped => "Dropped",
+        Some(SessionLifecycleState::Active) => "Active",
+        Some(SessionLifecycleState::OnHold) => "On Hold",
+        Some(SessionLifecycleState::Complete) => "Complete",
+        Some(SessionLifecycleState::Dropped) => "Dropped",
+        None => "State",
     }
 }
 
@@ -514,6 +516,25 @@ pub(crate) fn resolve_composer_action_layout(
         send_dimmed: send_enabled && !has_draft,
         stop_variant: None,
     }
+}
+
+/// Minimum chat pane width (px) required to display the inline
+/// `"Enter to send · ⇧Enter for newline"` footer hint without crowding toolbar controls.
+pub(crate) const COMPOSER_SEND_HINT_MIN_CHAT_WIDTH: f32 = 560.0;
+
+/// Returns `true` when the composer footer has enough horizontal room to show
+/// the inline send hint without colliding with the left toolbar.
+pub(crate) fn should_show_composer_send_hint(
+    show_send_hint: bool,
+    available_chat_width: f32,
+) -> bool {
+    if !show_send_hint {
+        return false;
+    }
+    if !available_chat_width.is_finite() || available_chat_width <= 0.0 {
+        return true;
+    }
+    available_chat_width >= COMPOSER_SEND_HINT_MIN_CHAT_WIDTH
 }
 
 /// Computes a safe floating popover width for composer pickers so they never overflow
@@ -1561,12 +1582,13 @@ pub(crate) fn session_has_queued_prompts(state: &WorkspaceState, session_id: &st
         .is_some_and(|queue| !queue.is_empty())
 }
 
-pub(crate) fn lifecycle_api_value(state: SessionLifecycleState) -> &'static str {
+pub(crate) fn lifecycle_api_value(state: Option<SessionLifecycleState>) -> &'static str {
     match state {
-        SessionLifecycleState::Active => "active",
-        SessionLifecycleState::OnHold => "on_hold",
-        SessionLifecycleState::Complete => "complete",
-        SessionLifecycleState::Dropped => "dropped",
+        Some(SessionLifecycleState::Active) => "active",
+        Some(SessionLifecycleState::OnHold) => "on_hold",
+        Some(SessionLifecycleState::Complete) => "complete",
+        Some(SessionLifecycleState::Dropped) => "dropped",
+        None => "",
     }
 }
 
@@ -1994,6 +2016,13 @@ pub(crate) fn empty_state_card(message: &'static str) -> Div {
         .child(message)
 }
 
+/// State for the floating session-item lifecycle status picker popover.
+#[derive(Debug, Clone)]
+pub(crate) struct SessionLifecyclePopoverState {
+    pub(crate) session_id: String,
+    pub(crate) anchor: Point<Pixels>,
+}
+
 /// Pure-GPUI 3-column desktop workspace view (`Sidebar | Session Inbox | Chat Stream`).
 pub struct AgentDeskView {
     pub(crate) paths: WorkspacePaths,
@@ -2153,6 +2182,8 @@ pub struct AgentDeskView {
     pub(crate) markdown_panel_scroll: ScrollHandle,
     /// Open project `…` context menu popover (spec §4.6), rendered at root.
     pub(crate) sidebar_popover: Option<SidebarPopoverState>,
+    /// Cached `git remote get-url origin` results keyed by workspace path.
+    pub(crate) sidebar_project_remote_cache: HashMap<String, Option<String>>,
     /// Whether the Inbox header view/project/group switcher popover is open.
     pub(crate) inbox_view_switcher_open: bool,
     /// Anchor position for the Inbox header switcher popover.
@@ -2169,6 +2200,8 @@ pub struct AgentDeskView {
     pub(crate) inbox_filter_scroll: ScrollHandle,
     /// Open right-click / `⋯` Session Context Menu popover (rendered at root).
     pub(crate) session_context_menu: Option<SessionContextMenuState>,
+    /// Open session-item lifecycle status picker popover (rendered at root).
+    pub(crate) session_lifecycle_popover: Option<SessionLifecyclePopoverState>,
     /// Whether the compact Composer `+` menu popover is currently open.
     pub(crate) composer_plus_menu_open: bool,
     /// Whether the inline Sub-session (`ChatThreadBar`) popover above the composer is open.
@@ -3775,6 +3808,7 @@ impl AgentDeskView {
             markdown_review_note_input,
             markdown_panel_scroll: ScrollHandle::new(),
             sidebar_popover: None,
+            sidebar_project_remote_cache: HashMap::new(),
             inbox_view_switcher_open: false,
             inbox_view_switcher_anchor: Point::default(),
             inbox_view_switcher_scroll: ScrollHandle::new(),
@@ -3782,6 +3816,7 @@ impl AgentDeskView {
             inbox_filter_anchor: Point::default(),
             inbox_filter_scroll: ScrollHandle::new(),
             session_context_menu: None,
+            session_lifecycle_popover: None,
             composer_plus_menu_open: false,
             composer_thread_menu_open: false,
             composer_draft_project_menu_open: false,
@@ -6135,6 +6170,143 @@ impl AgentDeskView {
         );
     }
 
+    pub(crate) fn open_session_lifecycle_popover(
+        &mut self,
+        session_id: String,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_context_menu = None;
+        self.sidebar_popover = None;
+        self.inbox_view_switcher_open = false;
+        self.inbox_filter_open = false;
+        self.state.close_header_popover();
+        self.menu_nav_index = None;
+        self.session_lifecycle_popover = Some(SessionLifecyclePopoverState { session_id, anchor });
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub(crate) fn close_session_lifecycle_popover(&mut self, cx: &mut Context<Self>) {
+        if self.session_lifecycle_popover.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn render_session_lifecycle_popover(
+        &self,
+        pop_state: &SessionLifecyclePopoverState,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        use crate::ui_kit::{menu_divider, menu_item_row};
+
+        let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let current = self
+            .state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == pop_state.session_id)
+            .and_then(|s| s.lifecycle_state);
+
+        let est_height = if current.is_some() { 210.0 } else { 172.0 };
+        let pop_w = 208.0f32;
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width);
+        let vp_h = f32::from(vp.height);
+        let pos_x = f32::from(pop_state.anchor.x)
+            .min((vp_w - pop_w - 8.0).max(8.0))
+            .max(8.0);
+        let pos_y = f32::from(pop_state.anchor.y)
+            .min((vp_h - est_height - 8.0).max(8.0))
+            .max(8.0);
+
+        let options = [
+            SessionLifecycleState::Active,
+            SessionLifecycleState::OnHold,
+            SessionLifecycleState::Complete,
+            SessionLifecycleState::Dropped,
+        ];
+        let mut list_col = div().flex().flex_col().gap(px(2.0));
+        for (idx, lc) in options.into_iter().enumerate() {
+            let raw_val = lifecycle_api_value(Some(lc));
+            let title = lifecycle_label(Some(lc));
+            let is_current = current == Some(lc);
+            let sid = pop_state.session_id.clone();
+            list_col = list_col.child(
+                menu_item_row(
+                    ("session-lifecycle-opt", idx),
+                    None,
+                    title,
+                    false,
+                    is_current,
+                    is_current,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    cx.stop_propagation();
+                    this.session_lifecycle_popover = None;
+                    this.mutate_session_lifecycle(sid.clone(), raw_val, window, cx);
+                })),
+            );
+        }
+
+        if current.is_some() {
+            let reset_sid = pop_state.session_id.clone();
+            list_col = list_col.child(menu_divider(p)).child(
+                menu_item_row(
+                    "session-lifecycle-clear-btn",
+                    None,
+                    "Clear state",
+                    false,
+                    false,
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    cx.stop_propagation();
+                    this.session_lifecycle_popover = None;
+                    this.mutate_session_lifecycle(reset_sid.clone(), "", window, cx);
+                })),
+            );
+        }
+
+        let card = div()
+            .id("session-lifecycle-popover-card")
+            .absolute()
+            .left(px(pos_x))
+            .top(px(pos_y))
+            .w(px(208.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(p.menu_border)
+            .bg(p.menu_bg)
+            .p(px(5.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .shadow_md()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(list_col);
+
+        div()
+            .id("session-lifecycle-popover-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.close_session_lifecycle_popover(cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(card)
+    }
+
     pub(crate) fn mutate_session_lifecycle(
         &mut self,
         session_id: String,
@@ -6142,6 +6314,7 @@ impl AgentDeskView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.session_lifecycle_popover = None;
         self.state.close_header_popover();
         self.run_metadata_mutation(
             move |store, _paths, _now_ms| {
@@ -6574,8 +6747,13 @@ impl AgentDeskView {
                     cx.stop_propagation();
                     return;
                 }
+                if self.session_lifecycle_popover.is_some() {
+                    self.close_session_lifecycle_popover(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 match resolve_overlay_escape(
-                    self.session_context_menu.is_some(),
+                    self.session_context_menu.is_some() || self.session_lifecycle_popover.is_some(),
                     self.inbox_filter_open,
                     self.sidebar_popover.is_some(),
                 ) {
@@ -12569,31 +12747,6 @@ impl AgentDeskView {
                                 },
                             )),
                         );
-                        if self.state.editors.editors.len() > 1 {
-                            menu = menu.child(
-                                crate::ui_kit::with_menu_focus_highlight(
-                                    menu_item_row(
-                                        "hdr-menu-choose-editor",
-                                        Some(IconName::Code),
-                                        "Open with editor...",
-                                        false,
-                                        false,
-                                        false,
-                                        p,
-                                    ),
-                                    next_hdr_hi(),
-                                    p,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _event, _window, cx| {
-                                        this.menu_nav_index = None;
-                                        this.state.active_header_popover =
-                                            ActiveHeaderPopover::EditorPicker;
-                                        cx.notify();
-                                    },
-                                )),
-                            );
-                        }
                     }
                     menu = menu.child(
                         crate::ui_kit::with_menu_focus_highlight(
@@ -12983,9 +13136,9 @@ impl AgentDeskView {
                 ];
                 let mut list_col = div().flex().flex_col().gap(px(2.0));
                 for (idx, lc) in options.into_iter().enumerate() {
-                    let raw_val = lifecycle_api_value(lc);
-                    let title = lifecycle_label(lc);
-                    let is_current = sess.lifecycle_state == lc;
+                    let raw_val = lifecycle_api_value(Some(lc));
+                    let title = lifecycle_label(Some(lc));
+                    let is_current = sess.lifecycle_state == Some(lc);
                     let sid = sess.id.clone();
                     list_col = list_col.child(
                         crate::ui_kit::with_menu_focus_highlight(
@@ -13010,26 +13163,30 @@ impl AgentDeskView {
                     );
                 }
 
-                let reset_sid = sess.id.clone();
-                list_col = list_col.child(menu_divider(p)).child(
-                    crate::ui_kit::with_menu_focus_highlight(
-                        menu_item_row(
-                            "header-lifecycle-reset-btn",
-                            None,
-                            "Reset to Active",
-                            false,
-                            false,
-                            false,
+                if sess.lifecycle_state.is_some() {
+                    let reset_sid = sess.id.clone();
+                    list_col = list_col.child(menu_divider(p)).child(
+                        crate::ui_kit::with_menu_focus_highlight(
+                            menu_item_row(
+                                "header-lifecycle-reset-btn",
+                                None,
+                                "Clear state",
+                                false,
+                                false,
+                                false,
+                                p,
+                            ),
+                            lc_hi == Some(4),
                             p,
-                        ),
-                        lc_hi == Some(4),
-                        p,
-                    )
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.menu_nav_index = None;
-                        this.mutate_session_lifecycle(reset_sid.clone(), "", window, cx);
-                    })),
-                );
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, window, cx| {
+                                this.menu_nav_index = None;
+                                this.mutate_session_lifecycle(reset_sid.clone(), "", window, cx);
+                            },
+                        )),
+                    );
+                }
 
                 div()
                     .w(px(216.0))
@@ -16793,7 +16950,7 @@ impl AgentDeskView {
             self.state.active_modal != ActiveModal::None,
             self.state.image_lightbox.is_some(),
             self.sidebar_popover.is_some() || self.inbox_view_switcher_open,
-            self.session_context_menu.is_some(),
+            self.session_context_menu.is_some() || self.session_lifecycle_popover.is_some(),
             header_popover_visible,
         );
 
@@ -17393,8 +17550,10 @@ impl AgentDeskView {
         }
 
         // Unified Go-style composer card: borderless textarea on top, tools + send footer inside.
-        let show_send_hint =
-            editable && !active_local_turn && eligibility == ComposerEligibility::Enabled;
+        let show_send_hint = should_show_composer_send_hint(
+            editable && !active_local_turn && eligibility == ComposerEligibility::Enabled,
+            available_chat_width,
+        );
         let composer_footer = div()
             .w_full()
             .px(px(10.0))
@@ -17404,7 +17563,13 @@ impl AgentDeskView {
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .child(div().flex_1().min_w(px(0.0)).child(toolbar_row))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .child(toolbar_row),
+            )
             .child(
                 div()
                     .flex()
@@ -17414,25 +17579,25 @@ impl AgentDeskView {
                     .when(show_send_hint, |el| {
                         el.child(
                             div()
+                                .whitespace_nowrap()
                                 .text_size(px(11.0))
                                 .text_color(p.text_muted)
                                 .child("Enter to send · ⇧Enter for newline"),
                         )
                     })
                     .when(
-                        self.state.voice.settings.enabled && self.state.voice.stt_supported,
+                        (self.state.voice.settings.enabled && self.state.voice.stt_supported)
+                            || self.state.voice.speaking,
                         |el| {
-                            let is_new_session = self.state.new_session_draft.is_some();
-                            let origin = if is_new_session {
+                            let origin = if self.state.new_session_draft.is_some() {
                                 crate::voice_state::VoiceSttOrigin::NewSession
                             } else {
                                 crate::voice_state::VoiceSttOrigin::Chat
                             };
-                            let label = is_new_session.then_some("Dictate");
                             el.child(self.render_voice_mic_button(
                                 "composer-voice-mic-btn",
                                 origin,
-                                label,
+                                None,
                                 30.0,
                                 p,
                                 cx,
@@ -21043,6 +21208,11 @@ impl Render for AgentDeskView {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .on_action(cx.listener(|this, _: &ReloadWorkspace, _, cx| this.reload(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &ToggleRightPane, _, cx| {
+                if this.state.new_session_draft.is_none() && this.state.active_session().is_some() {
+                    this.toggle_right_pane(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleSpotlight, window, cx| {
                 this.toggle_spotlight_modal(window, cx);
             }))
@@ -21288,6 +21458,9 @@ impl Render for AgentDeskView {
             if let Some(menu) = self.session_context_menu.clone() {
                 root = root.child(self.render_session_context_menu(&menu, window, cx));
             }
+            if let Some(pop) = self.session_lifecycle_popover.clone() {
+                root = root.child(self.render_session_lifecycle_popover(&pop, window, cx));
+            }
             if self.state.new_session_draft.is_none()
                 && !matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. })
                 && let Some(sess) = self.state.active_session()
@@ -21380,11 +21553,29 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_label_returns_all_four_english_labels() {
-        assert_eq!(lifecycle_label(SessionLifecycleState::Active), "Active");
-        assert_eq!(lifecycle_label(SessionLifecycleState::OnHold), "On Hold");
-        assert_eq!(lifecycle_label(SessionLifecycleState::Complete), "Complete");
-        assert_eq!(lifecycle_label(SessionLifecycleState::Dropped), "Dropped");
+    fn lifecycle_label_returns_all_four_english_labels_and_state_for_none() {
+        assert_eq!(lifecycle_label(None), "State");
+        assert_eq!(
+            lifecycle_label(Some(SessionLifecycleState::Active)),
+            "Active"
+        );
+        assert_eq!(
+            lifecycle_label(Some(SessionLifecycleState::OnHold)),
+            "On Hold"
+        );
+        assert_eq!(
+            lifecycle_label(Some(SessionLifecycleState::Complete)),
+            "Complete"
+        );
+        assert_eq!(
+            lifecycle_label(Some(SessionLifecycleState::Dropped)),
+            "Dropped"
+        );
+        assert_eq!(lifecycle_api_value(None), "");
+        assert_eq!(
+            lifecycle_api_value(Some(SessionLifecycleState::Active)),
+            "active"
+        );
     }
 
     #[test]
@@ -21471,10 +21662,11 @@ mod tests {
             CloseWindow::name_for_type(),
             ReloadWorkspace::name_for_type(),
             ToggleSidebar::name_for_type(),
+            ToggleRightPane::name_for_type(),
             ToggleSpotlight::name_for_type(),
         ];
         let unique: HashSet<&str> = names.into_iter().collect();
-        assert_eq!(unique.len(), 5);
+        assert_eq!(unique.len(), 6);
         for name in names {
             assert!(
                 name.starts_with("agent_desk::"),
@@ -23508,7 +23700,7 @@ mod tests {
                     session_id: "s1".into(),
                     is_pinned: false,
                     status: SessionStatus::Idle,
-                    lifecycle_state: SessionLifecycleState::Active,
+                    lifecycle_state: None,
                     label_ids: Vec::new(),
                 },
                 false,
@@ -23521,7 +23713,7 @@ mod tests {
                     session_id: "s2".into(),
                     is_pinned: false,
                     status: SessionStatus::Idle,
-                    lifecycle_state: SessionLifecycleState::Active,
+                    lifecycle_state: None,
                     label_ids: Vec::new(),
                 },
                 true,
@@ -24398,6 +24590,17 @@ mod tests {
                 stop_variant: None,
             }
         );
+    }
+
+    #[test]
+    fn should_show_composer_send_hint_hides_on_narrow_panes() {
+        assert!(!should_show_composer_send_hint(false, 800.0));
+        assert!(should_show_composer_send_hint(true, 800.0));
+        assert!(should_show_composer_send_hint(true, 560.0));
+        assert!(!should_show_composer_send_hint(true, 559.0));
+        assert!(!should_show_composer_send_hint(true, 360.0));
+        assert!(should_show_composer_send_hint(true, 0.0));
+        assert!(should_show_composer_send_hint(true, f32::NAN));
     }
 
     #[test]

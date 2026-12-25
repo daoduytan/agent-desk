@@ -45,12 +45,12 @@ pub struct SessionContextMenuState {
 /// Leading visual rendered before the dynamic Inbox header title.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboxHeaderLeading {
-    None,
-    ProjectIcon {
+    Icon {
         icon: IconName,
         color: Option<String>,
     },
-    StatusDot {
+    StatusIcon {
+        icon: IconName,
         active: bool,
         is_finished: bool,
     },
@@ -111,6 +111,7 @@ pub enum SessionMenuAction {
     SplitRight,
     SplitDown,
     TogglePin,
+    Status,
     Rename,
     MoveProject,
     AttachParent,
@@ -157,10 +158,18 @@ pub fn build_inbox_header_model(state: &WorkspaceState, now_ms: i64) -> InboxHea
             Some(grp) => format!("{proj} / {grp}"),
             None => proj.to_string(),
         };
+        let leading = if group_name.is_some() {
+            InboxHeaderLeading::Icon {
+                icon: IconName::Layers,
+                color: None,
+            }
+        } else {
+            InboxHeaderLeading::Icon { icon, color }
+        };
         return InboxHeaderModel {
             title,
             tooltip,
-            leading: InboxHeaderLeading::ProjectIcon { icon, color },
+            leading,
         };
     }
 
@@ -178,7 +187,8 @@ pub fn build_inbox_header_model(state: &WorkspaceState, now_ms: i64) -> InboxHea
             InboxHeaderModel {
                 title: "Running sessions".to_string(),
                 tooltip: "Running sessions".to_string(),
-                leading: InboxHeaderLeading::StatusDot {
+                leading: InboxHeaderLeading::StatusIcon {
+                    icon: IconName::Activity,
                     active,
                     is_finished: false,
                 },
@@ -198,7 +208,8 @@ pub fn build_inbox_header_model(state: &WorkspaceState, now_ms: i64) -> InboxHea
             InboxHeaderModel {
                 title: "Recently finished".to_string(),
                 tooltip: "Recently finished".to_string(),
-                leading: InboxHeaderLeading::StatusDot {
+                leading: InboxHeaderLeading::StatusIcon {
+                    icon: IconName::Clock,
                     active,
                     is_finished: true,
                 },
@@ -207,7 +218,10 @@ pub fn build_inbox_header_model(state: &WorkspaceState, now_ms: i64) -> InboxHea
         SessionStatusFilter::All => InboxHeaderModel {
             title: "All sessions".to_string(),
             tooltip: "All sessions".to_string(),
-            leading: InboxHeaderLeading::None,
+            leading: InboxHeaderLeading::Icon {
+                icon: IconName::MessageSquare,
+                color: None,
+            },
         },
     }
 }
@@ -688,6 +702,14 @@ pub fn build_session_context_menu_items(
         locked_reason: None,
     });
     items.push(SessionMenuItem::Action {
+        action: SessionMenuAction::Status,
+        icon: IconName::CircleDot,
+        label: "Status",
+        danger: false,
+        disabled: false,
+        locked_reason: None,
+    });
+    items.push(SessionMenuItem::Action {
         action: SessionMenuAction::Rename,
         icon: IconName::Pencil,
         label: "Rename",
@@ -817,7 +839,7 @@ mod tests {
             workspace_path: "/tmp/alpha".to_string(),
             agent_type: AgentType::Antigravity,
             status: SessionStatus::Idle,
-            lifecycle_state: SessionLifecycleState::Active,
+            lifecycle_state: None,
             updated_at_ms: 1_000,
             ..Session::default()
         }
@@ -1054,6 +1076,14 @@ mod tests {
         assert!(items_idle.iter().any(|item| matches!(
             item,
             SessionMenuItem::Action {
+                action: SessionMenuAction::Status,
+                label: "Status",
+                ..
+            }
+        )));
+        assert!(items_idle.iter().any(|item| matches!(
+            item,
+            SessionMenuItem::Action {
                 action: SessionMenuAction::DeleteSession,
                 disabled: false,
                 locked_reason: None,
@@ -1082,25 +1112,58 @@ mod tests {
             ..WorkspaceSnapshot::default()
         });
 
+        let all_hdr = build_inbox_header_model(&state, 10_000);
+        assert_eq!(all_hdr.title, "All sessions");
         assert_eq!(
-            build_inbox_header_model(&state, 10_000).title,
-            "All sessions"
+            all_hdr.leading,
+            InboxHeaderLeading::Icon {
+                icon: IconName::MessageSquare,
+                color: None,
+            }
         );
         state.set_status_filter(SessionStatusFilter::Running);
-        assert_eq!(
-            build_inbox_header_model(&state, 10_000).title,
-            "Running sessions"
-        );
+        let running_hdr = build_inbox_header_model(&state, 10_000);
+        assert_eq!(running_hdr.title, "Running sessions");
+        assert!(matches!(
+            running_hdr.leading,
+            InboxHeaderLeading::StatusIcon {
+                icon: IconName::Activity,
+                is_finished: false,
+                ..
+            }
+        ));
         state.set_status_filter(SessionStatusFilter::RecentlyFinished);
-        assert_eq!(
-            build_inbox_header_model(&state, 10_000).title,
-            "Recently finished"
-        );
+        let finished_hdr = build_inbox_header_model(&state, 10_000);
+        assert_eq!(finished_hdr.title, "Recently finished");
+        assert!(matches!(
+            finished_hdr.leading,
+            InboxHeaderLeading::StatusIcon {
+                icon: IconName::Clock,
+                is_finished: true,
+                ..
+            }
+        ));
 
         state.select_project(Some("Alpha".to_string()));
-        assert_eq!(build_inbox_header_model(&state, 10_000).title, "Alpha");
+        let proj_hdr = build_inbox_header_model(&state, 10_000);
+        assert_eq!(proj_hdr.title, "Alpha");
+        assert!(matches!(
+            proj_hdr.leading,
+            InboxHeaderLeading::Icon {
+                icon: IconName::Folder,
+                ..
+            }
+        ));
         state.select_group(Some("g1".to_string()));
-        assert_eq!(build_inbox_header_model(&state, 10_000).title, "UI Polish");
+        let grp_hdr = build_inbox_header_model(&state, 10_000);
+        assert_eq!(grp_hdr.title, "UI Polish");
+        assert_eq!(
+            grp_hdr.leading,
+            InboxHeaderLeading::Icon {
+                icon: IconName::Layers,
+                color: None,
+            }
+        );
 
         state.set_agent_filter(Some(AgentType::OpenCode));
         state.toggle_lifecycle(SessionLifecycleState::Active);
