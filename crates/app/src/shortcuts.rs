@@ -80,7 +80,7 @@ pub const SHORTCUT_DEFINITIONS: &[ShortcutDefinition] = &[
         category: ShortcutCategory::Navigation,
         label: "Toggle Sidebar",
         description: "Collapse or expand the left project sidebar",
-        default_binding: "[",
+        default_binding: "Mod+B",
     },
     ShortcutDefinition {
         id: ShortcutActionId::FocusSidebar,
@@ -949,7 +949,7 @@ mod tests {
         modal.reset_one(&mut overrides, ShortcutActionId::ToggleSidebar);
         assert_eq!(
             resolve_effective_bindings(&overrides)[&ShortcutActionId::ToggleSidebar].as_deref(),
-            Some("[")
+            Some("Mod+B")
         );
 
         modal.reset_all(&mut overrides);
@@ -957,7 +957,7 @@ mod tests {
 
         // Rebinding an action back to its default clears the override instead of storing a redundant entry.
         modal.start_recording(ShortcutActionId::ToggleSidebar);
-        let outcome_default = modal.apply_recorded_binding(&mut overrides, "[");
+        let outcome_default = modal.apply_recorded_binding(&mut overrides, "Mod+B");
         assert_eq!(outcome_default, RecordBindingOutcome::Assigned);
         assert!(!overrides.contains_key(&ShortcutActionId::ToggleSidebar));
     }
@@ -969,14 +969,14 @@ mod tests {
         assert!(load_shortcut_overrides(&store).is_empty());
 
         let mut overrides = ShortcutOverrides::new();
-        overrides.insert(ShortcutActionId::ToggleSidebar, Some("Mod+B".to_string()));
+        overrides.insert(ShortcutActionId::ToggleSidebar, Some("[".to_string()));
         overrides.insert(ShortcutActionId::OpenWorkflows, None);
         save_shortcut_overrides(&store, &overrides).expect("save overrides");
 
         let loaded = load_shortcut_overrides(&store);
         assert_eq!(
             loaded.get(&ShortcutActionId::ToggleSidebar),
-            Some(&Some("Mod+B".to_string()))
+            Some(&Some("[".to_string()))
         );
         assert_eq!(loaded.get(&ShortcutActionId::OpenWorkflows), Some(&None));
 
