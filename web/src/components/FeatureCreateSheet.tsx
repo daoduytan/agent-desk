@@ -1,5 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { createFeature, formatApiError } from "../api";
+import {
+  createFeature,
+  formatApiError,
+  listWorkflowTemplates,
+} from "../api";
 import {
   SUPPORTED_AGENT_OPTIONS,
   defaultModelIdForAgent,
@@ -10,8 +14,15 @@ import {
   type SelectableAgentType,
 } from "../lib/agents";
 import {
+  AUTONOMY_LEVEL_OPTIONS,
   MAX_FEATURE_TITLE_CHARS,
+  autonomyLevelDescription,
+  isDefaultExecutionPolicy,
+  normalizeExecutionPolicy,
+  updateFeaturePolicy,
   validateNewFeatureDraft,
+  type AutonomyLevel,
+  type WorkflowTemplateWithPolicy,
 } from "../lib/features";
 import {
   countUnicodeChars,
@@ -32,8 +43,10 @@ export interface FeatureCreateSheetProps {
   defaultModelId?: string | null;
   modelsCatalog?: AgentModelCatalog | null;
   codingAgentSettings?: CodingAgentSettings | null;
+  workflowTemplates?: WorkflowTemplateWithPolicy[];
   onClose: () => void;
   onCreated: (feature: FeatureView) => void;
+  onWarning?: (message: string) => void;
 }
 
 export function FeatureCreateSheet({
@@ -44,8 +57,10 @@ export function FeatureCreateSheet({
   defaultModelId = null,
   modelsCatalog = null,
   codingAgentSettings = null,
+  workflowTemplates,
   onClose,
   onCreated,
+  onWarning,
 }: FeatureCreateSheetProps) {
   const [workspacePath, setWorkspacePath] = useState("");
   const [title, setTitle] = useState("");
@@ -54,11 +69,18 @@ export function FeatureCreateSheet({
   const [model, setModel] = useState("");
   const [advanceMode, setAdvanceMode] = useState<FeatureAdvanceMode>("confirm");
   const [autoApprove, setAutoApprove] = useState(false);
+  const [autonomyLevel, setAutonomyLevel] = useState<AutonomyLevel>("bounded");
+  const [templateId, setTemplateId] = useState("");
+  const [loadedTemplates, setLoadedTemplates] = useState<
+    WorkflowTemplateWithPolicy[]
+  >([]);
   const [submitMode, setSubmitMode] = useState<"plan" | "draft" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const wasOpenRef = useRef(false);
   const busy = submitMode !== null;
+
+  const effectiveTemplates = workflowTemplates ?? loadedTemplates;
 
   const enabledAgents = useMemo(
     () =>
@@ -88,9 +110,32 @@ export function FeatureCreateSheet({
     setModel("");
     setAdvanceMode("confirm");
     setAutoApprove(false);
+    setAutonomyLevel("bounded");
+    setTemplateId("");
     setSubmitMode(null);
     setError(null);
   }, [open, projects, defaultWorkspacePath, codingAgentSettings]);
+
+  useEffect(() => {
+    if (!open || workflowTemplates !== undefined) return;
+    let cancelled = false;
+    void listWorkflowTemplates()
+      .then((res) => {
+        if (!cancelled) {
+          setLoadedTemplates(
+            (res.templates ?? []) as WorkflowTemplateWithPolicy[]
+          );
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLoadedTemplates([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, workflowTemplates]);
 
   useEffect(() => {
     if (!open) return;
@@ -126,6 +171,11 @@ export function FeatureCreateSheet({
         codingAgentSettings
       ),
     [modelsCatalog, agentType, defaultModelId, codingAgentSettings]
+  );
+
+  const selectedTemplate = useMemo(
+    () => effectiveTemplates.find((tpl) => tpl.id === templateId) ?? null,
+    [effectiveTemplates, templateId]
   );
 
   if (!open) return null;
@@ -165,7 +215,21 @@ export function FeatureCreateSheet({
         autoApprove,
         autoPlan,
       });
-      onCreated(created);
+      const desiredPolicy = normalizeExecutionPolicy({
+        ...(selectedTemplate?.executionPolicy ?? {}),
+        autonomyLevel,
+      });
+      let finalFeature: FeatureView = created;
+      if (!isDefaultExecutionPolicy(desiredPolicy)) {
+        try {
+          finalFeature = await updateFeaturePolicy(created.id, desiredPolicy);
+        } catch (policyErr) {
+          onWarning?.(
+            `Feature đã được tạo nhưng chưa lưu được policy: ${formatApiError(policyErr, "Lỗi cập nhật policy.")}`
+          );
+        }
+      }
+      onCreated(finalFeature);
       onClose();
     } catch (err) {
       setError(formatApiError(err, "Không thể tạo Feature mới."));
@@ -341,6 +405,83 @@ export function FeatureCreateSheet({
               </select>
             </div>
           </div>
+
+          <div className="field-group">
+            <span className="field-label">Mức độ tự chủ (Autonomy)</span>
+            <div
+              className="feat-segmented"
+              style={{ gridTemplateColumns: "repeat(3, minmax(0, 1fr))" }}
+              role="radiogroup"
+              aria-label="Mức độ tự chủ"
+            >
+              {AUTONOMY_LEVEL_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={autonomyLevel === opt.value}
+                  className={`feat-segmented-btn ${
+                    autonomyLevel === opt.value
+                      ? "feat-segmented-btn--active"
+                      : ""
+                  }`}
+                  disabled={busy}
+                  onClick={() => setAutonomyLevel(opt.value)}
+                >
+                  {opt.shortLabel}
+                </button>
+              ))}
+            </div>
+            <p className="feat-muted-hint" style={{ fontSize: 12 }}>
+              {autonomyLevelDescription(autonomyLevel)}
+            </p>
+          </div>
+
+          {effectiveTemplates.length > 0 && (
+            <div className="field-group">
+              <label className="field-label" htmlFor="feat-create-template">
+                Template workflow (tùy chọn)
+              </label>
+              <select
+                id="feat-create-template"
+                className="select-input"
+                value={templateId}
+                disabled={busy}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setTemplateId(nextId);
+                  const tpl = effectiveTemplates.find(
+                    (item) => item.id === nextId
+                  );
+                  if (!tpl) return;
+                  if (tpl.executionPolicy?.autonomyLevel) {
+                    setAutonomyLevel(tpl.executionPolicy.autonomyLevel);
+                  }
+                  if (
+                    tpl.defaultAgent &&
+                    enabledAgents.some((opt) => opt.value === tpl.defaultAgent)
+                  ) {
+                    setAgentType(tpl.defaultAgent as SelectableAgentType);
+                    setModel("");
+                  }
+                  setAutoApprove(Boolean(tpl.autoApprove));
+                }}
+              >
+                <option value="">Không dùng template (AI tự lập kế hoạch)</option>
+                {effectiveTemplates.map((tpl) => (
+                  <option key={tpl.id} value={tpl.id}>
+                    {tpl.name} ({tpl.steps.length} bước)
+                  </option>
+                ))}
+              </select>
+              {selectedTemplate && (
+                <p className="feat-muted-hint" style={{ fontSize: 12 }}>
+                  Áp dụng thiết lập từ template &ldquo;{selectedTemplate.name}&rdquo;
+                  ({selectedTemplate.steps.length} bước).
+                </p>
+              )}
+            </div>
+          )}
 
           <div className="field-group">
             <span className="field-label">Chế độ chuyển task</span>

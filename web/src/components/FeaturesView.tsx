@@ -25,9 +25,12 @@ import {
   type SelectableAgentType,
 } from "../lib/agents";
 import {
+  AUTONOMY_LEVEL_OPTIONS,
+  FeatureMergeConflictError,
   MAX_TASK_TITLE_CHARS,
   activeCheckpointReviewTaskId,
   activeFeatureBanners,
+  autonomyLevelDescription,
   canCancelFeature,
   canEditTaskStatusRow,
   canPauseFeature,
@@ -35,11 +38,26 @@ import {
   canRunTaskRow,
   computeFeatureBadgeCounts,
   computeReorderedTaskIds,
+  exportFeatureTemplate,
   featureStatusLabel,
   featureTaskStatusLabel,
   filterFeatures,
+  getFeatureDetail,
+  mergeFeatureBranch,
+  normalizeExecutionPolicy,
+  resolveFeatureWaves,
+  supervisorEventKindLabel,
+  updateFeaturePolicy,
   validateTaskDraft,
+  type AutonomyLevel,
+  type ExecutionPolicy,
+  type FailurePolicy,
+  type FeatureDetailResponse,
   type FeatureStatusFilter,
+  type FeatureTaskWithDag,
+  type MergeConflictSummary,
+  type SupervisorEvent,
+  type WorkflowTemplateWithPolicy,
 } from "../lib/features";
 import {
   countUnicodeChars,
@@ -63,6 +81,7 @@ export interface FeaturesViewProps {
   defaultModelId?: string | null;
   modelsCatalog?: AgentModelCatalog | null;
   codingAgentSettings?: CodingAgentSettings | null;
+  workflowTemplates?: WorkflowTemplateWithPolicy[];
   loading: boolean;
   loadError?: string | null;
   onDismissLoadError?: () => void;
@@ -123,6 +142,54 @@ function isSelectableAgent(agent: AgentType): agent is SelectableAgentType {
   return SUPPORTED_AGENT_OPTIONS.some((opt) => opt.value === agent);
 }
 
+function formatSupervisorTime(tsMs: number): string {
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return "";
+  try {
+    return new Date(tsMs).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
+function mergeTaskDagFields(
+  baseTasks: readonly FeatureTask[],
+  detailTasks?: readonly FeatureTaskWithDag[]
+): FeatureTaskWithDag[] {
+  if (!detailTasks || detailTasks.length === 0) {
+    return baseTasks.map((task) => ({ ...task }));
+  }
+  const byId = new Map<string, FeatureTaskWithDag>();
+  for (const dt of detailTasks) {
+    byId.set(dt.id, dt);
+  }
+  return baseTasks.map((task) => {
+    const extra = byId.get(task.id);
+    if (!extra) return { ...task };
+    return {
+      ...task,
+      dependsOn: extra.dependsOn,
+      fallbackAgents: extra.fallbackAgents,
+      worktreeBranch: extra.worktreeBranch,
+    };
+  });
+}
+
+function sortSupervisorEventsDesc(
+  events: readonly SupervisorEvent[]
+): SupervisorEvent[] {
+  return events
+    .map((event, index) => ({ event, index }))
+    .sort(
+      (a, b) =>
+        b.event.createdAt - a.event.createdAt || b.index - a.index
+    )
+    .map((item) => item.event);
+}
+
 export function FeaturesView({
   features,
   selectedFeatureId,
@@ -131,6 +198,7 @@ export function FeaturesView({
   defaultModelId = null,
   modelsCatalog = null,
   codingAgentSettings = null,
+  workflowTemplates,
   loading,
   loadError = null,
   onDismissLoadError,
@@ -146,6 +214,18 @@ export function FeaturesView({
   const [statusFilter, setStatusFilter] = useState<FeatureStatusFilter>("all");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [detail, setDetail] = useState<FeatureDetailResponse | null>(null);
+  const [taskViewMode, setTaskViewMode] = useState<"wave" | "list">("wave");
+  const [supervisorExpanded, setSupervisorExpanded] = useState(false);
+  const [showExportTemplateInput, setShowExportTemplateInput] = useState(false);
+  const [templateName, setTemplateName] = useState("");
+  const [templateSavedMessage, setTemplateSavedMessage] = useState<
+    string | null
+  >(null);
+  const [mergeMessage, setMergeMessage] = useState<string | null>(null);
+  const [mergeError, setMergeError] = useState<string | null>(null);
+  const [mergeConflict, setMergeConflict] =
+    useState<MergeConflictSummary | null>(null);
   const [reqExpanded, setReqExpanded] = useState(false);
   const [planNote, setPlanNote] = useState("");
   const [showPlanNoteInput, setShowPlanNoteInput] = useState(false);
@@ -195,6 +275,15 @@ export function FeaturesView({
   // Reset detail-scoped transient state when switching features.
   useEffect(() => {
     setError(null);
+    setDetail(null);
+    setTaskViewMode("wave");
+    setSupervisorExpanded(false);
+    setShowExportTemplateInput(false);
+    setTemplateName("");
+    setTemplateSavedMessage(null);
+    setMergeMessage(null);
+    setMergeError(null);
+    setMergeConflict(null);
     setReqExpanded(false);
     setPlanNote("");
     setShowPlanNoteInput(false);
@@ -203,6 +292,28 @@ export function FeaturesView({
     setExpandedTaskIds({});
     setConfirmModal(null);
   }, [selectedFeatureId]);
+
+  const selectedFeatureUpdatedAt = selectedFeature?.updatedAt ?? null;
+  const selectedFeatureRunStatus =
+    selectedFeature?.progress.activeRunStatus ?? null;
+
+  // Fetch enriched feature detail (waves, policy, dirtyWarning, supervisorEvents, evaluationReport).
+  useEffect(() => {
+    if (!selectedFeatureId) return;
+    let cancelled = false;
+    void getFeatureDetail(selectedFeatureId)
+      .then((loaded) => {
+        if (!cancelled) {
+          setDetail(loaded);
+        }
+      })
+      .catch(() => {
+        // Keep base FeatureView data when detail enrichment cannot load.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedFeatureId, selectedFeatureUpdatedAt, selectedFeatureRunStatus]);
 
   // Clear stale checkpoint note whenever active checkpoint task changes.
   useEffect(() => {
@@ -247,6 +358,75 @@ export function FeaturesView({
       void onRefresh();
     } catch (err) {
       setError(formatApiError(err, fallbackMessage));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePolicyMutation = async (
+    featureId: string,
+    nextPolicy: ExecutionPolicy
+  ) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await updateFeaturePolicy(featureId, nextPolicy);
+      setDetail(updated);
+      onFeatureUpserted?.(updated);
+      void onRefresh();
+    } catch (err) {
+      setError(
+        formatApiError(err, "Không thể cập nhật Orchestrator Policy.")
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleMergeFeature = async (feature: FeatureView) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    setMergeMessage(null);
+    setMergeError(null);
+    setMergeConflict(null);
+    try {
+      const result = await mergeFeatureBranch(feature.id);
+      setDetail(result.feature);
+      onFeatureUpserted?.(result.feature);
+      setMergeMessage("Đã merge nhánh feature vào base branch thành công.");
+      void onRefresh();
+    } catch (err) {
+      if (err instanceof FeatureMergeConflictError && err.conflict) {
+        setMergeConflict(err.conflict);
+        setMergeError(err.message);
+      } else {
+        setMergeError(formatApiError(err, "Không thể merge nhánh feature."));
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportTemplate = async (feature: FeatureView) => {
+    if (busy) return;
+    const trimmed = templateName.trim();
+    if (!trimmed) {
+      setError("Tên template không được để trống.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setTemplateSavedMessage(null);
+    try {
+      const saved = await exportFeatureTemplate(feature.id, trimmed);
+      setShowExportTemplateInput(false);
+      setTemplateName("");
+      setTemplateSavedMessage(`Đã lưu template "${saved.name}".`);
+      void onRefresh();
+    } catch (err) {
+      setError(formatApiError(err, "Không thể lưu template."));
     } finally {
       setBusy(false);
     }
@@ -653,7 +833,30 @@ export function FeaturesView({
     const showResume = canResumeFeature(feature);
     const showCancel = canCancelFeature(feature);
     const showDelete = !isRunBusy;
-    const orderedTasks = [...feature.tasks].sort((a, b) => a.order - b.order);
+    const activeDetail = detail && detail.id === feature.id ? detail : null;
+    const orderedTasks = mergeTaskDagFields(
+      [...feature.tasks].sort((a, b) => a.order - b.order),
+      activeDetail?.tasks
+    );
+    const taskIndexById = new Map<string, { idx: number; title: string }>();
+    orderedTasks.forEach((task, idx) => {
+      taskIndexById.set(task.id, { idx, title: task.title });
+    });
+    const waves = resolveFeatureWaves(
+      orderedTasks,
+      activeDetail && activeDetail.tasks.length === orderedTasks.length
+        ? activeDetail.waves
+        : undefined
+    );
+    const policy = normalizeExecutionPolicy(activeDetail?.executionPolicy);
+    const supervisorEvents = sortSupervisorEventsDesc(
+      activeDetail?.supervisorEvents ?? []
+    );
+    const latestSupervisorEvent = supervisorEvents[0] ?? null;
+    const dirtyWarning = activeDetail?.dirtyWarning?.trim() ?? "";
+    const evaluationReport = activeDetail?.evaluationReport?.trim() ?? "";
+    const featureBranch = activeDetail?.featureBranch?.trim() ?? "";
+    const baseBranch = activeDetail?.baseBranch?.trim() ?? "";
     const featureModels = modelsForAgent(
       modelsCatalog,
       feature.defaultAgent,
@@ -687,8 +890,567 @@ export function FeaturesView({
       );
     };
 
+    const renderTaskCard = (task: FeatureTaskWithDag, idx: number) => {
+      const isCheckpointTask =
+        checkpointTaskId !== null && task.id === checkpointTaskId;
+      const isNonCheckpointReview =
+        feature.confirmed &&
+        task.status === "review" &&
+        !isCheckpointTask;
+      const isExpanded = Boolean(expandedTaskIds[task.id]);
+      const hasDetails = Boolean(
+        task.description?.trim() ||
+          (task.acceptanceCriteria?.length ?? 0) > 0 ||
+          task.outputSummary?.trim()
+      );
+      const taskAgent = task.agentType ?? null;
+      const effectiveTaskAgent = taskAgent ?? feature.defaultAgent;
+      const dependsOn = (task.dependsOn ?? []).filter(
+        (dep) => dep.trim().length > 0
+      );
+      const fallbackAgents = task.fallbackAgents ?? [];
+      const canMutateStatus = canEditTaskStatusRow(busy, isCheckpointTask);
+      const isDoing = task.status === "doing";
+
+      return (
+        <article
+          key={task.id}
+          className={`feat-card feat-task-card ${
+            isCheckpointTask ? "feat-task-card--checkpoint" : ""
+          }`}
+        >
+          <div className="feat-task-head">
+            <div className="feat-task-title-wrap">
+              <span className="feat-task-order">#{idx + 1}</span>
+              <h4 className="feat-task-title">{task.title}</h4>
+            </div>
+            <span className={`feat-pill feat-pill--task-${task.status}`}>
+              {featureTaskStatusLabel(task.status)}
+            </span>
+          </div>
+
+          <div className="feat-meta-row">
+            <span
+              className="feat-meta-badge"
+              title={
+                taskAgent
+                  ? `Agent riêng: ${agentDisplayName(taskAgent)}`
+                  : `Agent mặc định: ${agentDisplayName(effectiveTaskAgent)}`
+              }
+            >
+              {agentDisplayName(effectiveTaskAgent)}
+            </span>
+            {task.model?.trim() && (
+              <span className="feat-meta-badge mono">{task.model}</span>
+            )}
+            {dependsOn.map((depId) => {
+              const target = taskIndexById.get(depId);
+              const chipLabel = target
+                ? `← #${target.idx + 1}`
+                : `← ${depId.slice(0, 8)}`;
+              return (
+                <span
+                  key={`${task.id}-dep-${depId}`}
+                  className="feat-meta-badge mono"
+                  title={
+                    target
+                      ? `Phụ thuộc #${target.idx + 1}: ${target.title}`
+                      : `Phụ thuộc: ${depId}`
+                  }
+                  style={{
+                    color: "var(--accent-cyan-ink)",
+                    borderColor: "var(--accent-cyan-border)",
+                    background: "var(--accent-cyan-surface)",
+                  }}
+                >
+                  {chipLabel}
+                </span>
+              );
+            })}
+            {fallbackAgents.length > 0 && (
+              <span className="feat-meta-badge">
+                Fallback: {fallbackAgents.map(agentDisplayName).join(", ")}
+              </span>
+            )}
+            {hasDetails && (
+              <button
+                type="button"
+                className="inline-link-btn feat-link-touch"
+                aria-expanded={isExpanded}
+                onClick={() => toggleTaskExpanded(task.id)}
+              >
+                {isExpanded ? "Ẩn chi tiết ▾" : "Chi tiết ▸"}
+              </button>
+            )}
+          </div>
+
+          {isExpanded && hasDetails && (
+            <div className="feat-task-details">
+              {task.description?.trim() && (
+                <p className="feat-task-desc">{task.description}</p>
+              )}
+              {(task.acceptanceCriteria?.length ?? 0) > 0 && (
+                <div className="feat-task-criteria">
+                  <span className="field-label">Tiêu chí hoàn thành</span>
+                  <ul>
+                    {task.acceptanceCriteria!.map((criterion, ci) => (
+                      <li key={`${task.id}-ac-${ci}`}>{criterion}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {task.outputSummary?.trim() && (
+                <div className="feat-task-output">
+                  <span className="field-label">Tóm tắt kết quả</span>
+                  <pre className="feat-code-box">{task.outputSummary}</pre>
+                </div>
+              )}
+            </div>
+          )}
+
+          {task.lastError?.trim() && (
+            <div
+              className="banner banner--error"
+              style={{ margin: 0 }}
+              role="alert"
+            >
+              <span>{task.lastError}</span>
+            </div>
+          )}
+
+          {!feature.confirmed ? (
+            <div className="feat-controls-row">
+              <button
+                type="button"
+                className="btn btn--sm feat-touch-btn"
+                aria-label={`Di chuyển task ${idx + 1} lên`}
+                disabled={busy || idx === 0}
+                onClick={() => handleReorder(task.id, "up")}
+              >
+                ↑
+              </button>
+              <button
+                type="button"
+                className="btn btn--sm feat-touch-btn"
+                aria-label={`Di chuyển task ${idx + 1} xuống`}
+                disabled={busy || idx === orderedTasks.length - 1}
+                onClick={() => handleReorder(task.id, "down")}
+              >
+                ↓
+              </button>
+              <button
+                type="button"
+                className="btn btn--sm feat-touch-btn"
+                disabled={busy}
+                onClick={() => openEditTaskEditor(task)}
+              >
+                Sửa
+              </button>
+              <button
+                type="button"
+                className="btn btn--danger btn--sm feat-touch-btn"
+                disabled={busy}
+                onClick={() =>
+                  setConfirmModal({
+                    kind: "delete_task",
+                    feature,
+                    task,
+                  })
+                }
+              >
+                Xóa
+              </button>
+            </div>
+          ) : (
+            <>
+              {isCheckpointTask && (
+                <div
+                  className="feat-checkpoint-card"
+                  aria-label="Xác nhận kết quả task"
+                >
+                  <div className="feat-checkpoint-head">
+                    <span className="feat-pill feat-pill--waiting_confirm">
+                      Chờ xác nhận checkpoint
+                    </span>
+                  </div>
+
+                  <div className="field-group">
+                    <label
+                      className="field-label"
+                      htmlFor={`feat-cp-note-${task.id}`}
+                    >
+                      Ghi chú duyệt / hướng dẫn chạy lại (tùy chọn)
+                    </label>
+                    <textarea
+                      id={`feat-cp-note-${task.id}`}
+                      className="text-area"
+                      rows={2}
+                      placeholder="Nhập phản hồi hoặc điều chỉnh cho agent..."
+                      value={checkpointNote}
+                      disabled={busy}
+                      onChange={(e) => setCheckpointNote(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="feat-controls-row">
+                    <button
+                      type="button"
+                      className="btn btn--primary btn--sm feat-touch-btn"
+                      disabled={busy}
+                      onClick={() =>
+                        void runMutation(
+                          () =>
+                            decideFeatureCheckpoint(feature.id, {
+                              action: "continue",
+                              note: checkpointNote.trim() || undefined,
+                            }),
+                          "Không thể xác nhận tiếp tục.",
+                          () => setCheckpointNote("")
+                        )
+                      }
+                    >
+                      Xác nhận &amp; Tiếp tục
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--sm feat-touch-btn"
+                      disabled={busy}
+                      onClick={() =>
+                        void runMutation(
+                          () =>
+                            decideFeatureCheckpoint(feature.id, {
+                              action: "retry",
+                              retrySessionMode: "reuse",
+                              note: checkpointNote.trim() || undefined,
+                            }),
+                          "Không thể chạy lại task trên cùng phiên.",
+                          () => setCheckpointNote("")
+                        )
+                      }
+                    >
+                      Chạy lại (cùng phiên)
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--sm feat-touch-btn"
+                      disabled={busy}
+                      onClick={() =>
+                        void runMutation(
+                          () =>
+                            decideFeatureCheckpoint(feature.id, {
+                              action: "retry",
+                              retrySessionMode: "new",
+                              note: checkpointNote.trim() || undefined,
+                            }),
+                          "Không thể chạy lại task với phiên mới.",
+                          () => setCheckpointNote("")
+                        )
+                      }
+                    >
+                      Chạy lại (phiên mới)
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--danger btn--sm feat-touch-btn"
+                      disabled={busy}
+                      onClick={() =>
+                        setConfirmModal({
+                          kind: "cancel_run",
+                          feature,
+                          stopActiveSession: false,
+                        })
+                      }
+                    >
+                      Hủy lượt chạy
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {isNonCheckpointReview && (
+                <div className="feat-controls-row">
+                  <button
+                    type="button"
+                    className="btn btn--primary btn--sm feat-touch-btn"
+                    disabled={busy || isRunBusy}
+                    onClick={() => handleUpdateTaskStatus(task.id, "done")}
+                  >
+                    Đánh dấu xong
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn--sm feat-touch-btn"
+                    disabled={busy || isRunBusy}
+                    onClick={() =>
+                      void runMutation(
+                        () => runFeatureTask(feature.id, task.id),
+                        "Không thể chạy lại task."
+                      )
+                    }
+                  >
+                    Chạy lại task
+                  </button>
+                  {task.latestSessionId?.trim() && (
+                    <button
+                      type="button"
+                      className="btn btn--sm feat-touch-btn"
+                      onClick={() => onOpenSession(task.latestSessionId!)}
+                    >
+                      Mở Chat
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {!isNonCheckpointReview && (
+                <div className="feat-controls-row">
+                  {task.status !== "review" &&
+                    task.status !== "done" &&
+                    task.status !== "draft" && (
+                      <button
+                        type="button"
+                        className="btn btn--primary btn--sm feat-touch-btn"
+                        disabled={!canRunTaskRow(busy, isRunBusy, task.status)}
+                        onClick={() =>
+                          void runMutation(
+                            () => runFeatureTask(feature.id, task.id),
+                            "Không thể chạy task."
+                          )
+                        }
+                      >
+                        Chạy
+                      </button>
+                    )}
+
+                  {task.latestSessionId?.trim() && (
+                    <button
+                      type="button"
+                      className="btn btn--sm feat-touch-btn"
+                      onClick={() => onOpenSession(task.latestSessionId!)}
+                    >
+                      Mở Chat
+                    </button>
+                  )}
+
+                  {!isDoing && !isCheckpointTask && (
+                    <>
+                      {task.status !== "done" && (
+                        <button
+                          type="button"
+                          className="btn btn--sm feat-touch-btn"
+                          disabled={!canMutateStatus}
+                          onClick={() =>
+                            handleUpdateTaskStatus(task.id, "done")
+                          }
+                        >
+                          Done
+                        </button>
+                      )}
+                      {task.status === "done" && (
+                        <button
+                          type="button"
+                          className="btn btn--sm feat-touch-btn"
+                          disabled={!canMutateStatus}
+                          onClick={() =>
+                            handleUpdateTaskStatus(task.id, "reopen")
+                          }
+                        >
+                          Reopen
+                        </button>
+                      )}
+                      {(task.status === "reopen" ||
+                        task.status === "failed") && (
+                        <button
+                          type="button"
+                          className="btn btn--sm feat-touch-btn"
+                          disabled={!canMutateStatus}
+                          onClick={() =>
+                            handleUpdateTaskStatus(task.id, "todo")
+                          }
+                        >
+                          Todo
+                        </button>
+                      )}
+                    </>
+                  )}
+
+                  {!isDoing && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn--sm feat-touch-btn"
+                        disabled={busy || isCheckpointTask}
+                        onClick={() => openEditTaskEditor(task)}
+                      >
+                        Sửa
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn--danger btn--sm feat-touch-btn"
+                        disabled={busy || isCheckpointTask}
+                        onClick={() =>
+                          setConfirmModal({
+                            kind: "delete_task",
+                            feature,
+                            task,
+                          })
+                        }
+                      >
+                        Xóa
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </article>
+      );
+    };
+
     return (
       <div className="feat-detail-stack">
+        {dirtyWarning && (
+          <div
+            className="feat-card"
+            role="alert"
+            style={{
+              background: "var(--accent-amber-surface)",
+              borderColor: "var(--accent-amber-border)",
+              color: "var(--accent-amber-ink)",
+              gap: 4,
+              padding: "11px 14px",
+            }}
+          >
+            <strong style={{ fontSize: 13 }}>Cảnh báo workspace chưa sạch</strong>
+            <span style={{ fontSize: 12.5, lineHeight: 1.4 }}>
+              {dirtyWarning}
+            </span>
+          </div>
+        )}
+
+        {latestSupervisorEvent && (
+          <section
+            className="feat-card"
+            aria-label="Sự kiện Supervisor"
+            style={{
+              background: "var(--accent-primary-surface)",
+              borderColor: "var(--accent-primary-border)",
+              gap: 8,
+            }}
+          >
+            <div className="feat-card-head" style={{ alignItems: "center" }}>
+              <div className="feat-meta-row">
+                <span className="feat-pill feat-pill--running">Supervisor</span>
+                <span className="feat-count-badge">
+                  {supervisorEvents.length} sự kiện
+                </span>
+                <span className="feat-meta-badge">
+                  {supervisorEventKindLabel(latestSupervisorEvent.kind)}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="inline-link-btn feat-link-touch"
+                aria-expanded={supervisorExpanded}
+                onClick={() => setSupervisorExpanded((prev) => !prev)}
+              >
+                {supervisorExpanded ? "Thu gọn ▾" : "Xem tất cả ▸"}
+              </button>
+            </div>
+
+            <div className="feat-meta-row" style={{ gap: 6 }}>
+              {latestSupervisorEvent.stepId && (
+                <span className="feat-meta-badge mono">
+                  {taskIndexById.has(latestSupervisorEvent.stepId)
+                    ? `#${taskIndexById.get(latestSupervisorEvent.stepId)!.idx + 1}`
+                    : latestSupervisorEvent.stepId.slice(0, 8)}
+                </span>
+              )}
+              <span
+                style={{
+                  fontSize: 12.5,
+                  color: "var(--text-primary)",
+                  lineHeight: 1.4,
+                  flex: "1 1 auto",
+                  minWidth: 0,
+                  wordBreak: "break-word",
+                }}
+              >
+                {latestSupervisorEvent.message ||
+                  supervisorEventKindLabel(latestSupervisorEvent.kind)}
+              </span>
+              {latestSupervisorEvent.createdAt > 0 && (
+                <span className="feat-meta-text mono">
+                  {formatSupervisorTime(latestSupervisorEvent.createdAt)}
+                </span>
+              )}
+            </div>
+
+            {supervisorExpanded && (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  paddingTop: 6,
+                  borderTop: "1px solid var(--border-hairline)",
+                }}
+              >
+                {supervisorEvents.map((ev, evIdx) => {
+                  const target = ev.stepId
+                    ? taskIndexById.get(ev.stepId)
+                    : undefined;
+                  return (
+                    <div
+                      key={ev.id || `sup-${evIdx}`}
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 2,
+                        padding: "6px 8px",
+                        borderRadius: 8,
+                        background: "var(--bg-card)",
+                        border: "1px solid var(--border-hairline)",
+                      }}
+                    >
+                      <div className="feat-meta-row">
+                        <span className="feat-meta-badge">
+                          {supervisorEventKindLabel(ev.kind)}
+                        </span>
+                        {ev.stepId && (
+                          <span className="feat-meta-badge mono">
+                            {target
+                              ? `#${target.idx + 1} ${target.title}`
+                              : ev.stepId}
+                          </span>
+                        )}
+                        {ev.createdAt > 0 && (
+                          <span className="feat-meta-text mono">
+                            {formatSupervisorTime(ev.createdAt)}
+                          </span>
+                        )}
+                      </div>
+                      {ev.message && (
+                        <span
+                          style={{
+                            fontSize: 12,
+                            color: "var(--text-secondary)",
+                            lineHeight: 1.4,
+                            wordBreak: "break-word",
+                          }}
+                        >
+                          {ev.message}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
+
         <section className="feat-card feat-detail-header-card">
           <div className="feat-card-head">
             <h2 className="feat-detail-title">{feature.title}</h2>
@@ -707,6 +1469,12 @@ export function FeaturesView({
             </span>
             {feature.autoApprove && (
               <span className="feat-pill feat-pill--done">Tự duyệt: Bật</span>
+            )}
+            {featureBranch && (
+              <span className="feat-meta-badge mono">
+                {featureBranch}
+                {baseBranch ? ` → ${baseBranch}` : ""}
+              </span>
             )}
           </div>
 
@@ -1025,6 +1793,303 @@ export function FeaturesView({
           </div>
         </section>
 
+        <section
+          className="feat-card feat-settings-card"
+          aria-label="Orchestrator Policy"
+        >
+          <div className="feat-card-head" style={{ alignItems: "center" }}>
+            <h3 className="feat-section-title">Orchestrator Policy</h3>
+            <span className="feat-meta-text">
+              Max {policy.maxConcurrency} song song
+            </span>
+          </div>
+
+          <div className="field-group">
+            <span className="field-label">Mức độ tự chủ</span>
+            <div
+              className="feat-segmented"
+              style={{ gridTemplateColumns: "repeat(3, minmax(0, 1fr))" }}
+              role="radiogroup"
+              aria-label="Mức độ tự chủ Orchestrator"
+            >
+              {AUTONOMY_LEVEL_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={policy.autonomyLevel === opt.value}
+                  className={`feat-segmented-btn ${
+                    policy.autonomyLevel === opt.value
+                      ? "feat-segmented-btn--active"
+                      : ""
+                  }`}
+                  disabled={busy}
+                  onClick={() => {
+                    if (policy.autonomyLevel === opt.value) return;
+                    void handlePolicyMutation(feature.id, {
+                      ...policy,
+                      autonomyLevel: opt.value as AutonomyLevel,
+                    });
+                  }}
+                >
+                  {opt.shortLabel}
+                </button>
+              ))}
+            </div>
+            <p className="feat-muted-hint" style={{ fontSize: 12 }}>
+              {autonomyLevelDescription(policy.autonomyLevel)}
+            </p>
+          </div>
+
+          <div className="feat-form-grid">
+            <div className="field-group">
+              <label className="field-label" htmlFor="feat-policy-failure">
+                Chiến lược lỗi
+              </label>
+              <select
+                id="feat-policy-failure"
+                className="select-input feat-compact-select"
+                value={policy.failurePolicy}
+                disabled={busy}
+                onChange={(e) =>
+                  void handlePolicyMutation(feature.id, {
+                    ...policy,
+                    failurePolicy: e.target.value as FailurePolicy,
+                  })
+                }
+              >
+                <option value="continue_independent">
+                  Tiếp tục nhánh độc lập
+                </option>
+                <option value="fail_fast">Dừng ngay khi lỗi</option>
+              </select>
+            </div>
+
+            <div className="field-group">
+              <label className="field-label" htmlFor="feat-policy-concurrency">
+                Số task song song tối đa
+              </label>
+              <select
+                id="feat-policy-concurrency"
+                className="select-input feat-compact-select"
+                value={String(policy.maxConcurrency)}
+                disabled={busy}
+                onChange={(e) =>
+                  void handlePolicyMutation(feature.id, {
+                    ...policy,
+                    maxConcurrency: Number(e.target.value),
+                  })
+                }
+              >
+                {[1, 2, 3, 4, 5, 6].map((n) => (
+                  <option key={n} value={String(n)}>
+                    {n} task
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="feat-auto-approve-row">
+            <div className="option-main">
+              <span className="option-name">AI Review</span>
+              <span className="option-desc">
+                Tự chạy bước AI review sau khi hoàn tất các wave
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={policy.enableAiReview}
+              aria-label="Bật AI Review sau thực thi"
+              className={`toggle-switch ${
+                policy.enableAiReview ? "toggle-switch--on" : ""
+              }`}
+              disabled={busy}
+              onClick={() =>
+                void handlePolicyMutation(feature.id, {
+                  ...policy,
+                  enableAiReview: !policy.enableAiReview,
+                })
+              }
+            >
+              <span className="toggle-knob" />
+            </button>
+          </div>
+        </section>
+
+        {(evaluationReport || featureBranch || orderedTasks.length > 0) && (
+          <section
+            className="feat-card"
+            aria-label="Kết quả đánh giá và Merge"
+            style={{ gap: 10 }}
+          >
+            <div className="feat-card-head" style={{ alignItems: "center" }}>
+              <h3 className="feat-section-title">Evaluate Result</h3>
+              {featureBranch && (
+                <span className="feat-meta-badge mono">
+                  {featureBranch}
+                  {baseBranch ? ` → ${baseBranch}` : ""}
+                </span>
+              )}
+            </div>
+
+            {evaluationReport ? (
+              <pre className="feat-code-box">{evaluationReport}</pre>
+            ) : (
+              <p className="feat-muted-hint" style={{ fontSize: 12.5 }}>
+                Chưa có báo cáo đánh giá. Có thể lưu thành template hoặc merge
+                nhánh khi sẵn sàng.
+              </p>
+            )}
+
+            {mergeMessage && (
+              <div
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: 10,
+                  background: "var(--status-positive-surface)",
+                  border: "1px solid var(--status-positive-border)",
+                  color: "var(--status-positive-ink)",
+                  fontSize: 12.5,
+                }}
+                role="status"
+              >
+                {mergeMessage}
+              </div>
+            )}
+
+            {templateSavedMessage && (
+              <div
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: 10,
+                  background: "var(--status-positive-surface)",
+                  border: "1px solid var(--status-positive-border)",
+                  color: "var(--status-positive-ink)",
+                  fontSize: 12.5,
+                }}
+                role="status"
+              >
+                {templateSavedMessage}
+              </div>
+            )}
+
+            {mergeError && (
+              <div
+                className="banner banner--error"
+                style={{ margin: 0, flexDirection: "column", gap: 6 }}
+                role="alert"
+              >
+                <span>{mergeError}</span>
+                {mergeConflict && (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 4,
+                      fontSize: 12,
+                    }}
+                  >
+                    <div className="feat-meta-row">
+                      <span className="feat-pill feat-pill--task-failed">
+                        {mergeConflict.isMinor
+                          ? "Xung đột nhỏ"
+                          : "Cần xử lý thủ công"}
+                      </span>
+                      {mergeConflict.hasBinary && (
+                        <span className="feat-meta-badge">Có file nhị phân</span>
+                      )}
+                      {mergeConflict.hasDeleteModify && (
+                        <span className="feat-meta-badge">
+                          Có xung đột delete/modify
+                        </span>
+                      )}
+                    </div>
+                    {mergeConflict.files.length > 0 && (
+                      <span className="mono" style={{ wordBreak: "break-word" }}>
+                        Files: {mergeConflict.files.join(", ")}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="feat-controls-row">
+              {featureBranch && (
+                <button
+                  type="button"
+                  className="btn btn--primary btn--sm feat-touch-btn"
+                  disabled={busy || isRunBusy}
+                  onClick={() => void handleMergeFeature(feature)}
+                >
+                  Merge
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn--sm feat-touch-btn"
+                disabled={busy}
+                aria-expanded={showExportTemplateInput}
+                onClick={() => {
+                  setTemplateSavedMessage(null);
+                  setShowExportTemplateInput((prev) => {
+                    const next = !prev;
+                    if (next && !templateName.trim()) {
+                      setTemplateName(feature.title);
+                    }
+                    return next;
+                  });
+                }}
+              >
+                Lưu Template
+              </button>
+            </div>
+
+            {showExportTemplateInput && (
+              <div className="feat-inline-panel">
+                <label
+                  className="field-label"
+                  htmlFor={`feat-tpl-name-${feature.id}`}
+                >
+                  Tên template workflow
+                </label>
+                <input
+                  id={`feat-tpl-name-${feature.id}`}
+                  type="text"
+                  className="text-input"
+                  placeholder="Ví dụ: Quy trình refactor DAG..."
+                  value={templateName}
+                  disabled={busy}
+                  onChange={(e) => setTemplateName(e.target.value)}
+                />
+                <div className="feat-inline-actions">
+                  <button
+                    type="button"
+                    className="btn btn--sm feat-touch-btn"
+                    disabled={busy}
+                    onClick={() => {
+                      setShowExportTemplateInput(false);
+                      setTemplateName("");
+                    }}
+                  >
+                    Đóng
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn--primary btn--sm feat-touch-btn"
+                    disabled={busy || !templateName.trim()}
+                    onClick={() => void handleExportTemplate(feature)}
+                  >
+                    Xác nhận lưu
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+
         <section className="feat-card feat-req-card">
           <div className="feat-card-head">
             <h3 className="feat-section-title">Yêu cầu gốc</h3>
@@ -1070,19 +2135,61 @@ export function FeaturesView({
         </section>
 
         <section className="feat-tasks-section" aria-label="Danh sách Task">
-          <div className="feat-tasks-header">
+          <div
+            className="feat-tasks-header"
+            style={{ flexWrap: "wrap", rowGap: 8 }}
+          >
             <div className="feat-tasks-heading">
               <h3 className="feat-section-title">Danh sách Task</h3>
               <span className="feat-count-badge">{orderedTasks.length}</span>
             </div>
-            <button
-              type="button"
-              className="btn btn--sm feat-touch-btn"
-              disabled={busy || isPlanning}
-              onClick={openAddTaskEditor}
-            >
-              + Thêm task
-            </button>
+            <div className="feat-controls-row">
+              {orderedTasks.length > 0 && (
+                <div
+                  className="feat-segmented feat-segmented--compact"
+                  style={{ flex: "0 0 auto", minWidth: 118 }}
+                  role="radiogroup"
+                  aria-label="Chế độ hiển thị task"
+                >
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={taskViewMode === "wave"}
+                    className={`feat-segmented-btn ${
+                      taskViewMode === "wave"
+                        ? "feat-segmented-btn--active"
+                        : ""
+                    }`}
+                    style={{ minHeight: 30, padding: "2px 8px", fontSize: 12 }}
+                    onClick={() => setTaskViewMode("wave")}
+                  >
+                    Wave
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={taskViewMode === "list"}
+                    className={`feat-segmented-btn ${
+                      taskViewMode === "list"
+                        ? "feat-segmented-btn--active"
+                        : ""
+                    }`}
+                    style={{ minHeight: 30, padding: "2px 8px", fontSize: 12 }}
+                    onClick={() => setTaskViewMode("list")}
+                  >
+                    List
+                  </button>
+                </div>
+              )}
+              <button
+                type="button"
+                className="btn btn--sm feat-touch-btn"
+                disabled={busy || isPlanning}
+                onClick={openAddTaskEditor}
+              >
+                + Thêm task
+              </button>
+            </div>
           </div>
 
           {orderedTasks.length === 0 ? (
@@ -1094,412 +2201,73 @@ export function FeaturesView({
                   : "Bấm \"+ Thêm task\" hoặc \"Phân tích lại\" để xây dựng kế hoạch."}
               </p>
             </div>
-          ) : (
+          ) : taskViewMode === "wave" ? (
             <div className="feat-task-list">
-              {orderedTasks.map((task, idx) => {
-                const isCheckpointTask =
-                  checkpointTaskId !== null && task.id === checkpointTaskId;
-                const isNonCheckpointReview =
-                  feature.confirmed &&
-                  task.status === "review" &&
-                  !isCheckpointTask;
-                const isExpanded = Boolean(expandedTaskIds[task.id]);
-                const hasDetails = Boolean(
-                  task.description?.trim() ||
-                    (task.acceptanceCriteria?.length ?? 0) > 0 ||
-                    task.outputSummary?.trim()
-                );
-                const taskAgent = task.agentType ?? null;
-                const canMutateStatus = canEditTaskStatusRow(
-                  busy,
-                  isCheckpointTask
-                );
-                const isDoing = task.status === "doing";
-
+              {waves.map((waveIndices, waveIdx) => {
+                const waveDoingCount = waveIndices.filter(
+                  (taskIdx) => orderedTasks[taskIdx]?.status === "doing"
+                ).length;
+                const isParallelWave = waveIndices.length > 1;
+                const isParallelRunning = waveDoingCount >= 2;
                 return (
-                  <article
-                    key={task.id}
-                    className={`feat-card feat-task-card ${
-                      isCheckpointTask ? "feat-task-card--checkpoint" : ""
-                    }`}
+                  <div
+                    key={`wave-${waveIdx}`}
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      padding: 10,
+                      borderRadius: 14,
+                      background: "var(--bg-surface)",
+                      border: isParallelRunning
+                        ? "1px solid var(--accent-primary-border)"
+                        : "1px solid var(--border-hairline)",
+                    }}
                   >
-                    <div className="feat-task-head">
-                      <div className="feat-task-title-wrap">
-                        <span className="feat-task-order">#{idx + 1}</span>
-                        <h4 className="feat-task-title">{task.title}</h4>
-                      </div>
-                      <span
-                        className={`feat-pill feat-pill--task-${task.status}`}
-                      >
-                        {featureTaskStatusLabel(task.status)}
-                      </span>
-                    </div>
-
-                    {(taskAgent || task.model?.trim() || hasDetails) && (
+                    <div
+                      className="feat-card-head"
+                      style={{ alignItems: "center" }}
+                    >
                       <div className="feat-meta-row">
-                        {taskAgent && (
-                          <span className="feat-meta-badge">
-                            {agentDisplayName(taskAgent)}
+                        <span
+                          className="feat-section-title"
+                          style={{ fontSize: 12.5 }}
+                        >
+                          Wave {waveIdx + 1}
+                        </span>
+                        <span className="feat-count-badge">
+                          {waveIndices.length} task
+                        </span>
+                        {isParallelWave && !isParallelRunning && (
+                          <span className="feat-meta-badge">Song song</span>
+                        )}
+                      </div>
+                      {isParallelRunning ? (
+                        <span className="feat-pill feat-pill--running">
+                          Đang chạy song song ({waveDoingCount})
+                        </span>
+                      ) : (
+                        waveDoingCount === 1 && (
+                          <span className="feat-pill feat-pill--running">
+                            Đang chạy
                           </span>
-                        )}
-                        {task.model?.trim() && (
-                          <span className="feat-meta-badge mono">
-                            {task.model}
-                          </span>
-                        )}
-                        {hasDetails && (
-                          <button
-                            type="button"
-                            className="inline-link-btn feat-link-touch"
-                            aria-expanded={isExpanded}
-                            onClick={() => toggleTaskExpanded(task.id)}
-                          >
-                            {isExpanded ? "Ẩn chi tiết ▾" : "Chi tiết ▸"}
-                          </button>
-                        )}
-                      </div>
-                    )}
-
-                    {isExpanded && hasDetails && (
-                      <div className="feat-task-details">
-                        {task.description?.trim() && (
-                          <p className="feat-task-desc">{task.description}</p>
-                        )}
-                        {(task.acceptanceCriteria?.length ?? 0) > 0 && (
-                          <div className="feat-task-criteria">
-                            <span className="field-label">
-                              Tiêu chí hoàn thành
-                            </span>
-                            <ul>
-                              {task.acceptanceCriteria!.map((criterion, ci) => (
-                                <li key={`${task.id}-ac-${ci}`}>{criterion}</li>
-                              ))}
-                            </ul>
-                          </div>
-                        )}
-                        {task.outputSummary?.trim() && (
-                          <div className="feat-task-output">
-                            <span className="field-label">Tóm tắt kết quả</span>
-                            <pre className="feat-code-box">
-                              {task.outputSummary}
-                            </pre>
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {task.lastError?.trim() && (
-                      <div
-                        className="banner banner--error"
-                        style={{ margin: 0 }}
-                        role="alert"
-                      >
-                        <span>{task.lastError}</span>
-                      </div>
-                    )}
-
-                    {!feature.confirmed ? (
-                      <div className="feat-controls-row">
-                        <button
-                          type="button"
-                          className="btn btn--sm feat-touch-btn"
-                          aria-label={`Di chuyển task ${idx + 1} lên`}
-                          disabled={busy || idx === 0}
-                          onClick={() => handleReorder(task.id, "up")}
-                        >
-                          ↑
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn--sm feat-touch-btn"
-                          aria-label={`Di chuyển task ${idx + 1} xuống`}
-                          disabled={busy || idx === orderedTasks.length - 1}
-                          onClick={() => handleReorder(task.id, "down")}
-                        >
-                          ↓
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn--sm feat-touch-btn"
-                          disabled={busy}
-                          onClick={() => openEditTaskEditor(task)}
-                        >
-                          Sửa
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn--danger btn--sm feat-touch-btn"
-                          disabled={busy}
-                          onClick={() =>
-                            setConfirmModal({
-                              kind: "delete_task",
-                              feature,
-                              task,
-                            })
-                          }
-                        >
-                          Xóa
-                        </button>
-                      </div>
-                    ) : (
-                      <>
-                        {isCheckpointTask && (
-                          <div
-                            className="feat-checkpoint-card"
-                            aria-label="Xác nhận kết quả task"
-                          >
-                            <div className="feat-checkpoint-head">
-                              <span className="feat-pill feat-pill--waiting_confirm">
-                                Chờ xác nhận checkpoint
-                              </span>
-                            </div>
-
-                            <div className="field-group">
-                              <label
-                                className="field-label"
-                                htmlFor={`feat-cp-note-${task.id}`}
-                              >
-                                Ghi chú duyệt / hướng dẫn chạy lại (tùy chọn)
-                              </label>
-                              <textarea
-                                id={`feat-cp-note-${task.id}`}
-                                className="text-area"
-                                rows={2}
-                                placeholder="Nhập phản hồi hoặc điều chỉnh cho agent..."
-                                value={checkpointNote}
-                                disabled={busy}
-                                onChange={(e) =>
-                                  setCheckpointNote(e.target.value)
-                                }
-                              />
-                            </div>
-
-                            <div className="feat-controls-row">
-                              <button
-                                type="button"
-                                className="btn btn--primary btn--sm feat-touch-btn"
-                                disabled={busy}
-                                onClick={() =>
-                                  void runMutation(
-                                    () =>
-                                      decideFeatureCheckpoint(feature.id, {
-                                        action: "continue",
-                                        note:
-                                          checkpointNote.trim() || undefined,
-                                      }),
-                                    "Không thể xác nhận tiếp tục.",
-                                    () => setCheckpointNote("")
-                                  )
-                                }
-                              >
-                                Xác nhận &amp; Tiếp tục
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn--sm feat-touch-btn"
-                                disabled={busy}
-                                onClick={() =>
-                                  void runMutation(
-                                    () =>
-                                      decideFeatureCheckpoint(feature.id, {
-                                        action: "retry",
-                                        retrySessionMode: "reuse",
-                                        note:
-                                          checkpointNote.trim() || undefined,
-                                      }),
-                                    "Không thể chạy lại task trên cùng phiên.",
-                                    () => setCheckpointNote("")
-                                  )
-                                }
-                              >
-                                Chạy lại (cùng phiên)
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn--sm feat-touch-btn"
-                                disabled={busy}
-                                onClick={() =>
-                                  void runMutation(
-                                    () =>
-                                      decideFeatureCheckpoint(feature.id, {
-                                        action: "retry",
-                                        retrySessionMode: "new",
-                                        note:
-                                          checkpointNote.trim() || undefined,
-                                      }),
-                                    "Không thể chạy lại task với phiên mới.",
-                                    () => setCheckpointNote("")
-                                  )
-                                }
-                              >
-                                Chạy lại (phiên mới)
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn--danger btn--sm feat-touch-btn"
-                                disabled={busy}
-                                onClick={() =>
-                                  setConfirmModal({
-                                    kind: "cancel_run",
-                                    feature,
-                                    stopActiveSession: false,
-                                  })
-                                }
-                              >
-                                Hủy lượt chạy
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        {isNonCheckpointReview && (
-                          <div className="feat-controls-row">
-                            <button
-                              type="button"
-                              className="btn btn--primary btn--sm feat-touch-btn"
-                              disabled={busy || isRunBusy}
-                              onClick={() =>
-                                handleUpdateTaskStatus(task.id, "done")
-                              }
-                            >
-                              Đánh dấu xong
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn--sm feat-touch-btn"
-                              disabled={busy || isRunBusy}
-                              onClick={() =>
-                                void runMutation(
-                                  () => runFeatureTask(feature.id, task.id),
-                                  "Không thể chạy lại task."
-                                )
-                              }
-                            >
-                              Chạy lại task
-                            </button>
-                            {task.latestSessionId?.trim() && (
-                              <button
-                                type="button"
-                                className="btn btn--sm feat-touch-btn"
-                                onClick={() =>
-                                  onOpenSession(task.latestSessionId!)
-                                }
-                              >
-                                Mở Chat
-                              </button>
-                            )}
-                          </div>
-                        )}
-
-                        {!isNonCheckpointReview && (
-                          <div className="feat-controls-row">
-                            {task.status !== "review" &&
-                              task.status !== "done" &&
-                              task.status !== "draft" && (
-                                <button
-                                  type="button"
-                                  className="btn btn--primary btn--sm feat-touch-btn"
-                                  disabled={
-                                    !canRunTaskRow(busy, isRunBusy, task.status)
-                                  }
-                                  onClick={() =>
-                                    void runMutation(
-                                      () => runFeatureTask(feature.id, task.id),
-                                      "Không thể chạy task."
-                                    )
-                                  }
-                                >
-                                  Chạy
-                                </button>
-                              )}
-
-                            {task.latestSessionId?.trim() && (
-                              <button
-                                type="button"
-                                className="btn btn--sm feat-touch-btn"
-                                onClick={() =>
-                                  onOpenSession(task.latestSessionId!)
-                                }
-                              >
-                                Mở Chat
-                              </button>
-                            )}
-
-                            {!isDoing && !isCheckpointTask && (
-                              <>
-                                {task.status !== "done" && (
-                                  <button
-                                    type="button"
-                                    className="btn btn--sm feat-touch-btn"
-                                    disabled={!canMutateStatus}
-                                    onClick={() =>
-                                      handleUpdateTaskStatus(task.id, "done")
-                                    }
-                                  >
-                                    Done
-                                  </button>
-                                )}
-                                {task.status === "done" && (
-                                  <button
-                                    type="button"
-                                    className="btn btn--sm feat-touch-btn"
-                                    disabled={!canMutateStatus}
-                                    onClick={() =>
-                                      handleUpdateTaskStatus(task.id, "reopen")
-                                    }
-                                  >
-                                    Reopen
-                                  </button>
-                                )}
-                                {(task.status === "reopen" ||
-                                  task.status === "failed") && (
-                                  <button
-                                    type="button"
-                                    className="btn btn--sm feat-touch-btn"
-                                    disabled={!canMutateStatus}
-                                    onClick={() =>
-                                      handleUpdateTaskStatus(task.id, "todo")
-                                    }
-                                  >
-                                    Todo
-                                  </button>
-                                )}
-                              </>
-                            )}
-
-                            {!isDoing && (
-                              <>
-                                <button
-                                  type="button"
-                                  className="btn btn--sm feat-touch-btn"
-                                  disabled={busy || isCheckpointTask}
-                                  onClick={() => openEditTaskEditor(task)}
-                                >
-                                  Sửa
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn btn--danger btn--sm feat-touch-btn"
-                                  disabled={busy || isCheckpointTask}
-                                  onClick={() =>
-                                    setConfirmModal({
-                                      kind: "delete_task",
-                                      feature,
-                                      task,
-                                    })
-                                  }
-                                >
-                                  Xóa
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </article>
+                        )
+                      )}
+                    </div>
+                    <div className="feat-task-list" style={{ gap: 8 }}>
+                      {waveIndices.map((taskIdx) => {
+                        const task = orderedTasks[taskIdx];
+                        if (!task) return null;
+                        return renderTaskCard(task, taskIdx);
+                      })}
+                    </div>
+                  </div>
                 );
               })}
+            </div>
+          ) : (
+            <div className="feat-task-list">
+              {orderedTasks.map((task, idx) => renderTaskCard(task, idx))}
             </div>
           )}
         </section>
@@ -1901,12 +2669,14 @@ export function FeaturesView({
         defaultModelId={defaultModelId}
         modelsCatalog={modelsCatalog}
         codingAgentSettings={codingAgentSettings}
+        workflowTemplates={workflowTemplates}
         onClose={() => setCreateSheetOpen(false)}
         onCreated={(created) => {
           onFeatureUpserted?.(created);
           onSelectFeature(created.id);
           void onRefresh();
         }}
+        onWarning={(msg) => setError(msg)}
       />
 
       {renderTaskEditorSheet()}
