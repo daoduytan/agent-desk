@@ -1,4 +1,5 @@
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_desk_core::gitdiff::DiffLineType;
 use agent_desk_core::gitforge::{
@@ -9,10 +10,34 @@ use gpui::{Context, Div, FontWeight, SharedString, Stateful, Window, div, prelud
 
 use crate::gitforge_state::{
     GitForgeAccountsTab, GitForgeDetailTab, GitForgePrStateFilter, GitForgeReviewMode,
-    can_quick_merge_pr, parse_cli_token_args, pr_number_prefix,
+    author_initial, can_quick_merge_pr, normalize_pr_body_markdown, parse_cli_token_args,
+    pr_number_prefix, short_repo_name,
 };
-use crate::state::{ActiveModal, ChatViewMode};
+use crate::icons::{IconName, icon};
+use crate::markdown::{MarkdownRenderCtx, render_markdown_with_ctx};
+use crate::state::{ActiveModal, ChatViewMode, format_relative_time};
+use crate::ui_kit;
 use crate::view::{AgentDeskView, rgb_alpha};
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn pr_display_timestamp(pr: &PullRequestSummary) -> i64 {
+    if let Some(merged) = pr.merged_at
+        && merged > 0
+    {
+        return merged;
+    }
+    if pr.updated_at > 0 {
+        pr.updated_at
+    } else {
+        pr.created_at
+    }
+}
 
 fn is_safe_http_url(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
@@ -34,10 +59,10 @@ fn open_external_url_safe(raw: &str) {
 
 fn ci_badge_color(status: &str) -> (u32, &'static str) {
     match status.to_ascii_lowercase().as_str() {
-        "success" => (0x22c55e, "CI đạt"),
-        "failed" => (0xef4444, "CI lỗi"),
-        "pending" => (0xf59e0b, "CI chạy"),
-        "neutral" => (0x71717a, "CI bỏ qua"),
+        "success" => (0x22c55e, "CI passed"),
+        "failed" => (0xef4444, "CI failed"),
+        "pending" => (0xf59e0b, "CI running"),
+        "neutral" => (0x71717a, "CI skipped"),
         _ => (0x71717a, ""),
     }
 }
@@ -47,10 +72,10 @@ fn state_badge_color(state: &str, draft: bool) -> (u32, &'static str) {
         return (0x71717a, "Draft");
     }
     match state.to_ascii_lowercase().as_str() {
-        "open" => (0x22c55e, "Đang mở"),
-        "merged" => (0xa855f7, "Đã merge"),
-        "closed" => (0xef4444, "Đã đóng"),
-        _ => (0x71717a, "Khác"),
+        "open" => (0x22c55e, "Open"),
+        "merged" => (0xa855f7, "Merged"),
+        "closed" => (0xef4444, "Closed"),
+        _ => (0x71717a, "Other"),
     }
 }
 
@@ -89,7 +114,7 @@ impl AgentDeskView {
     pub(crate) fn load_gitforge_prs(&mut self, refresh: bool, cx: &mut Context<Self>) {
         let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
             self.state.gitforge.list_error =
-                Some("Server nhúng chưa khởi động nên chưa tải được PR / MR.".to_string());
+                Some("Embedded server is not running; unable to load PR / MR list.".to_string());
             cx.notify();
             return;
         };
@@ -257,10 +282,8 @@ impl AgentDeskView {
                             .gitforge
                             .approved_local
                             .insert((repo_id.clone(), number));
-                        view.state.gitforge.notice = Some(format!(
-                            "Đã Approve {}{number}.",
-                            pr_number_prefix(provider)
-                        ));
+                        view.state.gitforge.notice =
+                            Some(format!("Approved {}{number}.", pr_number_prefix(provider)));
                         if view.state.gitforge.selected_pr.as_ref()
                             == Some(&(repo_id.clone(), number))
                         {
@@ -323,9 +346,9 @@ impl AgentDeskView {
                             input.restore_text(String::new(), cx);
                         });
                         view.state.gitforge.notice = Some(match mode {
-                            GitForgeReviewMode::Comment => "Đã gửi bình luận.".to_string(),
+                            GitForgeReviewMode::Comment => "Comment posted.".to_string(),
                             GitForgeReviewMode::RequestChanges => {
-                                "Đã gửi yêu cầu chỉnh sửa.".to_string()
+                                "Changes request submitted.".to_string()
                             }
                         });
                         view.load_gitforge_pr_detail(repo_id, number, cx);
@@ -369,7 +392,7 @@ impl AgentDeskView {
             return;
         }
         let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
-            dialog.error = Some("Server nhúng chưa sẵn sàng.".to_string());
+            dialog.error = Some("Embedded server is not ready.".to_string());
             cx.notify();
             return;
         };
@@ -400,10 +423,10 @@ impl AgentDeskView {
                         view.state.gitforge.merge_dialog = None;
                         view.state.active_modal = ActiveModal::None;
                         view.state.gitforge.notice = Some(if merged.warning.is_empty() {
-                            format!("Đã merge {}{number}.", pr_number_prefix(provider))
+                            format!("Merged {}{number}.", pr_number_prefix(provider))
                         } else {
                             format!(
-                                "Đã merge {}{number} ({}).",
+                                "Merged {}{number} ({}).",
                                 pr_number_prefix(provider),
                                 merged.warning
                             )
@@ -448,7 +471,7 @@ impl AgentDeskView {
         let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
             if let Some(d) = self.state.gitforge.cherry_pick_dialog.as_mut() {
                 d.branches_loading = false;
-                d.error = Some("Server nhúng chưa sẵn sàng.".to_string());
+                d.error = Some("Embedded server is not ready.".to_string());
             }
             cx.notify();
             return;
@@ -483,7 +506,7 @@ impl AgentDeskView {
             return;
         }
         let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
-            dialog.error = Some("Server nhúng chưa sẵn sàng.".to_string());
+            dialog.error = Some("Embedded server is not ready.".to_string());
             cx.notify();
             return;
         };
@@ -512,11 +535,11 @@ impl AgentDeskView {
                         view.state.active_modal = ActiveModal::None;
                         view.state.gitforge.notice = Some(if cp.merge_request_number > 0 {
                             format!(
-                                "Đã tạo Cherry-pick MR !{} vào {}.",
+                                "Created cherry-pick MR !{} targeting {}.",
                                 cp.merge_request_number, cp.target_branch
                             )
                         } else {
-                            format!("Đã cherry-pick vào {}.", cp.target_branch)
+                            format!("Cherry-picked into {}.", cp.target_branch)
                         });
                         view.load_gitforge_prs(true, cx);
                         if view.state.gitforge.selected_pr.as_ref()
@@ -566,7 +589,7 @@ impl AgentDeskView {
     pub(crate) fn submit_add_gitforge_account(&mut self, cx: &mut Context<Self>) {
         if let Some(editing_id) = self.state.gitforge.editing_account_id.clone() {
             let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
-                self.state.gitforge.modal_error = Some("Server nhúng chưa sẵn sàng.".to_string());
+                self.state.gitforge.modal_error = Some("Embedded server is not ready.".to_string());
                 cx.notify();
                 return;
             };
@@ -613,7 +636,7 @@ impl AgentDeskView {
                                 input.restore_text(String::new(), cx);
                             });
                             view.state.gitforge.modal_notice = Some(format!(
-                                "Đã cập nhật {} (@{}).",
+                                "Updated {} (@{}).",
                                 acc.provider.display_name(),
                                 acc.username
                             ));
@@ -635,12 +658,12 @@ impl AgentDeskView {
             .to_string();
         if token.is_empty() {
             self.state.gitforge.modal_error =
-                Some("Vui lòng nhập Personal Access Token (PAT).".to_string());
+                Some("Please enter a Personal Access Token (PAT).".to_string());
             cx.notify();
             return;
         }
         let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
-            self.state.gitforge.modal_error = Some("Server nhúng chưa sẵn sàng.".to_string());
+            self.state.gitforge.modal_error = Some("Embedded server is not ready.".to_string());
             cx.notify();
             return;
         };
@@ -694,7 +717,7 @@ impl AgentDeskView {
                         });
                         view.state.remote_access.show_add_git_account = false;
                         view.state.gitforge.modal_notice = Some(format!(
-                            "Đã kết nối {} (@{}).",
+                            "Connected {} (@{}).",
                             acc.provider.display_name(),
                             acc.username
                         ));
@@ -760,13 +783,14 @@ impl AgentDeskView {
                 match res.0 {
                     Ok(acc) => {
                         view.state.gitforge.modal_notice = Some(format!(
-                            "Kết nối hợp lệ: {} (@{}).",
+                            "Connection verified: {} (@{}).",
                             acc.provider.display_name(),
                             acc.username
                         ));
                     }
                     Err(err) => {
-                        view.state.gitforge.modal_error = Some(format!("Kiểm tra thất bại: {err}"));
+                        view.state.gitforge.modal_error =
+                            Some(format!("Connection check failed: {err}"));
                     }
                 }
                 cx.notify();
@@ -794,17 +818,17 @@ impl AgentDeskView {
                         .output()
                         .map_err(|_| {
                             format!(
-                                "Chưa cài đặt '{bin}' CLI trên máy này. Hãy dán PAT thủ công."
+                                "'{bin}' CLI is not installed on this machine. Please paste a PAT manually."
                             )
                         })?;
                     if !output.status.success() {
                         return Err(format!(
-                            "Không đọc được token từ '{bin} auth token'. Hãy đăng nhập CLI trước hoặc dán PAT thủ công."
+                            "Could not read token from '{bin} auth token'. Sign in to the CLI first or paste a PAT manually."
                         ));
                     }
                     let tok = String::from_utf8_lossy(&output.stdout).trim().to_string();
                     if tok.is_empty() {
-                        return Err(format!("'{bin}' trả về token rỗng."));
+                        return Err(format!("'{bin}' returned an empty token."));
                     }
                     Ok(tok)
                 })
@@ -818,7 +842,7 @@ impl AgentDeskView {
                             input.restore_text(tok, cx);
                         });
                         view.state.gitforge.modal_notice = Some(format!(
-                            "Đã lấy token từ '{bin}' CLI. Bấm \"Kết nối tài khoản\" để lưu."
+                            "Loaded token from '{bin}' CLI. Click \"Connect account\" to save."
                         ));
                     }
                     Err(err) => {
@@ -875,7 +899,7 @@ impl AgentDeskView {
             watch: self.state.gitforge.create_repo_watch,
         };
         if input.name.trim().is_empty() {
-            self.state.gitforge.modal_error = Some("Vui lòng nhập tên repository.".to_string());
+            self.state.gitforge.modal_error = Some("Please enter a repository name.".to_string());
             cx.notify();
             return;
         }
@@ -909,12 +933,12 @@ impl AgentDeskView {
                         view.state.gitforge.last_created_repo_url =
                             (!repo.web_url.is_empty()).then_some(repo.web_url.clone());
                         let watch_note = if repo.watched_repo.is_some() {
-                            " và đã tự theo dõi PR/MR"
+                            " and automatically watched for PRs/MRs"
                         } else {
                             ""
                         };
                         view.state.gitforge.modal_notice =
-                            Some(format!("Đã tạo repo {}{watch_note}.", repo.full_name));
+                            Some(format!("Created repo {}{watch_note}.", repo.full_name));
                         view.load_gitforge_prs(false, cx);
                     }
                     Err(err) => view.state.gitforge.modal_error = Some(err.to_string()),
@@ -948,7 +972,7 @@ impl AgentDeskView {
                 match res.0 {
                     Ok(()) => {
                         view.state.gitforge.modal_notice =
-                            Some("Đã xóa tài khoản Git và các repo theo dõi.".to_string());
+                            Some("Removed Git account and its watched repositories.".to_string());
                     }
                     Err(err) => {
                         view.state.gitforge.modal_error = Some(err.to_string());
@@ -1026,7 +1050,7 @@ impl AgentDeskView {
                             }
                         }
                         view.state.gitforge.modal_notice =
-                            Some(format!("Đã theo dõi {name_for_ui}."));
+                            Some(format!("Now watching {name_for_ui}."));
                         view.load_gitforge_prs(false, cx);
                     }
                     Err(err) => view.state.gitforge.modal_error = Some(err.to_string()),
@@ -1089,58 +1113,63 @@ impl AgentDeskView {
         let gf = &self.state.gitforge;
 
         let header = div()
-            .px(px(16.0))
-            .py(px(12.0))
+            .px(px(18.0))
+            .h(px(48.0))
+            .flex_shrink_0()
             .border_b_1()
             .border_color(p.border_hairline)
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .gap(px(12.0))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
+                    .child(icon(IconName::GitPullRequest, p.text_secondary, px(16.0)))
                     .child(
                         div()
-                            .text_size(px(15.0))
+                            .text_size(px(14.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
                             .child("GitHub & GitLab PR / MR"),
                     )
                     .child(
                         div()
-                            .px(px(8.0))
-                            .py(px(2.0))
+                            .px(px(7.0))
+                            .py(px(1.5))
                             .rounded(px(999.0))
-                            .bg(crate::theme::status_tint_for_hex(0x3b82f6, 0.149, p))
+                            .bg(p.bg_raised)
                             .text_size(px(11.0))
-                            .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
-                            .child(format!("{} đang mở", gf.open_pr_count)),
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_muted)
+                            .child(format!("{} open", gf.open_pr_count)),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
                             .id("gf-refresh-btn")
                             .px(px(10.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
-                            .border_1()
-                            .border_color(p.border_strong)
-                            .bg(p.bg_hover)
+                            .hover(|s| s.bg(p.bg_hover))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
                             .text_size(px(12.0))
                             .text_color(p.text_secondary)
                             .cursor_pointer()
+                            .child(icon(IconName::RefreshCw, p.text_muted, px(13.0)))
                             .child(if gf.list_loading {
-                                "Đang tải..."
+                                "Loading..."
                             } else {
-                                "Làm mới"
+                                "Refresh"
                             })
                             .on_click(cx.listener(|this, _e, _w, cx| {
                                 this.load_gitforge_prs(true, cx);
@@ -1152,12 +1181,19 @@ impl AgentDeskView {
                             .px(px(10.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
-                            .bg(p.btn_primary_bg)
+                            .border_1()
+                            .border_color(p.border_strong)
+                            .bg(p.bg_raised)
+                            .hover(|s| s.bg(p.bg_hover))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.btn_primary_ink)
+                            .text_color(p.text_primary)
                             .cursor_pointer()
-                            .child("Tài khoản & Repo")
+                            .child(icon(IconName::Settings, p.text_secondary, px(13.0)))
+                            .child("Accounts & Repos")
                             .on_click(cx.listener(|this, _e, window, cx| {
                                 this.open_gitforge_accounts_modal(
                                     GitForgeAccountsTab::Accounts,
@@ -1168,15 +1204,15 @@ impl AgentDeskView {
                     ),
             );
 
-        let mut filter_bar = div()
-            .px(px(16.0))
-            .py(px(8.0))
-            .border_b_1()
-            .border_color(p.border_hairline)
+        // Single-line non-wrapping filter bar: segmented state tabs + scrollable short-name repo strip.
+        let mut state_segmented = div()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap(px(6.0));
+            .flex_shrink_0()
+            .p(px(2.0))
+            .rounded(px(7.0))
+            .bg(p.bg_raised)
+            .gap(px(2.0));
 
         for tab in [
             GitForgePrStateFilter::Open,
@@ -1184,19 +1220,25 @@ impl AgentDeskView {
             GitForgePrStateFilter::All,
         ] {
             let active = gf.state_filter == tab;
-            filter_bar = filter_bar.child(
+            state_segmented = state_segmented.child(
                 div()
                     .id(SharedString::from(format!("gf-tab-{}", tab.as_api_str())))
                     .px(px(10.0))
                     .py(px(4.0))
-                    .rounded(px(6.0))
-                    .bg(if active { p.btn_primary_bg } else { p.bg_hover })
-                    .text_size(px(12.0))
-                    .text_color(if active {
-                        p.btn_primary_ink
+                    .rounded(px(5.0))
+                    .bg(if active {
+                        p.bg_session_detail
                     } else {
-                        p.text_secondary
+                        rgb_alpha(0, 0)
                     })
+                    .hover(|s| if active { s } else { s.bg(p.bg_hover) })
+                    .text_size(px(11.5))
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active { p.text_primary } else { p.text_muted })
                     .cursor_pointer()
                     .child(tab.label())
                     .on_click(cx.listener(move |this, _e, _w, cx| {
@@ -1208,60 +1250,115 @@ impl AgentDeskView {
             );
         }
 
+        let mut filter_bar = div()
+            .px(px(14.0))
+            .h(px(42.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(p.border_hairline)
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(state_segmented);
+
         if !gf.watched_repos.is_empty() {
             let all_selected = gf.repo_filter_id.is_none();
-            filter_bar = filter_bar.child(
-                div()
-                    .id("gf-repo-filter-all")
-                    .ml(px(8.0))
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(999.0))
-                    .border_1()
-                    .border_color(if all_selected {
-                        p.focus_ring
-                    } else {
-                        p.border_strong
-                    })
-                    .text_size(px(11.0))
-                    .text_color(p.text_secondary)
-                    .cursor_pointer()
-                    .child("Tất cả repo")
-                    .on_click(cx.listener(|this, _e, _w, cx| {
-                        this.state.gitforge.repo_filter_id = None;
-                        this.load_gitforge_prs(false, cx);
-                    })),
-            );
+            let mut repo_strip = div()
+                .id("gf-repo-strip-scroll")
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_x_scroll()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .id("gf-repo-filter-all")
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(3.5))
+                        .rounded(px(6.0))
+                        .bg(if all_selected {
+                            p.bg_hover
+                        } else {
+                            rgb_alpha(0, 0)
+                        })
+                        .hover(|s| s.bg(p.bg_hover))
+                        .text_size(px(11.5))
+                        .font_weight(if all_selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if all_selected {
+                            p.text_primary
+                        } else {
+                            p.text_muted
+                        })
+                        .cursor_pointer()
+                        .child("All repos")
+                        .on_click(cx.listener(|this, _e, _w, cx| {
+                            this.state.gitforge.repo_filter_id = None;
+                            this.load_gitforge_prs(false, cx);
+                        })),
+                );
+
             for repo in &gf.watched_repos {
                 let rid = repo.id.clone();
                 let active = gf.repo_filter_id.as_deref() == Some(repo.id.as_str());
-                filter_bar = filter_bar.child(
+                let short_name = short_repo_name(&repo.full_name).to_string();
+                let prov_dot = if repo.provider == GitProvider::Gitlab {
+                    0xf97316
+                } else {
+                    0x60a5fa
+                };
+                repo_strip = repo_strip.child(
                     div()
                         .id(SharedString::from(format!("gf-repo-filter-{}", repo.id)))
+                        .flex_shrink_0()
                         .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(999.0))
-                        .border_1()
-                        .border_color(if active {
-                            p.focus_ring
-                        } else {
-                            p.border_strong
-                        })
+                        .py(px(3.5))
+                        .rounded(px(6.0))
                         .bg(if active {
-                            crate::theme::status_tint_for_hex(0x3b82f6, 0.133, p)
+                            crate::theme::status_tint_for_hex(0x3b82f6, 0.16, p)
                         } else {
-                            p.bg_raised
+                            rgb_alpha(0, 0)
                         })
-                        .text_size(px(11.0))
-                        .text_color(p.text_secondary)
+                        .hover(|s| if active { s } else { s.bg(p.bg_hover) })
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.5))
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active {
+                            p.text_primary
+                        } else {
+                            p.text_secondary
+                        })
                         .cursor_pointer()
-                        .child(repo.full_name.clone())
+                        .child(
+                            div()
+                                .w(px(5.0))
+                                .h(px(5.0))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(rgb_alpha(prov_dot, if active { 0xff } else { 0x99 })),
+                        )
+                        .child(short_name)
                         .on_click(cx.listener(move |this, _e, _w, cx| {
                             this.state.gitforge.repo_filter_id = Some(rid.clone());
                             this.load_gitforge_prs(false, cx);
                         })),
                 );
             }
+
+            filter_bar = filter_bar
+                .child(div().w(px(1.0)).h(px(18.0)).bg(p.border_hairline))
+                .child(repo_strip);
         }
 
         let mut root = div()
@@ -1309,9 +1406,9 @@ impl AgentDeskView {
 
         if gf.accounts.is_empty() || gf.watched_repos.is_empty() {
             let msg = if gf.accounts.is_empty() {
-                "Chưa kết nối tài khoản GitHub hoặc GitLab nào. Nhấn 'Tài khoản & Repo' để dán PAT và bắt đầu."
+                "No GitHub or GitLab accounts connected yet. Click 'Accounts & Repos' to add a PAT."
             } else {
-                "Chưa chọn repository nào để theo dõi PR / MR. Nhấn 'Tài khoản & Repo' -> tab Repo theo dõi để thêm."
+                "No repositories watched yet. Click 'Accounts & Repos' -> Watched repos to add one."
             };
             return root.child(
                 div()
@@ -1322,6 +1419,7 @@ impl AgentDeskView {
                     .justify_center()
                     .gap(px(12.0))
                     .p(px(24.0))
+                    .child(icon(IconName::GitPullRequest, p.text_muted, px(28.0)))
                     .child(
                         div()
                             .text_size(px(13.0))
@@ -1339,7 +1437,7 @@ impl AgentDeskView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.btn_primary_ink)
                             .cursor_pointer()
-                            .child("Cấu hình Tài khoản & Repo")
+                            .child("Configure Accounts & Repos")
                             .on_click(cx.listener(|this, _e, window, cx| {
                                 let tab = if this.state.gitforge.accounts.is_empty() {
                                     GitForgeAccountsTab::Accounts
@@ -1352,7 +1450,7 @@ impl AgentDeskView {
             );
         }
 
-        // Main 2-pane split: PR/MR list on the left, selected PR detail on the right
+        // Main 2-pane split: clean inbox PR/MR list on the left, airy detail pane on the right.
         let list_pane = self.render_gitforge_list_pane(cx);
         let detail_pane = self.render_gitforge_detail_pane(cx);
 
@@ -1372,27 +1470,31 @@ impl AgentDeskView {
         let gf = &self.state.gitforge;
         let mut col = div()
             .id("gf-pr-list-scroll")
-            .w(px(360.0))
+            .w(px(320.0))
             .flex_shrink_0()
             .h_full()
+            .bg(p.bg_session_list)
             .border_r_1()
             .border_color(p.border_hairline)
             .overflow_y_scroll()
-            .p(px(10.0))
             .flex()
-            .flex_col()
-            .gap(px(8.0));
+            .flex_col();
 
         if gf.prs.is_empty() {
             col = col.child(
                 div()
+                    .m(px(12.0))
                     .p(px(16.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_card)
                     .text_size(px(12.0))
                     .text_color(p.text_muted)
                     .child(if gf.list_loading {
-                        "Đang tải danh sách PR / MR..."
+                        "Loading PR / MR list..."
                     } else {
-                        "Không có PR / MR nào khớp bộ lọc."
+                        "No PR / MR matches the current filter."
                     }),
             );
             return col;
@@ -1404,6 +1506,7 @@ impl AgentDeskView {
         col
     }
 
+    /// Renders a single PR / MR item matching Column 2 session cards (`render_session_card_v2`).
     fn render_gitforge_pr_card(&self, pr: &PullRequestSummary, cx: &mut Context<Self>) -> Div {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let selected = self.state.gitforge.selected_pr.as_ref()
@@ -1411,125 +1514,211 @@ impl AgentDeskView {
         let (st_color, st_label) = state_badge_color(&pr.state, pr.draft);
         let (ci_color, ci_label) = ci_badge_color(&pr.ci_status);
         let prefix = pr_number_prefix(pr.provider);
+        let short_repo = short_repo_name(&pr.repo_full_name).to_string();
 
         let rid = pr.watched_repo_id.clone();
         let num = pr.number;
 
-        let mut header_meta = div()
+        let ci_lower = pr.ci_status.to_ascii_lowercase();
+        let accent_bar_color = if selected {
+            Some(p.accent_primary)
+        } else if ci_lower == "failed" {
+            Some(p.status_negative)
+        } else if ci_lower == "pending" {
+            Some(p.accent_amber)
+        } else if pr.state.eq_ignore_ascii_case("open") && !pr.draft && ci_lower == "success" {
+            Some(p.status_positive)
+        } else {
+            None
+        };
+
+        let show_state_pill = pr.is_context_parent
+            || pr.draft
+            || (self.state.gitforge.state_filter == GitForgePrStateFilter::All)
+            || (self.state.gitforge.state_filter == GitForgePrStateFilter::Open
+                && !pr.state.eq_ignore_ascii_case("open"));
+
+        let now_ms = current_epoch_ms();
+        let rel_time = format_relative_time(pr_display_timestamp(pr), now_ms);
+
+        // Line 1: title (left, truncated) + relative time (right, matching session card slot).
+        let mut top_row = div()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap(px(5.0))
+            .justify_between()
+            .gap(px(10.0))
+            .w_full()
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(13.0))
+                    .line_height(px(18.0))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(p.text_primary)
+                    .child(pr.title.clone()),
+            );
+        if !rel_time.is_empty() {
+            top_row = top_row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.5))
+                    .line_height(px(16.0))
+                    .text_color(if selected {
+                        p.text_secondary
+                    } else {
+                        p.text_muted
+                    })
+                    .child(rel_time),
+            );
+        }
+
+        // Line 2: branch summary line (matching session summary line).
+        let branch_line = div()
+            .w_full()
+            .min_w(px(0.0))
+            .truncate()
+            .text_size(px(11.5))
+            .text_color(p.text_muted)
+            .child(format!("{} → {}", pr.source_branch, pr.target_branch));
+
+        // Line 3: meta row (repo chip + author on left, status/CI indicator on right).
+        let prov_tint = if pr.provider == GitProvider::Gitlab {
+            rgb(0xf97316)
+        } else {
+            rgb(0x60a5fa)
+        };
+        let meta_left = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(150.0))
                     .px(px(5.0))
                     .py(px(1.0))
                     .rounded(px(4.0))
-                    .bg(if pr.provider == GitProvider::Gitlab {
-                        crate::theme::status_tint_for_hex(0xf97316, 0.149, p)
-                    } else {
-                        crate::theme::status_tint_for_hex(0x3b82f6, 0.149, p)
-                    })
-                    .text_size(px(10.0))
-                    .text_color(if pr.provider == GitProvider::Gitlab {
-                        crate::theme::status_ink_for_hex(0xfdba74, p)
-                    } else {
-                        crate::theme::status_ink_for_hex(0x93c5fd, p)
-                    })
-                    .child(pr.provider.display_name()),
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(icon(IconName::GitPullRequest, prov_tint, px(10.5)).flex_shrink_0())
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(10.0))
+                            .text_color(p.text_secondary)
+                            .child(format!("{short_repo} {prefix}{num}")),
+                    ),
             )
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .truncate()
+                    .text_size(px(10.5))
                     .text_color(p.text_muted)
-                    .child(format!("{} {prefix}{num}", pr.repo_full_name)),
-            )
-            .child(
+                    .child(format!("@{}", pr.author)),
+            );
+
+        let mut meta_trailing = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
+        if !ci_label.is_empty() {
+            meta_trailing = meta_trailing.child(ui_kit::status_dot(rgb(ci_color), px(6.5)));
+        }
+        if show_state_pill {
+            meta_trailing = meta_trailing.child(
                 div()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(rgb_alpha(st_color, 0x24))
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb_alpha(st_color, 0x55))
+                    .bg(rgb_alpha(st_color, 0x1a))
                     .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(st_color))
                     .child(if pr.is_context_parent {
-                        "Gốc (Đã merge)"
+                        "Origin"
                     } else {
                         st_label
                     }),
             );
-
-        if !ci_label.is_empty() {
-            header_meta = header_meta.child(
-                div()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(rgb_alpha(ci_color, 0x24))
-                    .text_size(px(10.0))
-                    .text_color(rgb(ci_color))
-                    .child(ci_label),
-            );
         }
+
+        let meta_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .w_full()
+            .child(meta_left)
+            .child(meta_trailing);
+
+        let card_bg = if selected { p.bg_card } else { rgb_alpha(0, 0) };
+        let hover_bg = if selected {
+            p.bg_card
+        } else {
+            p.bg_session_hover
+        };
+
+        let mut wrapper = div().w_full().flex().flex_col();
 
         let mut card = div()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(if selected {
-                p.focus_ring
-            } else {
-                p.border_hairline
-            })
-            .bg(if selected {
-                crate::theme::status_tint_for_hex(0x18181f, 0.16, p)
-            } else {
-                p.bg_card
-            })
+            .id(SharedString::from(format!("gf-card-{}", pr.id)))
+            .relative()
+            .overflow_hidden()
+            .w_full()
+            .px(px(14.0))
+            .py(px(12.0))
+            .border_b_1()
+            .border_color(p.border_hairline)
+            .bg(card_bg)
+            .hover(move |s| s.bg(hover_bg))
+            .cursor_pointer()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .id(SharedString::from(format!("gf-card-{}", pr.id)))
-                    .p(px(10.0))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .on_click(cx.listener(move |this, _e, _w, cx| {
-                        this.select_gitforge_pr(rid.clone(), num, cx);
-                    }))
-                    .child(header_meta)
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_primary)
-                            .child(pr.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(p.text_muted)
-                            .child(format!(
-                                "{} → {} · @{}",
-                                pr.source_branch, pr.target_branch, pr.author
-                            )),
-                    ),
-            );
+            .gap(px(4.0))
+            .on_click(cx.listener(move |this, _e, _w, cx| {
+                this.select_gitforge_pr(rid.clone(), num, cx);
+            }))
+            .child(top_row)
+            .child(branch_line)
+            .child(meta_row);
 
-        if !pr.is_context_parent {
-            card = card.child(self.render_gitforge_quick_actions(pr, cx));
+        if let Some(bar_color) = accent_bar_color {
+            card = card.child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .bottom(px(0.0))
+                    .left(px(0.0))
+                    .w(px(3.0))
+                    .bg(bar_color),
+            );
         }
+
+        wrapper = wrapper.child(card);
 
         if !pr.cherry_picks.is_empty() {
             let mut children_box = div()
-                .border_t_1()
+                .w_full()
+                .border_b_1()
                 .border_color(p.border_hairline)
-                .px(px(10.0))
+                .pl(px(22.0))
+                .pr(px(14.0))
                 .py(px(6.0))
                 .flex()
                 .flex_col()
-                .gap(px(4.0));
+                .gap(px(3.0));
             for child in &pr.cherry_picks {
                 let crid = child.watched_repo_id.clone();
                 let cnum = child.number;
@@ -1538,10 +1727,10 @@ impl AgentDeskView {
                 children_box = children_box.child(
                     div()
                         .id(SharedString::from(format!("gf-child-{}", child.id)))
-                        .px(px(6.0))
-                        .py(px(4.0))
-                        .rounded(px(5.0))
-                        .bg(p.bg_raised)
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(p.bg_session_hover))
                         .cursor_pointer()
                         .flex()
                         .items_center()
@@ -1552,8 +1741,9 @@ impl AgentDeskView {
                         }))
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(11.5))
                                 .text_color(p.text_secondary)
+                                .truncate()
                                 .child(format!(
                                     "↳ {} · {cprefix}{cnum} {}",
                                     child.target_branch, child.title
@@ -1561,144 +1751,17 @@ impl AgentDeskView {
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_size(px(10.0))
                                 .text_color(rgb(cst_col))
                                 .child(cst_lbl),
                         ),
                 );
             }
-            card = card.child(children_box);
+            wrapper = wrapper.child(children_box);
         }
 
-        card
-    }
-
-    fn render_gitforge_quick_actions(
-        &self,
-        pr: &PullRequestSummary,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
-        let is_open = pr.state.eq_ignore_ascii_case("open");
-        let is_merged_gl =
-            pr.provider == GitProvider::Gitlab && pr.state.eq_ignore_ascii_case("merged");
-        let approved = self
-            .state
-            .gitforge
-            .approved_local
-            .contains(&(pr.watched_repo_id.clone(), pr.number));
-        let merge_ok = can_quick_merge_pr(pr).is_ok();
-
-        let mut row = div()
-            .px(px(10.0))
-            .py(px(6.0))
-            .border_t_1()
-            .border_color(p.border_hairline)
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0));
-
-        if is_open {
-            let rid = pr.watched_repo_id.clone();
-            let num = pr.number;
-            let prov = pr.provider;
-            row = row.child(
-                div()
-                    .id(SharedString::from(format!("gf-approve-{}", pr.id)))
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(5.0))
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .text_size(px(11.0))
-                    .text_color(if approved {
-                        crate::theme::status_ink_for_hex(0x86efac, p)
-                    } else {
-                        p.text_secondary
-                    })
-                    .cursor_pointer()
-                    .child(if approved { "Đã duyệt" } else { "Approve" })
-                    .on_click(cx.listener(move |this, _e, _w, cx| {
-                        this.approve_gitforge_pr(rid.clone(), num, prov, cx);
-                    })),
-            );
-
-            let pr_for_merge = pr.clone();
-            let mut merge_btn = div()
-                .id(SharedString::from(format!("gf-merge-{}", pr.id)))
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(5.0))
-                .bg(if merge_ok {
-                    p.btn_primary_bg
-                } else {
-                    p.bg_hover
-                })
-                .text_size(px(11.0))
-                .text_color(if merge_ok {
-                    p.btn_primary_ink
-                } else {
-                    p.text_muted
-                })
-                .child("Merge");
-            if merge_ok {
-                merge_btn = merge_btn.cursor_pointer().on_click(cx.listener(
-                    move |this, _e, window, cx| {
-                        this.open_gitforge_merge_modal(
-                            pr_for_merge.clone(),
-                            None,
-                            None,
-                            window,
-                            cx,
-                        );
-                    },
-                ));
-            }
-            row = row.child(merge_btn);
-        }
-
-        if is_merged_gl {
-            let pr_for_cp = pr.clone();
-            row = row.child(
-                div()
-                    .id(SharedString::from(format!("gf-cp-{}", pr.id)))
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(5.0))
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .text_size(px(11.0))
-                    .text_color(p.text_secondary)
-                    .cursor_pointer()
-                    .child("Cherry-pick")
-                    .on_click(cx.listener(move |this, _e, window, cx| {
-                        this.open_gitforge_cherry_pick_modal(pr_for_cp.clone(), window, cx);
-                    })),
-            );
-        }
-
-        if is_safe_http_url(&pr.web_url) {
-            let url = pr.web_url.clone();
-            row = row.child(
-                div()
-                    .id(SharedString::from(format!("gf-ext-{}", pr.id)))
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(5.0))
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .text_size(px(11.0))
-                    .text_color(p.text_muted)
-                    .cursor_pointer()
-                    .child("Mở gốc")
-                    .on_click(move |_e, _w, _cx| {
-                        open_external_url_safe(&url);
-                    }),
-            );
-        }
-
-        row
+        wrapper
     }
 
     fn render_gitforge_detail_pane(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1710,16 +1773,16 @@ impl AgentDeskView {
             .min_w(px(0.0))
             .h_full()
             .overflow_y_scroll()
-            .p(px(16.0))
             .flex()
-            .flex_col()
-            .gap(px(12.0));
+            .flex_col();
 
         if let Some(err) = &gf.detail_error {
             pane = pane.child(
                 div()
-                    .px(px(10.0))
-                    .py(px(6.0))
+                    .mx(px(24.0))
+                    .mt(px(12.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
                     .rounded(px(6.0))
                     .bg(crate::theme::status_tint_for_hex(0xef4444, 0.133, p))
                     .border_1()
@@ -1733,9 +1796,13 @@ impl AgentDeskView {
         if gf.detail_loading && gf.detail.is_none() {
             return pane.child(
                 div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .text_size(px(13.0))
                     .text_color(p.text_muted)
-                    .child("Đang tải chi tiết PR / MR..."),
+                    .child("Loading PR / MR details..."),
             );
         }
 
@@ -1744,66 +1811,87 @@ impl AgentDeskView {
                 div()
                     .flex_1()
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .text_size(px(13.0))
-                    .text_color(p.text_muted)
-                    .child("Chọn một PR / MR bên trái để xem chi tiết, diff, duyệt và merge."),
+                    .gap(px(10.0))
+                    .p(px(24.0))
+                    .child(icon(IconName::GitPullRequest, p.text_muted, px(28.0)))
+                    .child(div().text_size(px(13.0)).text_color(p.text_muted).child(
+                        "Select a PR / MR on the left to view details, diff, approve, and merge.",
+                    )),
             );
         };
 
-        pane = pane.child(self.render_gitforge_detail_header(detail, cx));
+        // Flat, unified header + underline tab bar (no floating card borders).
+        let header_and_tabs = div()
+            .px(px(28.0))
+            .pt(px(20.0))
+            .border_b_1()
+            .border_color(p.border_hairline)
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(self.render_gitforge_detail_header(detail, cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(20.0))
+                    .child(self.render_detail_tab_btn(
+                        "gf-dtab-overview",
+                        format!("Overview ({})", detail.comments.len()),
+                        GitForgeDetailTab::Overview,
+                        cx,
+                    ))
+                    .child(self.render_detail_tab_btn(
+                        "gf-dtab-commits",
+                        format!("Commits ({})", detail.commits.len()),
+                        GitForgeDetailTab::Commits,
+                        cx,
+                    ))
+                    .child(self.render_detail_tab_btn(
+                        "gf-dtab-files",
+                        format!(
+                            "Diff ({} · +{} / -{})",
+                            detail.files.len(),
+                            detail.total_additions,
+                            detail.total_deletions
+                        ),
+                        GitForgeDetailTab::Files,
+                        cx,
+                    )),
+            );
+
+        pane = pane.child(header_and_tabs);
+
+        let mut content = div()
+            .px(px(28.0))
+            .py(px(20.0))
+            .flex()
+            .flex_col()
+            .gap(px(16.0));
 
         if detail.parent_pr.is_some()
             || !detail.summary.cherry_picks.is_empty()
             || !detail.sibling_cherry_picks.is_empty()
         {
-            pane = pane.child(self.render_gitforge_lineage_card(detail, cx));
+            content = content.child(self.render_gitforge_lineage_card(detail, cx));
         }
-
-        // Sub-tabs: Overview / Commits / Files
-        let tabs = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(self.render_detail_tab_btn(
-                "gf-dtab-overview",
-                format!("Tổng quan & Bình luận ({})", detail.comments.len()),
-                GitForgeDetailTab::Overview,
-                cx,
-            ))
-            .child(self.render_detail_tab_btn(
-                "gf-dtab-commits",
-                format!("Commits ({})", detail.commits.len()),
-                GitForgeDetailTab::Commits,
-                cx,
-            ))
-            .child(self.render_detail_tab_btn(
-                "gf-dtab-files",
-                format!(
-                    "Diff ({} tệp, +{} / -{})",
-                    detail.files.len(),
-                    detail.total_additions,
-                    detail.total_deletions
-                ),
-                GitForgeDetailTab::Files,
-                cx,
-            ));
-        pane = pane.child(tabs);
 
         match gf.detail_tab {
             GitForgeDetailTab::Overview => {
-                pane = pane.child(self.render_gitforge_overview_tab(detail, cx));
+                content = content.child(self.render_gitforge_overview_tab(detail, cx));
             }
             GitForgeDetailTab::Commits => {
-                pane = pane.child(self.render_gitforge_commits_tab(detail));
+                content = content.child(self.render_gitforge_commits_tab(detail));
             }
             GitForgeDetailTab::Files => {
-                pane = pane.child(self.render_gitforge_files_tab(detail, cx));
+                content = content.child(self.render_gitforge_files_tab(detail, cx));
             }
         }
 
-        pane
+        pane.child(content)
     }
 
     fn render_detail_tab_btn(
@@ -1817,26 +1905,21 @@ impl AgentDeskView {
         let active = self.state.gitforge.detail_tab == tab;
         div()
             .id(id)
-            .px(px(10.0))
-            .py(px(5.0))
-            .rounded(px(6.0))
-            .bg(if active {
-                p.btn_primary_bg
-            } else {
-                p.bg_raised
-            })
-            .border_1()
+            .pb(px(10.0))
+            .border_b_2()
             .border_color(if active {
                 p.focus_ring
             } else {
-                p.border_hairline
+                rgb_alpha(0, 0)
             })
-            .text_size(px(12.0))
-            .text_color(if active {
-                p.btn_primary_ink
+            .text_size(px(12.5))
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
             } else {
-                p.text_secondary
+                FontWeight::NORMAL
             })
+            .text_color(if active { p.text_primary } else { p.text_muted })
+            .hover(|s| s.text_color(p.text_primary))
             .cursor_pointer()
             .child(label)
             .on_click(cx.listener(move |this, _e, _w, cx| {
@@ -1853,18 +1936,14 @@ impl AgentDeskView {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let s = &detail.summary;
         let prefix = pr_number_prefix(s.provider);
+        let short_repo = short_repo_name(&s.repo_full_name).to_string();
         let (st_col, st_lbl) = state_badge_color(&s.state, s.draft);
         let (ci_col, ci_lbl) = ci_badge_color(&s.ci_status);
         let is_open = s.state.eq_ignore_ascii_case("open");
         let is_merged_gl =
             s.provider == GitProvider::Gitlab && s.state.eq_ignore_ascii_case("merged");
 
-        let mut actions = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.0))
-            .mt(px(8.0));
+        let mut actions = div().flex().flex_shrink_0().items_center().gap(px(6.0));
         if is_open {
             let rid = s.watched_repo_id.clone();
             let num = s.number;
@@ -1872,21 +1951,43 @@ impl AgentDeskView {
             actions = actions.child(
                 div()
                     .id("gf-detail-approve-btn")
-                    .px(px(12.0))
+                    .px(px(11.0))
                     .py(px(5.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(p.border_strong)
-                    .bg(p.bg_raised)
+                    .border_color(if detail.approved_by_me {
+                        p.status_positive_border
+                    } else {
+                        p.border_strong
+                    })
+                    .bg(if detail.approved_by_me {
+                        p.status_positive_surface
+                    } else {
+                        p.bg_raised
+                    })
+                    .hover(|st| st.bg(p.bg_hover))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
                     .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(if detail.approved_by_me {
-                        crate::theme::status_ink_for_hex(0x86efac, p)
+                        p.status_positive_ink
                     } else {
                         p.text_primary
                     })
                     .cursor_pointer()
+                    .child(icon(
+                        IconName::Check,
+                        if detail.approved_by_me {
+                            p.status_positive_ink
+                        } else {
+                            p.text_secondary
+                        },
+                        px(13.0),
+                    ))
                     .child(if detail.approved_by_me {
-                        "Đã Approve"
+                        "Approved"
                     } else {
                         "Approve"
                     })
@@ -1910,7 +2011,7 @@ impl AgentDeskView {
                     p.bg_hover
                 })
                 .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if can_merge {
                     p.btn_primary_ink
                 } else {
@@ -1920,6 +2021,7 @@ impl AgentDeskView {
             if can_merge {
                 mbtn = mbtn
                     .cursor_pointer()
+                    .hover(|st| st.bg(p.btn_primary_hover))
                     .on_click(cx.listener(move |this, _e, window, cx| {
                         this.open_gitforge_merge_modal(
                             summary_clone.clone(),
@@ -1937,7 +2039,7 @@ impl AgentDeskView {
             actions = actions.child(
                 div()
                     .id("gf-detail-cp-btn")
-                    .px(px(12.0))
+                    .px(px(11.0))
                     .py(px(5.0))
                     .rounded(px(6.0))
                     .border_1()
@@ -1953,117 +2055,178 @@ impl AgentDeskView {
                     })),
             );
         }
-        if is_safe_http_url(&s.web_url) {
+        let ext_link = is_safe_http_url(&s.web_url).then(|| {
             let url = s.web_url.clone();
-            actions = actions.child(
-                div()
-                    .id("gf-detail-open-ext-btn")
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .text_size(px(12.0))
-                    .text_color(p.text_secondary)
-                    .cursor_pointer()
-                    .child(format!("Mở trên {}", s.provider.display_name()))
-                    .on_click(move |_e, _w, _cx| open_external_url_safe(&url)),
-            );
-        }
+            div()
+                .id("gf-detail-open-ext-btn")
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .hover(|st| st.bg(p.bg_hover))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(12.0))
+                .text_color(p.text_muted)
+                .cursor_pointer()
+                .child(icon(IconName::ExternalLink, p.text_muted, px(13.0)))
+                .child(s.provider.display_name())
+                .on_click(move |_e, _w, _cx| open_external_url_safe(&url))
+        });
 
-        let mut stats_row = div()
+        let mut meta_left = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(8.0))
-            .mt(px(6.0))
+            .min_w(px(0.0))
             .child(
                 div()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(rgb_alpha(st_col, 0x24))
-                    .text_size(px(11.0))
-                    .text_color(rgb(st_col))
-                    .child(st_lbl),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
+                    .text_size(px(12.0))
                     .text_color(p.text_muted)
                     .child(format!(
-                        "Duyệt: {}{}",
-                        detail.approved_count,
-                        if detail.approved_by_me {
-                            " (Bạn đã duyệt)"
-                        } else {
-                            ""
-                        }
-                    )),
-            );
-        if !ci_lbl.is_empty() {
-            stats_row = stats_row.child(
-                div()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(rgb_alpha(ci_col, 0x24))
-                    .text_size(px(11.0))
-                    .text_color(rgb(ci_col))
-                    .child(ci_lbl),
-            );
-        }
-        if !s.mergeable.is_empty() && s.mergeable != "unknown" {
-            stats_row = stats_row.child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(if s.mergeable == "conflicting" {
-                        crate::theme::status_ink_for_hex(0xfca5a5, p)
-                    } else {
-                        p.text_muted
-                    })
-                    .child(format!("Trạng thái merge: {}", s.mergeable)),
-            );
-        }
-
-        div()
-            .p(px(14.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(p.border_hairline)
-            .bg(p.bg_card)
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(p.text_muted)
-                    .child(format!(
-                        "{} · {} {prefix}{}",
+                        "{} · {short_repo} {prefix}{}",
                         s.provider.display_name(),
-                        s.repo_full_name,
                         s.number
                     )),
             )
             .child(
                 div()
-                    .text_size(px(16.0))
+                    .px(px(7.0))
+                    .py(px(1.5))
+                    .rounded(px(999.0))
+                    .bg(rgb_alpha(st_col, 0x22))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(st_col))
+                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(st_col)))
+                    .child(st_lbl),
+            );
+
+        if !ci_lbl.is_empty() {
+            meta_left = meta_left.child(
+                div()
+                    .px(px(7.0))
+                    .py(px(1.5))
+                    .rounded(px(999.0))
+                    .bg(rgb_alpha(ci_col, 0x22))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(ci_col))
+                    .child(ci_lbl),
+            );
+        }
+
+        if detail.approved_count > 0 || detail.approved_by_me {
+            meta_left = meta_left.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(p.status_positive_ink)
+                    .child(format!(
+                        "{} approved{}",
+                        detail.approved_count,
+                        if detail.approved_by_me {
+                            " (including you)"
+                        } else {
+                            ""
+                        }
+                    )),
+            );
+        }
+
+        if !s.mergeable.is_empty() && s.mergeable != "unknown" && s.mergeable != "mergeable" {
+            meta_left = meta_left.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(if s.mergeable == "conflicting" {
+                        p.status_negative_ink
+                    } else {
+                        p.text_muted
+                    })
+                    .child(format!("Merge: {}", s.mergeable)),
+            );
+        }
+
+        let mut top_bar = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(meta_left);
+        if let Some(link) = ext_link {
+            top_bar = top_bar.child(link);
+        }
+
+        let title_row = div()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap(px(16.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(18.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_primary)
                     .child(s.title.clone()),
             )
+            .child(actions);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(top_bar)
+            .child(title_row)
             .child(
                 div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
                     .text_size(px(12.0))
                     .text_color(p.text_muted)
-                    .child(format!(
-                        "{} → {} · bởi @{}",
-                        s.source_branch, s.target_branch, s.author
-                    )),
+                    .child(icon(IconName::GitBranch, p.text_muted, px(13.0)))
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(p.bg_raised)
+                            .font_family("Menlo")
+                            .text_size(px(11.0))
+                            .text_color(p.text_secondary)
+                            .child(s.source_branch.clone()),
+                    )
+                    .child("→")
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(p.bg_raised)
+                            .font_family("Menlo")
+                            .text_size(px(11.0))
+                            .text_color(p.text_secondary)
+                            .child(s.target_branch.clone()),
+                    )
+                    .child({
+                        let now_ms = current_epoch_ms();
+                        let rel = format_relative_time(pr_display_timestamp(s), now_ms);
+                        if rel.is_empty() {
+                            format!("· by @{}", s.author)
+                        } else if s.state.eq_ignore_ascii_case("merged") && s.merged_at.is_some() {
+                            format!("· by @{} · merged {rel}", s.author)
+                        } else {
+                            format!("· by @{} · updated {rel}", s.author)
+                        }
+                    }),
             )
-            .child(stats_row)
-            .child(actions)
     }
 
     fn render_gitforge_lineage_card(
@@ -2077,16 +2240,16 @@ impl AgentDeskView {
             .rounded(px(8.0))
             .border_1()
             .border_color(p.border_hairline)
-            .bg(p.bg_card)
+            .bg(p.bg_raised)
             .flex()
             .flex_col()
             .gap(px(6.0))
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_secondary)
-                    .child("Liên kết Cherry-pick"),
+                    .text_color(p.text_muted)
+                    .child("Cherry-pick lineage"),
             );
 
         if let Some(parent) = &detail.parent_pr {
@@ -2098,13 +2261,13 @@ impl AgentDeskView {
                     .id("gf-lineage-parent")
                     .px(px(8.0))
                     .py(px(5.0))
-                    .rounded(px(6.0))
-                    .bg(p.bg_raised)
+                    .rounded(px(5.0))
+                    .hover(|s| s.bg(p.bg_hover))
                     .cursor_pointer()
                     .text_size(px(12.0))
                     .text_color(p.text_secondary)
                     .child(format!(
-                        "Gốc: {pfx}{num} {} ({})",
+                        "Origin: {pfx}{num} {} ({})",
                         parent.title, parent.state
                     ))
                     .on_click(cx.listener(move |this, _e, _w, cx| {
@@ -2121,8 +2284,8 @@ impl AgentDeskView {
                     .id(SharedString::from(format!("gf-lineage-child-{}", child.id)))
                     .px(px(8.0))
                     .py(px(5.0))
-                    .rounded(px(6.0))
-                    .bg(p.bg_raised)
+                    .rounded(px(5.0))
+                    .hover(|s| s.bg(p.bg_hover))
                     .cursor_pointer()
                     .text_size(px(12.0))
                     .text_color(p.text_secondary)
@@ -2144,13 +2307,13 @@ impl AgentDeskView {
                     .id(SharedString::from(format!("gf-lineage-sib-{}", sib.id)))
                     .px(px(8.0))
                     .py(px(5.0))
-                    .rounded(px(6.0))
-                    .bg(p.bg_raised)
+                    .rounded(px(5.0))
+                    .hover(|s| s.bg(p.bg_hover))
                     .cursor_pointer()
                     .text_size(px(12.0))
                     .text_color(p.text_secondary)
                     .child(format!(
-                        "Cùng gốc → {} · {pfx}{num} {} ({})",
+                        "Same origin → {} · {pfx}{num} {} ({})",
                         sib.target_branch, sib.title, sib.state
                     ))
                     .on_click(cx.listener(move |this, _e, _w, cx| {
@@ -2167,37 +2330,39 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) -> Div {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
-        let mut box_el = div().flex().flex_col().gap(px(10.0));
+        let mut box_el = div().flex().flex_col().gap(px(20.0));
 
-        if !detail.body.trim().is_empty() {
+        // Description rendered as real Markdown with HTML <br> tags normalized.
+        let body_md = normalize_pr_body_markdown(&detail.body);
+        if !body_md.is_empty() {
             box_el = box_el.child(
                 div()
-                    .p(px(12.0))
-                    .rounded(px(8.0))
-                    .border_1()
+                    .pb(px(18.0))
+                    .border_b_1()
                     .border_color(p.border_hairline)
-                    .bg(p.bg_card)
-                    .text_size(px(12.5))
-                    .text_color(p.text_secondary)
-                    .child(detail.body.clone()),
+                    .child(render_markdown_with_ctx(
+                        &body_md,
+                        &format!("gf-body-{}", detail.summary.number),
+                        p,
+                        p.text_primary,
+                        MarkdownRenderCtx::default(),
+                    )),
             );
         }
 
         if !detail.checks.is_empty() {
             let mut checks_card = div()
-                .p(px(12.0))
-                .rounded(px(8.0))
-                .border_1()
+                .pb(px(16.0))
+                .border_b_1()
                 .border_color(p.border_hairline)
-                .bg(p.bg_card)
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(6.0))
                 .child(
                     div()
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_secondary)
+                        .text_color(p.text_primary)
                         .child("CI / Pipeline checks"),
                 );
             for chk in &detail.checks {
@@ -2209,72 +2374,104 @@ impl AgentDeskView {
                             .items_center()
                             .gap(px(8.0))
                             .text_size(px(12.0))
-                            .child(div().text_color(rgb(c)).child(format!("[{}]", chk.status)))
+                            .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(rgb(c)))
                             .child(div().text_color(p.text_secondary).child(
                                 if chk.stage.is_empty() {
                                     chk.name.clone()
                                 } else {
                                     format!("{} / {}", chk.stage, chk.name)
                                 },
-                            )),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(c))
+                                    .child(chk.status.clone()),
+                            ),
                     );
             }
             box_el = box_el.child(checks_card);
         }
 
         // Comments timeline
-        let mut comments_card = div()
-            .p(px(12.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(p.border_hairline)
-            .bg(p.bg_card)
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_secondary)
-                    .child(format!("Bình luận & Review ({})", detail.comments.len())),
-            );
+        let mut comments_section = div().flex().flex_col().gap(px(10.0)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_primary)
+                .child(icon(IconName::MessageSquare, p.text_muted, px(13.5)))
+                .child(format!("Comments & Reviews ({})", detail.comments.len())),
+        );
         if detail.comments.is_empty() {
-            comments_card = comments_card.child(
+            comments_section = comments_section.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(12.5))
                     .text_color(p.text_muted)
-                    .child("Chưa có bình luận nào."),
+                    .child("No comments yet."),
             );
         } else {
-            for c in &detail.comments {
-                comments_card = comments_card.child(
+            for (c_ix, c) in detail.comments.iter().enumerate() {
+                let comment_md = normalize_pr_body_markdown(&c.body);
+                comments_section = comments_section.child(
                     div()
-                        .p(px(8.0))
-                        .rounded(px(6.0))
+                        .p(px(12.0))
+                        .rounded(px(8.0))
                         .bg(p.bg_raised)
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
+                        .gap(px(6.0))
                         .child(
                             div()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_secondary)
-                                .child(format!("@{} · {}", c.author, c.kind)),
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded_full()
+                                        .bg(p.bg_hover)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(author_initial(&c.author)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(format!("@{}", c.author)),
+                                )
+                                .child(div().text_size(px(11.0)).text_color(p.text_muted).child({
+                                    let rel =
+                                        format_relative_time(c.created_at, current_epoch_ms());
+                                    if rel.is_empty() {
+                                        c.kind.clone()
+                                    } else {
+                                        format!("{} · {rel}", c.kind)
+                                    }
+                                })),
                         )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(p.text_secondary)
-                                .child(c.body.clone()),
-                        ),
+                        .child(render_markdown_with_ctx(
+                            &comment_md,
+                            &format!("gf-comment-{}-{c_ix}", detail.summary.number),
+                            p,
+                            p.text_secondary,
+                            MarkdownRenderCtx::default(),
+                        )),
                 );
             }
         }
-        box_el = box_el.child(comments_card);
+        box_el = box_el.child(comments_section);
 
-        // Comment / Request changes composer
+        // Clean, calm comment / review composer
         let mode = self.state.gitforge.review_mode;
         let can_send = !self.state.gitforge.action_busy
             && !self.state.gitforge.comment_draft.trim().is_empty();
@@ -2286,98 +2483,123 @@ impl AgentDeskView {
             .bg(p.bg_card)
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .id("gf-mode-comment")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(if mode == GitForgeReviewMode::Comment {
-                                p.btn_primary_bg
-                            } else {
-                                p.bg_hover
-                            })
-                            .text_size(px(11.0))
-                            .text_color(if mode == GitForgeReviewMode::Comment {
-                                p.btn_primary_ink
-                            } else {
-                                p.text_secondary
-                            })
-                            .cursor_pointer()
-                            .child("Bình luận")
-                            .on_click(cx.listener(|this, _e, _w, cx| {
-                                this.state.gitforge.review_mode = GitForgeReviewMode::Comment;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("gf-mode-req-changes")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(if mode == GitForgeReviewMode::RequestChanges {
-                                p.status_negative
-                            } else {
-                                p.bg_hover
-                            })
-                            .text_size(px(11.0))
-                            .text_color(if mode == GitForgeReviewMode::RequestChanges {
-                                p.btn_primary_ink
-                            } else {
-                                p.text_secondary
-                            })
-                            .cursor_pointer()
-                            .child("Yêu cầu chỉnh sửa")
-                            .on_click(cx.listener(|this, _e, _w, cx| {
-                                this.state.gitforge.review_mode =
-                                    GitForgeReviewMode::RequestChanges;
-                                cx.notify();
-                            })),
-                    ),
-            )
+            .gap(px(10.0))
             .child(
                 div()
                     .p(px(8.0))
                     .rounded(px(6.0))
-                    .border_1()
-                    .border_color(p.border_strong)
                     .bg(p.bg_session_detail)
+                    .border_1()
+                    .border_color(p.border_hairline)
                     .child(self.gf_comment_input.clone()),
             )
             .child(
-                div().flex().child(
-                    div()
-                        .id("gf-send-comment-btn")
-                        .px(px(12.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .bg(if can_send {
-                            p.btn_primary_bg
-                        } else {
-                            p.bg_hover
-                        })
-                        .text_size(px(12.0))
-                        .text_color(if can_send {
-                            p.btn_primary_ink
-                        } else {
-                            p.text_muted
-                        })
-                        .cursor_pointer()
-                        .child(if mode == GitForgeReviewMode::RequestChanges {
-                            "Gửi yêu cầu chỉnh sửa"
-                        } else {
-                            "Gửi bình luận"
-                        })
-                        .on_click(cx.listener(|this, _e, _w, cx| {
-                            this.submit_gitforge_comment_or_review(cx);
-                        })),
-                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .p(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(p.bg_raised)
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id("gf-mode-comment")
+                                    .px(px(9.0))
+                                    .py(px(3.5))
+                                    .rounded(px(5.0))
+                                    .bg(if mode == GitForgeReviewMode::Comment {
+                                        p.bg_session_detail
+                                    } else {
+                                        rgb_alpha(0, 0)
+                                    })
+                                    .text_size(px(11.5))
+                                    .font_weight(if mode == GitForgeReviewMode::Comment {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if mode == GitForgeReviewMode::Comment {
+                                        p.text_primary
+                                    } else {
+                                        p.text_muted
+                                    })
+                                    .cursor_pointer()
+                                    .child("Comment")
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.state.gitforge.review_mode =
+                                            GitForgeReviewMode::Comment;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("gf-mode-req-changes")
+                                    .px(px(9.0))
+                                    .py(px(3.5))
+                                    .rounded(px(5.0))
+                                    .bg(if mode == GitForgeReviewMode::RequestChanges {
+                                        p.status_negative_surface
+                                    } else {
+                                        rgb_alpha(0, 0)
+                                    })
+                                    .text_size(px(11.5))
+                                    .font_weight(if mode == GitForgeReviewMode::RequestChanges {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if mode == GitForgeReviewMode::RequestChanges {
+                                        p.status_negative_ink
+                                    } else {
+                                        p.text_muted
+                                    })
+                                    .cursor_pointer()
+                                    .child("Request changes")
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.state.gitforge.review_mode =
+                                            GitForgeReviewMode::RequestChanges;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("gf-send-comment-btn")
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(if can_send {
+                                if mode == GitForgeReviewMode::RequestChanges {
+                                    p.status_negative
+                                } else {
+                                    p.btn_primary_bg
+                                }
+                            } else {
+                                p.bg_hover
+                            })
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if can_send {
+                                p.btn_primary_ink
+                            } else {
+                                p.text_muted
+                            })
+                            .cursor_pointer()
+                            .child(if mode == GitForgeReviewMode::RequestChanges {
+                                "Submit changes request"
+                            } else {
+                                "Post comment"
+                            })
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                this.submit_gitforge_comment_or_review(cx);
+                            })),
+                    ),
             );
 
         box_el.child(composer)
@@ -2385,54 +2607,59 @@ impl AgentDeskView {
 
     fn render_gitforge_commits_tab(&self, detail: &PullRequestDetail) -> Div {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
-        let mut list = div().flex().flex_col().gap(px(6.0));
+        let mut list = div().flex().flex_col();
         if detail.commits.is_empty() {
             return list.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(12.5))
                     .text_color(p.text_muted)
-                    .child("Không có commit nào."),
+                    .child("No commits."),
             );
         }
         for c in &detail.commits {
             let first_line = c.message.lines().next().unwrap_or("").to_string();
             list = list.child(
                 div()
-                    .p(px(10.0))
-                    .rounded(px(6.0))
-                    .border_1()
+                    .py(px(10.0))
+                    .border_b_1()
                     .border_color(p.border_hairline)
-                    .bg(p.bg_card)
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(p.bg_hover)
-                            .text_size(px(11.0))
-                            .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
-                            .child(c.short_sha.clone()),
-                    )
+                    .justify_between()
+                    .gap(px(12.0))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
+                            .min_w(px(0.0))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.text_primary)
                                     .child(first_line),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(p.text_muted)
-                                    .child(c.author_name.clone()),
-                            ),
+                            .child(div().text_size(px(11.5)).text_color(p.text_muted).child({
+                                let rel = format_relative_time(c.created_at, current_epoch_ms());
+                                if rel.is_empty() {
+                                    c.author_name.clone()
+                                } else {
+                                    format!("{} · {rel}", c.author_name)
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(p.bg_raised)
+                            .font_family("Menlo")
+                            .text_size(px(11.0))
+                            .text_color(p.text_secondary)
+                            .child(c.short_sha.clone()),
                     ),
             );
         }
@@ -2442,13 +2669,13 @@ impl AgentDeskView {
     fn render_gitforge_files_tab(&self, detail: &PullRequestDetail, cx: &mut Context<Self>) -> Div {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let gf = &self.state.gitforge;
-        let mut list = div().flex().flex_col().gap(px(8.0));
+        let mut list = div().flex().flex_col().gap(px(6.0));
         if detail.files.is_empty() {
             return list.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(12.5))
                     .text_color(p.text_muted)
-                    .child("Không có tệp thay đổi."),
+                    .child("No changed files."),
             );
         }
 
@@ -2456,7 +2683,7 @@ impl AgentDeskView {
             let expanded = gf.expanded_file.as_deref() == Some(file.path.as_str());
             let path = file.path.clone();
             let mut card = div()
-                .rounded(px(6.0))
+                .rounded(px(7.0))
                 .border_1()
                 .border_color(p.border_hairline)
                 .bg(p.bg_card)
@@ -2465,30 +2692,59 @@ impl AgentDeskView {
                 .child(
                     div()
                         .id(SharedString::from(format!("gf-diff-file-{idx}")))
-                        .px(px(10.0))
+                        .px(px(12.0))
                         .py(px(8.0))
+                        .hover(|s| s.bg(p.bg_hover))
                         .cursor_pointer()
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(10.0))
                         .on_click(cx.listener(move |this, _e, _w, cx| {
                             this.toggle_gitforge_diff_file(path.clone(), cx);
                         }))
                         .child(
                             div()
-                                .text_size(px(12.0))
-                                .text_color(p.text_secondary)
-                                .child(format!(
-                                    "{} {}",
-                                    if expanded { "▾" } else { "▸" },
-                                    file.path
-                                )),
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w(px(0.0))
+                                .child(icon(
+                                    if expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    },
+                                    p.text_muted,
+                                    px(13.0),
+                                ))
+                                .child(
+                                    div()
+                                        .font_family("Menlo")
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_primary)
+                                        .truncate()
+                                        .child(file.path.clone()),
+                                ),
                         )
                         .child(
                             div()
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .gap(px(6.0))
+                                .font_family("Menlo")
                                 .text_size(px(11.0))
-                                .text_color(p.text_muted)
-                                .child(format!("+{} / -{}", file.additions, file.deletions)),
+                                .child(
+                                    div()
+                                        .text_color(p.diff_add_ink)
+                                        .child(format!("+{}", file.additions)),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(p.diff_del_ink)
+                                        .child(format!("-{}", file.deletions)),
+                                ),
                         ),
                 );
 
@@ -2496,10 +2752,10 @@ impl AgentDeskView {
                 if gf.file_loading.as_deref() == Some(file.path.as_str()) {
                     card = card.child(
                         div()
-                            .p(px(10.0))
-                            .text_size(px(11.0))
+                            .p(px(12.0))
+                            .text_size(px(11.5))
                             .text_color(p.text_muted)
-                            .child("Đang tải patch..."),
+                            .child("Loading patch..."),
                     );
                 } else if let Some(diff) = gf.file_diffs.get(&file.path) {
                     let mut body = div()
@@ -2508,13 +2764,13 @@ impl AgentDeskView {
                         .p(px(8.0))
                         .flex()
                         .flex_col()
-                        .gap(px(2.0));
+                        .gap(px(1.0));
                     if diff.is_binary {
                         body = body.child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(11.5))
                                 .text_color(p.text_muted)
-                                .child("Tệp nhị phân."),
+                                .child("Binary file."),
                         );
                     } else {
                         for hunk in &diff.hunks {
@@ -2587,7 +2843,7 @@ impl AgentDeskView {
                             .text_size(px(14.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .child("Tài khoản GitHub / GitLab & Repo theo dõi"),
+                            .child("GitHub / GitLab Accounts & Watched Repos"),
                     )
                     .child(
                         div()
@@ -2598,7 +2854,7 @@ impl AgentDeskView {
                             .cursor_pointer()
                             .text_size(px(12.0))
                             .text_color(p.text_muted)
-                            .child("Đóng")
+                            .child("Close")
                             .on_click(cx.listener(|this, _e, window, cx| {
                                 this.clear_gitforge_sensitive_inputs(cx);
                                 this.close_active_modal(window, cx);
@@ -2631,7 +2887,7 @@ impl AgentDeskView {
                                 p.text_secondary
                             })
                             .cursor_pointer()
-                            .child(format!("Tài khoản PAT ({})", gf.accounts.len()))
+                            .child(format!("PAT Accounts ({})", gf.accounts.len()))
                             .on_click(cx.listener(|this, _e, _w, cx| {
                                 this.state.gitforge.accounts_tab = GitForgeAccountsTab::Accounts;
                                 cx.notify();
@@ -2655,7 +2911,7 @@ impl AgentDeskView {
                                 p.text_secondary
                             })
                             .cursor_pointer()
-                            .child(format!("Repo theo dõi ({})", gf.watched_repos.len()))
+                            .child(format!("Watched Repos ({})", gf.watched_repos.len()))
                             .on_click(cx.listener(|this, _e, _w, cx| {
                                 this.state.gitforge.accounts_tab = GitForgeAccountsTab::Repos;
                                 cx.notify();
@@ -2803,11 +3059,11 @@ impl AgentDeskView {
                                     .text_color(p.btn_primary_ink)
                                     .cursor_pointer()
                                     .child(if gf.modal_busy {
-                                        "Đang xác thực..."
+                                        "Verifying..."
                                     } else if gf.editing_account_id.is_some() {
-                                        "Cập nhật tài khoản"
+                                        "Update account"
                                     } else {
-                                        "Kết nối tài khoản"
+                                        "Connect account"
                                     })
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.submit_add_gitforge_account(cx);
@@ -2825,11 +3081,11 @@ impl AgentDeskView {
                                     .text_color(p.text_secondary)
                                     .cursor_pointer()
                                     .child(if gf.cli_token_loading {
-                                        "Đang đọc CLI..."
+                                        "Reading CLI..."
                                     } else if gf.new_account_provider == GitProvider::Github {
-                                        "Lấy từ gh CLI"
+                                        "Import from gh CLI"
                                     } else {
-                                        "Lấy từ glab CLI"
+                                        "Import from glab CLI"
                                     })
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.import_cli_token_for_gitforge(cx);
@@ -2845,7 +3101,7 @@ impl AgentDeskView {
                                         .text_size(px(11.5))
                                         .text_color(p.text_muted)
                                         .cursor_pointer()
-                                        .child("Hủy sửa")
+                                        .child("Cancel edit")
                                         .on_click(cx.listener(|this, _e, _w, cx| {
                                             this.cancel_edit_gitforge_account(cx);
                                         })),
@@ -2898,7 +3154,7 @@ impl AgentDeskView {
                                             .text_color(crate::theme::status_ink_for_hex(
                                                 0xfca5a5, p,
                                             ))
-                                            .child(format!("Lỗi: {}", acc.last_error)),
+                                            .child(format!("Error: {}", acc.last_error)),
                                     )
                                 }),
                         )
@@ -2918,7 +3174,7 @@ impl AgentDeskView {
                                         .text_size(px(11.0))
                                         .text_color(p.text_secondary)
                                         .cursor_pointer()
-                                        .child("Kiểm tra lại")
+                                        .child("Re-check")
                                         .on_click(cx.listener(move |this, _e, _w, cx| {
                                             this.reverify_gitforge_account(aid_verify.clone(), cx);
                                         })),
@@ -2934,7 +3190,7 @@ impl AgentDeskView {
                                         .text_size(px(11.0))
                                         .text_color(p.text_secondary)
                                         .cursor_pointer()
-                                        .child("Sửa")
+                                        .child("Edit")
                                         .on_click(cx.listener(move |this, _e, _w, cx| {
                                             this.start_edit_gitforge_account(
                                                 acc_for_edit.clone(),
@@ -2953,7 +3209,7 @@ impl AgentDeskView {
                                         .text_size(px(11.0))
                                         .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
                                         .cursor_pointer()
-                                        .child("Xóa")
+                                        .child("Delete")
                                         .on_click(cx.listener(move |this, _e, _w, cx| {
                                             this.delete_gitforge_account(aid.clone(), cx);
                                         })),
@@ -3007,9 +3263,9 @@ impl AgentDeskView {
                         .text_color(p.text_primary)
                         .cursor_pointer()
                         .child(if gf.show_create_repo {
-                            "Đóng form tạo repo"
+                            "Hide new repo form"
                         } else {
-                            "+ Tạo repo mới"
+                            "+ New repository"
                         })
                         .on_click(cx.listener(|this, _e, _w, cx| {
                             let next = !this.state.gitforge.show_create_repo;
@@ -3042,7 +3298,7 @@ impl AgentDeskView {
                                 p.text_secondary
                             })
                             .cursor_pointer()
-                            .child("Mặc định (Cá nhân)")
+                            .child("Default (Personal)")
                             .on_click(cx.listener(|this, _e, _w, cx| {
                                 this.state.gitforge.create_repo_namespace.clear();
                                 cx.notify();
@@ -3089,9 +3345,9 @@ impl AgentDeskView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
                                     .child(if gf.namespaces_loading {
-                                        "Tạo repository mới (đang tải namespace...)"
+                                        "Create new repository (loading namespaces...)"
                                     } else {
-                                        "Tạo repository mới"
+                                        "Create new repository"
                                     }),
                             )
                             .child(ns_row)
@@ -3166,9 +3422,9 @@ impl AgentDeskView {
                                             })
                                             .cursor_pointer()
                                             .child(if gf.create_repo_auto_init {
-                                                "✓ Tạo README"
+                                                "✓ Initialize with README"
                                             } else {
-                                                "Tạo README"
+                                                "Initialize with README"
                                             })
                                             .on_click(cx.listener(|this, _e, _w, cx| {
                                                 this.state.gitforge.create_repo_auto_init =
@@ -3195,9 +3451,9 @@ impl AgentDeskView {
                                             })
                                             .cursor_pointer()
                                             .child(if gf.create_repo_watch {
-                                                "✓ Tự theo dõi PR/MR"
+                                                "✓ Auto-watch PRs/MRs"
                                             } else {
-                                                "Tự theo dõi PR/MR"
+                                                "Auto-watch PRs/MRs"
                                             })
                                             .on_click(cx.listener(|this, _e, _w, cx| {
                                                 this.state.gitforge.create_repo_watch =
@@ -3222,9 +3478,9 @@ impl AgentDeskView {
                                             .text_color(p.btn_primary_ink)
                                             .cursor_pointer()
                                             .child(if gf.modal_busy {
-                                                "Đang tạo..."
+                                                "Creating..."
                                             } else {
-                                                "Tạo repository"
+                                                "Create repository"
                                             })
                                             .on_click(cx.listener(|this, _e, _w, cx| {
                                                 this.submit_create_remote_repo(cx);
@@ -3242,7 +3498,7 @@ impl AgentDeskView {
                                                 .text_size(px(11.5))
                                                 .text_color(p.text_primary)
                                                 .cursor_pointer()
-                                                .child("Mở trên trình duyệt")
+                                                .child("Open in browser")
                                                 .on_click(cx.listener(
                                                     move |_this, _e, _w, _cx| {
                                                         open_external_url_safe(&url);
@@ -3280,9 +3536,9 @@ impl AgentDeskView {
                                 .text_color(p.btn_primary_ink)
                                 .cursor_pointer()
                                 .child(if gf.remote_repos_loading {
-                                    "Đang tải..."
+                                    "Loading..."
                                 } else {
-                                    "Tìm repo"
+                                    "Search repos"
                                 })
                                 .on_click(cx.listener(|this, _e, _w, cx| {
                                     this.load_gitforge_remote_repos(cx);
@@ -3295,10 +3551,7 @@ impl AgentDeskView {
                     let label = if cand.local_project_name.is_empty() {
                         cand.full_name.clone()
                     } else {
-                        format!(
-                            "{}  [Có trên Mac: {}]",
-                            cand.full_name, cand.local_project_name
-                        )
+                        format!("{}  [Local: {}]", cand.full_name, cand.local_project_name)
                     };
                     body = body.child(
                         div()
@@ -3321,7 +3574,7 @@ impl AgentDeskView {
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(p.text_muted)
-                                    .child("Đang theo dõi")
+                                    .child("Watching")
                                     .into_any_element()
                             } else {
                                 div()
@@ -3333,7 +3586,7 @@ impl AgentDeskView {
                                     .text_size(px(11.0))
                                     .text_color(p.btn_primary_ink)
                                     .cursor_pointer()
-                                    .child("+ Theo dõi")
+                                    .child("+ Watch")
                                     .on_click(cx.listener(move |this, _e, _w, cx| {
                                         this.watch_gitforge_repo(full_name.clone(), cx);
                                     }))
@@ -3350,7 +3603,7 @@ impl AgentDeskView {
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_secondary)
-                        .child("Repo đang theo dõi"),
+                        .child("Watched repositories"),
                 );
                 for repo in &gf.watched_repos {
                     let rid_toggle = repo.id.clone();
@@ -3369,7 +3622,7 @@ impl AgentDeskView {
                             .justify_between()
                             .child(div().text_size(px(12.0)).text_color(p.text_primary).child(
                                 format!(
-                                    "[{}] {} ({} mở)",
+                                    "[{}] {} ({} open)",
                                     repo.provider.display_name(),
                                     repo.full_name,
                                     repo.open_pr_count
@@ -3398,9 +3651,9 @@ impl AgentDeskView {
                                             })
                                             .cursor_pointer()
                                             .child(if repo.notify_new_pr {
-                                                "Push: Bật"
+                                                "Push: On"
                                             } else {
-                                                "Push: Tắt"
+                                                "Push: Off"
                                             })
                                             .on_click(cx.listener(move |this, _e, _w, cx| {
                                                 this.toggle_gitforge_repo_notify(
@@ -3426,7 +3679,7 @@ impl AgentDeskView {
                                                 0xfca5a5, p,
                                             ))
                                             .cursor_pointer()
-                                            .child("Gỡ")
+                                            .child("Remove")
                                             .on_click(cx.listener(move |this, _e, _w, cx| {
                                                 this.remove_gitforge_watched_repo(
                                                     rid_del.clone(),
@@ -3497,7 +3750,7 @@ impl AgentDeskView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_primary)
                     .child(format!(
-                        "Xác nhận Merge {pfx}{} · {}",
+                        "Confirm Merge {pfx}{} · {}",
                         dialog.pr.number, dialog.pr.repo_full_name
                     )),
             )
@@ -3519,7 +3772,7 @@ impl AgentDeskView {
                     .bg(crate::theme::status_tint_for_hex(0xef4444, 0.133, p))
                     .text_size(px(12.0))
                     .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
-                    .child("Cảnh báo: CI / Pipeline đang lỗi!"),
+                    .child("Warning: CI / Pipeline is failing!"),
             );
         }
         if let Some(err) = &dialog.error {
@@ -3544,7 +3797,7 @@ impl AgentDeskView {
                     .text_size(px(12.0))
                     .text_color(p.text_secondary)
                     .child(format!(
-                        "[{}] Xóa nhánh nguồn sau khi merge",
+                        "[{}] Delete source branch after merge",
                         if dialog.delete_branch { "x" } else { " " }
                     ))
                     .on_click(cx.listener(|this, _e, _w, cx| {
@@ -3582,7 +3835,7 @@ impl AgentDeskView {
                             .text_size(px(12.0))
                             .text_color(p.text_secondary)
                             .cursor_pointer()
-                            .child("Hủy")
+                            .child("Cancel")
                             .on_click(cx.listener(|this, _e, window, cx| {
                                 this.state.gitforge.merge_dialog = None;
                                 this.close_active_modal(window, cx);
@@ -3599,9 +3852,9 @@ impl AgentDeskView {
                             .text_color(p.btn_primary_ink)
                             .cursor_pointer()
                             .child(if dialog.busy {
-                                "Đang merge..."
+                                "Merging..."
                             } else {
-                                "Xác nhận Merge"
+                                "Confirm Merge"
                             })
                             .on_click(cx.listener(|this, _e, window, cx| {
                                 this.confirm_gitforge_merge(window, cx);
@@ -3680,7 +3933,7 @@ impl AgentDeskView {
                 div()
                     .text_size(px(12.0))
                     .text_color(p.text_muted)
-                    .child("Đang tải nhánh..."),
+                    .child("Loading branches..."),
             );
         } else {
             for (idx, b) in filtered.into_iter().take(30).enumerate() {
@@ -3713,7 +3966,7 @@ impl AgentDeskView {
                     })
                     .child(b.name.clone())
                     .child(if same_target {
-                        "Nhánh gốc"
+                        "Source branch"
                     } else if b.default {
                         "default"
                     } else if b.protected {
@@ -3752,7 +4005,7 @@ impl AgentDeskView {
                     .text_size(px(12.0))
                     .text_color(p.text_secondary)
                     .child(format!(
-                        "[{}] Tạo Merge Request mới với thay đổi này",
+                        "[{}] Create a new Merge Request with these changes",
                         if dialog.create_merge_request {
                             "x"
                         } else {
@@ -3782,7 +4035,7 @@ impl AgentDeskView {
                             .text_size(px(12.0))
                             .text_color(p.text_secondary)
                             .cursor_pointer()
-                            .child("Hủy")
+                            .child("Cancel")
                             .on_click(cx.listener(|this, _e, window, cx| {
                                 this.state.gitforge.cherry_pick_dialog = None;
                                 this.close_active_modal(window, cx);
@@ -3801,7 +4054,7 @@ impl AgentDeskView {
                             .text_color(crate::theme::status_ink_for_hex(0xc4b5fd, p))
                             .cursor_pointer()
                             .child(if dialog.busy {
-                                "Đang xử lý..."
+                                "Processing..."
                             } else {
                                 "Cherry-pick"
                             })

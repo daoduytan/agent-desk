@@ -12,6 +12,7 @@ use crate::extensions_state::{
     ExtensionsModalKind, ExtensionsScopeFilter, ExtensionsTab, PendingExtensionDelete,
     format_model_binding_label,
 };
+use crate::icons::{IconName, icon};
 use crate::state::ChatViewMode;
 use crate::theme::ThemeTokens;
 use crate::view::{AgentDeskView, rgb_alpha};
@@ -33,12 +34,12 @@ fn all_agents() -> [AgentType; 6] {
 
 fn sync_badge_color(state: ExtensionSyncState) -> (u32, &'static str) {
     match state {
-        ExtensionSyncState::Synced => (0x22c55e, "Đã đồng bộ"),
-        ExtensionSyncState::Disabled => (0x71717a, "Tắt"),
-        ExtensionSyncState::Unsupported => (0x71717a, "Không hỗ trợ"),
-        ExtensionSyncState::Conflict => (0xf59e0b, "Xung đột"),
-        ExtensionSyncState::Error => (0xef4444, "Lỗi"),
-        ExtensionSyncState::AutoLoaded => (0x3b82f6, "Tự nạp"),
+        ExtensionSyncState::Synced => (0x22c55e, "Synced"),
+        ExtensionSyncState::Disabled => (0x71717a, "Disabled"),
+        ExtensionSyncState::Unsupported => (0x71717a, "Unsupported"),
+        ExtensionSyncState::Conflict => (0xf59e0b, "Conflict"),
+        ExtensionSyncState::Error => (0xef4444, "Error"),
+        ExtensionSyncState::AutoLoaded => (0x3b82f6, "Auto-loaded"),
     }
 }
 
@@ -100,7 +101,7 @@ impl AgentDeskView {
                 view.state.extensions.apply_snapshot(snap);
                 if rescan {
                     view.state.extensions.notice =
-                        Some("Đã quét lại Extensions & Skills.".to_string());
+                        Some("Rescanned Extensions & Skills.".to_string());
                     view.request_skills_discovery(cx);
                 }
                 cx.notify();
@@ -249,7 +250,7 @@ impl AgentDeskView {
                 match res {
                     Ok(_) => {
                         view.state.extensions.close_modal();
-                        view.state.extensions.notice = Some("Đã lưu custom subagent.".to_string());
+                        view.state.extensions.notice = Some("Saved custom subagent.".to_string());
                         view.load_extensions_snapshot(false, cx);
                     }
                     Err(err) => view.state.extensions.error = Some(err.to_string()),
@@ -335,7 +336,7 @@ impl AgentDeskView {
                 match res {
                     Ok(_) => {
                         view.state.extensions.close_modal();
-                        view.state.extensions.notice = Some("Đã lưu skill.".to_string());
+                        view.state.extensions.notice = Some("Saved skill.".to_string());
                         view.load_extensions_snapshot(false, cx);
                         view.request_skills_discovery(cx);
                     }
@@ -377,7 +378,7 @@ impl AgentDeskView {
                     Ok(_) => {
                         view.state.extensions.close_modal();
                         view.state.extensions.notice =
-                            Some("Đã cập nhật model binding cho skill.".to_string());
+                            Some("Updated model binding for skill.".to_string());
                         view.load_extensions_snapshot(false, cx);
                         view.request_skills_discovery(cx);
                     }
@@ -421,7 +422,7 @@ impl AgentDeskView {
                 match res {
                     Ok(_) => {
                         view.state.extensions.close_modal();
-                        view.state.extensions.notice = Some("Đã nhân bản skill.".to_string());
+                        view.state.extensions.notice = Some("Duplicated skill.".to_string());
                         view.load_extensions_snapshot(false, cx);
                         view.request_skills_discovery(cx);
                     }
@@ -545,7 +546,7 @@ impl AgentDeskView {
                 match res {
                     Ok(_) => {
                         view.state.extensions.close_modal();
-                        view.state.extensions.notice = Some("Đã lưu MCP server.".to_string());
+                        view.state.extensions.notice = Some("Saved MCP server.".to_string());
                         view.load_extensions_snapshot(false, cx);
                     }
                     Err(err) => view.state.extensions.error = Some(err.to_string()),
@@ -665,7 +666,7 @@ impl AgentDeskView {
                             let count = out.created.len();
                             view.state.extensions.close_modal();
                             view.state.extensions.notice =
-                                Some(format!("Đã nhập {count} MCP server."));
+                                Some(format!("Imported {count} MCP server(s)."));
                             view.load_extensions_snapshot(false, cx);
                         }
                     }
@@ -695,8 +696,9 @@ impl AgentDeskView {
         let header =
             div()
                 .w_full()
-                .px(px(16.0))
+                .px(px(20.0))
                 .py(px(12.0))
+                .flex_shrink_0()
                 .border_b_1()
                 .border_color(p.border_hairline)
                 .flex()
@@ -706,56 +708,60 @@ impl AgentDeskView {
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap(px(2.0))
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(icon(IconName::Blocks, p.text_secondary, px(17.0)))
                         .child(
                             div()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .child("Extensions"),
-                        )
-                        .child(div().text_xs().text_color(p.text_muted).child(
-                            "Quản lý Custom Subagents, Skills, Model Bindings & MCP Servers",
-                        )),
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .text_size(px(14.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child("Extensions"),
+                                )
+                                .child(div().text_size(px(11.5)).text_color(p.text_muted).child(
+                                    "Custom Subagents, Skills, Model Bindings & MCP Servers",
+                                )),
+                        ),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(4.0))
                         .child(
                             div()
                                 .id("ext-rescan-btn")
-                                .px(px(10.0))
+                                .px(px(9.0))
                                 .py(px(5.0))
                                 .rounded(px(6.0))
-                                .border_1()
-                                .border_color(p.border_strong)
-                                .bg(p.bg_raised)
                                 .hover(|s| s.bg(p.bg_hover))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
                                 .cursor_pointer()
                                 .text_xs()
                                 .text_color(p.text_secondary)
                                 .on_click(cx.listener(|this, _e, _w, cx| {
                                     this.load_extensions_snapshot(true, cx);
                                 }))
-                                .child(if ext.loading {
-                                    "Đang quét..."
-                                } else {
-                                    "Quét lại"
-                                }),
+                                .child(icon(IconName::RefreshCw, p.text_muted, px(13.0)))
+                                .child(if ext.loading { "Scanning..." } else { "Rescan" }),
                         )
                         .child(
                             div()
                                 .id("ext-back-btn")
-                                .px(px(10.0))
+                                .px(px(9.0))
                                 .py(px(5.0))
                                 .rounded(px(6.0))
-                                .border_1()
-                                .border_color(p.border_strong)
-                                .bg(p.bg_raised)
                                 .hover(|s| s.bg(p.bg_hover))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
                                 .cursor_pointer()
                                 .text_xs()
                                 .text_color(p.text_muted)
@@ -763,22 +769,23 @@ impl AgentDeskView {
                                     this.state.set_chat_view_mode(ChatViewMode::Chat);
                                     cx.notify();
                                 }))
-                                .child("Đóng"),
+                                .child(icon(IconName::X, p.text_muted, px(13.0)))
+                                .child("Close"),
                         ),
                 );
 
         let mut tabs_row = div()
             .w_full()
-            .px(px(16.0))
-            .py(px(8.0))
+            .px(px(20.0))
+            .flex_shrink_0()
             .border_b_1()
             .border_color(p.border_hairline)
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0));
+            .gap(px(12.0));
 
-        let mut tab_btns = div().flex().items_center().gap(px(6.0));
+        let mut tab_btns = div().flex().items_center().gap(px(20.0));
         for (idx, (t, label)) in [
             (ExtensionsTab::Subagents, format!("Subagents ({sub_count})")),
             (ExtensionsTab::Skills, format!("Skills ({skill_count})")),
@@ -791,32 +798,22 @@ impl AgentDeskView {
             tab_btns = tab_btns.child(
                 div()
                     .id(("ext-tab", idx))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .border_1()
+                    .py(px(11.0))
+                    .border_b_2()
                     .border_color(if active {
                         p.focus_ring
                     } else {
-                        p.border_hairline
-                    })
-                    .bg(if active {
-                        crate::theme::status_tint_for_hex(0x2563eb, 0.200, p)
-                    } else {
-                        p.bg_raised
+                        rgb_alpha(0, 0)
                     })
                     .cursor_pointer()
-                    .text_xs()
+                    .text_size(px(12.5))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::NORMAL
                     })
-                    .text_color(if active {
-                        crate::theme::status_ink_for_hex(0xbfdbfe, p)
-                    } else {
-                        p.text_muted
-                    })
+                    .text_color(if active { p.text_primary } else { p.text_muted })
+                    .hover(|s| s.text_color(p.text_primary))
                     .on_click(cx.listener(move |this, _e, _w, cx| {
                         this.state.extensions.active_tab = t;
                         this.state.extensions.pending_delete = None;
@@ -826,7 +823,7 @@ impl AgentDeskView {
             );
         }
 
-        let mut actions = div().flex().items_center().gap(px(6.0));
+        let mut actions = div().flex().items_center().py(px(6.0)).gap(px(6.0));
         match ext.active_tab {
             ExtensionsTab::Subagents => {
                 actions = actions.child(
@@ -847,7 +844,7 @@ impl AgentDeskView {
                             this.sync_ext_modal_inputs(cx);
                             cx.notify();
                         }))
-                        .child("+ Tạo Subagent"),
+                        .child("+ New Subagent"),
                 );
             }
             ExtensionsTab::Skills => {
@@ -869,7 +866,7 @@ impl AgentDeskView {
                             this.sync_ext_modal_inputs(cx);
                             cx.notify();
                         }))
-                        .child("+ Tạo Skill"),
+                        .child("+ New Skill"),
                 );
             }
             ExtensionsTab::Mcp => {
@@ -886,6 +883,7 @@ impl AgentDeskView {
                             .hover(|s| s.bg(p.bg_hover))
                             .cursor_pointer()
                             .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_secondary)
                             .on_click(cx.listener(|this, _e, _w, cx| {
                                 let ws = this.ext_fallback_workspace();
@@ -893,7 +891,7 @@ impl AgentDeskView {
                                 this.sync_ext_modal_inputs(cx);
                                 cx.notify();
                             }))
-                            .child("Nhập JSON"),
+                            .child("Import JSON"),
                     )
                     .child(
                         div()
@@ -913,33 +911,44 @@ impl AgentDeskView {
                                 this.sync_ext_modal_inputs(cx);
                                 cx.notify();
                             }))
-                            .child("+ Thêm MCP"),
+                            .child("+ Add MCP"),
                     );
             }
         }
         tabs_row = tabs_row.child(tab_btns).child(actions);
 
-        let mut toolbar = div()
-            .w_full()
-            .px(px(16.0))
-            .py(px(8.0))
-            .border_b_1()
+        // Fixed search box (flex_shrink_0 so it never collapses) + single-line scrollable scope strip.
+        let search_box = div()
+            .flex_shrink_0()
+            .w(px(230.0))
+            .pl(px(9.0))
+            .pr(px(4.0))
+            .rounded(px(7.0))
+            .border_1()
             .border_color(p.border_hairline)
+            .bg(p.bg_raised)
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(6.0))
+            .child(icon(IconName::Search, p.text_muted, px(13.0)))
             .child(
                 div()
-                    .w(px(220.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .bg(p.bg_raised)
+                    .flex_1()
+                    .min_w(px(0.0))
                     .child(self.ext_search_input.clone()),
             );
 
+        let mut scope_strip = div()
+            .id("ext-scope-strip-scroll")
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_x_scroll()
+            .flex()
+            .items_center()
+            .gap(px(4.0));
+
         let mut scope_filters = vec![
-            ("Tất cả".to_string(), ExtensionsScopeFilter::All),
+            ("All".to_string(), ExtensionsScopeFilter::All),
             ("Global".to_string(), ExtensionsScopeFilter::Global),
         ];
         for proj in &self.state.snapshot.projects {
@@ -953,30 +962,27 @@ impl AgentDeskView {
         }
         for (idx, (label, filter)) in scope_filters.into_iter().enumerate() {
             let active = ext.scope_filter == filter;
-            toolbar = toolbar.child(
+            scope_strip = scope_strip.child(
                 div()
                     .id(("ext-scope", idx))
-                    .px(px(8.0))
+                    .flex_shrink_0()
+                    .px(px(9.0))
                     .py(px(4.0))
                     .rounded(px(6.0))
-                    .border_1()
-                    .border_color(if active {
-                        p.focus_ring
-                    } else {
-                        p.border_hairline
-                    })
                     .bg(if active {
-                        crate::theme::status_tint_for_hex(0x2563eb, 0.149, p)
+                        crate::theme::status_tint_for_hex(0x3b82f6, 0.16, p)
                     } else {
-                        p.bg_raised
+                        rgb_alpha(0, 0)
                     })
+                    .hover(|s| if active { s } else { s.bg(p.bg_hover) })
                     .cursor_pointer()
-                    .text_xs()
-                    .text_color(if active {
-                        crate::theme::status_ink_for_hex(0xbfdbfe, p)
+                    .text_size(px(11.5))
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
                     } else {
-                        p.text_muted
+                        FontWeight::NORMAL
                     })
+                    .text_color(if active { p.text_primary } else { p.text_muted })
                     .on_click(cx.listener(move |this, _e, _w, cx| {
                         this.state.extensions.scope_filter = filter.clone();
                         cx.notify();
@@ -984,6 +990,26 @@ impl AgentDeskView {
                     .child(label),
             );
         }
+
+        let toolbar = div()
+            .w_full()
+            .px(px(20.0))
+            .py(px(8.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(p.border_hairline)
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(search_box)
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(18.0))
+                    .flex_shrink_0()
+                    .bg(p.border_hairline),
+            )
+            .child(scope_strip);
 
         let mut content = div()
             .id("ext-body-scroll")
@@ -1054,17 +1080,16 @@ impl AgentDeskView {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let (color, label) = sync_badge_color(entry.state);
         let mut badge = div()
-            .px(px(7.0))
-            .py(px(2.0))
+            .px(px(8.0))
+            .py(px(2.5))
             .rounded(px(999.0))
-            .border_1()
-            .border_color(rgb_alpha(color, 0x55))
             .bg(rgb_alpha(color, 0x18))
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(5.0))
             .text_size(px(11.0))
             .text_color(rgb(color))
+            .child(div().w(px(5.5)).h(px(5.5)).rounded_full().bg(rgb(color)))
             .child(format!("{prefix}: {label}"));
         if entry.state == ExtensionSyncState::Conflict
             && let Some((id, cli, is_sub)) = on_force
@@ -1107,7 +1132,7 @@ impl AgentDeskView {
                         })
                         .detach();
                     }))
-                    .child("Ghi đè"),
+                    .child("Overwrite"),
             );
         }
         badge
@@ -1131,7 +1156,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .text_color(p.text_muted)
-                    .child("Chưa có custom subagent nào."),
+                    .child("No custom subagents yet."),
             );
         }
         for sub in items {
@@ -1140,48 +1165,48 @@ impl AgentDeskView {
             container = container.child(
                 div()
                     .w_full()
-                    .p(px(12.0))
+                    .p(px(14.0))
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(p.border_hairline)
-                    .bg(p.bg_raised)
+                    .bg(p.bg_card)
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(10.0))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
+                                    .min_w(px(0.0))
                                     .child(
                                         div()
                                             .font_family("Menlo")
-                                            .text_sm()
+                                            .text_size(px(13.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(crate::theme::status_ink_for_hex(
-                                                0x93c5fd, p,
-                                            ))
+                                            .text_color(p.text_primary)
                                             .child(format!("@{}", sub.handle)),
                                     )
                                     .child(
                                         div()
-                                            .text_sm()
+                                            .text_size(px(12.5))
                                             .text_color(p.text_secondary)
+                                            .truncate()
                                             .child(sub.name.clone()),
                                     )
                                     .child(
                                         div()
                                             .px(px(6.0))
-                                            .py(px(1.0))
+                                            .py(px(1.5))
                                             .rounded(px(4.0))
-                                            .bg(p.bg_hover)
-                                            .text_size(px(10.0))
+                                            .bg(p.bg_raised)
+                                            .text_size(px(10.5))
                                             .text_color(p.text_muted)
                                             .child(sub.scope.as_str()),
                                     ),
@@ -1190,18 +1215,18 @@ impl AgentDeskView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .flex_shrink_0()
+                                    .gap(px(4.0))
                                     .child(
                                         div()
                                             .id(SharedString::from(format!(
                                                 "ext-sub-edit-{}",
                                                 sub.id
                                             )))
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded(px(5.0))
-                                            .border_1()
-                                            .border_color(p.border_strong)
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .hover(|s| s.bg(p.bg_hover))
                                             .cursor_pointer()
                                             .text_xs()
                                             .text_color(p.text_secondary)
@@ -1210,7 +1235,7 @@ impl AgentDeskView {
                                                 this.sync_ext_modal_inputs(cx);
                                                 cx.notify();
                                             }))
-                                            .child("Sửa"),
+                                            .child("Edit"),
                                     )
                                     .child({
                                         let is_pending_del = self.state.extensions.pending_delete
@@ -1230,8 +1255,8 @@ impl AgentDeskView {
                                                             sub.id
                                                         )))
                                                         .px(px(8.0))
-                                                        .py(px(3.0))
-                                                        .rounded(px(5.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(6.0))
                                                         .bg(p.status_negative)
                                                         .cursor_pointer()
                                                         .text_xs()
@@ -1276,7 +1301,7 @@ impl AgentDeskView {
                                                                 .detach();
                                                             },
                                                         ))
-                                                        .child("Xác nhận xóa"),
+                                                        .child("Confirm delete"),
                                                 )
                                                 .child(
                                                     div()
@@ -1284,11 +1309,10 @@ impl AgentDeskView {
                                                             "ext-sub-del-cancel-{}",
                                                             sub.id
                                                         )))
-                                                        .px(px(6.0))
-                                                        .py(px(3.0))
-                                                        .rounded(px(5.0))
-                                                        .border_1()
-                                                        .border_color(p.border_strong)
+                                                        .px(px(7.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(6.0))
+                                                        .hover(|s| s.bg(p.bg_hover))
                                                         .cursor_pointer()
                                                         .text_xs()
                                                         .text_color(p.text_secondary)
@@ -1300,7 +1324,7 @@ impl AgentDeskView {
                                                                 cx.notify();
                                                             },
                                                         ))
-                                                        .child("Hủy"),
+                                                        .child("Cancel"),
                                                 )
                                                 .into_any_element()
                                         } else {
@@ -1310,14 +1334,16 @@ impl AgentDeskView {
                                                     "ext-sub-del-{}",
                                                     sub.id
                                                 )))
-                                                .px(px(8.0))
-                                                .py(px(3.0))
-                                                .rounded(px(5.0))
-                                                .border_1()
-                                                .border_color(p.status_negative_border)
+                                                .px(px(9.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
+                                                .hover(|s| {
+                                                    s.bg(p.status_negative_surface)
+                                                        .text_color(p.status_negative_ink)
+                                                })
                                                 .cursor_pointer()
                                                 .text_xs()
-                                                .text_color(p.status_negative_ink)
+                                                .text_color(p.text_muted)
                                                 .on_click(cx.listener(move |this, _e, _w, cx| {
                                                     this.state.extensions.pending_delete = Some(
                                                         PendingExtensionDelete::Subagent(
@@ -1326,7 +1352,7 @@ impl AgentDeskView {
                                                     );
                                                     cx.notify();
                                                 }))
-                                                .child("Xóa")
+                                                .child("Delete")
                                                 .into_any_element()
                                         }
                                     }),
@@ -1382,7 +1408,7 @@ impl AgentDeskView {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_muted)
-                    .child(format!("Phát hiện bên ngoài ({})", externals.len())),
+                    .child(format!("External detected ({})", externals.len())),
             );
             for ext in externals {
                 let ext_id = ext.id.clone();
@@ -1464,7 +1490,7 @@ impl AgentDeskView {
                                     })
                                     .detach();
                                 }))
-                                .child("Nhập"),
+                                .child("Import"),
                         ),
                 );
             }
@@ -1490,7 +1516,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .text_color(p.text_muted)
-                    .child("Chưa có skill phù hợp."),
+                    .child("No matching skills."),
             );
         }
         for (idx, sk) in items.into_iter().enumerate() {
@@ -1501,35 +1527,35 @@ impl AgentDeskView {
             let sk_ag = sk.clone();
             let sk_oc = sk.clone();
 
-            let mut actions = div().flex().items_center().gap(px(6.0));
+            let mut actions = div().flex().items_center().flex_shrink_0().gap(px(4.0));
             if sk.editable && !sk.path.is_empty() {
                 actions = actions.child(
                     div()
                         .id(("ext-sk-edit", idx))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .border_1()
-                        .border_color(p.border_strong)
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(p.bg_hover))
                         .cursor_pointer()
                         .text_xs()
                         .text_color(p.text_secondary)
                         .on_click(cx.listener(move |this, _e, _w, cx| {
                             this.open_ext_edit_skill(sk_edit.clone(), cx);
                         }))
-                        .child("Sửa"),
+                        .child("Edit"),
                 );
             }
             actions = actions.child(
                 div()
                     .id(("ext-sk-model", idx))
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(5.0))
-                    .border_1()
-                    .border_color(p.border_strong)
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(crate::theme::status_tint_for_hex(0x3b82f6, 0.14, p))
+                    .hover(|s| s.bg(crate::theme::status_tint_for_hex(0x3b82f6, 0.22, p)))
                     .cursor_pointer()
                     .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
                     .on_click(cx.listener(move |this, _e, _w, cx| {
                         this.state.extensions.open_skill_overlay(&sk_ov);
@@ -1542,11 +1568,10 @@ impl AgentDeskView {
                 actions = actions.child(
                     div()
                         .id(("ext-sk-dup", idx))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .border_1()
-                        .border_color(p.border_strong)
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(p.bg_hover))
                         .cursor_pointer()
                         .text_xs()
                         .text_color(p.text_secondary)
@@ -1556,7 +1581,7 @@ impl AgentDeskView {
                             this.sync_ext_modal_inputs(cx);
                             cx.notify();
                         }))
-                        .child("Nhân bản"),
+                        .child("Duplicate"),
                 );
             }
             if sk.editable && !sk.path.is_empty() {
@@ -1569,8 +1594,8 @@ impl AgentDeskView {
                             div()
                                 .id(("ext-sk-del-confirm", idx))
                                 .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(5.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
                                 .bg(p.status_negative)
                                 .cursor_pointer()
                                 .text_xs()
@@ -1601,16 +1626,15 @@ impl AgentDeskView {
                                     })
                                     .detach();
                                 }))
-                                .child("Xác nhận xóa"),
+                                .child("Confirm delete"),
                         )
                         .child(
                             div()
                                 .id(("ext-sk-del-cancel", idx))
-                                .px(px(6.0))
-                                .py(px(3.0))
-                                .rounded(px(5.0))
-                                .border_1()
-                                .border_color(p.border_strong)
+                                .px(px(7.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .hover(|s| s.bg(p.bg_hover))
                                 .cursor_pointer()
                                 .text_xs()
                                 .text_color(p.text_secondary)
@@ -1618,78 +1642,96 @@ impl AgentDeskView {
                                     this.state.extensions.pending_delete = None;
                                     cx.notify();
                                 }))
-                                .child("Hủy"),
+                                .child("Cancel"),
                         );
                 } else {
                     let arm_path = sk_del_path.clone();
                     actions = actions.child(
                         div()
                             .id(("ext-sk-del", idx))
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .border_1()
-                            .border_color(p.status_negative_border)
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .hover(|s| {
+                                s.bg(p.status_negative_surface)
+                                    .text_color(p.status_negative_ink)
+                            })
                             .cursor_pointer()
                             .text_xs()
-                            .text_color(p.status_negative_ink)
+                            .text_color(p.text_muted)
                             .on_click(cx.listener(move |this, _e, _w, cx| {
                                 this.state.extensions.pending_delete =
                                     Some(PendingExtensionDelete::Skill(arm_path.clone()));
                                 cx.notify();
                             }))
-                            .child("Xóa"),
+                            .child("Delete"),
                     );
                 }
             }
 
+            let model_label = format_model_binding_label(&sk.model_binding);
             let mut card = div()
                 .w_full()
-                .p(px(12.0))
+                .p(px(14.0))
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(p.border_hairline)
-                .bg(p.bg_raised)
+                .bg(p.bg_card)
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(10.0))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
+                                .min_w(px(0.0))
                                 .child(
                                     div()
                                         .font_family("Menlo")
-                                        .text_sm()
+                                        .text_size(px(13.0))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
+                                        .text_color(p.text_primary)
+                                        .truncate()
                                         .child(format!("/{}", sk.slug)),
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .px(px(6.0))
-                                        .py(px(1.0))
+                                        .py(px(1.5))
                                         .rounded(px(4.0))
-                                        .bg(p.bg_hover)
-                                        .text_size(px(10.0))
+                                        .bg(p.bg_raised)
+                                        .text_size(px(10.5))
                                         .text_color(p.text_muted)
                                         .child(format!("{:?}", sk.origin).to_lowercase()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .bg(p.bg_raised)
+                                        .text_size(px(10.5))
+                                        .text_color(p.text_secondary)
+                                        .child(model_label),
                                 ),
                         )
                         .child(actions),
                 )
-                .child(div().text_xs().text_color(p.text_muted).child(format!(
-                    "{} · Model: {}",
-                    sk.description,
-                    format_model_binding_label(&sk.model_binding)
-                )));
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(p.text_muted)
+                        .child(sk.description.clone()),
+                );
 
             if sk.scope == ExtensionScope::Global && sk.editable {
                 card = card.child(
@@ -1701,18 +1743,20 @@ impl AgentDeskView {
                             div()
                                 .id(("ext-sk-ag", idx))
                                 .px(px(8.0))
-                                .py(px(2.0))
+                                .py(px(2.5))
                                 .rounded(px(999.0))
-                                .border_1()
-                                .border_color(if sk.sync_targets.antigravity {
-                                    crate::theme::status_tint_for_hex(0x22c55e, 0.333, p)
+                                .bg(if sk.sync_targets.antigravity {
+                                    rgb_alpha(0x22c55e, 0x18)
                                 } else {
-                                    p.border_strong
+                                    p.bg_raised
                                 })
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
                                 .cursor_pointer()
                                 .text_size(px(11.0))
                                 .text_color(if sk.sync_targets.antigravity {
-                                    crate::theme::status_ink_for_hex(0x86efac, p)
+                                    rgb(0x22c55e)
                                 } else {
                                     p.text_muted
                                 })
@@ -1723,12 +1767,19 @@ impl AgentDeskView {
                                         cx,
                                     );
                                 }))
+                                .child(div().w(px(5.5)).h(px(5.5)).rounded_full().bg(
+                                    if sk.sync_targets.antigravity {
+                                        rgb(0x22c55e)
+                                    } else {
+                                        p.text_muted
+                                    },
+                                ))
                                 .child(format!(
                                     "AG symlink: {}",
                                     if sk.sync_targets.antigravity {
-                                        "Bật"
+                                        "Enabled"
                                     } else {
-                                        "Tắt"
+                                        "Disabled"
                                     }
                                 )),
                         )
@@ -1736,18 +1787,20 @@ impl AgentDeskView {
                             div()
                                 .id(("ext-sk-oc", idx))
                                 .px(px(8.0))
-                                .py(px(2.0))
+                                .py(px(2.5))
                                 .rounded(px(999.0))
-                                .border_1()
-                                .border_color(if sk.sync_targets.opencode {
-                                    crate::theme::status_tint_for_hex(0x22c55e, 0.333, p)
+                                .bg(if sk.sync_targets.opencode {
+                                    rgb_alpha(0x22c55e, 0x18)
                                 } else {
-                                    p.border_strong
+                                    p.bg_raised
                                 })
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
                                 .cursor_pointer()
                                 .text_size(px(11.0))
                                 .text_color(if sk.sync_targets.opencode {
-                                    crate::theme::status_ink_for_hex(0x86efac, p)
+                                    rgb(0x22c55e)
                                 } else {
                                     p.text_muted
                                 })
@@ -1758,12 +1811,19 @@ impl AgentDeskView {
                                         cx,
                                     );
                                 }))
+                                .child(div().w(px(5.5)).h(px(5.5)).rounded_full().bg(
+                                    if sk.sync_targets.opencode {
+                                        rgb(0x22c55e)
+                                    } else {
+                                        p.text_muted
+                                    },
+                                ))
                                 .child(format!(
                                     "OC symlink: {}",
                                     if sk.sync_targets.opencode {
-                                        "Bật"
+                                        "Enabled"
                                     } else {
-                                        "Tắt"
+                                        "Disabled"
                                     }
                                 )),
                         )
@@ -1793,7 +1853,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .text_color(p.text_muted)
-                    .child("Chưa có MCP server nào."),
+                    .child("No MCP servers yet."),
             );
         }
         for srv in items {
@@ -1815,28 +1875,29 @@ impl AgentDeskView {
 
             let mut card = div()
                 .w_full()
-                .p(px(12.0))
+                .p(px(14.0))
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(p.border_hairline)
-                .bg(p.bg_raised)
+                .bg(p.bg_card)
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(10.0))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
+                                .min_w(px(0.0))
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_size(px(13.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(p.text_primary)
                                         .child(srv.name.clone()),
@@ -1844,20 +1905,20 @@ impl AgentDeskView {
                                 .child(
                                     div()
                                         .px(px(6.0))
-                                        .py(px(1.0))
+                                        .py(px(1.5))
                                         .rounded(px(4.0))
-                                        .bg(p.bg_hover)
-                                        .text_size(px(10.0))
+                                        .bg(p.bg_raised)
+                                        .text_size(px(10.5))
                                         .text_color(p.text_muted)
                                         .child(format!("{:?}", srv.transport).to_lowercase()),
                                 )
                                 .child(
                                     div()
                                         .px(px(6.0))
-                                        .py(px(1.0))
+                                        .py(px(1.5))
                                         .rounded(px(4.0))
-                                        .bg(p.bg_hover)
-                                        .text_size(px(10.0))
+                                        .bg(p.bg_raised)
+                                        .text_size(px(10.5))
                                         .text_color(p.text_muted)
                                         .child(srv.scope.as_str()),
                                 ),
@@ -1866,35 +1927,40 @@ impl AgentDeskView {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .flex_shrink_0()
+                                .gap(px(4.0))
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("ext-mcp-test-{}", srv.id)))
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(5.0))
-                                        .border_1()
-                                        .border_color(p.focus_ring)
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(crate::theme::status_tint_for_hex(0x3b82f6, 0.14, p))
+                                        .hover(|s| {
+                                            s.bg(crate::theme::status_tint_for_hex(
+                                                0x3b82f6, 0.22, p,
+                                            ))
+                                        })
                                         .cursor_pointer()
                                         .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
                                         .on_click(cx.listener(move |this, _e, _w, cx| {
                                             this.test_ext_mcp_server(srv_test_id.clone(), cx);
                                         }))
                                         .child(if testing {
-                                            "Đang thử..."
+                                            "Testing..."
                                         } else {
-                                            "Kiểm tra"
+                                            "Test"
                                         }),
                                 )
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("ext-mcp-edit-{}", srv.id)))
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(5.0))
-                                        .border_1()
-                                        .border_color(p.border_strong)
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .hover(|s| s.bg(p.bg_hover))
                                         .cursor_pointer()
                                         .text_xs()
                                         .text_color(p.text_secondary)
@@ -1903,7 +1969,7 @@ impl AgentDeskView {
                                             this.sync_ext_modal_inputs(cx);
                                             cx.notify();
                                         }))
-                                        .child("Sửa"),
+                                        .child("Edit"),
                                 )
                                 .child({
                                     let is_pending_del = self.state.extensions.pending_delete
@@ -1968,7 +2034,7 @@ impl AgentDeskView {
                                                             .detach();
                                                         },
                                                     ))
-                                                    .child("Xác nhận xóa"),
+                                                    .child("Confirm delete"),
                                             )
                                             .child(
                                                 div()
@@ -1988,7 +2054,7 @@ impl AgentDeskView {
                                                         this.state.extensions.pending_delete = None;
                                                         cx.notify();
                                                     }))
-                                                    .child("Hủy"),
+                                                    .child("Cancel"),
                                             )
                                             .into_any_element()
                                     } else {
@@ -1998,21 +2064,23 @@ impl AgentDeskView {
                                                 "ext-mcp-del-{}",
                                                 srv.id
                                             )))
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded(px(5.0))
-                                            .border_1()
-                                            .border_color(p.status_negative_border)
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .hover(|s| {
+                                                s.bg(p.status_negative_surface)
+                                                    .text_color(p.status_negative_ink)
+                                            })
                                             .cursor_pointer()
                                             .text_xs()
-                                            .text_color(p.status_negative_ink)
+                                            .text_color(p.text_muted)
                                             .on_click(cx.listener(move |this, _e, _w, cx| {
                                                 this.state.extensions.pending_delete = Some(
                                                     PendingExtensionDelete::Mcp(arm_id.clone()),
                                                 );
                                                 cx.notify();
                                             }))
-                                            .child("Xóa")
+                                            .child("Delete")
                                             .into_any_element()
                                     }
                                 }),
@@ -2070,7 +2138,7 @@ impl AgentDeskView {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_muted)
-                    .child(format!("MCP phát hiện bên ngoài ({})", externals.len())),
+                    .child(format!("External MCP detected ({})", externals.len())),
             );
             for ext in externals {
                 let id_bg = ext.id.clone();
@@ -2153,7 +2221,7 @@ impl AgentDeskView {
                                     })
                                     .detach();
                                 }))
-                                .child("Nhập"),
+                                .child("Import"),
                         ),
                 );
             }
@@ -2193,13 +2261,13 @@ impl AgentDeskView {
                     .gap(px(8.0))
                     .child(label("Handle (@...)"))
                     .child(input_box(&self.ext_name_input))
-                    .child(label("Tên hiển thị"))
+                    .child(label("Display name"))
                     .child(input_box(&self.ext_title_input))
-                    .child(label("Mô tả"))
+                    .child(label("Description"))
                     .child(input_box(&self.ext_desc_input))
-                    .child(label("Hướng dẫn (Instructions)"))
+                    .child(label("Instructions"))
                     .child(input_box(&self.ext_body_input))
-                    .child(label("Skills ưu tiên (phân tách dấu phẩy)"))
+                    .child(label("Preferred skills (comma-separated)"))
                     .child(input_box(&self.ext_skills_input))
                     .child(
                         div()
@@ -2235,9 +2303,9 @@ impl AgentDeskView {
                                         cx.notify();
                                     }))
                                     .child(if d.permission_mode == "read_only" {
-                                        "Quyền: Chỉ đọc"
+                                        "Permissions: Read-only"
                                     } else {
-                                        "Quyền: Mặc định"
+                                        "Permissions: Default"
                                     }),
                             )
                             .child(
@@ -2254,15 +2322,15 @@ impl AgentDeskView {
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.save_ext_subagent(cx);
                                     }))
-                                    .child("Lưu Subagent"),
+                                    .child("Save Subagent"),
                             ),
                     );
                 b = b.child(render_sync_target_toggles(d.sync_targets, "sub", p, cx));
                 (
                     if d.editing_id.is_some() {
-                        "Sửa Custom Subagent"
+                        "Edit Custom Subagent"
                     } else {
-                        "Tạo Custom Subagent"
+                        "New Custom Subagent"
                     },
                     b,
                 )
@@ -2276,9 +2344,9 @@ impl AgentDeskView {
                         .child(input_box(&self.ext_name_input));
                 }
                 b = b
-                    .child(label("Mô tả"))
+                    .child(label("Description"))
                     .child(input_box(&self.ext_desc_input))
-                    .child(label("Nội dung SKILL.md"))
+                    .child(label("SKILL.md content"))
                     .child(input_box(&self.ext_body_input))
                     .child(render_model_binding_mode_row(
                         &d.model_binding,
@@ -2286,7 +2354,7 @@ impl AgentDeskView {
                         p,
                         cx,
                     ))
-                    .child(label("Model ID (khi chọn Cố định)"))
+                    .child(label("Model ID (when Pinned)"))
                     .child(input_box(&self.ext_skills_input))
                     .child(
                         div()
@@ -2302,13 +2370,13 @@ impl AgentDeskView {
                             .on_click(cx.listener(|this, _e, _w, cx| {
                                 this.save_ext_skill(cx);
                             }))
-                            .child("Lưu Skill"),
+                            .child("Save Skill"),
                     );
                 (
                     if d.editing_path.is_some() {
-                        "Sửa SKILL.md"
+                        "Edit SKILL.md"
                     } else {
-                        "Tạo Skill mới"
+                        "New Skill"
                     },
                     b,
                 )
@@ -2325,7 +2393,7 @@ impl AgentDeskView {
                         p,
                         cx,
                     ))
-                    .child(label("Model ID (khi chọn Cố định)"))
+                    .child(label("Model ID (when Pinned)"))
                     .child(input_box(&self.ext_skills_input))
                     .child(
                         div()
@@ -2341,7 +2409,7 @@ impl AgentDeskView {
                             .on_click(cx.listener(|this, _e, _w, cx| {
                                 this.save_ext_skill_overlay(cx);
                             }))
-                            .child("Lưu Model Binding"),
+                            .child("Save Model Binding"),
                     );
                 ("Model Binding cho Skill", b)
             }
@@ -2350,7 +2418,7 @@ impl AgentDeskView {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .child(label("Slug mới"))
+                    .child(label("New slug"))
                     .child(input_box(&self.ext_name_input))
                     .child(
                         div()
@@ -2366,9 +2434,9 @@ impl AgentDeskView {
                             .on_click(cx.listener(|this, _e, _w, cx| {
                                 this.submit_ext_duplicate_skill(cx);
                             }))
-                            .child("Nhân bản Skill"),
+                            .child("Duplicate Skill"),
                     );
-                ("Nhân bản Skill", b)
+                ("Duplicate Skill", b)
             }
             ExtensionsModalKind::McpEditor => {
                 let d = &ext.mcp_draft;
@@ -2376,7 +2444,7 @@ impl AgentDeskView {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .child(label("Tên server"))
+                    .child(label("Server name"))
                     .child(input_box(&self.ext_name_input))
                     .child(
                         div()
@@ -2435,16 +2503,16 @@ impl AgentDeskView {
                     .child(input_box(&self.ext_title_input));
                 if d.transport == MCPTransport::Stdio {
                     b = b
-                        .child(label("Args (phân tách khoảng trắng)"))
+                        .child(label("Args (space-separated)"))
                         .child(input_box(&self.ext_desc_input));
                 }
                 b = b
-                    .child(label("Mô tả"))
+                    .child(label("Description"))
                     .child(input_box(&self.ext_body_input))
                     .child(label(if d.transport == MCPTransport::Stdio {
-                        "Thêm Env (KEY / VALUE)"
+                        "Add Env (KEY / VALUE)"
                     } else {
-                        "Thêm Header (KEY / VALUE)"
+                        "Add Header (KEY / VALUE)"
                     }))
                     .child(
                         div()
@@ -2518,9 +2586,9 @@ impl AgentDeskView {
                                         this.test_ext_mcp_draft(cx);
                                     }))
                                     .child(if ext.draft_testing {
-                                        "Đang thử..."
+                                        "Testing..."
                                     } else {
-                                        "Thử kết nối nháp"
+                                        "Test connection"
                                     }),
                             )
                             .child(
@@ -2537,7 +2605,7 @@ impl AgentDeskView {
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.save_ext_mcp(cx);
                                     }))
-                                    .child("Lưu MCP"),
+                                    .child("Save MCP"),
                             ),
                     );
                 if let Some(res) = &ext.draft_test_result {
@@ -2545,9 +2613,9 @@ impl AgentDeskView {
                 }
                 (
                     if d.editing_id.is_some() {
-                        "Sửa MCP Server"
+                        "Edit MCP Server"
                     } else {
-                        "Thêm MCP Server"
+                        "Add MCP Server"
                     },
                     b,
                 )
@@ -2557,9 +2625,7 @@ impl AgentDeskView {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .child(label(
-                        "Dán JSON / JSONC (mcpServers, mcp, hoặc map trực tiếp)",
-                    ))
+                    .child(label("Paste JSON / JSONC (mcpServers, mcp, or direct map)"))
                     .child(input_box(&self.ext_desc_input))
                     .child(
                         div()
@@ -2579,7 +2645,7 @@ impl AgentDeskView {
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.submit_ext_import_json(true, cx);
                                     }))
-                                    .child("Xem trước"),
+                                    .child("Preview"),
                             )
                             .child(
                                 div()
@@ -2595,7 +2661,7 @@ impl AgentDeskView {
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.submit_ext_import_json(false, cx);
                                     }))
-                                    .child("Nhập vào hệ thống"),
+                                    .child("Import MCPs"),
                             ),
                     );
                 for srv in &ext.mcp_import_draft.preview {
@@ -2606,7 +2672,7 @@ impl AgentDeskView {
                             .child(format!("• {} ({:?})", srv.name, srv.transport)),
                     );
                 }
-                ("Nhập MCP từ JSON / JSONC", b)
+                ("Import MCP from JSON / JSONC", b)
             }
             ExtensionsModalKind::None => return None,
         };
@@ -3432,9 +3498,9 @@ fn render_model_binding_mode_row(
 ) -> Div {
     let mut row = div().flex().flex_wrap().gap(px(6.0));
     for (mode, label) in [
-        (ExtensionModelMode::Inherit, "Kế thừa"),
+        (ExtensionModelMode::Inherit, "Inherit"),
         (ExtensionModelMode::PerAgent, "Theo CLI"),
-        (ExtensionModelMode::Pinned, "Cố định"),
+        (ExtensionModelMode::Pinned, "Pinned"),
     ] {
         let active = binding.mode == mode;
         row = row.child(
@@ -3557,9 +3623,9 @@ fn render_probe_result_panel(res: &MCPTestResult, p: &ThemeTokens) -> Div {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(ink)
                 .child(if res.ok {
-                    "Kết nối thành công"
+                    "Connection succeeded"
                 } else {
-                    "Kiểm tra thất bại"
+                    "Connection test failed"
                 })
                 .child(format!("{} ms", res.duration_ms)),
         );

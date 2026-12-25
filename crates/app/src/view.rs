@@ -841,7 +841,7 @@ fn should_refresh_diff_after_acp_event(
     current_selected_id: Option<&str>,
     completed_session_id: Option<&str>,
 ) -> bool {
-    if *chat_view_mode != ChatViewMode::Diff {
+    if !matches!(chat_view_mode, ChatViewMode::Diff | ChatViewMode::Chat) {
         return false;
     }
     let active_turn_completed =
@@ -893,7 +893,7 @@ fn should_refresh_diff_after_metadata_mutation(
     current_selected_id: Option<&str>,
     invalidated_session_id: Option<&str>,
 ) -> bool {
-    if *chat_view_mode != ChatViewMode::Diff || is_draft {
+    if !matches!(chat_view_mode, ChatViewMode::Diff | ChatViewMode::Chat) || is_draft {
         return false;
     }
     let selection_changed = prev_selected_id != current_selected_id;
@@ -2851,7 +2851,7 @@ impl AgentDeskView {
         let pm_default_ws_input =
             make_wf_modal_input("/Users/dev/Documents/my-project...", true, cx);
         let gf_comment_input = make_wf_modal_input(
-            "Viết bình luận hoặc phản hồi review cho PR / MR...",
+            "Write a comment or review feedback for this PR / MR...",
             false,
             cx,
         );
@@ -2891,7 +2891,7 @@ impl AgentDeskView {
             let nav_weak = cx.entity().downgrade();
             cx.new(|cx| {
                 let mut input = ComposerView::new(
-                    "Tìm nhánh đích...",
+                    "Search target branch...",
                     move |_query, _window, cx| {
                         let _ = submit_weak.update(cx, |this, cx| {
                             this.confirm_gitforge_cherry_pick(cx);
@@ -2934,7 +2934,7 @@ impl AgentDeskView {
         let gf_create_repo_name_input =
             make_wf_modal_input("Tên repository mới (VD: my-service)...", true, cx);
         let gf_create_repo_desc_input = make_wf_modal_input("Mô tả ngắn (tuỳ chọn)...", true, cx);
-        let ext_search_input = make_wf_modal_input("Tìm kiếm Extensions...", true, cx);
+        let ext_search_input = make_wf_modal_input("Search Extensions...", true, cx);
         let ext_name_input = make_wf_modal_input("Handle / Slug / Tên...", true, cx);
         let ext_title_input = make_wf_modal_input("Tên hiển thị / Command / URL...", true, cx);
         let ext_desc_input = make_wf_modal_input("Mô tả / Args / JSON...", false, cx);
@@ -4900,9 +4900,14 @@ impl AgentDeskView {
             self.chat_list.splice(range, count);
         }
 
-        if self.state.chat_view_mode == ChatViewMode::Diff {
+        if matches!(
+            self.state.chat_view_mode,
+            ChatViewMode::Diff | ChatViewMode::Chat
+        ) {
             let selection_changed = prev_selected_id != self.state.selected_session_id;
-            self.sync_diff_list(selection_changed);
+            if self.state.chat_view_mode == ChatViewMode::Diff {
+                self.sync_diff_list(selection_changed);
+            }
             if selection_changed
                 && self.state.new_session_draft.is_none()
                 && let Some(active_id) = self.state.selected_session_id.clone()
@@ -21098,11 +21103,21 @@ impl Render for AgentDeskView {
         }
         let mut columns = div().flex().flex_row().flex_1().min_h(px(0.0)).w_full();
 
-        // Column 1 — resizable sidebar (spec §4.5/§4.6) with crisp enter/exit slide.
-        if crate::motion::should_render_sidebar(
-            self.state.sidebar_collapsed,
-            &self.sidebar_transition,
-        ) {
+        let is_tool_screen = matches!(
+            self.state.chat_view_mode,
+            ChatViewMode::Workflows
+                | ChatViewMode::PullRequests
+                | ChatViewMode::Extensions
+                | ChatViewMode::Features
+        );
+
+        // Column 1 — resizable sidebar (hidden on full-width tool screens).
+        if !is_tool_screen
+            && crate::motion::should_render_sidebar(
+                self.state.sidebar_collapsed,
+                &self.sidebar_transition,
+            )
+        {
             if self.sidebar_transition.is_animating() && self.column_drag.is_none() {
                 let tr = self.sidebar_transition;
                 let inner_w = match tr.phase {
@@ -21157,13 +21172,6 @@ impl Render for AgentDeskView {
             }
         }
 
-        let is_tool_screen = matches!(
-            self.state.chat_view_mode,
-            ChatViewMode::Workflows
-                | ChatViewMode::PullRequests
-                | ChatViewMode::Extensions
-                | ChatViewMode::Features
-        );
         let is_split_active = !is_tool_screen
             && self.state.new_session_draft.is_none()
             && self
@@ -21859,18 +21867,31 @@ mod tests {
 
     #[test]
     fn should_refresh_diff_after_acp_event_ignores_inactive_sessions_and_chat_mode() {
-        // Never refresh when in Chat mode.
-        assert!(!should_refresh_diff_after_acp_event(
+        // Refresh in Chat mode when active session completes or selection changes (for bottom bar stats).
+        assert!(should_refresh_diff_after_acp_event(
             &ChatViewMode::Chat,
             Some("s1"),
             Some("s1"),
             Some("s1"),
         ));
-        assert!(!should_refresh_diff_after_acp_event(
+        assert!(should_refresh_diff_after_acp_event(
             &ChatViewMode::Chat,
             Some("s1"),
             Some("s2"),
             None,
+        ));
+        // Still ignore inactive sessions and tool views.
+        assert!(!should_refresh_diff_after_acp_event(
+            &ChatViewMode::Chat,
+            Some("s1"),
+            Some("s1"),
+            Some("s2"),
+        ));
+        assert!(!should_refresh_diff_after_acp_event(
+            &ChatViewMode::Workflows,
+            Some("s1"),
+            Some("s1"),
+            Some("s1"),
         ));
 
         // Inactive session TurnCompleted while viewing s1 -> false (preserves scroll).
@@ -22148,8 +22169,15 @@ mod tests {
 
     #[test]
     fn metadata_diff_refresh_covers_active_move_invalidation_and_delete_selection_switch() {
-        assert!(!should_refresh_diff_after_metadata_mutation(
+        assert!(should_refresh_diff_after_metadata_mutation(
             &ChatViewMode::Chat,
+            false,
+            Some("s1"),
+            Some("s2"),
+            Some("s1"),
+        ));
+        assert!(!should_refresh_diff_after_metadata_mutation(
+            &ChatViewMode::Workflows,
             false,
             Some("s1"),
             Some("s2"),

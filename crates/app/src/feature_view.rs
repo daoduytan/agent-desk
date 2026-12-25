@@ -1571,6 +1571,7 @@ impl AgentDeskView {
         let toolbar = self.render_features_toolbar(filtered.len(), active_name.as_deref(), p, cx);
 
         let mut root = div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1693,14 +1694,10 @@ impl AgentDeskView {
 
         root = root.child(toolbar);
 
-        if ui.new_modal_open {
-            root = root.child(self.render_new_feature_panel(p, cx));
-        }
-
         let master_list = self.render_feature_master_list(&filtered, p, cx);
         let detail_pane = self.render_feature_detail_pane(p, cx);
 
-        root.child(
+        let mut root = root.child(
             div()
                 .flex_1()
                 .min_h(px(0.0))
@@ -1709,7 +1706,39 @@ impl AgentDeskView {
                 .flex_row()
                 .child(master_list)
                 .child(detail_pane),
-        )
+        );
+
+        if ui.new_modal_open {
+            root = root.child(
+                div()
+                    .id("feat-new-modal-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .w_full()
+                    .h_full()
+                    .bg(crate::theme::modal_backdrop_color(self.state.theme.mode, p))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if this.state.features.open_menu != FeatureMenuState::None {
+                                this.state.features.close_menu();
+                            } else {
+                                this.state.features.new_modal_open = false;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(self.render_new_feature_panel(p, cx)),
+            );
+        }
+
+        root
     }
 
     fn render_features_header(
@@ -2342,18 +2371,19 @@ impl AgentDeskView {
 
         div()
             .id("feat-new-panel")
-            .mx(px(16.0))
-            .mt(px(10.0))
-            .max_h(px(520.0))
+            .w(px(640.0))
+            .max_w_full()
+            .max_h(px(640.0))
             .overflow_y_scroll()
-            .p(px(14.0))
-            .rounded(px(10.0))
+            .p(px(18.0))
+            .rounded(px(12.0))
             .border_1()
             .border_color(p.border_strong)
             .bg(p.bg_card)
+            .shadow_lg()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(12.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -2362,7 +2392,7 @@ impl AgentDeskView {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .text_size(px(14.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
                             .child("New Feature"),

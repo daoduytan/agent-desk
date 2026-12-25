@@ -50,6 +50,11 @@ const THINKING_PREVIEW_MAX_CHARS: usize = 80;
 const TOOL_LABEL_MAX_CHARS: usize = 104;
 /// Maximum reading width for centered rows in the chat stream (matches composer bar).
 const CHAT_COLUMN_MAX_WIDTH: f32 = 860.0;
+const CHAT_TOC_MIN_PANEL_WIDTH_PX: f32 = 760.0;
+
+fn should_show_chat_toc(available_width: f32, entry_count: usize) -> bool {
+    entry_count >= 2 && available_width >= CHAT_TOC_MIN_PANEL_WIDTH_PX
+}
 /// Distance in pixels from the bottom of the stream before showing the ScrollToBottom FAB.
 pub const SCROLL_TO_BOTTOM_THRESHOLD_PX: f32 = 120.0;
 /// Distance in pixels from the top of the stream that triggers smooth auto-loading of older messages.
@@ -1609,7 +1614,7 @@ impl AgentDeskView {
             && let Some(messages) = self.state.messages_by_session.get(&sess.id)
         {
             let toc_entries = build_chat_toc_entries(&self.chat_rows, messages);
-            if toc_entries.len() >= 2 {
+            if should_show_chat_toc(available_width, toc_entries.len()) {
                 body_container =
                     body_container.child(self.render_chat_toc_rail(toc_entries, p, cx));
             }
@@ -5525,6 +5530,15 @@ mod tests {
             "first line"
         );
         assert_eq!(format_tool_step_label("", "", "   "), "Tool step");
+    }
+
+    #[test]
+    fn should_show_chat_toc_hides_when_panel_is_narrow() {
+        assert!(!should_show_chat_toc(640.0, 5));
+        assert!(!should_show_chat_toc(759.0, 5));
+        assert!(!should_show_chat_toc(900.0, 1));
+        assert!(should_show_chat_toc(760.0, 2));
+        assert!(should_show_chat_toc(1024.0, 5));
     }
 
     #[test]

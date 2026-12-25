@@ -26,9 +26,9 @@ impl GitForgePrStateFilter {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Open => "Đang mở",
-            Self::Merged => "Đã merge",
-            Self::All => "Tất cả",
+            Self::Open => "Open",
+            Self::Merged => "Merged",
+            Self::All => "All",
         }
     }
 }
@@ -281,13 +281,13 @@ pub fn default_merge_methods(provider: GitProvider) -> Vec<String> {
 /// Checks whether quick-merging `pr` should be enabled in the UI.
 pub fn can_quick_merge_pr(pr: &PullRequestSummary) -> Result<(), &'static str> {
     if !pr.state.eq_ignore_ascii_case("open") {
-        return Err("PR/MR không còn mở");
+        return Err("PR/MR is no longer open");
     }
     if pr.draft {
-        return Err("Không thể merge bản nháp (Draft)");
+        return Err("Cannot merge a draft PR/MR");
     }
     if pr.mergeable.eq_ignore_ascii_case("conflicting") {
-        return Err("Đang có xung đột (Conflict)");
+        return Err("Has merge conflicts");
     }
     Ok(())
 }
@@ -331,6 +331,90 @@ pub fn pr_number_prefix(provider: GitProvider) -> &'static str {
         GitProvider::Gitlab => "!",
         GitProvider::Github => "#",
     }
+}
+
+/// Returns the short repository name (segment after the last `'/'`) for compact UI labels.
+pub fn short_repo_name(full_name: &str) -> &str {
+    let trimmed = full_name.trim().trim_end_matches('/');
+    trimmed
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+}
+
+/// Extracts a 1-character uppercase initial from an author handle/name for compact avatars.
+pub fn author_initial(author: &str) -> String {
+    let trimmed = author.trim().trim_start_matches('@');
+    trimmed
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+/// Normalizes PR/MR markdown bodies coming from GitHub/GitLab APIs:
+/// converts HTML `<br>`, `<br/>`, `<br />` tags (case-insensitive) into newlines
+/// and ensures list items like `\n- item` or `\n* item` render cleanly in Markdown.
+pub fn normalize_pr_body_markdown(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let lower = raw.to_ascii_lowercase();
+    let bytes = raw.as_bytes();
+    let lbytes = lower.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if lbytes[i] == b'<' {
+            // Check for <br>, <br/>, <br />, etc.
+            if lbytes[i..].starts_with(b"<br") {
+                let mut j = i + 3;
+                while j < lbytes.len() && (lbytes[j] == b' ' || lbytes[j] == b'\t') {
+                    j += 1;
+                }
+                if j < lbytes.len() && lbytes[j] == b'/' {
+                    j += 1;
+                    while j < lbytes.len() && (lbytes[j] == b' ' || lbytes[j] == b'\t') {
+                        j += 1;
+                    }
+                }
+                if j < lbytes.len() && lbytes[j] == b'>' {
+                    out.push('\n');
+                    i = j + 1;
+                    continue;
+                }
+            }
+            // Strip HTML comments <!-- ... -->
+            if lbytes[i..].starts_with(b"<!--")
+                && let Some(end) = lower[i + 4..].find("-->")
+            {
+                i = i + 4 + end + 3;
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // Collapse excessive blank lines (3+ consecutive newlines -> 2).
+    let mut cleaned = String::with_capacity(out.len());
+    let mut newline_run = 0usize;
+    for ch in out.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' {
+            newline_run = newline_run.saturating_add(1);
+            if newline_run <= 2 {
+                cleaned.push('\n');
+            }
+        } else {
+            newline_run = 0;
+            cleaned.push(ch);
+        }
+    }
+
+    cleaned.trim().to_string()
 }
 
 #[cfg(test)]
@@ -462,6 +546,29 @@ mod tests {
                     "gitlab.corp.local".to_string(),
                 ]
             )
+        );
+    }
+
+    #[test]
+    fn short_repo_name_and_author_initial_extract_compact_labels() {
+        assert_eq!(
+            short_repo_name("hilab-2026/hilab-2006-web"),
+            "hilab-2006-web"
+        );
+        assert_eq!(short_repo_name("group/sub/repo/"), "repo");
+        assert_eq!(short_repo_name("solo-repo"), "solo-repo");
+        assert_eq!(author_initial("@jamesduy"), "J");
+        assert_eq!(author_initial("hungp"), "H");
+        assert_eq!(author_initial("  "), "?");
+    }
+
+    #[test]
+    fn normalize_pr_body_markdown_converts_br_tags_and_strips_comments() {
+        let raw = "**Gộp MR**<br><br>**Quan trọng:** sửa lỗi.<br />- mục 1<BR>- mục 2<!-- hidden --><br><br><br>Xong.";
+        let got = normalize_pr_body_markdown(raw);
+        assert_eq!(
+            got,
+            "**Gộp MR**\n\n**Quan trọng:** sửa lỗi.\n- mục 1\n- mục 2\n\nXong."
         );
     }
 }

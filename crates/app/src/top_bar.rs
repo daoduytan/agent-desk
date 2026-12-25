@@ -114,7 +114,7 @@ pub fn build_top_bar_nav_tabs(input: TopBarNavInput) -> [TopBarTabItem; 5] {
     [
         TopBarTabItem {
             id: TopBarTabId::Chat,
-            label: "Chat",
+            label: "Conversation",
             icon: IconName::MessageSquare,
             active: chat_active,
             dot: ToolDotKind::None,
@@ -412,7 +412,13 @@ mod tests {
         );
         assert_eq!(
             tabs.iter().map(|t| t.label).collect::<Vec<_>>(),
-            vec!["Chat", "Features", "Workflows", "PR / MR", "Extensions"]
+            vec![
+                "Conversation",
+                "Features",
+                "Workflows",
+                "PR / MR",
+                "Extensions"
+            ]
         );
         assert_eq!(
             tabs.iter().map(|t| t.icon).collect::<Vec<_>>(),
