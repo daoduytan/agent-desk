@@ -17,6 +17,7 @@ use agent_desk_core::models::{
 use agent_desk_core::questions::{
     AskQuestionItem, extract_questions_from_message, split_recommended_option,
 };
+use agent_desk_core::reply_suggestions::ReplySuggestionResult;
 use agent_desk_core::streaming::{StreamingBlock, StreamingToolCall, streaming_tool_group_badges};
 use agent_desk_core::workflow::WorkflowRunStatus;
 use gpui::{
@@ -872,6 +873,86 @@ fn themed_empty_card(msg: &'static str, p: &ThemeTokens) -> Div {
 }
 
 impl AgentDeskView {
+    fn render_reply_suggestion_bar(
+        &self,
+        session_id: &str,
+        message_key: String,
+        result: &ReplySuggestionResult,
+        p: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut row = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .px(px(16.0))
+            .pt(px(6.0))
+            .pb(px(2.0));
+
+        let mut chips = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .min_w(px(0.0))
+            .flex_1();
+
+        for (idx, item) in result.suggestions.iter().enumerate() {
+            let text = item.text.clone();
+            let label = item.label.clone();
+            let id_str = format!("reply-suggestion-chip-{idx}");
+            chips = chips.child(
+                div()
+                    .id(SharedString::from(id_str))
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .hover(|s| s.border_color(p.link_ink).bg(p.bg_hover))
+                    .text_size(px(12.0))
+                    .text_color(p.text_primary)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.submit_prompt(text.clone(), window, cx);
+                    }))
+                    .child(label),
+            );
+        }
+
+        let sid = session_id.to_string();
+        let dismiss_btn = div()
+            .id("reply-suggestion-dismiss")
+            .cursor_pointer()
+            .flex_shrink_0()
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded(px(6.0))
+            .text_size(px(12.0))
+            .text_color(p.text_muted)
+            .hover(|s| s.bg(p.bg_hover).text_color(p.text_primary))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.state
+                    .dismiss_reply_suggestions(&sid, message_key.clone());
+                cx.notify();
+            }))
+            .child("×");
+
+        row = row.child(chips).child(dismiss_btn);
+        row
+    }
+
     pub(crate) fn render_chat(
         &self,
         now_ms: i64,
@@ -1577,6 +1658,30 @@ impl AgentDeskView {
             let composer_pane_width = diff_split_widths
                 .map(|(left_w, _)| left_w)
                 .unwrap_or(available_width);
+            if let Some(sess) = active_session {
+                let composer_draft_empty = self.composer.read(cx).content().trim().is_empty()
+                    && self.state.workflows.attach.is_none()
+                    && self.state.active_pending_quote().is_none()
+                    && crate::view::composer_attachment_items_for_state(&self.state).is_empty();
+                let session_msgs = self
+                    .state
+                    .messages_by_session
+                    .get(&sess.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if let Some((msg_key, suggestion_result)) = self
+                    .state
+                    .active_reply_suggestions(sess, session_msgs, composer_draft_empty)
+                {
+                    col = col.child(self.render_reply_suggestion_bar(
+                        &sess.id,
+                        msg_key,
+                        &suggestion_result,
+                        p,
+                        cx,
+                    ));
+                }
+            }
             col = col.child(self.render_composer_bar(composer_pane_width, window, cx));
             col.on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.handle_external_file_drop(paths.paths(), cx);

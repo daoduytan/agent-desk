@@ -44,6 +44,9 @@ use agent_desk_core::models::{
 use agent_desk_core::questions::{
     AskQuestionAnswer, AskQuestionItem, format_ask_question_answers_summary,
 };
+use agent_desk_core::reply_suggestions::{
+    ReplySuggestionResult, get_reply_suggestions_for_messages,
+};
 use agent_desk_core::skills::{SkillInfo, skills_for_workspace};
 use agent_desk_core::spotlight::{normalize_search_text, score_spotlight_match};
 use agent_desk_core::streaming::{StreamingBlock, apply_streaming_update};
@@ -1184,6 +1187,8 @@ pub struct WorkspaceState {
     streaming_pending_thinking_break: HashSet<String>,
     pub pending_permissions: HashMap<String, PendingPermissionInfo>,
     pub question_drafts: HashMap<String, QuestionWizardDraft>,
+    /// Per-session dismissed reply-suggestion message key (`session_id -> "{session_id}:{msg_id}:{step_index}"`).
+    pub dismissed_reply_suggestion_keys: HashMap<String, String>,
     pub auto_approve: AutoApproveConfig,
     pub synthetic_sessions: HashMap<String, Session>,
     pub session_errors: HashMap<String, String>,
@@ -1329,6 +1334,7 @@ impl WorkspaceState {
             streaming_pending_thinking_break: HashSet::new(),
             pending_permissions: HashMap::new(),
             question_drafts: HashMap::new(),
+            dismissed_reply_suggestion_keys: HashMap::new(),
             auto_approve: AutoApproveConfig::default(),
             synthetic_sessions: HashMap::new(),
             session_errors: HashMap::new(),
@@ -3841,6 +3847,75 @@ impl WorkspaceState {
     /// Returns `true` when any active workflow run references `session_id`.
     pub fn has_active_workflow_for_session(&self, session_id: &str) -> bool {
         self.workflows.has_active_for_session(session_id)
+    }
+
+    /// Stable message key for per-message reply-suggestion dismissal.
+    pub fn reply_suggestion_message_key(session_id: &str, msg: &ChatMessage) -> String {
+        format!("{session_id}:{}:{}", msg.id, msg.step_index)
+    }
+
+    /// Marks reply suggestions as dismissed for `message_key` within `session_id`.
+    pub fn dismiss_reply_suggestions(&mut self, session_id: &str, message_key: String) {
+        self.dismissed_reply_suggestion_keys
+            .insert(session_id.to_string(), message_key);
+    }
+
+    /// Returns `true` if reply suggestions are dismissed for `message_key`.
+    pub fn is_reply_suggestions_dismissed(&self, session_id: &str, message_key: &str) -> bool {
+        self.dismissed_reply_suggestion_keys
+            .get(session_id)
+            .is_some_and(|saved| saved == message_key)
+    }
+
+    /// Computes eligible reply suggestions for the active session, enforcing all visibility guards.
+    pub fn active_reply_suggestions(
+        &self,
+        session: &Session,
+        messages: &[ChatMessage],
+        composer_draft_empty: bool,
+    ) -> Option<(String, ReplySuggestionResult)> {
+        if matches!(self.chat_view_mode, ChatViewMode::Subagent { .. }) {
+            return None;
+        }
+        if self.new_session_draft.is_some() || !composer_draft_empty {
+            return None;
+        }
+        if self.effective_session_status(session) != SessionStatus::Idle {
+            return None;
+        }
+        if self.waiting_subagents_hints.contains(&session.id)
+            || self.pending_permissions.contains_key(&session.id)
+            || self.dispatching_manual_sessions.contains(&session.id)
+            || self.prompt_mention_popup.is_open()
+        {
+            return None;
+        }
+        if self.composer_eligibility() != ComposerEligibility::Enabled {
+            return None;
+        }
+        if self
+            .active_workflow_for_session(&session.id)
+            .is_some_and(|wf| wf.status == WorkflowRunStatus::WaitingCheckpoint)
+        {
+            return None;
+        }
+        if self
+            .queued_prompts
+            .get(&session.id)
+            .is_some_and(|q| !q.is_empty())
+        {
+            return None;
+        }
+        let last = messages.last()?;
+        let key = Self::reply_suggestion_message_key(&session.id, last);
+        if self.is_reply_suggestions_dismissed(&session.id, &key) {
+            return None;
+        }
+        let result = get_reply_suggestions_for_messages(messages)?;
+        if result.suggestions.is_empty() {
+            return None;
+        }
+        Some((key, result))
     }
 
     /// Returns `true` when `session_id` is currently executing an active `agent_prompt` workflow step.
@@ -19490,5 +19565,131 @@ mod tests {
 
         state.new_session_draft = Some(NewSessionDraft::default());
         assert_eq!(state.active_context_usage(), None);
+    }
+
+    #[test]
+    fn dismiss_reply_suggestions_only_hides_matching_message_key() {
+        let mut sess = Session::default();
+        sess.id = "sess-rs-1".to_string();
+        sess.workspace_path = "/tmp/ws".to_string();
+        sess.agent_type = AgentType::Antigravity;
+        sess.status = SessionStatus::Idle;
+        let mut snap = WorkspaceSnapshot::default();
+        snap.sessions = vec![sess.clone()];
+        let mut state = WorkspaceState::new(snap);
+        let msg1 = ChatMessage {
+            id: "m1".to_string(),
+            session_id: sess.id.clone(),
+            step_index: 3,
+            role: "assistant".to_string(),
+            content: "Should I commit?".to_string(),
+            ..ChatMessage::default()
+        };
+        let key1 = WorkspaceState::reply_suggestion_message_key(&sess.id, &msg1);
+        assert_eq!(key1, format!("{}:m1:3", sess.id));
+        assert!(!state.is_reply_suggestions_dismissed(&sess.id, &key1));
+
+        state.dismiss_reply_suggestions(&sess.id, key1.clone());
+        assert!(state.is_reply_suggestions_dismissed(&sess.id, &key1));
+
+        let msg2 = ChatMessage {
+            id: "m2".to_string(),
+            step_index: 4,
+            ..msg1
+        };
+        let key2 = WorkspaceState::reply_suggestion_message_key(&sess.id, &msg2);
+        assert!(!state.is_reply_suggestions_dismissed(&sess.id, &key2));
+    }
+
+    #[test]
+    fn active_reply_suggestions_respects_visibility_guards() {
+        let mut sess = Session::default();
+        sess.id = "sess-rs-2".to_string();
+        sess.workspace_path = "/tmp/ws".to_string();
+        sess.agent_type = AgentType::Antigravity;
+        sess.status = SessionStatus::Idle;
+        let mut snap = WorkspaceSnapshot::default();
+        snap.sessions = vec![sess.clone()];
+        let mut state = WorkspaceState::new(snap);
+        state.selected_session_id = Some(sess.id.clone());
+        let messages = vec![ChatMessage {
+            id: "m1".to_string(),
+            session_id: sess.id.clone(),
+            step_index: 1,
+            role: "assistant".to_string(),
+            content: "Should I run the tests?".to_string(),
+            ..ChatMessage::default()
+        }];
+
+        // Eligible idle state
+        let (key, res) = state
+            .active_reply_suggestions(&sess, &messages, true)
+            .expect("expected reply suggestions");
+        assert_eq!(res.suggestions.len(), 2);
+
+        // Non-empty draft hides suggestions
+        assert!(
+            state
+                .active_reply_suggestions(&sess, &messages, false)
+                .is_none()
+        );
+
+        // Queued prompt hides suggestions
+        state
+            .queued_prompts
+            .entry(sess.id.clone())
+            .or_default()
+            .push_back(QueuedPrompt {
+                id: 1,
+                prompt: "later".to_string(),
+                agent_type: None,
+                model: None,
+                attachments: Vec::new(),
+            });
+        assert!(
+            state
+                .active_reply_suggestions(&sess, &messages, true)
+                .is_none()
+        );
+        state.queued_prompts.clear();
+
+        // Pending permission hides suggestions
+        state.pending_permissions.insert(
+            sess.id.clone(),
+            PendingPermissionInfo {
+                id: "perm-1".to_string(),
+                session_id: sess.id.clone(),
+                tool_name: "run_command".to_string(),
+                summary: "cargo test".to_string(),
+                args_json: "{}".to_string(),
+                created_at_ms: 1_000,
+                questions: Vec::new(),
+                parent_session_id: None,
+                subagent_name: None,
+            },
+        );
+        assert!(
+            state
+                .active_reply_suggestions(&sess, &messages, true)
+                .is_none()
+        );
+        state.pending_permissions.clear();
+
+        // Running status hides suggestions
+        let mut running = sess.clone();
+        running.status = SessionStatus::Running;
+        assert!(
+            state
+                .active_reply_suggestions(&running, &messages, true)
+                .is_none()
+        );
+
+        // Dismissed hides only that key
+        state.dismiss_reply_suggestions(&sess.id, key);
+        assert!(
+            state
+                .active_reply_suggestions(&sess, &messages, true)
+                .is_none()
+        );
     }
 }
