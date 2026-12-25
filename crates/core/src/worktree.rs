@@ -411,6 +411,20 @@ fn git_failure(op: &str, output: &Output) -> CoreError {
     CoreError::Git(format!("git {op} failed: {detail}"))
 }
 
+/// Returns the unified git diff comparing `base_branch` to `feature_branch` without mutating
+/// the repository working tree or checking out either branch.
+pub fn diff_feature_against_base(
+    repo_root: &Path,
+    base_branch: &str,
+    feature_branch: &str,
+) -> Result<String, CoreError> {
+    validate_branch_name(base_branch)?;
+    validate_branch_name(feature_branch)?;
+    let range = format!("{base_branch}..{feature_branch}");
+    let out = run_git_checked(repo_root, &["diff", &range])?;
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,5 +633,19 @@ mod tests {
         assert!(active_dir.exists());
         assert!(!orphan_dir.exists());
         assert!(foreign_dir.exists());
+    }
+
+    #[test]
+    fn test_diff_feature_against_base_returns_unified_diff() {
+        let repo = TempGitRepo::new("diff-base");
+        ensure_feature_branch(repo.path(), "feat/diff-test").unwrap();
+        let integration =
+            prepare_integration_worktree(repo.path(), "run-diff-1", "feat/diff-test").unwrap();
+        fs::write(integration.path.join("hello.txt"), "hello world\n").unwrap();
+        assert!(commit_all_if_dirty(&integration.path, "add hello").unwrap());
+
+        let diff = diff_feature_against_base(repo.path(), "main", "feat/diff-test").unwrap();
+        assert!(diff.contains("hello.txt"));
+        assert!(diff.contains("+hello world"));
     }
 }

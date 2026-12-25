@@ -17,9 +17,7 @@ import {
   AUTONOMY_LEVEL_OPTIONS,
   MAX_FEATURE_TITLE_CHARS,
   autonomyLevelDescription,
-  isDefaultExecutionPolicy,
   normalizeExecutionPolicy,
-  updateFeaturePolicy,
   validateNewFeatureDraft,
   type AutonomyLevel,
   type WorkflowTemplateWithPolicy,
@@ -204,6 +202,10 @@ export function FeatureCreateSheet({
     try {
       const trimmedTitle = title.trim();
       const trimmedModel = model.trim();
+      const desiredPolicy = normalizeExecutionPolicy({
+        ...(selectedTemplate?.executionPolicy ?? {}),
+        autonomyLevel,
+      });
       const created = await createFeature({
         workspacePath: workspacePath.trim(),
         projectName: resolvedProjectName,
@@ -214,21 +216,10 @@ export function FeatureCreateSheet({
         advanceMode,
         autoApprove,
         autoPlan,
+        templateId: templateId.trim() || undefined,
+        executionPolicy: desiredPolicy,
       });
-      const desiredPolicy = normalizeExecutionPolicy({
-        ...(selectedTemplate?.executionPolicy ?? {}),
-        autonomyLevel,
-      });
-      let finalFeature: FeatureView = created;
-      if (!isDefaultExecutionPolicy(desiredPolicy)) {
-        try {
-          finalFeature = await updateFeaturePolicy(created.id, desiredPolicy);
-        } catch (policyErr) {
-          onWarning?.(
-            `Feature đã được tạo nhưng chưa lưu được policy: ${formatApiError(policyErr, "Lỗi cập nhật policy.")}`
-          );
-        }
-      }
+      const finalFeature: FeatureView = created;
       onCreated(finalFeature);
       onClose();
     } catch (err) {

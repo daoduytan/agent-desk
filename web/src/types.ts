@@ -1338,6 +1338,18 @@ export interface CreateFeatureInput {
   advanceMode?: FeatureAdvanceMode;
   autoApprove?: boolean;
   autoPlan?: boolean;
+  templateId?: string;
+  executionPolicy?: {
+    autonomyLevel?: "conservative" | "bounded" | "high";
+    failurePolicy?: "continue_independent" | "fail_fast";
+    maxConcurrency?: number;
+    maxRetriesPerStep?: number;
+    maxFixSteps?: number;
+    fallbackAgents?: AgentType[];
+    allowAutoResolveMinorConflicts?: boolean;
+    evaluateCommands?: string[];
+    enableAiReview?: boolean;
+  };
 }
 
 export interface UpdateFeatureInput {

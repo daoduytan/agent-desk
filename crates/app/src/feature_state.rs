@@ -173,6 +173,7 @@ impl NewFeatureDraft {
             auto_approve: self.auto_approve,
             auto_plan: Some(auto_plan),
             start_mode: None,
+            ..Default::default()
         })
     }
 
@@ -189,6 +190,7 @@ impl NewFeatureDraft {
             auto_approve: self.auto_approve,
             auto_plan: None,
             start_mode: Some(self.start_mode),
+            ..Default::default()
         })
     }
 }
@@ -449,6 +451,14 @@ impl FeatureUiState {
     /// Replaces cached feature views and reconciles selection and pending delete state.
     pub fn set_features(&mut self, views: Vec<FeatureView>) {
         let prev_selected = self.selected_feature_id.clone();
+        let prev_draft_was_clean = match (&self.policy_draft, &self.policy_draft_feature_id) {
+            (Some(draft), Some(draft_fid)) => self
+                .features
+                .iter()
+                .find(|v| v.feature.id == *draft_fid)
+                .is_some_and(|v| !draft.is_dirty(&v.feature.execution_policy)),
+            _ => true,
+        };
         self.features = views;
         let valid_ids: HashSet<String> =
             self.features.iter().map(|v| v.feature.id.clone()).collect();
@@ -474,7 +484,11 @@ impl FeatureUiState {
             self.dag_canvas.selected_edge = None;
             self.dag_canvas.error_banner = None;
         }
-        self.sync_policy_draft();
+        if prev_selected == self.selected_feature_id && prev_draft_was_clean {
+            self.reset_policy_draft();
+        } else {
+            self.sync_policy_draft();
+        }
         self.sync_dag_canvas();
     }
 
@@ -2190,5 +2204,61 @@ mod tests {
         }]);
         assert_eq!(ui.dag_canvas.nodes[0].x, dragged_x);
         assert_eq!(ui.dag_canvas.nodes[0].y, dragged_y);
+    }
+
+    #[test]
+    fn test_clean_policy_draft_resyncs_on_refresh_while_dirty_draft_persists() {
+        let mut ui = FeatureUiState::default();
+        let initial = Feature {
+            id: "f1".to_string(),
+            title: "Policy Refresh".to_string(),
+            execution_policy: ExecutionPolicy {
+                autonomy_level: AutonomyLevel::Bounded,
+                max_concurrency: 3,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        ui.set_features(vec![FeatureView {
+            feature: initial.clone(),
+            ..Default::default()
+        }]);
+        assert_eq!(
+            ui.policy_draft.as_ref().unwrap().policy.autonomy_level,
+            AutonomyLevel::Bounded
+        );
+
+        // Background refresh updates saved policy while draft is clean -> draft updates.
+        let mut updated = initial.clone();
+        updated.execution_policy.autonomy_level = AutonomyLevel::High;
+        updated.execution_policy.max_concurrency = 5;
+        ui.set_features(vec![FeatureView {
+            feature: updated.clone(),
+            ..Default::default()
+        }]);
+        assert_eq!(
+            ui.policy_draft.as_ref().unwrap().policy.autonomy_level,
+            AutonomyLevel::High
+        );
+        assert_eq!(ui.policy_draft.as_ref().unwrap().policy.max_concurrency, 5);
+        assert!(
+            !ui.policy_draft
+                .as_ref()
+                .unwrap()
+                .is_dirty(&updated.execution_policy)
+        );
+
+        // User edits draft (dirty) -> background refresh preserves unsaved edit.
+        ui.policy_draft.as_mut().unwrap().policy.autonomy_level = AutonomyLevel::Conservative;
+        let mut updated2 = updated;
+        updated2.execution_policy.max_concurrency = 4;
+        ui.set_features(vec![FeatureView {
+            feature: updated2,
+            ..Default::default()
+        }]);
+        assert_eq!(
+            ui.policy_draft.as_ref().unwrap().policy.autonomy_level,
+            AutonomyLevel::Conservative
+        );
     }
 }

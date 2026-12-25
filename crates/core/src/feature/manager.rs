@@ -65,6 +65,10 @@ pub struct CreateFeatureInput {
     pub auto_plan: Option<bool>,
     #[serde(default)]
     pub start_mode: Option<FeatureStartMode>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub template_id: String,
+    #[serde(default)]
+    pub execution_policy: Option<ExecutionPolicy>,
 }
 
 /// Launcher used by [`FeatureManager`] to open a normal interactive chat session
@@ -492,6 +496,26 @@ impl FeatureManager {
             }
         };
 
+        if input.template_id.contains('\0') {
+            return Err(invalid_input_nul("Template ID"));
+        }
+        let execution_policy = match input.execution_policy {
+            Some(ref policy) => {
+                if policy.evaluate_commands.iter().any(|c| c.contains('\0')) {
+                    return Err(invalid_input_nul("Evaluate command"));
+                }
+                let mut normalized = policy.normalized();
+                normalized.fallback_agents = dedupe_agents(normalized.fallback_agents);
+                normalized.evaluate_commands = normalized
+                    .evaluate_commands
+                    .into_iter()
+                    .map(|cmd| cmd.trim().to_string())
+                    .filter(|cmd| !cmd.is_empty())
+                    .collect();
+                normalized
+            }
+            None => ExecutionPolicy::default(),
+        };
         let feature = Feature {
             id: new_feature_id(),
             project_name,
@@ -503,6 +527,8 @@ impl FeatureManager {
             default_agent: input.default_agent.unwrap_or(AgentType::Antigravity),
             default_model: input.default_model.trim().to_string(),
             auto_approve: input.auto_approve,
+            template_id: input.template_id.trim().to_string(),
+            execution_policy,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             ..Default::default()
@@ -5472,5 +5498,46 @@ mod tests {
         assert!(reset.tasks.iter().all(|t| t.layout.is_none()));
         let reloaded = env.manager.get_view(&fid).unwrap();
         assert!(reloaded.feature.tasks.iter().all(|t| t.layout.is_none()));
+    }
+
+    #[test]
+    fn test_create_feature_persists_template_id_and_execution_policy() {
+        let env = TestEnv::new("create-template-policy");
+        let policy = ExecutionPolicy {
+            autonomy_level: crate::workflow::AutonomyLevel::High,
+            failure_policy: crate::workflow::FailurePolicy::FailFast,
+            max_concurrency: 99,
+            evaluate_commands: vec!["  cargo test  ".to_string(), String::new()],
+            ..Default::default()
+        };
+        let created = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: env.dir.to_string_lossy().to_string(),
+                    title: "Template Feature".to_string(),
+                    requirement: "Persist template and policy".to_string(),
+                    start_mode: Some(FeatureStartMode::Manual),
+                    template_id: "  tpl-123  ".to_string(),
+                    execution_policy: Some(policy),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        assert_eq!(created.feature.template_id, "tpl-123");
+        assert_eq!(
+            created.feature.execution_policy.autonomy_level,
+            crate::workflow::AutonomyLevel::High
+        );
+        assert_eq!(
+            created.feature.execution_policy.failure_policy,
+            crate::workflow::FailurePolicy::FailFast
+        );
+        assert_eq!(created.feature.execution_policy.max_concurrency, 6);
+        assert_eq!(
+            created.feature.execution_policy.evaluate_commands,
+            vec!["cargo test".to_string()]
+        );
     }
 }
