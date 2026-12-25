@@ -900,6 +900,23 @@ export function exportFeatureTemplate(
   );
 }
 
+export interface FeatureAggregateDiff {
+  baseBranch: string;
+  featureBranch: string;
+  diff: string;
+  fileCount: number;
+  additions: number;
+  deletions: number;
+}
+
+export async function getFeatureDiff(
+  id: string
+): Promise<FeatureAggregateDiff> {
+  return fetchJson<FeatureAggregateDiff>(
+    `/api/features/${encodeURIComponent(id)}/diff`
+  );
+}
+
 export async function mergeFeatureBranch(
   id: string
 ): Promise<MergeFeatureResponse> {

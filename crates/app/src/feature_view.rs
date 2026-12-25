@@ -751,6 +751,65 @@ impl AgentDeskView {
         );
     }
 
+    fn handle_toggle_feature_aggregate_diff(&mut self, feature_id: String, cx: &mut Context<Self>) {
+        if self.state.features.aggregate_diff_open
+            && self.state.features.aggregate_diff_feature_id.as_deref() == Some(feature_id.as_str())
+        {
+            self.state.features.aggregate_diff_open = false;
+            cx.notify();
+            return;
+        }
+        let Some(handle) = self.server_handle.as_ref() else {
+            self.state.features.aggregate_diff_error =
+                Some(feature_offline_banner_text().to_string());
+            self.state.features.aggregate_diff_open = true;
+            self.state.features.aggregate_diff_feature_id = Some(feature_id);
+            cx.notify();
+            return;
+        };
+        let Some(fm) = handle.feature_manager() else {
+            self.state.features.aggregate_diff_error =
+                Some(feature_offline_banner_text().to_string());
+            self.state.features.aggregate_diff_open = true;
+            self.state.features.aggregate_diff_feature_id = Some(feature_id);
+            cx.notify();
+            return;
+        };
+        self.state.features.aggregate_diff_feature_id = Some(feature_id.clone());
+        self.state.features.aggregate_diff_open = true;
+        self.state.features.aggregate_diff_loading = true;
+        self.state.features.aggregate_diff_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let fid = feature_id.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { fm.feature_aggregate_diff(&fid) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.state.features.aggregate_diff_feature_id.as_deref()
+                    != Some(feature_id.as_str())
+                {
+                    return;
+                }
+                view.state.features.aggregate_diff_loading = false;
+                match res {
+                    Ok(diff) => {
+                        view.state.features.aggregate_diff = Some(diff);
+                        view.state.features.aggregate_diff_error = None;
+                    }
+                    Err(err) => {
+                        view.state.features.aggregate_diff = None;
+                        view.state.features.aggregate_diff_error = Some(format_feature_error(&err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn handle_update_task_dag(
         &mut self,
         feature_id: String,
@@ -3917,13 +3976,23 @@ impl AgentDeskView {
             None
         };
 
-        let diff_disabled = !summary.can_view_diff;
+        let fid_diff = view.feature.id.clone();
+        let has_feature_branch = !summary.feature_branch.trim().is_empty();
+        let diff_disabled = !summary.can_view_diff && !has_feature_branch;
         let diff_sid = summary.diff_session_id.clone();
-        let diff_tooltip = if summary.can_view_diff {
+        let diff_tooltip = if has_feature_branch {
+            "Xem Diff tổng hợp giữa base_branch và feature_branch"
+        } else if summary.can_view_diff {
             "Xem Diff tổng hợp"
         } else {
             "Chưa có phiên chạy nào để xem diff"
         };
+        let show_agg_diff = self.state.features.aggregate_diff_open
+            && self.state.features.aggregate_diff_feature_id.as_deref()
+                == Some(view.feature.id.as_str());
+        let agg_diff = self.state.features.aggregate_diff.clone();
+        let agg_diff_loading = self.state.features.aggregate_diff_loading;
+        let agg_diff_error = self.state.features.aggregate_diff_error.clone();
 
         let pr_branch = summary.feature_branch.clone();
         let pr_base = summary.base_branch.clone();
@@ -4022,7 +4091,9 @@ impl AgentDeskView {
                         )
                         .when(!diff_disabled, |btn| {
                             btn.on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(ref sid) = diff_sid {
+                                if has_feature_branch {
+                                    this.handle_toggle_feature_aggregate_diff(fid_diff.clone(), cx);
+                                } else if let Some(ref sid) = diff_sid {
                                     this.handle_open_feature_session(sid, true, window, cx);
                                 }
                             }))
@@ -4086,6 +4157,76 @@ impl AgentDeskView {
                         }),
                     ),
             )
+            .when(show_agg_diff, |el| {
+                let mut panel = div()
+                    .mt(px(6.0))
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(p.bg_page)
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0));
+                if agg_diff_loading {
+                    panel = panel.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(p.text_muted)
+                            .child("Đang tải unified diff giữa base_branch và feature_branch..."),
+                    );
+                } else if let Some(ref err_msg) = agg_diff_error {
+                    panel = panel.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(p.status_negative_ink)
+                            .child(err_msg.clone()),
+                    );
+                } else if let Some(ref d) = agg_diff {
+                    panel = panel
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(format!("{}..{}", d.base_branch, d.feature_branch)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_secondary)
+                                        .child(format!(
+                                            "{} files · +{} / -{}",
+                                            d.file_count, d.additions, d.deletions
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("feat-agg-diff-scroll")
+                                .max_h(px(300.0))
+                                .overflow_y_scroll()
+                                .p(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(p.bg_deep)
+                                .text_size(px(10.5))
+                                .text_color(p.text_secondary)
+                                .child(if d.diff.trim().is_empty() {
+                                    "Không có thay đổi khác biệt giữa hai nhánh.".to_string()
+                                } else {
+                                    d.diff.clone()
+                                }),
+                        );
+                }
+                el.child(panel)
+            })
     }
 
     fn render_brainstorm_spec_section(

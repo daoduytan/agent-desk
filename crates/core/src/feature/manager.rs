@@ -18,7 +18,9 @@ use crate::workflow::{
     validate_dag,
 };
 use crate::workspace::load_workspace_snapshot_with_store;
-use crate::worktree::{MergeOutcome, current_branch_and_dirty, merge_feature_into_base};
+use crate::worktree::{
+    MergeOutcome, current_branch_and_dirty, diff_feature_against_base, merge_feature_into_base,
+};
 
 use super::FeatureError;
 use super::compiler::{
@@ -213,6 +215,34 @@ pub struct FeatureManager {
     brainstorm_launcher: RwLock<Option<Arc<dyn FeatureBrainstormLauncher>>>,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     mu: Mutex<ManagerState>,
+}
+
+/// Aggregate unified git diff comparing a feature's `base_branch` against `feature_branch`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FeatureAggregateDiff {
+    pub base_branch: String,
+    pub feature_branch: String,
+    pub diff: String,
+    pub file_count: usize,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+fn count_unified_diff_stats(diff: &str) -> (usize, usize, usize) {
+    let mut files = 0usize;
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            files = files.saturating_add(1);
+        } else if line.starts_with('+') && !line.starts_with("+++ ") {
+            additions = additions.saturating_add(1);
+        } else if line.starts_with('-') && !line.starts_with("--- ") {
+            deletions = deletions.saturating_add(1);
+        }
+    }
+    (files, additions, deletions)
 }
 
 impl FeatureManager {
@@ -839,6 +869,53 @@ impl FeatureManager {
         }
         self.notify_changed();
         Ok(template)
+    }
+
+    /// Returns the unified aggregate git diff comparing `feature.base_branch` against
+    /// `feature.feature_branch`, releasing `mu` before running git subprocesses.
+    pub fn feature_aggregate_diff(
+        &self,
+        feature_id: &str,
+    ) -> Result<FeatureAggregateDiff, FeatureError> {
+        let (workspace_path, base_branch, feature_branch) = {
+            let _guard = self.lock_mu();
+            let feature = self.load_feature_or_err(feature_id)?;
+            (
+                feature.workspace_path,
+                feature.base_branch,
+                feature.feature_branch,
+            )
+        };
+        let ws = workspace_path.trim();
+        let base = base_branch.trim();
+        let feat = feature_branch.trim();
+        if ws.is_empty() || !Path::new(ws).is_dir() {
+            return Err(FeatureError::InvalidInput {
+                code: "invalid_workspace",
+                message: "Feature workspace directory does not exist".to_string(),
+            });
+        }
+        if base.is_empty() || feat.is_empty() {
+            return Err(FeatureError::Conflict {
+                code: "no_feature_branch",
+                message: "Feature does not have an active feature branch to diff".to_string(),
+            });
+        }
+        let diff = diff_feature_against_base(Path::new(ws), base, feat).map_err(|err| {
+            FeatureError::InvalidInput {
+                code: "git_diff_failed",
+                message: err.to_string(),
+            }
+        })?;
+        let (file_count, additions, deletions) = count_unified_diff_stats(&diff);
+        Ok(FeatureAggregateDiff {
+            base_branch: base.to_string(),
+            feature_branch: feat.to_string(),
+            diff,
+            file_count,
+            additions,
+            deletions,
+        })
     }
 
     /// Returns a human-readable warning when the feature's git workspace has uncommitted changes.
@@ -5539,5 +5616,58 @@ mod tests {
             created.feature.execution_policy.evaluate_commands,
             vec!["cargo test".to_string()]
         );
+    }
+
+    #[test]
+    fn test_feature_aggregate_diff_returns_branch_diff_and_stats() {
+        let env = TestEnv::new("aggregate-diff");
+        let ws = env.dir.join("repo");
+        init_git_repo(&ws);
+        crate::worktree::ensure_feature_branch(&ws, "feat/agg-diff").unwrap();
+        let integration =
+            crate::worktree::prepare_integration_worktree(&ws, "run-agg-1", "feat/agg-diff")
+                .unwrap();
+        std::fs::write(integration.path.join("a.txt"), "line 1\nline 2\n").unwrap();
+        std::fs::write(integration.path.join("b.txt"), "hello\n").unwrap();
+        assert!(crate::worktree::commit_all_if_dirty(&integration.path, "agg changes").unwrap());
+
+        let created = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: ws.to_string_lossy().to_string(),
+                    title: "Aggregate Diff".to_string(),
+                    requirement: "Diff across branches".to_string(),
+                    start_mode: Some(FeatureStartMode::Manual),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = created.feature.id.clone();
+
+        // Without feature_branch returns Conflict(no_feature_branch).
+        let err = env.manager.feature_aggregate_diff(&fid).unwrap_err();
+        assert!(matches!(
+            err,
+            FeatureError::Conflict {
+                code: "no_feature_branch",
+                ..
+            }
+        ));
+
+        let mut f = created.feature;
+        f.base_branch = "main".to_string();
+        f.feature_branch = "feat/agg-diff".to_string();
+        upsert_feature(&env.store, &f).unwrap();
+
+        let agg = env.manager.feature_aggregate_diff(&fid).unwrap();
+        assert_eq!(agg.base_branch, "main");
+        assert_eq!(agg.feature_branch, "feat/agg-diff");
+        assert_eq!(agg.file_count, 2);
+        assert_eq!(agg.additions, 3);
+        assert_eq!(agg.deletions, 0);
+        assert!(agg.diff.contains("a.txt"));
+        assert!(agg.diff.contains("b.txt"));
     }
 }
