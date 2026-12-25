@@ -45,6 +45,7 @@ pub mod voice;
 pub mod workflow;
 pub mod workspace;
 pub mod workspace_files;
+pub mod worktree;
 
 use std::path::{Path, PathBuf};
 
