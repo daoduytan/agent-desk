@@ -80,6 +80,9 @@ use agent_desk_core::questions::{
     AskQuestionAnswer, AskQuestionItem, format_ask_question_hook_reason, is_ask_tool,
     parse_ask_question_items,
 };
+use agent_desk_core::reply_suggestions::{
+    ReplySuggestionResult, get_reply_suggestions_for_messages,
+};
 use agent_desk_core::session_files::{
     MAX_SESSION_FILE_SAVE_BODY_BYTES, SaveSessionFileRequest, SessionFileContext, SessionFileError,
     SessionFileKind, list_session_files, read_session_file, save_session_file,
@@ -2897,6 +2900,24 @@ struct MessagesResponse {
     messages: Vec<ChatMessage>,
     has_more: bool,
     next_before_step: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_suggestions: Option<ReplySuggestionResult>,
+}
+
+fn build_messages_response(
+    session: Session,
+    messages: Vec<ChatMessage>,
+    has_more: bool,
+    next_before_step: Option<i64>,
+    reply_suggestions: Option<ReplySuggestionResult>,
+) -> MessagesResponse {
+    MessagesResponse {
+        session,
+        messages,
+        has_more,
+        next_before_step,
+        reply_suggestions,
+    }
 }
 
 async fn get_session_messages(
@@ -2919,14 +2940,20 @@ async fn get_session_messages(
     .map_err(|err| ApiError::internal(format!("messages task failed: {err}")))?
     .map_err(|err| ApiError::internal(err.to_string()))?;
 
+    let reply_suggestions = if before_step.is_none() {
+        get_reply_suggestions_for_messages(&loaded)
+    } else {
+        None
+    };
     let (messages, has_more, next_before_step) = paginate_messages_tail(loaded, limit, before_step);
 
-    Ok(Json(MessagesResponse {
+    Ok(Json(build_messages_response(
         session,
         messages,
         has_more,
         next_before_step,
-    }))
+        reply_suggestions,
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -7882,5 +7909,32 @@ mod tests {
         assert_eq!(err.url, "/#/session/s-err");
         assert_eq!(err.kind, "error");
         assert_eq!(err.session_id, "s-err");
+    }
+
+    #[test]
+    fn messages_response_includes_reply_suggestions_only_on_tail_fetch() {
+        let messages = vec![ChatMessage {
+            id: "a1".to_string(),
+            session_id: "s-1".to_string(),
+            step_index: 1,
+            role: "assistant".to_string(),
+            content: "Should I commit these changes?".to_string(),
+            ..ChatMessage::default()
+        }];
+
+        let tail_resp = build_messages_response(
+            Session::default(),
+            messages.clone(),
+            false,
+            None,
+            get_reply_suggestions_for_messages(&messages),
+        );
+        let tail_json = serde_json::to_value(&tail_resp).expect("serialize tail response");
+        assert_eq!(tail_json["replySuggestions"]["category"], "yes_no");
+        assert_eq!(tail_json["replySuggestions"]["suggestions"][0]["label"], "Yes");
+
+        let page_resp = build_messages_response(Session::default(), messages, false, Some(10), None);
+        let page_json = serde_json::to_value(&page_resp).expect("serialize paginated response");
+        assert!(page_json.get("replySuggestions").is_none());
     }
 }
