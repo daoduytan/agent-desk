@@ -261,9 +261,24 @@ impl AgentDeskView {
             return;
         };
         if self.markdown_panel.is_open_for_session(&session.id) {
-            self.handle_close_markdown_panel(cx);
+            if self.right_pane_files_visible
+                && self.right_pane_tab == crate::shell_layout::RightPaneTab::Files
+            {
+                self.right_pane_files_visible = false;
+                self.handle_close_markdown_panel(cx);
+            } else {
+                self.right_pane_files_visible = true;
+                self.right_pane_tab = crate::shell_layout::RightPaneTab::Files;
+                if self.state.chat_view_mode == ChatViewMode::Diff {
+                    self.state.set_chat_view_mode(ChatViewMode::Chat);
+                    self.sync_chat_list_reset();
+                }
+                cx.notify();
+            }
             return;
         }
+        self.right_pane_files_visible = true;
+        self.right_pane_tab = crate::shell_layout::RightPaneTab::Files;
         if self.state.chat_view_mode == ChatViewMode::Diff {
             self.state.set_chat_view_mode(ChatViewMode::Chat);
             self.sync_chat_list_reset();

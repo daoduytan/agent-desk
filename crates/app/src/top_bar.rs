@@ -224,38 +224,8 @@ impl AgentDeskView {
     }
 
     /// Full-width 38px top bar hosting the always-visible macOS traffic-light
-    /// space, Toggle Sidebar, centered 5-tab navigation pill, drag spacers, and Settings.
+    /// space, centered 5-tab navigation pill, drag spacers, and Settings.
     pub(crate) fn render_top_bar(&self, p: &ThemeTokens, cx: &mut Context<Self>) -> Div {
-        let collapsed = self.state.sidebar_collapsed;
-
-        let toggle_sidebar_tip = self.shortcut_tooltip(
-            if collapsed {
-                "Show sidebar"
-            } else {
-                "Hide sidebar"
-            },
-            ShortcutActionId::ToggleSidebar,
-        );
-        let toggle_sidebar_btn = ui_kit::with_tooltip(
-            ui_kit::icon_button(
-                "top-bar-toggle-sidebar-btn",
-                if collapsed {
-                    IconName::PanelLeft
-                } else {
-                    IconName::PanelLeftClose
-                },
-                px(26.0),
-                px(15.0),
-                collapsed,
-                p,
-            ),
-            toggle_sidebar_tip,
-            p,
-        )
-        .on_click(cx.listener(|this, _event, _window, cx| {
-            this.toggle_sidebar(cx);
-        }));
-
         let nav_tabs = self.top_bar_nav_tabs();
         let mut nav_bar = div()
             .id("top-bar-nav-tabs")
@@ -395,7 +365,6 @@ impl AgentDeskView {
             .flex()
             .items_center()
             .gap(px(6.0))
-            .child(toggle_sidebar_btn)
             .child(
                 div()
                     .flex_1()

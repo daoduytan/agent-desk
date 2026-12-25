@@ -2136,6 +2136,11 @@ pub struct AgentDeskView {
     pub(crate) column_drag: Option<ColumnResizeDrag>,
     /// In-progress horizontal split drag between Chat and the right Git Diff pane.
     pub(crate) diff_split_drag: Option<DiffSplitDrag>,
+    /// Active tab in the chat right split pane (`Diff` or `Files`).
+    pub(crate) right_pane_tab: crate::shell_layout::RightPaneTab,
+    /// Whether the Files tab content is currently shown in the right split pane.
+    /// Kept separate from `markdown_panel.is_open()` so switching to `Diff` preserves unsaved edits.
+    pub(crate) right_pane_files_visible: bool,
     /// Desktop `MarkdownPanel` state shared with the right split pane.
     pub(crate) markdown_panel: crate::markdown_panel_state::MarkdownPanelState,
     /// Editable Markdown buffer hosted inside `MarkdownPanel` Edit mode.
@@ -2232,6 +2237,12 @@ pub struct AgentDeskView {
     pub(crate) feature_refresh_generation: u64,
     /// TTL cache shared with the embedded server for `@` mention file listing.
     pub(crate) workspace_file_cache: Arc<WorkspaceFileCache>,
+    /// When `Some(session_id)`, this window is a full-functional standalone session window
+    /// (chat + composer + header + bottom bar + overlays) without sidebar/inbox chrome.
+    pub(crate) detached_session_id: Option<String>,
+    /// Forwarders delivering live `AcpEvent` batches from the main window to open detached windows.
+    /// Closed windows drop their receiver and are pruned automatically on send.
+    detached_acp_txs: Vec<mpsc::Sender<AcpEvent>>,
 }
 
 impl AgentDeskView {
@@ -2247,6 +2258,66 @@ impl AgentDeskView {
         keep_awake: Arc<KeepAwakeManager>,
         settings_store: Option<Arc<SettingsStore>>,
         auto_approve: Arc<AutoApproveManager>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_inner(
+            paths,
+            acp,
+            acp_rx,
+            server_handle,
+            server_status,
+            keep_awake,
+            settings_store,
+            auto_approve,
+            None,
+            window,
+            cx,
+        )
+    }
+
+    /// Initializes a full-functional detached session window bound to `session_id`
+    /// while sharing the same runtime, server handle, store, and live event streams.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_detached(
+        paths: WorkspacePaths,
+        acp: Arc<AgentRuntime>,
+        acp_rx: mpsc::Receiver<AcpEvent>,
+        server_handle: Option<Arc<EmbeddedServerHandle>>,
+        server_status: ServerRuntimeStatus,
+        keep_awake: Arc<KeepAwakeManager>,
+        settings_store: Option<Arc<SettingsStore>>,
+        auto_approve: Arc<AutoApproveManager>,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_inner(
+            paths,
+            acp,
+            acp_rx,
+            server_handle,
+            server_status,
+            keep_awake,
+            settings_store,
+            auto_approve,
+            Some(session_id),
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        paths: WorkspacePaths,
+        acp: Arc<AgentRuntime>,
+        acp_rx: mpsc::Receiver<AcpEvent>,
+        server_handle: Option<Arc<EmbeddedServerHandle>>,
+        server_status: ServerRuntimeStatus,
+        keep_awake: Arc<KeepAwakeManager>,
+        settings_store: Option<Arc<SettingsStore>>,
+        auto_approve: Arc<AutoApproveManager>,
+        detached_session_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -3502,8 +3573,9 @@ impl AgentDeskView {
                 }
             }
         });
+        let is_detached = detached_session_id.is_some();
         let update_auto_check_task =
-            if update_state.settings.auto_check && update_state.effective_repo().is_some() {
+            if !is_detached && update_state.settings.auto_check && update_state.effective_repo().is_some() {
                 Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(Duration::from_secs(3)).await;
                     let _ = this.update(cx, |view, cx| {
@@ -3693,6 +3765,8 @@ impl AgentDeskView {
             active_split_drag: None,
             column_drag: None,
             diff_split_drag: None,
+            right_pane_tab: crate::shell_layout::RightPaneTab::Diff,
+            right_pane_files_visible: false,
             markdown_panel: crate::markdown_panel_state::MarkdownPanelState::default(),
             markdown_panel_editor,
             markdown_comment_input,
@@ -3757,7 +3831,13 @@ impl AgentDeskView {
             automation_refresh_generation: 0,
             feature_refresh_generation: 0,
             workspace_file_cache: Arc::new(WorkspaceFileCache::new()),
+            detached_session_id: detached_session_id.clone(),
+            detached_acp_txs: Vec::new(),
         };
+        if let Some(target_sid) = detached_session_id {
+            view.state.select_session(target_sid);
+            view.state.chat_view_mode = ChatViewMode::Chat;
+        }
         view.ensure_active_session_messages();
         view.ensure_visible_split_sessions_loaded();
         view.sync_secondary_pane_scrolls();
@@ -4232,6 +4312,9 @@ impl AgentDeskView {
     }
 
     fn maybe_deliver_desktop_notification(&self, event: &DesktopNotificationEvent, cx: &App) {
+        if self.detached_session_id.is_some() {
+            return;
+        }
         let app_focused = cx.active_window().is_some();
         if let Some(payload) = plan_desktop_notification(
             &self.state.desktop_notifications.settings,
@@ -4449,6 +4532,75 @@ impl AgentDeskView {
             });
         })
         .detach();
+    }
+
+    /// Returns whether the right split pane (`Diff` or `Files`) is open for the active session.
+    pub(crate) fn is_right_pane_open(&self) -> bool {
+        if self.state.new_session_draft.is_some() {
+            return false;
+        }
+        let Some(sess) = self.state.active_session() else {
+            return false;
+        };
+        self.state.chat_view_mode == ChatViewMode::Diff
+            || (self.right_pane_files_visible && self.markdown_panel.is_open_for_session(&sess.id))
+    }
+
+    /// Switches the right split pane to `tab` without discarding unsaved `Files` edits.
+    pub(crate) fn select_right_pane_tab(
+        &mut self,
+        tab: crate::shell_layout::RightPaneTab,
+        cx: &mut Context<Self>,
+    ) {
+        self.right_pane_tab = tab;
+        match tab {
+            crate::shell_layout::RightPaneTab::Diff => {
+                self.right_pane_files_visible = false;
+                if self.state.chat_view_mode == ChatViewMode::Diff {
+                    cx.notify();
+                } else {
+                    self.handle_set_chat_view_mode(ChatViewMode::Diff, cx);
+                }
+            }
+            crate::shell_layout::RightPaneTab::Files => {
+                self.right_pane_files_visible = true;
+                if self.state.chat_view_mode == ChatViewMode::Diff {
+                    self.state.set_chat_view_mode(ChatViewMode::Chat);
+                    self.sync_chat_list_reset();
+                }
+                let already_open = self
+                    .state
+                    .active_session()
+                    .is_some_and(|s| self.markdown_panel.is_open_for_session(&s.id));
+                if !already_open {
+                    self.handle_toggle_files_panel(cx);
+                } else {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Toggles the right split pane open (at its remembered tab) or closed.
+    pub(crate) fn toggle_right_pane(&mut self, cx: &mut Context<Self>) {
+        if self.is_right_pane_open() {
+            self.right_pane_files_visible = false;
+            if self.state.chat_view_mode == ChatViewMode::Diff {
+                self.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
+            } else {
+                cx.notify();
+            }
+        } else {
+            self.select_right_pane_tab(self.right_pane_tab, cx);
+        }
+    }
+
+    /// Opens the first item waiting for user attention (`need you` badge).
+    pub(crate) fn open_need_you_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = crate::inbox_state::collect_needs_approval_items(&self.state);
+        if let Some(first) = items.into_iter().next() {
+            self.handle_open_approval_item(first, window, cx);
+        }
     }
 
     /// Toggles sidebar visibility, persists it in `ShellLayout`, and schedules a
@@ -6754,7 +6906,8 @@ impl AgentDeskView {
                 cx.notify();
             }
             ChatViewMode::Diff => {
-                self.markdown_panel.close();
+                self.right_pane_files_visible = false;
+                self.right_pane_tab = crate::shell_layout::RightPaneTab::Diff;
                 self.sync_diff_list(true);
                 if self.state.new_session_draft.is_none()
                     && let Some(active_id) = self.state.selected_session_id.clone()
@@ -6931,6 +7084,10 @@ impl AgentDeskView {
     }
 
     fn handle_acp_events(&mut self, events: Vec<AcpEvent>, cx: &mut Context<Self>) {
+        if !self.detached_acp_txs.is_empty() {
+            self.detached_acp_txs
+                .retain(|tx| events.iter().all(|ev| tx.send(ev.clone()).is_ok()));
+        }
         let all_updates = !events.is_empty()
             && events
                 .iter()
@@ -13116,15 +13273,86 @@ impl AgentDeskView {
         )
     }
 
-    /// Opens a standalone GPUI window displaying `session_id` backed by the same
-    /// shared `AgentDeskView` entity (zero duplicate SQLite/server state).
+    /// Closes `session_id` in the main app window when popping it out to a standalone window:
+    /// closes its split pane if in a split layout, otherwise clears the active selection.
+    fn close_session_in_main_window(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let scope = self.state.active_split_scope();
+        let now_ms = now_epoch_ms();
+        let matching_panes: Vec<String> = self
+            .state
+            .split_workspace
+            .layout_for_scope(&scope)
+            .filter(|layout| layout.is_split())
+            .map(|layout| {
+                layout
+                    .list_leaves()
+                    .into_iter()
+                    .filter(|leaf| {
+                        matches!(
+                            &leaf.target,
+                            crate::split_layout::SplitLeafTarget::Session { session_id: sid }
+                                if sid == session_id
+                        )
+                    })
+                    .map(|leaf| leaf.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if !matching_panes.is_empty() {
+            let mut closed_any = false;
+            if let Some(layout) = self
+                .state
+                .split_workspace
+                .layout_for_scope_mut(&scope, now_ms)
+            {
+                for pane_id in &matching_panes {
+                    if layout.close_pane(pane_id) {
+                        closed_any = true;
+                    }
+                }
+                if closed_any {
+                    if let Some(next_sid) = layout.focused_session_id() {
+                        self.state.select_session(next_sid);
+                    } else {
+                        self.state.selected_session_id = None;
+                    }
+                }
+            }
+            if closed_any {
+                self.ensure_visible_split_sessions_loaded();
+                self.sync_secondary_pane_scrolls();
+                self.persist_split_layouts();
+            }
+        }
+
+        if self.state.selected_session_id.as_deref() == Some(session_id) {
+            self.state.selected_session_id = None;
+            self.state.chat_view_mode = ChatViewMode::Chat;
+            self.state.active_header_popover = ActiveHeaderPopover::None;
+            self.chat_selection = None;
+            if self.markdown_panel.is_open_for_session(session_id) {
+                self.markdown_panel = crate::markdown_panel_state::MarkdownPanelState::default();
+                self.right_pane_files_visible = false;
+            }
+        }
+
+        self.sync_chat_list_reset();
+        self.sync_inbox_list(false);
+        self.sync_composer_state(cx);
+        self.sync_subagent_polling(cx);
+        self.handle_voice_target_changed(cx);
+        cx.notify();
+    }
+
+    /// Opens a full-functional standalone GPUI window displaying `session_id`
+    /// (chat, composer, streaming, header actions, modals, right pane) while
+    /// sharing the same runtime/server/store, and closes the session in the main window.
     ///
     /// Window creation is deferred with `cx.defer` because `gpui::App::open_window`
-    /// synchronously invokes `window.draw(cx)`, which reads `AgentDeskView`; calling
-    /// it directly from inside an `AgentDeskView` event listener would panic with a
-    /// double-borrow on the leased entity.
-    pub(crate) fn open_session_in_new_window(&self, session_id: String, cx: &mut Context<Self>) {
-        let view_entity = cx.entity().clone();
+    /// synchronously invokes `window.draw(cx)`; calling it directly from inside an
+    /// `AgentDeskView` event listener could panic with a double-borrow.
+    pub(crate) fn open_session_in_new_window(&mut self, session_id: String, cx: &mut Context<Self>) {
         let session = self
             .state
             .snapshot
@@ -13144,38 +13372,21 @@ impl AgentDeskView {
             })
             .unwrap_or_else(|| session_id.clone());
 
-        if let Some(session) = session
-            && !self.state.messages_by_session.contains_key(&session_id)
-        {
-            let paths = self.paths.clone();
-            let store = self.settings_store.clone();
-            let load_sid = session_id.clone();
-            cx.spawn(async move |this, cx| {
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        load_session_messages_with_store(&paths, &session, store.as_deref())
-                    })
-                    .await;
-                match result {
-                    Ok(messages) => {
-                        let _ = this.update(cx, |view, cx| {
-                            if !view.state.messages_by_session.contains_key(&load_sid) {
-                                view.state.set_messages(load_sid, messages);
-                                cx.notify();
-                            }
-                        });
-                    }
-                    Err(err) => {
-                        eprintln!("warning: failed to load messages for session window: {err}");
-                    }
-                }
-            })
-            .detach();
-        }
+        let paths = self.paths.clone();
+        let acp = Arc::clone(&self.acp);
+        let server_handle = self.server_handle.clone();
+        let server_status = self.server_status.clone();
+        let keep_awake = Arc::clone(&self.keep_awake);
+        let settings_store = self.settings_store.clone();
+        let auto_approve = Arc::clone(&self.auto_approve);
+        let (det_tx, det_rx) = mpsc::channel();
+        self.detached_acp_txs.push(det_tx);
+
+        // Close/deselect the session in the main window so it moves cleanly to the new window.
+        self.close_session_in_main_window(&session_id, cx);
 
         cx.defer(move |cx| {
-            let bounds = gpui::Bounds::centered(None, gpui::size(px(860.0), px(680.0)), cx);
+            let bounds = gpui::Bounds::centered(None, gpui::size(px(960.0), px(740.0)), cx);
             let result = cx.open_window(
                 gpui::WindowOptions {
                     window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
@@ -13184,20 +13395,24 @@ impl AgentDeskView {
                         appears_transparent: false,
                         traffic_light_position: None,
                     }),
-                    window_min_size: Some(gpui::size(px(480.0), px(360.0))),
+                    window_min_size: Some(gpui::size(px(560.0), px(420.0))),
                     ..Default::default()
                 },
-                move |_window, cx| {
+                move |window, cx| {
                     cx.new(|cx| {
-                        let _observe = cx.observe(&view_entity, |_, _, cx| {
-                            cx.notify();
-                        });
-                        StandaloneSessionWindow {
-                            view: view_entity,
+                        AgentDeskView::new_detached(
+                            paths,
+                            acp,
+                            det_rx,
+                            server_handle,
+                            server_status,
+                            keep_awake,
+                            settings_store,
+                            auto_approve,
                             session_id,
-                            scroll: ScrollHandle::new(),
-                            _observe,
-                        }
+                            window,
+                            cx,
+                        )
                     })
                 },
             );
@@ -20822,6 +21037,55 @@ impl Render for AgentDeskView {
             }))
             .on_action(|_: &CloseWindow, window, _| window.remove_window());
 
+        if self.detached_session_id.is_some() {
+            let show_voice_strip = crate::voice_state::col3_renders_voice_strip(&self.state);
+            let voice_strip = show_voice_strip
+                .then(|| self.render_voice_status_strip(true, cx))
+                .flatten();
+            let mut body = div()
+                .relative()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .h_full()
+                .flex()
+                .flex_col()
+                .bg(surfaces.col3_bg)
+                .text_color(p.text_primary);
+            if let Some(strip) = voice_strip {
+                body = body.child(strip);
+            }
+            body = body.child(self.render_chat(now_ms, window_w, window, cx));
+            root = root.child(body);
+            root = root.child(self.render_bottom_bar(p, cx));
+
+            if self.state.active_modal == ActiveModal::None {
+                if self.state.new_session_draft.is_none()
+                    && !matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. })
+                    && let Some(sess) = self.state.active_session()
+                    && let Some(hdr_popover) = self.render_header_popover(sess, window, cx)
+                {
+                    root = root.child(hdr_popover);
+                }
+                if let Some(sel) = self.chat_selection.clone()
+                    && let Some(sel_popover) = self.render_chat_selection_popover(&sel, window, cx)
+                {
+                    root = root.child(sel_popover);
+                }
+            }
+
+            if let Some(modal) = self.render_active_modal(window, cx) {
+                root = root.child(modal);
+            } else if let Some(attach_modal) = self.render_composer_attach_modal(window, cx) {
+                root = root.child(attach_modal);
+            }
+
+            if let Some(lightbox) = self.state.image_lightbox.clone() {
+                root = root.child(self.render_image_lightbox_overlay(&lightbox, window, cx));
+            }
+            return root;
+        }
+
         root = root.child(self.render_top_bar(p, cx));
         if let Some(banner) = self.render_update_banner(p, cx) {
             root = root.child(banner);
@@ -20996,6 +21260,7 @@ impl Render for AgentDeskView {
         };
         columns = columns.child(crate::motion::with_panel_enter(col3_wrapped, mode_anim_id));
         root = root.child(columns);
+        root = root.child(self.render_bottom_bar(p, cx));
 
         // Floating overlays sit above the columns but below modals/lightbox.
         // Never render them over an open modal, even if state is stale.
@@ -21043,159 +21308,6 @@ impl Render for AgentDeskView {
         }
 
         root
-    }
-}
-
-struct StandaloneSessionWindow {
-    view: Entity<AgentDeskView>,
-    session_id: String,
-    scroll: ScrollHandle,
-    _observe: gpui::Subscription,
-}
-
-impl Render for StandaloneSessionWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = self.view.read(cx);
-        let p = crate::theme::palette(view.state.theme.scheme, view.state.theme.mode);
-        let sess = view
-            .state
-            .snapshot
-            .sessions
-            .iter()
-            .find(|s| s.id == self.session_id);
-        let title = sess
-            .map(|s| {
-                let t = s.title.trim();
-                if t.is_empty() {
-                    s.id.clone()
-                } else {
-                    t.to_string()
-                }
-            })
-            .unwrap_or_else(|| self.session_id.clone());
-        let msgs = view
-            .state
-            .messages_by_session
-            .get(&self.session_id)
-            .cloned()
-            .unwrap_or_default();
-        let agent = sess
-            .map(|s| s.agent_type.clone())
-            .unwrap_or(AgentType::Antigravity);
-
-        let mut body = div()
-            .id("standalone-session-scroll")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .overflow_x_hidden()
-            .track_scroll(&self.scroll)
-            .p(px(20.0))
-            .flex()
-            .flex_col()
-            .gap(px(14.0));
-
-        if msgs.is_empty() {
-            body = body.child(
-                div()
-                    .text_sm()
-                    .text_color(p.text_muted)
-                    .child("No messages loaded for this session yet."),
-            );
-        } else {
-            for (idx, msg) in msgs.iter().enumerate() {
-                let is_user = msg.role.trim().eq_ignore_ascii_case("user");
-                if msg.content.trim().is_empty() {
-                    continue;
-                }
-                let bubble = div()
-                    .w_full()
-                    .max_w(px(760.0))
-                    .when(is_user, |el| {
-                        el.max_w(px(620.0))
-                            .px(px(14.0))
-                            .py(px(10.0))
-                            .rounded(px(14.0))
-                            .border_1()
-                            .border_color(p.msg_user_border)
-                            .bg(p.msg_user_bg)
-                    })
-                    .child(crate::markdown::render_markdown(
-                        &msg.content,
-                        &format!("win-{idx}-{}", msg.id),
-                        p,
-                        if is_user {
-                            p.msg_user_ink
-                        } else {
-                            p.text_primary
-                        },
-                    ));
-                body = body.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .when(is_user, |el| el.justify_end())
-                        .when(!is_user, |el| el.justify_start())
-                        .child(bubble),
-                );
-            }
-        }
-
-        div()
-            .w_full()
-            .h_full()
-            .bg(p.bg_session_detail)
-            .text_color(p.text_primary)
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .h(px(48.0))
-                    .px(px(16.0))
-                    .border_b_1()
-                    .border_color(p.border_hairline)
-                    .bg(p.bg_card)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(crate::icons::agent_logo(&agent, p.text_secondary, px(15.0)))
-                            .child(
-                                div()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(title),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("standalone-window-close-btn")
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(p.border_hairline)
-                            .bg(p.bg_raised)
-                            .hover(|s| s.bg(p.bg_hover))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(p.text_secondary)
-                            .on_click(|_event, window, _cx| {
-                                window.remove_window();
-                            })
-                            .child("Close"),
-                    ),
-            )
-            .child(body)
     }
 }
 

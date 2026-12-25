@@ -81,6 +81,8 @@ pub enum IconName {
     // Part 2 inbox / context menu
     PanelLeft,
     PanelLeftClose,
+    PanelRight,
+    PanelRightClose,
     Sliders,
     Pin,
     Pencil,
@@ -109,7 +111,7 @@ pub enum IconName {
 }
 
 impl IconName {
-    pub const ALL: [Self; 71] = [
+    pub const ALL: [Self; 73] = [
         Self::Terminal,
         Self::Settings,
         Self::Search,
@@ -161,6 +163,8 @@ impl IconName {
         Self::Download,
         Self::PanelLeft,
         Self::PanelLeftClose,
+        Self::PanelRight,
+        Self::PanelRightClose,
         Self::Sliders,
         Self::Pin,
         Self::Pencil,
@@ -237,6 +241,8 @@ impl IconName {
             Self::Download => "icons/download.svg",
             Self::PanelLeft => "icons/panel-left.svg",
             Self::PanelLeftClose => "icons/panel-left-close.svg",
+            Self::PanelRight => "icons/panel-right.svg",
+            Self::PanelRightClose => "icons/panel-right-close.svg",
             Self::Sliders => "icons/sliders.svg",
             Self::Pin => "icons/pin.svg",
             Self::Pencil => "icons/pencil.svg",
@@ -319,6 +325,8 @@ fn icon_bytes(name: IconName) -> &'static [u8] {
         IconName::Download => include_bytes!("../assets/icons/download.svg"),
         IconName::PanelLeft => include_bytes!("../assets/icons/panel-left.svg"),
         IconName::PanelLeftClose => include_bytes!("../assets/icons/panel-left-close.svg"),
+        IconName::PanelRight => include_bytes!("../assets/icons/panel-right.svg"),
+        IconName::PanelRightClose => include_bytes!("../assets/icons/panel-right-close.svg"),
         IconName::Sliders => include_bytes!("../assets/icons/sliders.svg"),
         IconName::Pin => include_bytes!("../assets/icons/pin.svg"),
         IconName::Pencil => include_bytes!("../assets/icons/pencil.svg"),

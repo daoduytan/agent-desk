@@ -16,7 +16,6 @@ use crate::theme::ThemeTokens;
 use agent_desk_core::auto_approve::AutoApproveScope;
 use agent_desk_core::models::SessionStatus;
 use agent_desk_core::workflow::WorkflowRunStatus;
-use agent_desk_server::ServerRuntimeStatus;
 use gpui::{
     AnyElement, Context, Div, ElementId, FontWeight, MouseButton, MouseDownEvent, Pixels, Point,
     SharedString, Stateful, Window, div, prelude::*, px, size,
@@ -24,13 +23,10 @@ use gpui::{
 
 use crate::icons::icon;
 use crate::project_manager_state::{ProjectDeleteTarget, ProjectManagerTab};
-use crate::remote_access_state::SettingsTab;
 use crate::shell_layout::{self, ColumnResizeDrag, ResizeColumn, SidebarSection};
-use crate::shortcuts::{
-    ShortcutActionId, ShortcutsModalTab, format_binding_mac, resolve_effective_bindings,
-};
+use crate::shortcuts::{ShortcutActionId, format_binding_mac, resolve_effective_bindings};
 use crate::state::{ActiveModal, ChatViewMode, SessionStatusFilter, WorkspaceState};
-use crate::theme::{self, ThemeMode};
+use crate::theme;
 use crate::ui_kit;
 use crate::view::AgentDeskView;
 use crate::workflow_state::WorkflowTab;
@@ -739,14 +735,6 @@ pub fn lifecycle_meta_en(state: SessionLifecycleState) -> LifecycleMeta {
             color_key: LifecycleColor::Dropped,
         },
     }
-}
-
-/// Footer node label (spec §4.6.9): empty node name shows `Local`,
-/// otherwise `name:port` (e.g. `macbook:7420`).
-pub fn footer_node_label(node_name: &str, port: u16) -> String {
-    let node = node_name.trim();
-    let node = if node.is_empty() { "Local" } else { node };
-    format!("{node}:{port}")
 }
 
 // ===========================================================================
@@ -1499,7 +1487,6 @@ impl AgentDeskView {
                 }),
             )
             .child(self.render_sidebar_scroll(now_ms, cx, p))
-            .child(self.render_sidebar_footer(cx, p))
             .when(is_focused, |el| el.child(ui_kit::column_focus_bar(p)))
     }
 
@@ -2453,132 +2440,6 @@ impl AgentDeskView {
         section
     }
 
-    /// One-line footer: `node:port` status button + Shortcuts + theme toggle
-    /// (spec §4.6.9).
-    fn render_sidebar_footer(&self, cx: &mut Context<Self>, p: &ThemeTokens) -> Div {
-        let (node_name, port) = match &self.server_handle {
-            Some(handle) => (handle.live_settings().node_name, handle.local_addr().port()),
-            None => (String::new(), 7420u16),
-        };
-        let node_label = footer_node_label(&node_name, port);
-        let dot_color = match &self.server_status {
-            ServerRuntimeStatus::Running { .. } => p.status_positive,
-            ServerRuntimeStatus::Failed(_) => p.accent_amber,
-        };
-
-        let node_button = div()
-            .id("sidebar-settings-node")
-            .flex_1()
-            .min_w(px(0.0))
-            .h_full()
-            .flex()
-            .items_center()
-            .gap(px(7.0))
-            .px(px(6.0))
-            .rounded(px(7.0))
-            .cursor_pointer()
-            .hover(|style| style.bg(ui_kit::sidebar_row_bg(false, true, p)))
-            .on_click(cx.listener(|this, _event, window, cx| {
-                this.open_settings_modal(SettingsTab::RemoteAccess, window, cx);
-            }))
-            .child(ui_kit::status_dot(dot_color, px(7.0)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_size(px(12.0))
-                    .text_color(p.text_secondary)
-                    .child(node_label),
-            );
-
-        let update_button = self.update_state.should_show_sidebar_badge().then(|| {
-            div()
-                .relative()
-                .flex_shrink_0()
-                .child(
-                    ui_kit::with_tooltip(
-                        ui_kit::icon_button(
-                            "sidebar-footer-update",
-                            IconName::Download,
-                            px(28.0),
-                            px(15.0),
-                            false,
-                            p,
-                        ),
-                        "Update available — open settings",
-                        p,
-                    )
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.open_settings_modal(SettingsTab::General, window, cx);
-                    })),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(4.0))
-                        .right(px(4.0))
-                        .child(ui_kit::status_dot(p.accent_primary, px(6.0))),
-                )
-        });
-
-        let shortcuts_tip =
-            self.shortcut_tooltip("Keyboard shortcuts", ShortcutActionId::OpenShortcutsHelp);
-        let shortcuts_button = ui_kit::with_tooltip(
-            ui_kit::icon_button(
-                "sidebar-footer-shortcuts",
-                IconName::Command,
-                px(28.0),
-                px(15.0),
-                false,
-                p,
-            ),
-            shortcuts_tip,
-            p,
-        )
-        .on_click(cx.listener(|this, _event, window, cx| {
-            this.open_shortcuts_modal(ShortcutsModalTab::Help, window, cx);
-        }));
-
-        let (theme_icon, theme_label) = match self.state.theme.mode {
-            ThemeMode::Dark => (IconName::Sun, "Switch to light mode"),
-            ThemeMode::Light => (IconName::Moon, "Switch to dark mode"),
-        };
-        let theme_tip = self.shortcut_tooltip(theme_label, ShortcutActionId::ToggleTheme);
-        let theme_button = ui_kit::with_tooltip(
-            ui_kit::icon_button(
-                "sidebar-footer-theme",
-                theme_icon,
-                px(28.0),
-                px(15.0),
-                false,
-                p,
-            ),
-            theme_tip,
-            p,
-        )
-        .on_click(cx.listener(|this, _event, _window, cx| {
-            this.toggle_theme_mode(cx);
-        }));
-
-        let mut footer = div()
-            .min_h(px(46.0))
-            .w_full()
-            .border_t_1()
-            .border_color(p.border_hairline)
-            .bg(p.bg_deep)
-            .px(px(12.0))
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .flex_shrink_0()
-            .child(node_button);
-        if let Some(btn) = update_button {
-            footer = footer.child(btn);
-        }
-        footer.child(shortcuts_button).child(theme_button)
-    }
-
     // ----- Project `…` menu (popover) -----
 
     /// Workspace path of a managed project, or `None` when unknown/empty.
@@ -3443,14 +3304,6 @@ mod tests {
                 "{state:?} resolved to wrong token color"
             );
         }
-    }
-
-    #[test]
-    fn footer_node_label_defaults_local() {
-        assert_eq!(footer_node_label("", 7420), "Local:7420");
-        assert_eq!(footer_node_label("   ", 7420), "Local:7420");
-        assert_eq!(footer_node_label("macbook", 7420), "macbook:7420");
-        assert_eq!(footer_node_label("  node-1 ", 9000), "node-1:9000");
     }
 
     #[test]

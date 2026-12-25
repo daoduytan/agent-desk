@@ -2,6 +2,7 @@
 mod attachment_state;
 mod automation_state;
 mod automation_view;
+mod bottom_bar;
 mod chat_view;
 mod composer;
 mod desktop_ux_view;

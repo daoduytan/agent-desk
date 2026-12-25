@@ -107,6 +107,14 @@ pub fn compute_diff_split_drag_pct(drag: DiffSplitDrag, current_x: f32) -> f32 {
     ShellLayout::clamp_diff_split_pct(drag.start_pct + delta_pct)
 }
 
+/// Which tab is active inside the chat right split pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RightPaneTab {
+    #[default]
+    Diff,
+    Files,
+}
+
 /// Which of the 3 desktop columns currently holds keyboard focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusedColumn {

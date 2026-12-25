@@ -888,6 +888,8 @@ impl AgentDeskView {
             self.state.active_session()
         };
         let is_markdown_panel_open = draft.is_none()
+            && self.right_pane_files_visible
+            && self.right_pane_tab == crate::shell_layout::RightPaneTab::Files
             && active_session.is_some_and(|s| self.markdown_panel.is_open_for_session(&s.id));
         let is_diff_mode = draft.is_none()
             && active_session.is_some()
@@ -963,7 +965,15 @@ impl AgentDeskView {
                 .child(themed_empty_card(empty_text, p))
                 .into_any_element()
         } else if vis.is_markdown_panel_fullscreen {
-            self.render_markdown_panel(p, cx).into_any_element()
+            let sid = active_session.map(|s| s.id.as_str()).unwrap_or_default();
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex()
+                .flex_col()
+                .child(self.render_right_pane_tab_bar(sid, p, cx))
+                .child(self.render_markdown_panel(p, cx))
+                .into_any_element()
         } else if is_diff_mode && !is_diff_split {
             let sid = active_session.map(|s| s.id.as_str()).unwrap_or_default();
             div()
@@ -971,6 +981,7 @@ impl AgentDeskView {
                 .min_h(px(0.0))
                 .flex()
                 .flex_col()
+                .child(self.render_right_pane_tab_bar(sid, p, cx))
                 .child(self.render_diff_split_header(sid, p, cx))
                 .child(self.render_diff_body(p, cx))
                 .into_any_element()
@@ -1547,11 +1558,6 @@ impl AgentDeskView {
         let chat_col = if matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. }) {
             col.child(self.render_subagent_readonly_footer(p, cx))
         } else if !vis.show_composer {
-            if draft.is_none()
-                && let Some(sess) = active_session
-            {
-                col = col.child(self.render_chat_bottom_bar(sess, p, cx));
-            }
             col
         } else {
             if let Some(queue_strip) = self.render_composer_queue_strip(cx) {
@@ -1572,11 +1578,6 @@ impl AgentDeskView {
                 .map(|(left_w, _)| left_w)
                 .unwrap_or(available_width);
             col = col.child(self.render_composer_bar(composer_pane_width, window, cx));
-            if draft.is_none()
-                && let Some(sess) = active_session
-            {
-                col = col.child(self.render_chat_bottom_bar(sess, p, cx));
-            }
             col.on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.handle_external_file_drop(paths.paths(), cx);
             }))
@@ -1619,7 +1620,8 @@ impl AgentDeskView {
                 .bg(p.bg_session_detail)
                 .text_color(p.text_primary)
                 .flex()
-                .flex_col();
+                .flex_col()
+                .child(self.render_right_pane_tab_bar(sid, p, cx));
             if is_markdown_panel_open {
                 right_pane = right_pane.child(self.render_markdown_panel(p, cx));
             } else {
@@ -1649,6 +1651,148 @@ impl AgentDeskView {
         } else {
             chat_col
         }
+    }
+
+    /// Single-row `Diff | Files` tab header rendered at the top of the right split pane.
+    fn render_right_pane_tab_bar(
+        &self,
+        session_id: &str,
+        p: &'static ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let active_tab = self.right_pane_tab;
+        let diff_active = active_tab == crate::shell_layout::RightPaneTab::Diff;
+        let files_active = active_tab == crate::shell_layout::RightPaneTab::Files;
+        let file_count = self
+            .state
+            .diff_by_session
+            .get(session_id)
+            .and_then(|d| d.summary.as_ref())
+            .map(|s| s.files.len())
+            .unwrap_or(0);
+        let has_files_dirty_or_comments = self
+            .markdown_panel
+            .has_dirty_or_comments_for_session(session_id);
+        let hover_bg = p.bg_raised;
+
+        let tab_btn = |id: &'static str, active: bool| {
+            div()
+                .id(id)
+                .h_full()
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .cursor_pointer()
+                .border_b_2()
+                .border_color(if active {
+                    p.accent_primary
+                } else {
+                    gpui::transparent_black().into()
+                })
+                .text_size(px(11.5))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                })
+                .hover(move |s| s.bg(hover_bg).text_color(p.text_primary))
+        };
+
+        let diff_tab = tab_btn("right-pane-tab-diff", diff_active)
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.select_right_pane_tab(crate::shell_layout::RightPaneTab::Diff, cx);
+            }))
+            .child(icon(
+                IconName::FileDiff,
+                if diff_active {
+                    p.accent_primary
+                } else {
+                    p.text_muted
+                },
+                px(12.5),
+            ))
+            .child("Diff")
+            .when(file_count > 0, |el| {
+                el.child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(0.5))
+                        .rounded_full()
+                        .bg(p.bg_raised)
+                        .font_family("Menlo")
+                        .text_size(px(10.0))
+                        .text_color(p.text_secondary)
+                        .child(file_count.to_string()),
+                )
+            });
+
+        let files_tab = tab_btn("right-pane-tab-files", files_active)
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.select_right_pane_tab(crate::shell_layout::RightPaneTab::Files, cx);
+            }))
+            .child(icon(
+                IconName::Book,
+                if files_active {
+                    p.accent_primary
+                } else {
+                    p.text_muted
+                },
+                px(12.5),
+            ))
+            .child("Files")
+            .when(has_files_dirty_or_comments, |el| {
+                el.child(
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(p.accent_amber_ink),
+                )
+            });
+
+        div()
+            .id("right-pane-tab-bar")
+            .h(px(crate::bottom_bar::RIGHT_PANE_TAB_BAR_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .bg(p.bg_card)
+            .border_b_1()
+            .border_color(p.border_hairline)
+            .flex()
+            .items_center()
+            .justify_between()
+            .pr(px(4.0))
+            .child(
+                div()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .child(diff_tab)
+                    .child(files_tab),
+            )
+            .child(
+                crate::ui_kit::with_tooltip(
+                    crate::ui_kit::icon_button(
+                        "right-pane-close-btn",
+                        IconName::X,
+                        px(24.0),
+                        px(13.0),
+                        false,
+                        p,
+                    ),
+                    "Close pane",
+                    p,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.toggle_right_pane(cx);
+                })),
+            )
     }
 
     fn render_diff_split_header(
@@ -1728,25 +1872,6 @@ impl AgentDeskView {
                         .on_click(cx.listener(
                             move |this, _event, _window, cx| {
                                 this.request_diff_summary_load(refresh_sid.clone(), true, cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        crate::ui_kit::with_tooltip(
-                            crate::ui_kit::icon_button(
-                                "diff-split-close-btn",
-                                IconName::X,
-                                px(26.0),
-                                px(13.5),
-                                false,
-                                p,
-                            ),
-                            "Close diff",
-                            p,
-                        )
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
                             },
                         )),
                     ),
@@ -2195,293 +2320,6 @@ impl AgentDeskView {
         }
 
         rail.child(ticks)
-    }
-
-    fn render_chat_bottom_bar(
-        &self,
-        sess: &Session,
-        p: &'static ThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let diff_summary = self
-            .state
-            .diff_by_session
-            .get(&sess.id)
-            .and_then(|st| st.summary.as_ref());
-        let (branch_label, is_git_branch) = if let Some(branch) = diff_summary
-            .filter(|s| s.is_git_repo && !s.branch.trim().is_empty())
-            .map(|s| s.branch.trim().to_string())
-        {
-            (Some(branch), true)
-        } else {
-            let ws = sess.workspace_path.trim();
-            let folder = (!ws.is_empty()).then(|| {
-                Path::new(ws)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(ws)
-                    .to_string()
-            });
-            (folder, false)
-        };
-
-        let bar_hover = p.bg_raised;
-        let sep = || {
-            div()
-                .w(px(1.0))
-                .h_full()
-                .flex_shrink_0()
-                .bg(p.border_hairline)
-        };
-        let flat_btn = |id: &'static str, text_color: Rgba| {
-            div()
-                .id(id)
-                .h_full()
-                .px(px(10.0))
-                .flex_shrink_0()
-                .hover(move |s| s.bg(bar_hover).text_color(p.text_primary))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(text_color)
-        };
-
-        let mut left = div()
-            .flex()
-            .items_center()
-            .h_full()
-            .min_w(px(0.0))
-            .overflow_hidden();
-
-        if let Some(branch) = branch_label {
-            let sid_refresh = sess.id.clone();
-            left = left.child(
-                div()
-                    .id("bottom-bar-branch-chip")
-                    .h_full()
-                    .min_w(px(0.0))
-                    .px(px(10.0))
-                    .hover(move |s| s.bg(bar_hover).text_color(p.text_primary))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .font_family("Menlo")
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text_secondary)
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.handle_set_chat_view_mode(ChatViewMode::Diff, cx);
-                    }))
-                    .child(
-                        icon(
-                            if is_git_branch {
-                                IconName::GitBranch
-                            } else {
-                                IconName::Folder
-                            },
-                            p.text_muted,
-                            px(12.0),
-                        )
-                        .flex_shrink_0(),
-                    )
-                    .child(div().min_w(px(0.0)).truncate().child(branch)),
-            );
-            if !sess.workspace_path.trim().is_empty() {
-                left = left.child(crate::ui_kit::with_tooltip(
-                    div()
-                        .id("bottom-bar-git-refresh")
-                        .h_full()
-                        .w(px(28.0))
-                        .flex_shrink_0()
-                        .hover(move |s| s.bg(bar_hover))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.request_diff_summary_load(sid_refresh.clone(), true, cx);
-                        }))
-                        .child(icon(IconName::RefreshCw, p.text_muted, px(11.5))),
-                    "Refresh git status",
-                    p,
-                ));
-            }
-        }
-
-        if let Some(summary) = diff_summary.filter(|s| s.is_git_repo && s.total_files > 0) {
-            left = left.child(sep()).child(
-                flat_btn("bottom-bar-diff-count", p.text_secondary)
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.handle_set_chat_view_mode(ChatViewMode::Diff, cx);
-                    }))
-                    .child(format!(
-                        "{} {}",
-                        summary.total_files,
-                        if summary.total_files == 1 {
-                            "file"
-                        } else {
-                            "files"
-                        }
-                    ))
-                    .when(summary.total_additions > 0, |el| {
-                        el.child(
-                            div()
-                                .text_color(p.diff_add_ink)
-                                .child(format!("+{}", summary.total_additions)),
-                        )
-                    })
-                    .when(summary.total_deletions > 0, |el| {
-                        el.child(
-                            div()
-                                .text_color(p.diff_del_ink)
-                                .child(format!("-{}", summary.total_deletions)),
-                        )
-                    }),
-            );
-        }
-
-        // Right side trailing controls styled flush like Go `.chat-git-bar`.
-        let session_direct = self
-            .state
-            .auto_approve
-            .sessions
-            .iter()
-            .any(|(k, &v)| v && k.trim() == sess.id.trim());
-        let session_project =
-            (!sess.project_name.trim().is_empty()).then_some(sess.project_name.as_str());
-        let auto_source = self
-            .state
-            .effective_auto_approve_source(&sess.id, session_project);
-        let inherited_on = !session_direct && auto_source.is_some();
-        let aa_label = if self.auto_approve_pending {
-            "Updating..."
-        } else {
-            crate::view::session_auto_approve_badge(session_direct, auto_source)
-        };
-        let aa_color = if self.auto_approve_pending {
-            p.text_muted
-        } else if session_direct || inherited_on {
-            p.status_positive_ink
-        } else {
-            p.text_secondary
-        };
-        let aa_sid = sess.id.clone();
-
-        let mut right = div().flex().items_center().h_full().flex_shrink_0();
-
-        let is_diff_mode = self.state.chat_view_mode == ChatViewMode::Diff;
-        let is_files_open = self.markdown_panel.is_open_for_session(&sess.id);
-        let has_files_dirty_or_comments = self
-            .markdown_panel
-            .has_dirty_or_comments_for_session(&sess.id);
-        let diff_color = if is_diff_mode {
-            p.text_primary
-        } else {
-            p.text_secondary
-        };
-        let files_color = if is_files_open {
-            p.text_primary
-        } else {
-            p.text_secondary
-        };
-        right = right
-            .child(sep())
-            .child(
-                flat_btn("bottom-bar-auto-approve-toggle", aa_color)
-                    .when(inherited_on && !session_direct, |el| el.opacity(0.85))
-                    .when(!self.auto_approve_pending, |el| {
-                        el.on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.toggle_auto_approve(
-                                agent_desk_core::auto_approve::AutoApproveScope::Session,
-                                Some(aa_sid.clone()),
-                                !session_direct,
-                                cx,
-                            );
-                        }))
-                    })
-                    .child(icon(
-                        IconName::ShieldCheck,
-                        if session_direct || inherited_on {
-                            p.status_positive_ink
-                        } else {
-                            p.text_muted
-                        },
-                        px(12.0),
-                    ))
-                    .child(aa_label),
-            )
-            .child(sep())
-            .child(
-                flat_btn("bottom-bar-diff-toggle", diff_color)
-                    .when(is_diff_mode, |el| el.bg(p.bg_raised))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        let next = if this.state.chat_view_mode == ChatViewMode::Diff {
-                            ChatViewMode::Chat
-                        } else {
-                            ChatViewMode::Diff
-                        };
-                        this.handle_set_chat_view_mode(next, cx);
-                    }))
-                    .child(icon(
-                        if is_diff_mode {
-                            IconName::MessageSquare
-                        } else {
-                            IconName::FileDiff
-                        },
-                        if is_diff_mode {
-                            p.accent_primary
-                        } else {
-                            p.text_muted
-                        },
-                        px(12.0),
-                    ))
-                    .child(if is_diff_mode { "Chat" } else { "Diff" }),
-            )
-            .child(sep())
-            .child(
-                flat_btn("bottom-bar-files-toggle", files_color)
-                    .when(is_files_open, |el| el.bg(p.bg_raised))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.handle_toggle_files_panel(cx);
-                    }))
-                    .child(icon(
-                        IconName::Book,
-                        if is_files_open {
-                            p.accent_primary
-                        } else {
-                            p.text_muted
-                        },
-                        px(12.0),
-                    ))
-                    .child("Files")
-                    .when(has_files_dirty_or_comments, |el| {
-                        el.child(
-                            div()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .rounded_full()
-                                .bg(p.accent_amber_ink),
-                        )
-                    }),
-            );
-
-        div()
-            .id("chat-bottom-bar")
-            .w_full()
-            .h(px(28.0))
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(p.border_hairline)
-            .bg(p.bg_card)
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(left)
-            .child(right)
     }
 
     fn render_subagent_readonly_footer(
