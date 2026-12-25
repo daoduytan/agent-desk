@@ -1812,6 +1812,9 @@ impl AgentDeskView {
         session_id: &str,
         cx: &mut Context<Self>,
     ) -> Div {
+        if self.detached_session_id.is_some() {
+            return div();
+        }
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let is_split = self
             .current_active_split_layout()

@@ -2200,17 +2200,6 @@ fn render_block_copy_button(
     .into_any_element()
 }
 
-/// Renders Markdown content into a vertical themed GPUI column without text selection.
-pub fn render_markdown(content: &str, id_prefix: &str, p: &ThemeTokens, text_color: Rgba) -> Div {
-    render_markdown_with_ctx(
-        content,
-        id_prefix,
-        p,
-        text_color,
-        MarkdownRenderCtx::default(),
-    )
-}
-
 /// Renders Markdown content with clickable local/artifact file links (no drag selection).
 pub fn render_markdown_with_file_links(
     content: &str,
