@@ -22,15 +22,16 @@ use gpui::{
 use crate::feature_state::{
     EVALUATE_COMMAND_PRESETS, EvaluateResultSummary, ExecutionPolicyDraft, FeatureBannerEntry,
     FeatureDetailMeta, FeatureMenuState, FeatureProjectFilter, FeatureStatusFilter,
-    MAX_CONCURRENCY, MIN_CONCURRENCY, SupervisorBannerView, active_checkpoint_review_task_id,
-    autonomy_level_label, autonomy_level_short_label, build_evaluate_result_summary,
-    build_supervisor_banner, can_edit_task_status_row, can_run_task_row, default_template_name,
-    effective_task_editor_agent, failure_policy_label, feature_offline_banner_text,
-    feature_pre_confirm_step, feature_status_label, feature_task_status_label,
-    format_dirty_workspace_warning, format_feature_error, format_merge_outcome, format_model_label,
-    format_policy_summary, format_progress_summary, format_wave_header, group_tasks_into_waves,
-    is_dag_mode, parallel_running_task_count, swap_task_order, task_row_primary_run_label,
-    toggle_task_dependency, top_bar_feature_indicators,
+    FeatureTasksViewMode, MAX_CONCURRENCY, MIN_CONCURRENCY, SupervisorBannerView,
+    active_checkpoint_review_task_id, autonomy_level_label, autonomy_level_short_label,
+    build_evaluate_result_summary, build_supervisor_banner, can_edit_task_status_row,
+    can_run_task_row, default_template_name, effective_task_editor_agent, failure_policy_label,
+    feature_offline_banner_text, feature_pre_confirm_step, feature_status_label,
+    feature_task_status_label, format_dirty_workspace_warning, format_feature_error,
+    format_merge_outcome, format_model_label, format_policy_summary, format_progress_summary,
+    format_wave_header, group_tasks_into_waves, is_dag_mode, parallel_running_task_count,
+    swap_task_order, task_row_primary_run_label, toggle_task_dependency,
+    top_bar_feature_indicators,
 };
 use crate::icons::{IconName, agent_logo, icon};
 use crate::state::ChatViewMode;
@@ -628,6 +629,128 @@ impl AgentDeskView {
         );
     }
 
+    pub(crate) fn handle_dag_canvas_save_layout(
+        &mut self,
+        feature_id: String,
+        task_id: String,
+        layout: agent_desk_core::workflow::WorkflowNodeLayout,
+        cx: &mut Context<Self>,
+    ) {
+        if feature_id.trim().is_empty() {
+            return;
+        }
+        self.run_feature_manager_action(
+            move |fm, _now_ms| {
+                fm.update_feature_task_layout(&feature_id, &task_id, Some(layout))
+                    .map(|f| Some(f.id))
+            },
+            |_, _, _| {},
+            cx,
+        );
+    }
+
+    pub(crate) fn handle_dag_canvas_auto_layout(
+        &mut self,
+        feature_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self
+            .state
+            .features
+            .features
+            .iter()
+            .find(|v| v.feature.id == feature_id)
+            .cloned()
+        {
+            self.state.features.dag_canvas.auto_layout(&view.feature);
+            cx.notify();
+        }
+        self.run_feature_manager_action(
+            move |fm, _now_ms| {
+                fm.reset_feature_task_layouts(&feature_id)
+                    .map(|f| Some(f.id))
+            },
+            |_, _, _| {},
+            cx,
+        );
+    }
+
+    pub(crate) fn handle_dag_canvas_connect_wire(
+        &mut self,
+        feature_id: String,
+        from_id: String,
+        to_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self
+            .state
+            .features
+            .features
+            .iter()
+            .find(|v| v.feature.id == feature_id)
+            .and_then(|v| v.feature.tasks.iter().find(|t| t.id == to_id))
+            .cloned()
+        else {
+            return;
+        };
+        let mut next_deps = target.depends_on;
+        if !next_deps.iter().any(|d| d == &from_id) {
+            next_deps.push(from_id);
+        }
+        self.handle_update_task_dag(feature_id, to_id, next_deps, target.fallback_agents, cx);
+    }
+
+    pub(crate) fn handle_dag_canvas_remove_edge(
+        &mut self,
+        feature_id: String,
+        from_id: String,
+        to_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self
+            .state
+            .features
+            .features
+            .iter()
+            .find(|v| v.feature.id == feature_id)
+            .and_then(|v| v.feature.tasks.iter().find(|t| t.id == to_id))
+            .cloned()
+        else {
+            return;
+        };
+        let next_deps: Vec<String> = target
+            .depends_on
+            .into_iter()
+            .filter(|d| d != &from_id)
+            .collect();
+        self.state.features.dag_canvas.selected_edge = None;
+        self.handle_update_task_dag(feature_id, to_id, next_deps, target.fallback_agents, cx);
+    }
+
+    pub(crate) fn handle_dag_canvas_run_task(
+        &mut self,
+        feature_id: String,
+        task_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let active_run_id = self
+            .state
+            .features
+            .features
+            .iter()
+            .find(|v| v.feature.id == feature_id)
+            .map(|v| v.feature.active_run_id.clone())
+            .unwrap_or_default();
+        self.handle_feature_retry_task(
+            feature_id,
+            task_id,
+            active_run_id,
+            false,
+            WorkflowRetrySessionMode::New,
+            cx,
+        );
+    }
+
     fn handle_update_task_dag(
         &mut self,
         feature_id: String,
@@ -812,7 +935,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn handle_open_feature_session(
+    pub(crate) fn handle_open_feature_session(
         &mut self,
         session_id: &str,
         open_diff: bool,
@@ -4349,56 +4472,112 @@ impl AgentDeskView {
         let has_dag = is_dag_mode(&feature.tasks);
         let parallel_count = parallel_running_task_count(&feature.tasks);
 
-        let mut section =
-            div().flex().flex_col().gap(px(8.0)).child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(format!(
-                                        "Tasks ({}/{})",
-                                        view.progress.done_tasks, view.progress.total_tasks
-                                    )),
+        let mut section = div().flex().flex_col().gap(px(8.0)).child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child(format!(
+                                    "Tasks ({}/{})",
+                                    view.progress.done_tasks, view.progress.total_tasks
+                                )),
+                        )
+                        .when(has_dag, |el| {
+                            el.child(status_badge("DAG Waves", FeatureTone::Accent, p))
+                        })
+                        .when(parallel_count > 1, |el| {
+                            el.child(status_badge(
+                                format!("{parallel_count} nhánh đang chạy song song"),
+                                FeatureTone::Positive,
+                                p,
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            compact_button(
+                                "feat-tasks-mode-list",
+                                "List",
+                                self.state.features.tasks_view_mode
+                                    == FeatureTasksViewMode::WaveList,
+                                false,
+                                false,
+                                p,
                             )
-                            .when(has_dag, |el| {
-                                el.child(status_badge("DAG Waves", FeatureTone::Accent, p))
-                            })
-                            .when(parallel_count > 1, |el| {
-                                el.child(status_badge(
-                                    format!("{parallel_count} nhánh đang chạy song song"),
-                                    FeatureTone::Positive,
-                                    p,
-                                ))
-                            }),
-                    )
-                    .child(
-                        compact_button("feat-add-task-btn", "+ Add Task", false, false, busy, p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.features.tasks_view_mode =
+                                    FeatureTasksViewMode::WaveList;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            compact_button(
+                                "feat-tasks-mode-graph",
+                                "Graph",
+                                self.state.features.tasks_view_mode == FeatureTasksViewMode::Graph,
+                                false,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.features.tasks_view_mode = FeatureTasksViewMode::Graph;
+                                this.state.features.sync_dag_canvas();
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            compact_button(
+                                "feat-add-task-btn",
+                                "+ Add Task",
+                                false,
+                                false,
+                                busy,
+                                p,
+                            )
                             .when(!busy, |btn| {
                                 btn.on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_task_editor_for_new(add_fid.clone(), cx);
                                 }))
                             }),
-                    ),
-            );
+                        ),
+                ),
+        );
 
         if let Some(draft) = editor_for_this {
             section = section.child(self.render_task_editor_card(
                 &feature.default_agent,
                 draft.task_id.is_some(),
                 busy,
+                p,
+                cx,
+            ));
+        }
+
+        if !feature.tasks.is_empty()
+            && self.state.features.tasks_view_mode == FeatureTasksViewMode::Graph
+        {
+            let locked = busy || is_run_busy;
+            return section.child(crate::dag_canvas_view::render_dag_canvas_section(
+                feature,
+                &self.state.features.dag_canvas,
+                locked,
                 p,
                 cx,
             ));

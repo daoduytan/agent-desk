@@ -375,6 +375,16 @@ impl ExecutionPolicyDraft {
     }
 }
 
+use crate::dag_canvas_state::DagCanvasState;
+
+/// View mode for the tasks area inside a feature detail panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FeatureTasksViewMode {
+    #[default]
+    WaveList,
+    Graph,
+}
+
 /// Pure UI state for the Desktop Features screen.
 #[derive(Debug, Clone)]
 pub struct FeatureUiState {
@@ -393,6 +403,8 @@ pub struct FeatureUiState {
     pub policy_draft: Option<ExecutionPolicyDraft>,
     pub policy_draft_feature_id: Option<String>,
     pub detail_meta: HashMap<String, FeatureDetailMeta>,
+    pub tasks_view_mode: FeatureTasksViewMode,
+    pub dag_canvas: DagCanvasState,
     pub new_modal_open: bool,
     pub new_draft: NewFeatureDraft,
     pub task_editor: Option<TaskEditDraft>,
@@ -420,6 +432,8 @@ impl Default for FeatureUiState {
             policy_draft: None,
             policy_draft_feature_id: None,
             detail_meta: HashMap::new(),
+            tasks_view_mode: FeatureTasksViewMode::WaveList,
+            dag_canvas: DagCanvasState::default(),
             new_modal_open: false,
             new_draft: NewFeatureDraft::default(),
             task_editor: None,
@@ -455,8 +469,13 @@ impl FeatureUiState {
         if prev_selected != self.selected_feature_id {
             self.supervisor_expanded = false;
             self.action_notice = None;
+            self.dag_canvas.reset_view();
+            self.dag_canvas.selected_task_id = None;
+            self.dag_canvas.selected_edge = None;
+            self.dag_canvas.error_banner = None;
         }
         self.sync_policy_draft();
+        self.sync_dag_canvas();
     }
 
     pub fn select_feature(&mut self, feature_id: String) {
@@ -464,8 +483,28 @@ impl FeatureUiState {
             self.selected_feature_id = Some(feature_id);
             self.supervisor_expanded = false;
             self.action_notice = None;
+            self.dag_canvas.reset_view();
+            self.dag_canvas.selected_task_id = None;
+            self.dag_canvas.selected_edge = None;
+            self.dag_canvas.error_banner = None;
         }
         self.sync_policy_draft();
+        self.sync_dag_canvas();
+    }
+
+    /// Synchronizes the DAG node canvas with the currently selected feature without jumping
+    /// any node currently being dragged.
+    pub fn sync_dag_canvas(&mut self) {
+        let Some(selected) = self
+            .selected_feature_id
+            .as_deref()
+            .and_then(|id| self.features.iter().find(|v| v.feature.id == id))
+        else {
+            self.dag_canvas.nodes.clear();
+            self.dag_canvas.edges.clear();
+            return;
+        };
+        self.dag_canvas.sync_from_feature(&selected.feature);
     }
 
     pub fn set_detail_meta(&mut self, feature_id: String, meta: FeatureDetailMeta) {
@@ -2115,5 +2154,41 @@ mod tests {
         assert_eq!(deps, vec!["t1".to_string(), "t3".to_string()]);
         let deps = toggle_task_dependency(&deps, "t2", "t1");
         assert_eq!(deps, vec!["t3".to_string()]);
+    }
+
+    #[test]
+    fn test_tasks_view_mode_toggle_and_canvas_resync_guard_while_dragging() {
+        let mut ui = FeatureUiState::default();
+        assert_eq!(ui.tasks_view_mode, FeatureTasksViewMode::WaveList);
+        ui.tasks_view_mode = FeatureTasksViewMode::Graph;
+        assert_eq!(ui.tasks_view_mode, FeatureTasksViewMode::Graph);
+
+        let f = Feature {
+            id: "feat-drag".to_string(),
+            title: "Drag Guard".to_string(),
+            tasks: vec![FeatureTask {
+                id: "t1".to_string(),
+                title: "Task 1".to_string(),
+                layout: Some(agent_desk_core::workflow::WorkflowNodeLayout { x: 100, y: 120 }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        ui.set_features(vec![FeatureView {
+            feature: f.clone(),
+            ..Default::default()
+        }]);
+        ui.dag_canvas.begin_node_drag("t1", 120.0, 140.0);
+        assert!(ui.dag_canvas.update_node_drag(260.0, 210.0));
+        let dragged_x = ui.dag_canvas.nodes[0].x;
+        let dragged_y = ui.dag_canvas.nodes[0].y;
+
+        // Live refresh while dragging must keep the dragged coordinates intact.
+        ui.set_features(vec![FeatureView {
+            feature: f,
+            ..Default::default()
+        }]);
+        assert_eq!(ui.dag_canvas.nodes[0].x, dragged_x);
+        assert_eq!(ui.dag_canvas.nodes[0].y, dragged_y);
     }
 }

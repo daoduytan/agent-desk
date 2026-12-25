@@ -732,6 +732,67 @@ impl FeatureManager {
         Ok(feature)
     }
 
+    /// Updates a task's optional visual node layout coordinates in `state.db`.
+    ///
+    /// Allowed even while a task or feature is running because layout only affects display.
+    pub fn update_feature_task_layout(
+        &self,
+        feature_id: &str,
+        task_id: &str,
+        layout: Option<crate::workflow::WorkflowNodeLayout>,
+    ) -> Result<Feature, FeatureError> {
+        let tid = task_id.trim();
+        let now_ms = current_epoch_ms();
+
+        let feature = {
+            let _guard = self.lock_mu();
+            let mut feature = self.load_feature_or_err(feature_id)?;
+            let task = feature
+                .tasks
+                .iter_mut()
+                .find(|t| t.id.trim() == tid)
+                .ok_or_else(|| FeatureError::NotFound {
+                    code: "task_not_found",
+                    message: format!("Task '{tid}' not found"),
+                })?;
+
+            task.layout = layout;
+            task.updated_at_ms = now_ms;
+            feature.updated_at_ms = now_ms;
+            upsert_feature(&self.settings_store, &feature)?;
+            feature
+        };
+
+        self.notify_changed();
+        Ok(feature)
+    }
+
+    /// Clears saved visual node layout coordinates on all tasks of `feature_id` so auto-layout
+    /// can recompute clean wave positions.
+    pub fn reset_feature_task_layouts(&self, feature_id: &str) -> Result<Feature, FeatureError> {
+        let now_ms = current_epoch_ms();
+
+        let feature = {
+            let _guard = self.lock_mu();
+            let mut feature = self.load_feature_or_err(feature_id)?;
+            let mut changed = false;
+            for task in &mut feature.tasks {
+                if task.layout.take().is_some() {
+                    task.updated_at_ms = now_ms;
+                    changed = true;
+                }
+            }
+            if changed {
+                feature.updated_at_ms = now_ms;
+                upsert_feature(&self.settings_store, &feature)?;
+            }
+            feature
+        };
+
+        self.notify_changed();
+        Ok(feature)
+    }
+
     /// Exports `feature_id` as a reusable [`WorkflowTemplate`] and persists it in `state.db`.
     pub fn export_feature_template(
         &self,
@@ -5300,5 +5361,116 @@ mod tests {
                 .feature_branch
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn test_update_feature_task_layout_persists_even_while_running() {
+        let env = TestEnv::new("layout-persist-running");
+        let created = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: env.dir.to_string_lossy().to_string(),
+                    title: "Layout Running".to_string(),
+                    requirement: "Persist layout while running".to_string(),
+                    start_mode: Some(FeatureStartMode::Manual),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = created.feature.id;
+        let with_task = env
+            .manager
+            .add_task(
+                &fid,
+                CreateTaskInput {
+                    title: "Task 1".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let t1 = with_task.feature.tasks[0].id.clone();
+
+        // Mark t1 as Doing to simulate an active task.
+        {
+            let mut f = get_feature(&env.store, &fid).unwrap().unwrap();
+            f.tasks[0].status = FeatureTaskStatus::Doing;
+            upsert_feature(&env.store, &f).unwrap();
+        }
+
+        let pos = crate::workflow::WorkflowNodeLayout { x: 320, y: 140 };
+        let updated = env
+            .manager
+            .update_feature_task_layout(&fid, &t1, Some(pos.clone()))
+            .unwrap();
+        assert_eq!(updated.tasks[0].layout, Some(pos.clone()));
+
+        let reloaded = env.manager.get_view(&fid).unwrap();
+        assert_eq!(reloaded.feature.tasks[0].layout, Some(pos));
+    }
+
+    #[test]
+    fn test_reset_feature_task_layouts_clears_all() {
+        let env = TestEnv::new("layout-reset-all");
+        let created = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: env.dir.to_string_lossy().to_string(),
+                    title: "Layout Reset".to_string(),
+                    requirement: "Reset layouts".to_string(),
+                    start_mode: Some(FeatureStartMode::Manual),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = created.feature.id;
+        let f1 = env
+            .manager
+            .add_task(
+                &fid,
+                CreateTaskInput {
+                    title: "Task 1".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let f2 = env
+            .manager
+            .add_task(
+                &fid,
+                CreateTaskInput {
+                    title: "Task 2".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let t1 = f1.feature.tasks[0].id.clone();
+        let t2 = f2.feature.tasks[1].id.clone();
+
+        env.manager
+            .update_feature_task_layout(
+                &fid,
+                &t1,
+                Some(crate::workflow::WorkflowNodeLayout { x: 100, y: 50 }),
+            )
+            .unwrap();
+        env.manager
+            .update_feature_task_layout(
+                &fid,
+                &t2,
+                Some(crate::workflow::WorkflowNodeLayout { x: 400, y: 200 }),
+            )
+            .unwrap();
+
+        let reset = env.manager.reset_feature_task_layouts(&fid).unwrap();
+        assert!(reset.tasks.iter().all(|t| t.layout.is_none()));
+        let reloaded = env.manager.get_view(&fid).unwrap();
+        assert!(reloaded.feature.tasks.iter().all(|t| t.layout.is_none()));
     }
 }
