@@ -776,24 +776,6 @@ pub struct WorkflowRun {
         deserialize_with = "deserialize_opt_timestamp_ms"
     )]
     pub finished_at_ms: Option<i64>,
-    #[serde(
-        default,
-        skip_serializing_if = "String::is_empty",
-        deserialize_with = "deserialize_null_default"
-    )]
-    pub worktree_path: String,
-    #[serde(
-        default,
-        skip_serializing_if = "String::is_empty",
-        deserialize_with = "deserialize_null_default"
-    )]
-    pub worktree_branch: String,
-    #[serde(
-        default,
-        skip_serializing_if = "is_false",
-        deserialize_with = "deserialize_null_default"
-    )]
-    pub merged_into_feature: bool,
 }
 
 /// Generates a unique `wft-<hex>-<seq>` template identifier.

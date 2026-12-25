@@ -394,26 +394,6 @@ pub struct Feature {
         deserialize_with = "deserialize_opt_timestamp_ms"
     )]
     pub finished_at_ms: Option<i64>,
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "deserialize_null_default"
-    )]
-    pub depends_on: Vec<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "deserialize_null_default"
-    )]
-    pub fallback_agents: Vec<AgentType>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub layout: Option<WorkflowNodeLayout>,
-    #[serde(
-        default,
-        skip_serializing_if = "String::is_empty",
-        deserialize_with = "deserialize_null_default"
-    )]
-    pub worktree_branch: String,
 }
 
 /// Computed progress summary returned alongside a [`Feature`] in API and UI snapshots.
