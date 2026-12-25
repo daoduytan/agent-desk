@@ -1,17 +1,22 @@
 use std::sync::Arc;
 
 use agent_desk_core::feature::{
-    CreateFeatureInput, CreateTaskInput, FeatureAdvanceMode, FeatureError, FeatureManager,
-    FeatureView, UpdateFeatureInput, UpdateTaskInput,
+    CreateFeatureInput, CreateTaskInput, Feature, FeatureAdvanceMode, FeatureError, FeatureManager,
+    FeatureTask, FeatureView, UpdateFeatureInput, UpdateTaskInput,
 };
+use agent_desk_core::models::AgentType;
 use agent_desk_core::workflow::{
-    CancelRunInput, CheckpointDecisionInput, ResumeRunInput, WorkflowEngine,
+    CancelRunInput, CheckpointDecisionInput, ExecutionPolicy, ResumeRunInput, SupervisorEvent,
+    WorkflowEngine, WorkflowRun, WorkflowStepKind, WorkflowStepSpec, WorkflowTemplate,
+    compute_waves,
 };
+use agent_desk_core::worktree::MergeOutcome;
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, patch, post};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -78,6 +83,19 @@ pub(crate) fn build_feature_router() -> Router<Arc<AppServerState>> {
             "/api/features/{id}/checkpoint",
             post(decide_feature_checkpoint_handler),
         )
+        .route(
+            "/api/features/{id}/policy",
+            put(update_feature_policy_handler),
+        )
+        .route(
+            "/api/features/{id}/tasks/{taskId}/dag",
+            put(update_feature_task_dag_handler),
+        )
+        .route(
+            "/api/features/{id}/export-template",
+            post(export_feature_template_handler),
+        )
+        .route("/api/features/{id}/merge", post(merge_feature_handler))
         .layer(DefaultBodyLimit::max(MAX_WORKFLOW_BODY_BYTES))
 }
 
@@ -250,6 +268,114 @@ struct RunTaskRequest {
     advance_mode: Option<FeatureAdvanceMode>,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateTaskDagRequest {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    depends_on: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    fallback_agents: Vec<AgentType>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportTemplateRequest {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FeatureDetailResponse {
+    #[serde(flatten)]
+    view: FeatureView,
+    waves: Vec<Vec<usize>>,
+    dirty_warning: Option<String>,
+    supervisor_events: Vec<SupervisorEvent>,
+    evaluation_report: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MergeFeatureResponse {
+    merged: bool,
+    feature: FeatureDetailResponse,
+}
+
+fn compute_feature_waves(tasks: &[FeatureTask]) -> Vec<Vec<usize>> {
+    let specs: Vec<WorkflowStepSpec> = tasks
+        .iter()
+        .map(|task| WorkflowStepSpec {
+            id: task.id.clone(),
+            title: task.title.clone(),
+            kind: WorkflowStepKind::AgentPrompt,
+            depends_on: task.depends_on.clone(),
+            ..Default::default()
+        })
+        .collect();
+    compute_waves(&specs).unwrap_or_else(|_| (0..tasks.len()).map(|idx| vec![idx]).collect())
+}
+
+fn find_latest_feature_run(
+    engine: Option<&WorkflowEngine>,
+    feature: &Feature,
+) -> Option<WorkflowRun> {
+    let engine = engine?;
+    let fid = feature.id.trim();
+    if fid.is_empty() {
+        return None;
+    }
+    let active_id = feature.active_run_id.trim();
+    if !active_id.is_empty()
+        && let Ok(run) = engine.get_run(active_id)
+        && run.feature_id.trim() == fid
+    {
+        return Some(run);
+    }
+    engine
+        .list_runs(None, None, None)
+        .ok()?
+        .into_iter()
+        .filter(|run| {
+            run.feature_id.trim() == fid && !run.is_feature_planning && !run.is_feature_spec_draft
+        })
+        .max_by_key(|run| (run.updated_at_ms, run.created_at_ms))
+}
+
+fn build_feature_detail(
+    fm: &FeatureManager,
+    engine: Option<&WorkflowEngine>,
+    mut view: FeatureView,
+) -> FeatureDetailResponse {
+    let waves = compute_feature_waves(&view.feature.tasks);
+    let dirty_warning = fm.workspace_dirty_warning(&view.feature.id).ok().flatten();
+    let (supervisor_events, run_eval_report) = find_latest_feature_run(engine, &view.feature)
+        .map(|run| (run.supervisor_events, run.evaluation_report))
+        .unwrap_or_default();
+    // Move evaluation_report out so #[serde(flatten)] never emits a duplicate key.
+    let evaluation_report = if !view.feature.evaluation_report.trim().is_empty() {
+        std::mem::take(&mut view.feature.evaluation_report)
+    } else {
+        view.feature.evaluation_report.clear();
+        run_eval_report
+    };
+    FeatureDetailResponse {
+        view,
+        waves,
+        dirty_warning,
+        supervisor_events,
+        evaluation_report,
+    }
+}
+
 async fn list_features_handler(
     State(state): State<Arc<AppServerState>>,
     query: Result<Query<ListFeaturesQuery>, QueryRejection>,
@@ -283,13 +409,16 @@ async fn create_feature_handler(
 async fn get_feature_handler(
     State(state): State<Arc<AppServerState>>,
     AxumPath(id): AxumPath<String>,
-) -> Result<Json<FeatureView>, ApiError> {
+) -> Result<Json<FeatureDetailResponse>, ApiError> {
     let fm = require_feature_manager(&state)?;
-    let view = tokio::task::spawn_blocking(move || fm.get_view(&id))
-        .await
-        .map_err(|err| ApiError::internal(format!("get feature task failed: {err}")))?
-        .map_err(map_feature_error)?;
-    Ok(Json(view))
+    let engine = state.workflow_engine.clone();
+    let detail = tokio::task::spawn_blocking(move || {
+        let view = fm.get_view(&id).map_err(map_feature_error)?;
+        Ok::<_, ApiError>(build_feature_detail(&fm, engine.as_deref(), view))
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("get feature task failed: {err}")))??;
+    Ok(Json(detail))
 }
 
 async fn update_feature_handler(
@@ -608,6 +737,118 @@ async fn decide_feature_checkpoint_handler(
     .await
     .map_err(|err| ApiError::internal(format!("decide feature checkpoint task failed: {err}")))??;
     Ok(Json(view))
+}
+
+async fn update_feature_policy_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<FeatureDetailResponse>, ApiError> {
+    let fm = require_feature_manager(&state)?;
+    let engine = state.workflow_engine.clone();
+    let policy: ExecutionPolicy = parse_workflow_json(body)?;
+    let detail = tokio::task::spawn_blocking(move || {
+        let _ = fm
+            .update_feature_policy(&id, policy)
+            .map_err(map_feature_error)?;
+        let view = fm.get_view(&id).map_err(map_feature_error)?;
+        Ok::<_, ApiError>(build_feature_detail(&fm, engine.as_deref(), view))
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("update feature policy task failed: {err}")))??;
+    Ok(Json(detail))
+}
+
+async fn update_feature_task_dag_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath((id, task_id)): AxumPath<(String, String)>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<FeatureDetailResponse>, ApiError> {
+    let fm = require_feature_manager(&state)?;
+    let engine = state.workflow_engine.clone();
+    let req: UpdateTaskDagRequest = parse_workflow_json(body)?;
+    let detail = tokio::task::spawn_blocking(move || {
+        let _ = fm
+            .update_feature_task_dag(&id, &task_id, req.depends_on, req.fallback_agents)
+            .map_err(map_feature_error)?;
+        let view = fm.get_view(&id).map_err(map_feature_error)?;
+        Ok::<_, ApiError>(build_feature_detail(&fm, engine.as_deref(), view))
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("update feature task DAG failed: {err}")))??;
+    Ok(Json(detail))
+}
+
+async fn export_feature_template_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<(StatusCode, Json<WorkflowTemplate>), ApiError> {
+    let fm = require_feature_manager(&state)?;
+    let req: ExportTemplateRequest = parse_optional_workflow_json(body)?;
+    let template = tokio::task::spawn_blocking(move || fm.export_feature_template(&id, &req.name))
+        .await
+        .map_err(|err| ApiError::internal(format!("export feature template task failed: {err}")))?
+        .map_err(map_feature_error)?;
+    Ok((StatusCode::CREATED, Json(template)))
+}
+
+async fn merge_feature_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Response, ApiError> {
+    let fm = require_feature_manager(&state)?;
+    let engine = state.workflow_engine.clone();
+    let _: Value = parse_optional_workflow_json(body)?;
+    let (outcome, detail) = tokio::task::spawn_blocking(move || {
+        let outcome = fm
+            .merge_feature_branch_into_base(&id)
+            .map_err(map_feature_error)?;
+        let detail = if matches!(outcome, MergeOutcome::Merged) {
+            let view = fm.get_view(&id).map_err(map_feature_error)?;
+            Some(build_feature_detail(&fm, engine.as_deref(), view))
+        } else {
+            None
+        };
+        Ok::<_, ApiError>((outcome, detail))
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("merge feature branch task failed: {err}")))??;
+
+    match outcome {
+        MergeOutcome::Merged => {
+            let feature = detail.ok_or_else(|| {
+                ApiError::internal("merged feature detail response was unexpectedly missing")
+            })?;
+            Ok((
+                StatusCode::OK,
+                Json(MergeFeatureResponse {
+                    merged: true,
+                    feature,
+                }),
+            )
+                .into_response())
+        }
+        MergeOutcome::Conflict(summary) => {
+            let is_minor = summary.is_minor();
+            let message = format!("Merge conflict in {}", summary.files.join(", "));
+            Ok((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": message,
+                    "code": "merge_conflict",
+                    "conflict": {
+                        "files": summary.files,
+                        "hasBinary": summary.has_binary,
+                        "hasDeleteModify": summary.has_delete_modify,
+                        "isMinor": is_minor,
+                    }
+                })),
+            )
+                .into_response())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1870,6 +2111,556 @@ mod tests {
         let rel = exported_body["exportedPath"].as_str().unwrap();
         assert!(rel.starts_with("docs/superpowers/specs/"));
         assert!(ws.join(rel).is_file());
+
+        server_task.abort();
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn run_git_test(repo: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .expect("git command executes");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: stdout={}, stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn init_git_repo_for_test(ws: &std::path::Path) {
+        run_git_test(ws, &["init", "-b", "main"]);
+        run_git_test(ws, &["config", "user.email", "test@example.com"]);
+        run_git_test(ws, &["config", "user.name", "Test User"]);
+        std::fs::write(ws.join("file.txt"), "base\n").unwrap();
+        run_git_test(ws, &["add", "file.txt"]);
+        run_git_test(ws, &["commit", "-m", "init"]);
+    }
+
+    async fn start_custom_feature_server(
+        label: &str,
+        ws: &std::path::Path,
+        root: &std::path::Path,
+        home: &std::path::Path,
+    ) -> (
+        String,
+        Arc<SettingsStore>,
+        Arc<WorkflowEngine>,
+        Arc<FeatureManager>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let paths = WorkspacePaths::from_home(home);
+        let store =
+            Arc::new(SettingsStore::open(home.join(".agent-desk").join("state.db")).unwrap());
+        let (acp, _rx) = AgentRuntime::new(AcpConfig::default_antigravity(Some(home)));
+        let keep_awake = Arc::new(KeepAwakeManager::with_inhibitor(Arc::new(NoopInhibitor)));
+        let auto_approve = Arc::new(AutoApproveManager::new(AutoApproveConfig::default()));
+        let runner = Arc::new(MockFeatureRunner::new(ws.to_path_buf()));
+        let engine = Arc::new(WorkflowEngine::new(WorkflowEngineConfig {
+            paths: paths.clone(),
+            settings_store: Some(Arc::clone(&store)),
+            runner: Some(Arc::clone(&runner) as Arc<dyn WorkflowSessionRunner>),
+            notifier: None,
+            node_id: "test-node".to_string(),
+        }));
+        let fm = FeatureManager::new(Arc::clone(&store), Arc::clone(&engine), None);
+
+        let cfg = ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            access_token: Some("dag-pin".to_string()),
+            home_dir: Some(home.to_path_buf()),
+            allowed_roots: Some(vec![root.to_path_buf()]),
+            ..Default::default()
+        };
+        let (ws_tx, _) = broadcast::channel(16);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let project_fs = Arc::new(ProjectFsService::new(home.to_path_buf()));
+        let project_cloner = Arc::new(ProjectCloneManager::new(CloneManagerConfig {
+            fs: Arc::clone(&project_fs),
+            runner: None,
+            timeout: None,
+            on_complete: None,
+            on_change: None,
+        }));
+        let editors = Arc::new(EditorManager::new(Arc::new(EmptyEditorEnv)));
+        let state = Arc::new(AppServerState {
+            live_settings: Arc::new(RwLock::new(LiveServerSettings::from_config(&cfg, None))),
+            config: cfg,
+            paths,
+            acp: Arc::new(acp),
+            app_info: AppInfo::default(),
+            live: Arc::new(RwLock::new(ServerLiveState::default())),
+            ws_tx,
+            shutdown_rx,
+            keep_awake,
+            settings_store: Some(Arc::clone(&store)),
+            access_urls: Arc::new(RwLock::new(Vec::new())),
+            ui_event_tx: Arc::new(Mutex::new(Vec::new())),
+            push: None,
+            push_tx: None,
+            hook_bridge: Arc::new(HookBridge::new(false)),
+            auto_approve,
+            queued_sessions: Arc::new(RwLock::new(HashSet::new())),
+            workflow_engine: Some(Arc::clone(&engine)),
+            automation_engine: None,
+            feature_manager: Some(Arc::clone(&fm)),
+            workspace_file_cache: Arc::new(WorkspaceFileCache::new()),
+            protected_attachment_ids: Arc::new(RwLock::new(HashSet::new())),
+            ls_permissions: Arc::new(LsPermissionManager::new()),
+            project_fs,
+            project_cloner,
+            editors,
+            git_forge: None,
+            extensions: None,
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|err| panic!("{label} bind failed: {err}"));
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(state);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+        (format!("http://{addr}"), store, engine, fm, server_task)
+    }
+
+    #[tokio::test]
+    async fn feature_policy_dag_detail_and_export_template_endpoints() {
+        let root = temp_dir("dag-policy");
+        let home = root.join("home");
+        let ws = root.join("demo-proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        init_git_repo_for_test(&ws);
+
+        let (base, store, engine, _fm, server_task) =
+            start_custom_feature_server("dag-policy", &ws, &root, &home).await;
+        let client = http_client();
+        let auth = "Bearer dag-pin";
+
+        let (st, created) = req_json(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/api/features"),
+            auth,
+            Some(json!({
+                "workspacePath": ws.to_string_lossy(),
+                "title": "DAG Feature",
+                "requirement": "Run tasks in parallel waves",
+                "autoPlan": false
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let fid = created["id"].as_str().unwrap().to_string();
+
+        // New routes require auth.
+        for (method, path) in [
+            (
+                reqwest::Method::PUT,
+                format!("{base}/api/features/{fid}/policy"),
+            ),
+            (
+                reqwest::Method::PUT,
+                format!("{base}/api/features/{fid}/tasks/t-missing/dag"),
+            ),
+            (
+                reqwest::Method::POST,
+                format!("{base}/api/features/{fid}/export-template"),
+            ),
+            (
+                reqwest::Method::POST,
+                format!("{base}/api/features/{fid}/merge"),
+            ),
+        ] {
+            let resp = client.request(method, path.clone()).send().await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for unauthenticated {path}"
+            );
+        }
+
+        // Add 3 tasks.
+        let (_, view) = req_json(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/api/features/{fid}/tasks"),
+            auth,
+            Some(json!({ "title": "Task A" })),
+        )
+        .await;
+        let ta = view["tasks"][0]["id"].as_str().unwrap().to_string();
+        let (_, view) = req_json(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/api/features/{fid}/tasks"),
+            auth,
+            Some(json!({ "title": "Task B" })),
+        )
+        .await;
+        let tb = view["tasks"][1]["id"].as_str().unwrap().to_string();
+        let (_, view) = req_json(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/api/features/{fid}/tasks"),
+            auth,
+            Some(json!({ "title": "Task C" })),
+        )
+        .await;
+        let tc = view["tasks"][2]["id"].as_str().unwrap().to_string();
+
+        // Legacy sequential detail payload exposes waves, dirtyWarning, supervisorEvents, evaluationReport.
+        let (st, detail) = req_json(
+            &client,
+            reqwest::Method::GET,
+            format!("{base}/api/features/{fid}"),
+            auth,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(detail["id"], fid);
+        assert_eq!(detail["title"], "DAG Feature");
+        assert_eq!(detail["progress"]["status"], "draft");
+        assert_eq!(detail["waves"], json!([[0], [1], [2]]));
+        assert!(detail["dirtyWarning"].is_null());
+        assert_eq!(detail["supervisorEvents"], json!([]));
+        assert_eq!(detail["evaluationReport"], "");
+
+        // PUT /api/features/{id}/policy updates and normalizes ExecutionPolicy.
+        let (st, policy_res) = req_json(
+            &client,
+            reqwest::Method::PUT,
+            format!("{base}/api/features/{fid}/policy"),
+            auth,
+            Some(json!({
+                "autonomyLevel": "high",
+                "failurePolicy": "fail_fast",
+                "maxConcurrency": 99,
+                "maxRetriesPerStep": 4,
+                "maxFixSteps": 3,
+                "fallbackAgents": ["codex", "opencode"],
+                "allowAutoResolveMinorConflicts": false,
+                "evaluateCommands": ["cargo test"],
+                "enableAiReview": false
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(policy_res["executionPolicy"]["autonomyLevel"], "high");
+        assert_eq!(policy_res["executionPolicy"]["failurePolicy"], "fail_fast");
+        assert_eq!(policy_res["executionPolicy"]["maxConcurrency"], 6);
+        assert_eq!(policy_res["executionPolicy"]["maxRetriesPerStep"], 4);
+        assert_eq!(policy_res["executionPolicy"]["maxFixSteps"], 3);
+        assert_eq!(
+            policy_res["executionPolicy"]["fallbackAgents"],
+            json!(["codex", "opencode"])
+        );
+        assert_eq!(
+            policy_res["executionPolicy"]["allowAutoResolveMinorConflicts"],
+            false
+        );
+        assert_eq!(
+            policy_res["executionPolicy"]["evaluateCommands"],
+            json!(["cargo test"])
+        );
+        assert_eq!(policy_res["executionPolicy"]["enableAiReview"], false);
+
+        // NUL byte in evaluateCommands -> 400.
+        let (st, _) = req_json(
+            &client,
+            reqwest::Method::PUT,
+            format!("{base}/api/features/{fid}/policy"),
+            auth,
+            Some(json!({ "evaluateCommands": ["cargo\0test"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // PUT /api/features/{id}/tasks/{taskId}/dag updates dependencies & fallback agents and recomputes waves.
+        let (st, dag_res) = req_json(
+            &client,
+            reqwest::Method::PUT,
+            format!("{base}/api/features/{fid}/tasks/{tc}/dag"),
+            auth,
+            Some(json!({
+                "dependsOn": [ta.clone(), tb.clone()],
+                "fallbackAgents": ["codex"]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(dag_res["waves"], json!([[0, 1], [2]]));
+        assert_eq!(
+            dag_res["tasks"][2]["dependsOn"],
+            json!([ta.clone(), tb.clone()])
+        );
+        assert_eq!(dag_res["tasks"][2]["fallbackAgents"], json!(["codex"]));
+
+        // Invalid DAG edits -> 400 / 404.
+        let (st, missing_err) = req_json(
+            &client,
+            reqwest::Method::PUT,
+            format!("{base}/api/features/{fid}/tasks/{ta}/dag"),
+            auth,
+            Some(json!({ "dependsOn": ["missing-task"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(missing_err["code"], "missing_dependency");
+
+        let (st, self_loop_err) = req_json(
+            &client,
+            reqwest::Method::PUT,
+            format!("{base}/api/features/{fid}/tasks/{ta}/dag"),
+            auth,
+            Some(json!({ "dependsOn": [ta.clone()] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(self_loop_err["code"], "self_loop");
+
+        let (st, cycle_err) = req_json(
+            &client,
+            reqwest::Method::PUT,
+            format!("{base}/api/features/{fid}/tasks/{ta}/dag"),
+            auth,
+            Some(json!({ "dependsOn": [tc.clone()] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(cycle_err["code"], "dag_cycle");
+
+        let (st, task_404) = req_json(
+            &client,
+            reqwest::Method::PUT,
+            format!("{base}/api/features/{fid}/tasks/unknown-task/dag"),
+            auth,
+            Some(json!({ "dependsOn": [] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert_eq!(task_404["code"], "task_not_found");
+
+        // Dirty workspace warning, supervisorEvents, and single evaluationReport key.
+        std::fs::write(ws.join("untracked.txt"), "dirty\n").unwrap();
+        let run = agent_desk_core::workflow::WorkflowRun {
+            id: "wfr-sup-1".to_string(),
+            name: "DAG run".to_string(),
+            workspace_path: ws.to_string_lossy().into_owned(),
+            feature_id: fid.clone(),
+            status: agent_desk_core::workflow::WorkflowRunStatus::Completed,
+            supervisor_events: vec![agent_desk_core::workflow::SupervisorEvent {
+                id: "ev-1".to_string(),
+                step_id: tc.clone(),
+                kind: agent_desk_core::workflow::SupervisorEventKind::Retry,
+                message: "Retried after transient error".to_string(),
+                created_at_ms: 1_700_000_000_000,
+            }],
+            evaluation_report: "All checks passed".to_string(),
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_001_000,
+            ..Default::default()
+        };
+        agent_desk_core::workflow::upsert_workflow_run(&store, &run).unwrap();
+        let mut raw_feat = agent_desk_core::feature::get_feature(&store, &fid)
+            .unwrap()
+            .unwrap();
+        raw_feat.active_run_id = run.id.clone();
+        raw_feat.evaluation_report = "Feature summary report".to_string();
+        agent_desk_core::feature::upsert_feature(&store, &raw_feat).unwrap();
+
+        let resp = client
+            .get(format!("{base}/api/features/{fid}"))
+            .header("Authorization", auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw_text = resp.text().await.unwrap();
+        assert_eq!(
+            raw_text.matches("\"evaluationReport\"").count(),
+            1,
+            "evaluationReport key must appear exactly once: {raw_text}"
+        );
+        let enriched: Value = serde_json::from_str(&raw_text).unwrap();
+        assert!(
+            enriched["dirtyWarning"]
+                .as_str()
+                .is_some_and(|w| !w.is_empty()),
+            "expected dirtyWarning, got: {enriched}"
+        );
+        assert_eq!(enriched["supervisorEvents"][0]["kind"], "retry");
+        assert_eq!(enriched["supervisorEvents"][0]["stepId"], tc);
+        assert_eq!(enriched["evaluationReport"], "Feature summary report");
+
+        // Fallback to latest finished execution run when active_run_id and feature.evaluation_report are cleared.
+        raw_feat.active_run_id.clear();
+        raw_feat.evaluation_report.clear();
+        agent_desk_core::feature::upsert_feature(&store, &raw_feat).unwrap();
+        let (st, fallback_detail) = req_json(
+            &client,
+            reqwest::Method::GET,
+            format!("{base}/api/features/{fid}"),
+            auth,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(fallback_detail["supervisorEvents"][0]["kind"], "retry");
+        assert_eq!(fallback_detail["evaluationReport"], "All checks passed");
+
+        // POST /api/features/{id}/export-template validates name and persists template.
+        let (st, empty_tpl) = req_json(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/api/features/{fid}/export-template"),
+            auth,
+            Some(json!({ "name": "   " })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(empty_tpl["code"], "empty_template_name");
+
+        let (st, tpl) = req_json(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/api/features/{fid}/export-template"),
+            auth,
+            Some(json!({ "name": "DAG Flow" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(tpl["name"], "DAG Flow");
+        assert_eq!(tpl["executionPolicy"]["autonomyLevel"], "high");
+        let tpl_id = tpl["id"].as_str().unwrap().to_string();
+        let saved_templates = engine.list_templates().unwrap();
+        assert!(saved_templates.iter().any(|t| t.id == tpl_id));
+        let steps = tpl["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[2]["dependsOn"], json!([ta, tb]));
+        assert!(steps[2].get("taskId").is_none());
+
+        server_task.abort();
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn feature_merge_endpoint_handles_dirty_conflict_and_clean_merge() {
+        let root = temp_dir("dag-merge");
+        let home = root.join("home");
+        let ws = root.join("demo-proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        init_git_repo_for_test(&ws);
+
+        // Create conflicting feature branch.
+        run_git_test(&ws, &["checkout", "-b", "feat/conflict-branch"]);
+        std::fs::write(ws.join("file.txt"), "from feature\n").unwrap();
+        run_git_test(&ws, &["add", "file.txt"]);
+        run_git_test(&ws, &["commit", "-m", "feature change"]);
+
+        // Create clean feature branch from main.
+        run_git_test(&ws, &["checkout", "main"]);
+        run_git_test(&ws, &["checkout", "-b", "feat/clean-branch"]);
+        std::fs::write(ws.join("clean.txt"), "clean feature\n").unwrap();
+        run_git_test(&ws, &["add", "clean.txt"]);
+        run_git_test(&ws, &["commit", "-m", "clean change"]);
+        run_git_test(&ws, &["checkout", "main"]);
+
+        let (base, store, engine, _fm, server_task) =
+            start_custom_feature_server("dag-merge", &ws, &root, &home).await;
+        let client = http_client();
+        let auth = "Bearer dag-pin";
+
+        let (st, created) = req_json(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/api/features"),
+            auth,
+            Some(json!({
+                "workspacePath": ws.to_string_lossy(),
+                "title": "Merge Feature",
+                "requirement": "Merge branch into main",
+                "autoPlan": false
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let fid = created["id"].as_str().unwrap().to_string();
+
+        let mut feat = agent_desk_core::feature::get_feature(&store, &fid)
+            .unwrap()
+            .unwrap();
+        feat.base_branch = "main".to_string();
+        feat.feature_branch = "feat/conflict-branch".to_string();
+        agent_desk_core::feature::upsert_feature(&store, &feat).unwrap();
+
+        // 1. Dirty workspace -> 409 dirty_workspace.
+        std::fs::write(ws.join("dirty.txt"), "uncommitted\n").unwrap();
+        let (st, dirty_res) = req_json(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/api/features/{fid}/merge"),
+            auth,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(dirty_res["code"], "dirty_workspace");
+        assert!(ws.join("dirty.txt").exists(), "must not stash dirty file");
+        std::fs::remove_file(ws.join("dirty.txt")).unwrap();
+
+        // 2. Conflicting merge -> 409 merge_conflict with structured conflict details.
+        std::fs::write(ws.join("file.txt"), "from main\n").unwrap();
+        run_git_test(&ws, &["add", "file.txt"]);
+        run_git_test(&ws, &["commit", "-m", "main conflict"]);
+        let (st, conflict_res) = req_json(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/api/features/{fid}/merge"),
+            auth,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(conflict_res["code"], "merge_conflict");
+        assert_eq!(conflict_res["conflict"]["files"], json!(["file.txt"]));
+        assert_eq!(conflict_res["conflict"]["hasBinary"], false);
+        assert_eq!(conflict_res["conflict"]["hasDeleteModify"], false);
+        assert_eq!(conflict_res["conflict"]["isMinor"], true);
+
+        // 3. Clean merge -> 200 OK with merged: true and featureBranch cleared.
+        let mut feat = agent_desk_core::feature::get_feature(&store, &fid)
+            .unwrap()
+            .unwrap();
+        feat.feature_branch = "feat/clean-branch".to_string();
+        agent_desk_core::feature::upsert_feature(&store, &feat).unwrap();
+
+        let (st, merged_res) = req_json(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/api/features/{fid}/merge"),
+            auth,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(merged_res["merged"], true);
+        assert!(ws.join("clean.txt").is_file());
+        assert!(merged_res["feature"].get("featureBranch").is_none());
 
         server_task.abort();
         engine.shutdown();

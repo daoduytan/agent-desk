@@ -296,6 +296,12 @@ impl WorkflowStepDraft {
                 target_status: self.target_status.trim().to_string(),
                 ..Default::default()
             },
+            WorkflowStepKind::EvaluateResult => WorkflowStepSpec {
+                id: self.id.trim().to_string(),
+                title: self.title.trim().to_string(),
+                kind: WorkflowStepKind::EvaluateResult,
+                ..Default::default()
+            },
         }
     }
 
@@ -2080,6 +2086,7 @@ pub fn step_display_title(spec: &WorkflowStepSpec, index: usize) -> String {
         match spec.kind {
             WorkflowStepKind::Checkpoint => "Chờ duyệt".to_string(),
             WorkflowStepKind::UpdateTaskStatus => "Cập nhật Task".to_string(),
+            WorkflowStepKind::EvaluateResult => "Đánh giá kết quả".to_string(),
             WorkflowStepKind::AgentPrompt => workflow_session_mode_label(
                 spec.session_mode.unwrap_or(WorkflowSessionMode::Continue),
             )
@@ -2276,6 +2283,7 @@ pub fn format_single_workflow_step(step: &WorkflowStepSpec) -> String {
     }
     match step.kind {
         WorkflowStepKind::Checkpoint => "Cần duyệt".to_string(),
+        WorkflowStepKind::EvaluateResult => "Đánh giá kết quả".to_string(),
         WorkflowStepKind::UpdateTaskStatus => {
             let st = step.target_status.trim();
             if st.is_empty() {
@@ -2354,6 +2362,14 @@ pub fn step_card_preview_texts(step: &WorkflowStepDraft) -> (String, Option<Stri
             };
             (primary, None, false)
         }
+        WorkflowStepKind::EvaluateResult => {
+            let primary = if !title.is_empty() {
+                title.to_string()
+            } else {
+                "Đánh giá kết quả (Evaluate)".to_string()
+            };
+            (primary, None, false)
+        }
         WorkflowStepKind::AgentPrompt => {
             let first_line = step
                 .prompt
@@ -2395,6 +2411,10 @@ fn add_step_to_list_with_mode(
         WorkflowStepKind::UpdateTaskStatus => WorkflowStepDraft {
             kind: WorkflowStepKind::UpdateTaskStatus,
             target_status: "review".to_string(),
+            ..WorkflowStepDraft::default()
+        },
+        WorkflowStepKind::EvaluateResult => WorkflowStepDraft {
+            kind: WorkflowStepKind::EvaluateResult,
             ..WorkflowStepDraft::default()
         },
     };
@@ -4729,6 +4749,7 @@ mod tests {
             }],
             created_at_ms: 0,
             updated_at_ms: 0,
+            ..Default::default()
         };
 
         let templates = vec![
@@ -4800,6 +4821,7 @@ mod tests {
             ],
             created_at_ms: 0,
             updated_at_ms: 0,
+            ..Default::default()
         };
         let list = vec![tpl.clone()];
         assert_eq!(

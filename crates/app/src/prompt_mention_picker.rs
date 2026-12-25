@@ -1117,6 +1117,7 @@ mod tests {
             }],
             created_at_ms: 0,
             updated_at_ms: 0,
+            ..Default::default()
         }
     }
 

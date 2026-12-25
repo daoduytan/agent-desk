@@ -1082,6 +1082,14 @@ pub fn normalize_automation_action(
                         ),
                     ));
                 }
+                WorkflowStepKind::EvaluateResult => {
+                    return Err(invalid_input(
+                        "invalid_action",
+                        format!(
+                            "followUpSteps[{i}]: evaluate_result is not supported on automation jobs"
+                        ),
+                    ));
+                }
             }
             steps.push(step);
         }

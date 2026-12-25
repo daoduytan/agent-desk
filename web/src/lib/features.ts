@@ -1,14 +1,17 @@
+import { ApiError, ApiRequestError } from "../api.ts";
 import {
   MAX_FEATURE_TITLE_CHARS,
   MAX_TASK_TITLE_CHARS,
   countUnicodeChars,
   normalizePathForCompare,
+  type AgentType,
   type FeatureAdvanceMode,
   type FeatureStatus,
   type FeatureTask,
   type FeatureTaskStatus,
   type FeatureView,
   type WorkflowRunStatus,
+  type WorkflowTemplate,
 } from "../types.ts";
 
 export { MAX_FEATURE_TITLE_CHARS, MAX_TASK_TITLE_CHARS };
@@ -473,4 +476,508 @@ export function featureAdvanceModeLabel(mode: FeatureAdvanceMode): string {
     case "confirm":
       return "Chờ xác nhận";
   }
+}
+
+// --- Hybrid Orchestration Wave 2 types & API helpers ---
+
+export type AutonomyLevel = "conservative" | "bounded" | "high";
+
+export type FailurePolicy = "continue_independent" | "fail_fast";
+
+export type SupervisorEventKind =
+  | "retry"
+  | "fallback_agent"
+  | "inject_fix_step"
+  | "auto_resolve_conflict"
+  | "pause_for_user";
+
+export interface ExecutionPolicy {
+  autonomyLevel: AutonomyLevel;
+  failurePolicy: FailurePolicy;
+  maxConcurrency: number;
+  maxRetriesPerStep: number;
+  maxFixSteps: number;
+  fallbackAgents?: AgentType[];
+  allowAutoResolveMinorConflicts: boolean;
+  evaluateCommands?: string[];
+  enableAiReview: boolean;
+}
+
+export interface SupervisorEvent {
+  id: string;
+  stepId?: string;
+  kind: SupervisorEventKind;
+  message?: string;
+  createdAt: number;
+}
+
+export interface FeatureTaskWithDag extends FeatureTask {
+  dependsOn?: string[];
+  fallbackAgents?: AgentType[];
+  worktreeBranch?: string;
+}
+
+export interface FeatureDetailResponse extends FeatureView {
+  templateId?: string;
+  featureBranch?: string;
+  baseBranch?: string;
+  executionPolicy?: ExecutionPolicy;
+  tasks: FeatureTaskWithDag[];
+  waves: number[][];
+  dirtyWarning?: string | null;
+  supervisorEvents: SupervisorEvent[];
+  evaluationReport: string;
+}
+
+export interface WorkflowTemplateWithPolicy extends WorkflowTemplate {
+  executionPolicy?: ExecutionPolicy;
+}
+
+export interface MergeConflictSummary {
+  files: string[];
+  hasBinary: boolean;
+  hasDeleteModify: boolean;
+  isMinor: boolean;
+}
+
+export interface MergeFeatureResponse {
+  merged: boolean;
+  feature: FeatureDetailResponse;
+}
+
+export interface UpdateTaskDagInput {
+  dependsOn: string[];
+  fallbackAgents?: AgentType[];
+}
+
+export class FeatureMergeConflictError extends ApiError {
+  readonly conflict?: MergeConflictSummary;
+
+  constructor(
+    message: string,
+    code?: string,
+    conflict?: MergeConflictSummary
+  ) {
+    super(409, message, code);
+    this.name = "FeatureMergeConflictError";
+    this.conflict = conflict;
+  }
+}
+
+export const AUTONOMY_LEVEL_OPTIONS: ReadonlyArray<{
+  value: AutonomyLevel;
+  shortLabel: string;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "conservative",
+    shortLabel: "Mức 1",
+    label: "Mức 1 · Thận trọng",
+    description: "Hỏi người dùng trước khi retry, đổi agent hoặc sửa lỗi tự động.",
+  },
+  {
+    value: "bounded",
+    shortLabel: "Mức 2",
+    label: "Mức 2 · Cân bằng",
+    description: "Tự retry/fallback trong giới hạn cấu hình và dừng nếu vượt ngưỡng.",
+  },
+  {
+    value: "high",
+    shortLabel: "Mức 3",
+    label: "Mức 3 · Tự chủ cao",
+    description: "Tự retry, fallback agent, chèn fix step và xử lý xung đột nhỏ.",
+  },
+];
+
+export const DEFAULT_EXECUTION_POLICY: ExecutionPolicy = {
+  autonomyLevel: "bounded",
+  failurePolicy: "continue_independent",
+  maxConcurrency: 3,
+  maxRetriesPerStep: 2,
+  maxFixSteps: 2,
+  fallbackAgents: [],
+  allowAutoResolveMinorConflicts: true,
+  evaluateCommands: [],
+  enableAiReview: true,
+};
+
+export function normalizeExecutionPolicy(
+  policy?: Partial<ExecutionPolicy> | null
+): ExecutionPolicy {
+  const rawConcurrency =
+    typeof policy?.maxConcurrency === "number" &&
+    Number.isFinite(policy.maxConcurrency)
+      ? Math.trunc(policy.maxConcurrency)
+      : DEFAULT_EXECUTION_POLICY.maxConcurrency;
+  const maxConcurrency = Math.min(6, Math.max(1, rawConcurrency));
+
+  const autonomyLevel: AutonomyLevel =
+    policy?.autonomyLevel === "conservative" ||
+    policy?.autonomyLevel === "bounded" ||
+    policy?.autonomyLevel === "high"
+      ? policy.autonomyLevel
+      : DEFAULT_EXECUTION_POLICY.autonomyLevel;
+
+  const failurePolicy: FailurePolicy =
+    policy?.failurePolicy === "fail_fast" ||
+    policy?.failurePolicy === "continue_independent"
+      ? policy.failurePolicy
+      : DEFAULT_EXECUTION_POLICY.failurePolicy;
+
+  return {
+    autonomyLevel,
+    failurePolicy,
+    maxConcurrency,
+    maxRetriesPerStep:
+      typeof policy?.maxRetriesPerStep === "number" &&
+      Number.isFinite(policy.maxRetriesPerStep) &&
+      policy.maxRetriesPerStep >= 0
+        ? Math.trunc(policy.maxRetriesPerStep)
+        : DEFAULT_EXECUTION_POLICY.maxRetriesPerStep,
+    maxFixSteps:
+      typeof policy?.maxFixSteps === "number" &&
+      Number.isFinite(policy.maxFixSteps) &&
+      policy.maxFixSteps >= 0
+        ? Math.trunc(policy.maxFixSteps)
+        : DEFAULT_EXECUTION_POLICY.maxFixSteps,
+    fallbackAgents: Array.isArray(policy?.fallbackAgents)
+      ? [...policy.fallbackAgents]
+      : [],
+    allowAutoResolveMinorConflicts:
+      typeof policy?.allowAutoResolveMinorConflicts === "boolean"
+        ? policy.allowAutoResolveMinorConflicts
+        : DEFAULT_EXECUTION_POLICY.allowAutoResolveMinorConflicts,
+    evaluateCommands: Array.isArray(policy?.evaluateCommands)
+      ? [...policy.evaluateCommands]
+      : [],
+    enableAiReview:
+      typeof policy?.enableAiReview === "boolean"
+        ? policy.enableAiReview
+        : DEFAULT_EXECUTION_POLICY.enableAiReview,
+  };
+}
+
+export function isDefaultExecutionPolicy(
+  policy?: Partial<ExecutionPolicy> | null
+): boolean {
+  const n = normalizeExecutionPolicy(policy);
+  return (
+    n.autonomyLevel === DEFAULT_EXECUTION_POLICY.autonomyLevel &&
+    n.failurePolicy === DEFAULT_EXECUTION_POLICY.failurePolicy &&
+    n.maxConcurrency === DEFAULT_EXECUTION_POLICY.maxConcurrency &&
+    n.maxRetriesPerStep === DEFAULT_EXECUTION_POLICY.maxRetriesPerStep &&
+    n.maxFixSteps === DEFAULT_EXECUTION_POLICY.maxFixSteps &&
+    (n.fallbackAgents?.length ?? 0) === 0 &&
+    n.allowAutoResolveMinorConflicts ===
+      DEFAULT_EXECUTION_POLICY.allowAutoResolveMinorConflicts &&
+    (n.evaluateCommands?.length ?? 0) === 0 &&
+    n.enableAiReview === DEFAULT_EXECUTION_POLICY.enableAiReview
+  );
+}
+
+export function autonomyLevelLabel(level: AutonomyLevel): string {
+  switch (level) {
+    case "conservative":
+      return "Mức 1 · Thận trọng";
+    case "bounded":
+      return "Mức 2 · Cân bằng";
+    case "high":
+      return "Mức 3 · Tự chủ cao";
+  }
+}
+
+export function autonomyLevelDescription(level: AutonomyLevel): string {
+  return (
+    AUTONOMY_LEVEL_OPTIONS.find((opt) => opt.value === level)?.description ?? ""
+  );
+}
+
+export function failurePolicyLabel(policy: FailurePolicy): string {
+  switch (policy) {
+    case "continue_independent":
+      return "Tiếp tục nhánh độc lập";
+    case "fail_fast":
+      return "Dừng ngay khi lỗi";
+  }
+}
+
+export function supervisorEventKindLabel(kind: SupervisorEventKind): string {
+  switch (kind) {
+    case "retry":
+      return "Retry";
+    case "fallback_agent":
+      return "Đổi agent";
+    case "inject_fix_step":
+      return "Thêm fix step";
+    case "auto_resolve_conflict":
+      return "Gỡ xung đột";
+    case "pause_for_user":
+      return "Chờ người dùng";
+  }
+}
+
+export function computeFallbackWaves(
+  tasks: readonly FeatureTaskWithDag[]
+): number[][] {
+  if (tasks.length === 0) return [];
+  const indexById = new Map<string, number>();
+  for (let i = 0; i < tasks.length; i += 1) {
+    indexById.set(tasks[i].id, i);
+  }
+
+  const indegree = new Array<number>(tasks.length).fill(0);
+  const dependents: number[][] = Array.from({ length: tasks.length }, () => []);
+
+  for (let i = 0; i < tasks.length; i += 1) {
+    const seenDeps = new Set<number>();
+    for (const rawDep of tasks[i].dependsOn ?? []) {
+      const depIdx = indexById.get(rawDep.trim());
+      if (depIdx === undefined || depIdx === i || seenDeps.has(depIdx)) {
+        continue;
+      }
+      seenDeps.add(depIdx);
+      indegree[i] += 1;
+      dependents[depIdx].push(i);
+    }
+  }
+
+  const waves: number[][] = [];
+  let remaining = tasks.length;
+  let frontier: number[] = [];
+  for (let i = 0; i < tasks.length; i += 1) {
+    if (indegree[i] === 0) frontier.push(i);
+  }
+
+  while (frontier.length > 0) {
+    waves.push(frontier);
+    remaining -= frontier.length;
+    const next: number[] = [];
+    for (const idx of frontier) {
+      for (const dep of dependents[idx]) {
+        indegree[dep] -= 1;
+        if (indegree[dep] === 0) next.push(dep);
+      }
+    }
+    next.sort((a, b) => a - b);
+    frontier = next;
+  }
+
+  if (remaining > 0) {
+    return tasks.map((_, idx) => [idx]);
+  }
+  return waves;
+}
+
+export function resolveFeatureWaves(
+  tasks: readonly FeatureTaskWithDag[],
+  serverWaves?: readonly (readonly number[])[] | null
+): number[][] {
+  if (tasks.length === 0) return [];
+  if (Array.isArray(serverWaves) && serverWaves.length > 0) {
+    const seen = new Set<number>();
+    const normalized: number[][] = [];
+    let valid = true;
+    for (const wave of serverWaves) {
+      if (!Array.isArray(wave) || wave.length === 0) {
+        valid = false;
+        break;
+      }
+      const nextWave: number[] = [];
+      for (const idx of wave) {
+        if (
+          typeof idx !== "number" ||
+          !Number.isInteger(idx) ||
+          idx < 0 ||
+          idx >= tasks.length ||
+          seen.has(idx)
+        ) {
+          valid = false;
+          break;
+        }
+        seen.add(idx);
+        nextWave.push(idx);
+      }
+      if (!valid) break;
+      normalized.push(nextWave);
+    }
+    if (valid && seen.size === tasks.length) {
+      return normalized;
+    }
+  }
+  return computeFallbackWaves(tasks);
+}
+
+async function requestFeatureJson<T>(
+  path: string,
+  init?: RequestInit
+): Promise<T> {
+  const headers = new Headers(init?.headers);
+  headers.set("ngrok-skip-browser-warning", "true");
+  if (
+    init?.body &&
+    !(init.body instanceof FormData) &&
+    !headers.has("Content-Type")
+  ) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  const res = await fetch(path, {
+    ...init,
+    credentials: "same-origin",
+    headers,
+  });
+
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    let code: string | undefined;
+    try {
+      const parsed = (await res.json()) as {
+        error?: unknown;
+        code?: unknown;
+      };
+      if (typeof parsed.error === "string" && parsed.error.trim().length > 0) {
+        message = parsed.error.trim();
+      }
+      if (typeof parsed.code === "string" && parsed.code.trim().length > 0) {
+        code = parsed.code.trim();
+      }
+    } catch {
+      // Ignore non-JSON error bodies.
+    }
+    throw new ApiRequestError(res.status, message, code);
+  }
+
+  return (await res.json()) as T;
+}
+
+export function getFeatureDetail(id: string): Promise<FeatureDetailResponse> {
+  return requestFeatureJson<FeatureDetailResponse>(
+    `/api/features/${encodeURIComponent(id)}`
+  );
+}
+
+export function updateFeaturePolicy(
+  id: string,
+  policy: ExecutionPolicy
+): Promise<FeatureDetailResponse> {
+  return requestFeatureJson<FeatureDetailResponse>(
+    `/api/features/${encodeURIComponent(id)}/policy`,
+    {
+      method: "PUT",
+      body: JSON.stringify(normalizeExecutionPolicy(policy)),
+    }
+  );
+}
+
+export function updateFeatureTaskDag(
+  id: string,
+  taskId: string,
+  input: UpdateTaskDagInput
+): Promise<FeatureDetailResponse> {
+  return requestFeatureJson<FeatureDetailResponse>(
+    `/api/features/${encodeURIComponent(id)}/tasks/${encodeURIComponent(taskId)}/dag`,
+    {
+      method: "PUT",
+      body: JSON.stringify({
+        dependsOn: input.dependsOn,
+        fallbackAgents: input.fallbackAgents ?? [],
+      }),
+    }
+  );
+}
+
+export function exportFeatureTemplate(
+  id: string,
+  name: string
+): Promise<WorkflowTemplateWithPolicy> {
+  return requestFeatureJson<WorkflowTemplateWithPolicy>(
+    `/api/features/${encodeURIComponent(id)}/export-template`,
+    {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }
+  );
+}
+
+export async function mergeFeatureBranch(
+  id: string
+): Promise<MergeFeatureResponse> {
+  const headers = new Headers({
+    "Content-Type": "application/json",
+    "ngrok-skip-browser-warning": "true",
+  });
+  const res = await fetch(
+    `/api/features/${encodeURIComponent(id)}/merge`,
+    {
+      method: "POST",
+      credentials: "same-origin",
+      headers,
+      body: JSON.stringify({}),
+    }
+  );
+
+  if (res.status === 409) {
+    let message = "Merge conflict";
+    let code: string | undefined;
+    let conflict: MergeConflictSummary | undefined;
+    try {
+      const parsed = (await res.json()) as {
+        error?: unknown;
+        code?: unknown;
+        conflict?: {
+          files?: unknown;
+          hasBinary?: unknown;
+          hasDeleteModify?: unknown;
+          isMinor?: unknown;
+        };
+      };
+      if (typeof parsed.error === "string" && parsed.error.trim().length > 0) {
+        message = parsed.error.trim();
+      }
+      if (typeof parsed.code === "string" && parsed.code.trim().length > 0) {
+        code = parsed.code.trim();
+      }
+      if (parsed.conflict && typeof parsed.conflict === "object") {
+        conflict = {
+          files: Array.isArray(parsed.conflict.files)
+            ? parsed.conflict.files.filter(
+                (item): item is string => typeof item === "string"
+              )
+            : [],
+          hasBinary: Boolean(parsed.conflict.hasBinary),
+          hasDeleteModify: Boolean(parsed.conflict.hasDeleteModify),
+          isMinor: Boolean(parsed.conflict.isMinor),
+        };
+      }
+    } catch {
+      // Ignore malformed JSON body.
+    }
+    if (conflict) {
+      throw new FeatureMergeConflictError(message, code, conflict);
+    }
+    throw new ApiRequestError(res.status, message, code);
+  }
+
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    let code: string | undefined;
+    try {
+      const parsed = (await res.json()) as {
+        error?: unknown;
+        code?: unknown;
+      };
+      if (typeof parsed.error === "string" && parsed.error.trim().length > 0) {
+        message = parsed.error.trim();
+      }
+      if (typeof parsed.code === "string" && parsed.code.trim().length > 0) {
+        code = parsed.code.trim();
+      }
+    } catch {
+      // Ignore non-JSON error bodies.
+    }
+    throw new ApiRequestError(res.status, message, code);
+  }
+
+  return (await res.json()) as MergeFeatureResponse;
 }

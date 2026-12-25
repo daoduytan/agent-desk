@@ -31,6 +31,7 @@ import {
   canPauseFeature,
   canResumeFeature,
   canRunTaskRow,
+  computeFallbackWaves,
   computeFeatureBadgeCounts,
   computeReorderedTaskIds,
   featureAdvanceModeLabel,
@@ -39,8 +40,11 @@ import {
   filterFeatures,
   hashForFeatures,
   isActiveFeatureStatus,
+  isDefaultExecutionPolicy,
+  normalizeExecutionPolicy,
   parseFeatureRouteFromHash,
   removeFeatureFromList,
+  resolveFeatureWaves,
   upsertFeatureInList,
   validateNewFeatureDraft,
   validateTaskDraft,
@@ -880,4 +884,32 @@ test("removeFeatureFromList removes matching id without mutating input", () => {
     missing.map((f) => f.id),
     ["feat-1", "feat-2"]
   );
+});
+
+test("normalizeExecutionPolicy clamps concurrency and detects default", () => {
+  const def = normalizeExecutionPolicy({});
+  assert.equal(isDefaultExecutionPolicy(def), true);
+  assert.equal(def.autonomyLevel, "bounded");
+  assert.equal(def.maxConcurrency, 3);
+
+  const clamped = normalizeExecutionPolicy({ maxConcurrency: 99, autonomyLevel: "high" });
+  assert.equal(clamped.maxConcurrency, 6);
+  assert.equal(isDefaultExecutionPolicy(clamped), false);
+});
+
+test("computeFallbackWaves and resolveFeatureWaves handle parallel DAG and cycles", () => {
+  const tasks = [
+    { ...makeTask("a"), dependsOn: [] },
+    { ...makeTask("b"), dependsOn: [] },
+    { ...makeTask("c"), dependsOn: ["a", "b"] },
+  ];
+  assert.deepEqual(computeFallbackWaves(tasks), [[0, 1], [2]]);
+  assert.deepEqual(resolveFeatureWaves(tasks, [[0, 1], [2]]), [[0, 1], [2]]);
+  assert.deepEqual(resolveFeatureWaves(tasks, [[0], [0, 1]]), [[0, 1], [2]]);
+
+  const cyclic = [
+    { ...makeTask("a"), dependsOn: ["b"] },
+    { ...makeTask("b"), dependsOn: ["a"] },
+  ];
+  assert.deepEqual(computeFallbackWaves(cyclic), [[0], [1]]);
 });

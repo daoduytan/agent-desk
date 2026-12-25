@@ -10,8 +10,9 @@ use agent_desk_core::feature::{
 };
 use agent_desk_core::models::AgentType;
 use agent_desk_core::workflow::{
-    CancelRunInput, CheckpointDecisionAction, CheckpointDecisionInput, ResumeRunAction,
-    ResumeRunInput, WorkflowEngine, WorkflowError, WorkflowRetrySessionMode, WorkflowRunStatus,
+    AutonomyLevel, CancelRunInput, CheckpointDecisionAction, CheckpointDecisionInput,
+    ExecutionPolicy, FailurePolicy, ResumeRunAction, ResumeRunInput, SupervisorEventKind,
+    WorkflowEngine, WorkflowError, WorkflowRetrySessionMode, WorkflowRun, WorkflowRunStatus,
 };
 use gpui::{
     Context, Div, ElementId, FontWeight, MouseButton, Rgba, SharedString, Stateful, Window, div,
@@ -19,11 +20,17 @@ use gpui::{
 };
 
 use crate::feature_state::{
-    FeatureBannerEntry, FeatureMenuState, FeatureProjectFilter, FeatureStatusFilter,
-    active_checkpoint_review_task_id, can_edit_task_status_row, can_run_task_row,
-    effective_task_editor_agent, feature_offline_banner_text, feature_pre_confirm_step,
-    feature_status_label, feature_task_status_label, format_feature_error, format_model_label,
-    format_progress_summary, swap_task_order, task_row_primary_run_label,
+    EVALUATE_COMMAND_PRESETS, EvaluateResultSummary, ExecutionPolicyDraft, FeatureBannerEntry,
+    FeatureDetailMeta, FeatureMenuState, FeatureProjectFilter, FeatureStatusFilter,
+    FeatureTasksViewMode, MAX_CONCURRENCY, MIN_CONCURRENCY, SupervisorBannerView,
+    active_checkpoint_review_task_id, autonomy_level_label, autonomy_level_short_label,
+    build_evaluate_result_summary, build_supervisor_banner, can_edit_task_status_row,
+    can_run_task_row, default_template_name, effective_task_editor_agent, failure_policy_label,
+    feature_offline_banner_text, feature_pre_confirm_step, feature_status_label,
+    feature_task_status_label, format_dirty_workspace_warning, format_feature_error,
+    format_merge_outcome, format_model_label, format_policy_summary, format_progress_summary,
+    format_wave_header, group_tasks_into_waves, is_dag_mode, parallel_running_task_count,
+    swap_task_order, task_row_primary_run_label, toggle_task_dependency,
     top_bar_feature_indicators,
 };
 use crate::icons::{IconName, agent_logo, icon};
@@ -450,28 +457,97 @@ fn short_model_label(model_id: &str) -> String {
     format_model_label(model_id, "")
 }
 
+fn find_latest_feature_run(
+    engine: Option<&WorkflowEngine>,
+    feature: &agent_desk_core::feature::Feature,
+) -> Option<WorkflowRun> {
+    let engine = engine?;
+    let fid = feature.id.trim();
+    if fid.is_empty() {
+        return None;
+    }
+    let active_id = feature.active_run_id.trim();
+    if !active_id.is_empty()
+        && let Ok(run) = engine.get_run(active_id)
+        && run.feature_id.trim() == fid
+    {
+        return Some(run);
+    }
+    engine
+        .list_runs(None, None, None)
+        .ok()?
+        .into_iter()
+        .filter(|run| {
+            run.feature_id.trim() == fid && !run.is_feature_planning && !run.is_feature_spec_draft
+        })
+        .max_by_key(|run| (run.updated_at_ms, run.created_at_ms))
+}
+
+fn load_feature_detail_meta(
+    fm: &FeatureManager,
+    engine: Option<&WorkflowEngine>,
+    feature: &agent_desk_core::feature::Feature,
+) -> FeatureDetailMeta {
+    let dirty_warning = fm.workspace_dirty_warning(&feature.id).ok().flatten();
+    let (supervisor_events, run_evaluation_report) = find_latest_feature_run(engine, feature)
+        .map(|run| (run.supervisor_events, run.evaluation_report))
+        .unwrap_or_default();
+    FeatureDetailMeta {
+        dirty_warning,
+        supervisor_events,
+        run_evaluation_report,
+    }
+}
+
+fn supervisor_kind_tone(kind: SupervisorEventKind) -> FeatureTone {
+    match kind {
+        SupervisorEventKind::PauseForUser => FeatureTone::Negative,
+        SupervisorEventKind::FallbackAgent | SupervisorEventKind::InjectFixStep => {
+            FeatureTone::Amber
+        }
+        SupervisorEventKind::AutoResolveConflict => FeatureTone::Positive,
+        SupervisorEventKind::Retry => FeatureTone::Accent,
+    }
+}
+
 impl AgentDeskView {
     /// Refreshes feature views from `EmbeddedServerHandle::feature_manager()` on a background thread.
     pub(crate) fn refresh_features_from_manager(&mut self, cx: &mut Context<Self>) {
         self.feature_refresh_generation = self.feature_refresh_generation.saturating_add(1);
         let generation = self.feature_refresh_generation;
 
-        let Some(fm) = self
-            .server_handle
-            .as_ref()
-            .and_then(|h| h.feature_manager())
-        else {
+        let Some(handle) = self.server_handle.as_ref() else {
             self.state.features.set_offline_unavailable(true);
             cx.notify();
             return;
         };
+        let Some(fm) = handle.feature_manager() else {
+            self.state.features.set_offline_unavailable(true);
+            cx.notify();
+            return;
+        };
+        let engine = handle.workflow_engine();
+        let preferred_id = self.state.features.selected_feature_id.clone();
 
         self.state.features.set_offline_unavailable(false);
         self.state.features.loading = true;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { fm.list_views(None) })
+                .spawn(async move {
+                    let views = fm.list_views(None)?;
+                    let meta = preferred_id
+                        .as_deref()
+                        .and_then(|id| views.iter().find(|v| v.feature.id == id))
+                        .or_else(|| views.first())
+                        .map(|view| {
+                            (
+                                view.feature.id.clone(),
+                                load_feature_detail_meta(&fm, Some(&engine), &view.feature),
+                            )
+                        });
+                    Ok::<_, FeatureError>((views, meta))
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if generation != view.feature_refresh_generation {
@@ -479,8 +555,11 @@ impl AgentDeskView {
                 }
                 view.state.features.loading = false;
                 match result {
-                    Ok(views) => {
+                    Ok((views, meta)) => {
                         view.state.features.set_features(views);
+                        if let Some((fid, detail)) = meta {
+                            view.state.features.set_detail_meta(fid, detail);
+                        }
                         view.sync_feature_checkpoint_note_input(cx);
                         view.refresh_spotlight_if_open();
                     }
@@ -492,6 +571,337 @@ impl AgentDeskView {
             });
         })
         .detach();
+    }
+
+    fn refresh_selected_feature_meta(&mut self, cx: &mut Context<Self>) {
+        let Some(selected) = self
+            .state
+            .features
+            .selected_feature()
+            .map(|v| v.feature.clone())
+        else {
+            return;
+        };
+        let Some(handle) = self.server_handle.as_ref() else {
+            return;
+        };
+        let Some(fm) = handle.feature_manager() else {
+            return;
+        };
+        let engine = handle.workflow_engine();
+        let generation = self.feature_refresh_generation;
+        let fid = selected.id.clone();
+        cx.spawn(async move |this, cx| {
+            let meta = cx
+                .background_executor()
+                .spawn(async move { load_feature_detail_meta(&fm, Some(&engine), &selected) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if generation != view.feature_refresh_generation {
+                    return;
+                }
+                view.state.features.set_detail_meta(fid, meta);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_save_feature_policy(
+        &mut self,
+        feature_id: String,
+        policy: ExecutionPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        let fid_ok = feature_id.clone();
+        self.run_feature_manager_action(
+            move |fm, _now_ms| {
+                fm.update_feature_policy(&feature_id, policy)
+                    .map(|f| Some(f.id))
+            },
+            move |view, _, _| {
+                if view.state.features.selected_feature_id.as_deref() == Some(fid_ok.as_str()) {
+                    view.state.features.reset_policy_draft();
+                }
+                view.state.features.action_notice = Some("Đã lưu Orchestrator Policy.".to_string());
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn handle_dag_canvas_save_layout(
+        &mut self,
+        feature_id: String,
+        task_id: String,
+        layout: agent_desk_core::workflow::WorkflowNodeLayout,
+        cx: &mut Context<Self>,
+    ) {
+        if feature_id.trim().is_empty() {
+            return;
+        }
+        self.run_feature_manager_action(
+            move |fm, _now_ms| {
+                fm.update_feature_task_layout(&feature_id, &task_id, Some(layout))
+                    .map(|f| Some(f.id))
+            },
+            |_, _, _| {},
+            cx,
+        );
+    }
+
+    pub(crate) fn handle_dag_canvas_auto_layout(
+        &mut self,
+        feature_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self
+            .state
+            .features
+            .features
+            .iter()
+            .find(|v| v.feature.id == feature_id)
+            .cloned()
+        {
+            self.state.features.dag_canvas.auto_layout(&view.feature);
+            cx.notify();
+        }
+        self.run_feature_manager_action(
+            move |fm, _now_ms| {
+                fm.reset_feature_task_layouts(&feature_id)
+                    .map(|f| Some(f.id))
+            },
+            |_, _, _| {},
+            cx,
+        );
+    }
+
+    pub(crate) fn handle_dag_canvas_connect_wire(
+        &mut self,
+        feature_id: String,
+        from_id: String,
+        to_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self
+            .state
+            .features
+            .features
+            .iter()
+            .find(|v| v.feature.id == feature_id)
+            .and_then(|v| v.feature.tasks.iter().find(|t| t.id == to_id))
+            .cloned()
+        else {
+            return;
+        };
+        let mut next_deps = target.depends_on;
+        if !next_deps.iter().any(|d| d == &from_id) {
+            next_deps.push(from_id);
+        }
+        self.handle_update_task_dag(feature_id, to_id, next_deps, target.fallback_agents, cx);
+    }
+
+    pub(crate) fn handle_dag_canvas_remove_edge(
+        &mut self,
+        feature_id: String,
+        from_id: String,
+        to_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self
+            .state
+            .features
+            .features
+            .iter()
+            .find(|v| v.feature.id == feature_id)
+            .and_then(|v| v.feature.tasks.iter().find(|t| t.id == to_id))
+            .cloned()
+        else {
+            return;
+        };
+        let next_deps: Vec<String> = target
+            .depends_on
+            .into_iter()
+            .filter(|d| d != &from_id)
+            .collect();
+        self.state.features.dag_canvas.selected_edge = None;
+        self.handle_update_task_dag(feature_id, to_id, next_deps, target.fallback_agents, cx);
+    }
+
+    pub(crate) fn handle_dag_canvas_run_task(
+        &mut self,
+        feature_id: String,
+        task_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let active_run_id = self
+            .state
+            .features
+            .features
+            .iter()
+            .find(|v| v.feature.id == feature_id)
+            .map(|v| v.feature.active_run_id.clone())
+            .unwrap_or_default();
+        self.handle_feature_retry_task(
+            feature_id,
+            task_id,
+            active_run_id,
+            false,
+            WorkflowRetrySessionMode::New,
+            cx,
+        );
+    }
+
+    fn handle_update_task_dag(
+        &mut self,
+        feature_id: String,
+        task_id: String,
+        depends_on: Vec<String>,
+        fallback_agents: Vec<AgentType>,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_feature_manager_action(
+            move |fm, _now_ms| {
+                fm.update_feature_task_dag(&feature_id, &task_id, depends_on, fallback_agents)
+                    .map(|f| Some(f.id))
+            },
+            |_, _, _| {},
+            cx,
+        );
+    }
+
+    fn handle_export_feature_template(
+        &mut self,
+        feature_id: String,
+        template_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = self.server_handle.as_ref() else {
+            self.state.features.set_offline_unavailable(true);
+            self.state.features.action_error = Some(feature_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        };
+        let Some(fm) = handle.feature_manager() else {
+            self.state.features.set_offline_unavailable(true);
+            self.state.features.action_error = Some(feature_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        };
+
+        self.state.features.action_pending = true;
+        self.state.features.action_error = None;
+        self.state.features.action_notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { fm.export_feature_template(&feature_id, &template_name) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.features.action_pending = false;
+                match result {
+                    Ok(tpl) => {
+                        view.state.features.action_notice =
+                            Some(format!("Đã lưu template '{}' ({}).", tpl.name, tpl.id));
+                    }
+                    Err(err) => {
+                        view.state.features.action_error = Some(format_feature_error(&err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_merge_feature_branch(
+        &mut self,
+        feature_id: String,
+        feature_branch: String,
+        base_branch: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = self.server_handle.as_ref() else {
+            self.state.features.set_offline_unavailable(true);
+            self.state.features.action_error = Some(feature_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        };
+        let Some(fm) = handle.feature_manager() else {
+            self.state.features.set_offline_unavailable(true);
+            self.state.features.action_error = Some(feature_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        };
+        let engine = handle.workflow_engine();
+        self.state.features.action_pending = true;
+        self.state.features.action_error = None;
+        self.state.features.action_notice = None;
+        self.feature_refresh_generation = self.feature_refresh_generation.saturating_add(1);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let outcome = fm.merge_feature_branch_into_base(&feature_id)?;
+                    let views = fm.list_views(None)?;
+                    let meta = views.iter().find(|v| v.feature.id == feature_id).map(|v| {
+                        (
+                            v.feature.id.clone(),
+                            load_feature_detail_meta(&fm, Some(&engine), &v.feature),
+                        )
+                    });
+                    Ok::<_, FeatureError>((outcome, views, meta))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.features.action_pending = false;
+                view.feature_refresh_generation = view.feature_refresh_generation.saturating_add(1);
+                match result {
+                    Ok((outcome, views, meta)) => {
+                        view.state.features.set_features(views);
+                        if let Some((fid, detail)) = meta {
+                            view.state.features.set_detail_meta(fid, detail);
+                        }
+                        match format_merge_outcome(&outcome, &feature_branch, &base_branch) {
+                            Ok(notice) => view.state.features.action_notice = Some(notice),
+                            Err(conflict) => view.state.features.action_error = Some(conflict),
+                        }
+                        view.sync_feature_checkpoint_note_input(cx);
+                        view.refresh_spotlight_if_open();
+                    }
+                    Err(err) => {
+                        view.state.features.action_error = Some(format_feature_error(&err));
+                        view.refresh_features_from_manager(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_create_feature_pr(
+        &mut self,
+        feature_branch: String,
+        base_branch: String,
+        cx: &mut Context<Self>,
+    ) {
+        let f = feature_branch.trim();
+        let b = base_branch.trim();
+        if !f.is_empty() {
+            let target = if b.is_empty() {
+                f.to_string()
+            } else {
+                format!("{f} → {b}")
+            };
+            self.state.features.action_notice = Some(format!(
+                "Mở Pull Requests (gitforge) để tạo PR cho nhánh {target}."
+            ));
+        }
+        self.open_pull_requests_view(true, cx);
     }
 
     fn clear_checkpoint_note(&mut self, cx: &mut Context<Self>) {
@@ -525,7 +935,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn handle_open_feature_session(
+    pub(crate) fn handle_open_feature_session(
         &mut self,
         session_id: &str,
         open_diff: bool,
@@ -560,20 +970,25 @@ impl AgentDeskView {
         F: FnOnce(&FeatureManager, i64) -> Result<Option<String>, FeatureError> + Send + 'static,
         S: FnOnce(&mut Self, Option<String>, &mut Context<Self>) + 'static,
     {
-        let Some(fm) = self
-            .server_handle
-            .as_ref()
-            .and_then(|h| h.feature_manager())
-        else {
+        let Some(handle) = self.server_handle.as_ref() else {
             self.state.features.set_offline_unavailable(true);
             self.state.features.action_error = Some(feature_offline_banner_text().to_string());
             cx.notify();
             return;
         };
+        let Some(fm) = handle.feature_manager() else {
+            self.state.features.set_offline_unavailable(true);
+            self.state.features.action_error = Some(feature_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        };
+        let engine = handle.workflow_engine();
+        let fallback_selected = self.state.features.selected_feature_id.clone();
 
         self.state.features.set_offline_unavailable(false);
         self.state.features.action_pending = true;
         self.state.features.action_error = None;
+        self.state.features.action_notice = None;
         self.feature_refresh_generation = self.feature_refresh_generation.saturating_add(1);
         let now_ms = now_epoch_ms();
         cx.notify();
@@ -584,7 +999,17 @@ impl AgentDeskView {
                 .spawn(async move {
                     let selected_id = action(&fm, now_ms)?;
                     let views = fm.list_views(None)?;
-                    Ok::<_, FeatureError>((selected_id, views))
+                    let target_id = selected_id.as_deref().or(fallback_selected.as_deref());
+                    let meta = target_id
+                        .and_then(|id| views.iter().find(|v| v.feature.id == id))
+                        .or_else(|| views.first())
+                        .map(|v| {
+                            (
+                                v.feature.id.clone(),
+                                load_feature_detail_meta(&fm, Some(&engine), &v.feature),
+                            )
+                        });
+                    Ok::<_, FeatureError>((selected_id, views, meta))
                 })
                 .await;
 
@@ -592,10 +1017,13 @@ impl AgentDeskView {
                 view.state.features.action_pending = false;
                 view.feature_refresh_generation = view.feature_refresh_generation.saturating_add(1);
                 match result {
-                    Ok((selected_id, views)) => {
+                    Ok((selected_id, views, meta)) => {
                         view.state.features.set_features(views);
                         if let Some(ref fid) = selected_id {
-                            view.state.features.selected_feature_id = Some(fid.clone());
+                            view.state.features.select_feature(fid.clone());
+                        }
+                        if let Some((fid, detail)) = meta {
+                            view.state.features.set_detail_meta(fid, detail);
                         }
                         view.sync_feature_checkpoint_note_input(cx);
                         view.refresh_spotlight_if_open();
@@ -634,10 +1062,13 @@ impl AgentDeskView {
             return;
         };
         let engine = handle.workflow_engine();
+        let meta_engine = engine.clone();
+        let preferred_id = self.state.features.selected_feature_id.clone();
 
         self.state.features.set_offline_unavailable(false);
         self.state.features.action_pending = true;
         self.state.features.action_error = None;
+        self.state.features.action_notice = None;
         self.feature_refresh_generation = self.feature_refresh_generation.saturating_add(1);
         let now_ms = now_epoch_ms();
         cx.notify();
@@ -647,7 +1078,18 @@ impl AgentDeskView {
                 .background_executor()
                 .spawn(async move {
                     action(&engine, now_ms).map_err(FeatureError::from)?;
-                    fm.list_views(None)
+                    let views = fm.list_views(None)?;
+                    let meta = preferred_id
+                        .as_deref()
+                        .and_then(|id| views.iter().find(|v| v.feature.id == id))
+                        .or_else(|| views.first())
+                        .map(|v| {
+                            (
+                                v.feature.id.clone(),
+                                load_feature_detail_meta(&fm, Some(&meta_engine), &v.feature),
+                            )
+                        });
+                    Ok::<_, FeatureError>((views, meta))
                 })
                 .await;
 
@@ -655,8 +1097,11 @@ impl AgentDeskView {
                 view.state.features.action_pending = false;
                 view.feature_refresh_generation = view.feature_refresh_generation.saturating_add(1);
                 match result {
-                    Ok(views) => {
+                    Ok((views, meta)) => {
                         view.state.features.set_features(views);
+                        if let Some((fid, detail)) = meta {
+                            view.state.features.set_detail_meta(fid, detail);
+                        }
                         view.sync_feature_checkpoint_note_input(cx);
                         view.refresh_spotlight_if_open();
                         on_success(view, cx);
@@ -1031,6 +1476,45 @@ impl AgentDeskView {
             );
         }
 
+        if let Some(ref notice) = ui.action_notice {
+            root = root.child(
+                div()
+                    .mx(px(16.0))
+                    .mt(px(8.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(p.status_positive_border)
+                    .bg(p.status_positive_surface)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .text_size(px(12.0))
+                    .text_color(p.status_positive_ink)
+                    .child(div().flex_1().min_w(px(0.0)).child(notice.clone()))
+                    .child(
+                        ui_kit::with_tooltip(
+                            ui_kit::icon_button(
+                                "feat-dismiss-notice-btn",
+                                IconName::X,
+                                px(22.0),
+                                px(13.0),
+                                false,
+                                p,
+                            ),
+                            "Dismiss notice",
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.features.action_notice = None;
+                            cx.notify();
+                        })),
+                    ),
+            );
+        }
+
         if !active_banners.is_empty() {
             root = root.child(self.render_active_feature_banner(&active_banners, p, cx));
         }
@@ -1218,8 +1702,9 @@ impl AgentDeskView {
                         p,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.features.selected_feature_id = Some(confirm_fid.clone());
+                        this.state.features.select_feature(confirm_fid.clone());
                         this.sync_feature_checkpoint_note_input(cx);
+                        this.refresh_selected_feature_meta(cx);
                         cx.notify();
                     })),
                 );
@@ -1315,8 +1800,9 @@ impl AgentDeskView {
                     .gap(px(12.0))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.features.selected_feature_id = Some(fid_jump.clone());
+                        this.state.features.select_feature(fid_jump.clone());
                         this.sync_feature_checkpoint_note_input(cx);
+                        this.refresh_selected_feature_meta(cx);
                         cx.notify();
                     }))
                     .child(
@@ -2123,11 +2609,12 @@ impl AgentDeskView {
                     .flex_col()
                     .gap(px(5.0))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.features.selected_feature_id = Some(fid.clone());
+                        this.state.features.select_feature(fid.clone());
                         this.state.features.pending_delete_feature_id = None;
                         this.state.features.close_task_editor();
                         this.state.features.close_menu();
                         this.sync_feature_checkpoint_note_input(cx);
+                        this.refresh_selected_feature_meta(cx);
                         cx.notify();
                     }))
                     .child(
@@ -2689,7 +3176,28 @@ impl AgentDeskView {
         // Collapsible Requirement section
         let req_section = self.render_requirement_section(view, busy, p, cx);
 
-        // Tasks section
+        // Orchestration metadata (dirty warning, supervisor banner, evaluation report)
+        let meta = ui.selected_detail_meta();
+        let has_dag = is_dag_mode(&feature.tasks);
+        let dirty_warning =
+            format_dirty_workspace_warning(meta.and_then(|m| m.dirty_warning.as_deref()), has_dag);
+        let supervisor_banner = meta
+            .and_then(|m| build_supervisor_banner(&m.supervisor_events, ui.supervisor_expanded));
+        let run_eval_report = meta.map(|m| m.run_evaluation_report.as_str()).unwrap_or("");
+        let eval_summary = build_evaluate_result_summary(
+            view,
+            run_eval_report,
+            meta.and_then(|m| m.dirty_warning.as_deref()),
+        );
+        let show_template_in_policy = eval_summary.is_none() && !feature.tasks.is_empty();
+
+        let policy_panel =
+            self.render_orchestrator_policy_panel(view, busy, show_template_in_policy, p, cx);
+        let eval_card = eval_summary.as_ref().map(|summary| {
+            self.render_evaluate_result_card(view, summary, busy, is_run_busy, p, cx)
+        });
+
+        // Tasks section (grouped by DAG Wave)
         let tasks_section = self.render_tasks_section(view, busy, is_run_busy, p, cx);
 
         div()
@@ -2772,13 +3280,812 @@ impl AgentDeskView {
                         .child(format!("Planning error: {}", feature.plan_error)),
                 )
             })
+            .when_some(dirty_warning, |el, warning| {
+                el.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(p.accent_amber_border)
+                        .bg(p.accent_amber_surface)
+                        .flex()
+                        .items_start()
+                        .gap(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(p.accent_amber_ink)
+                        .child(icon(IconName::AlertTriangle, p.accent_amber_ink, px(14.0)))
+                        .child(div().flex_1().min_w(px(0.0)).child(warning)),
+                )
+            })
+            .when_some(supervisor_banner, |el, banner| {
+                el.child(self.render_supervisor_banner(&banner, p, cx))
+            })
             .child(settings_card)
+            .child(policy_panel)
+            .when_some(eval_card, |el, card| el.child(card))
             .child(req_section)
             .when(!feature.confirmed, |el| {
                 el.child(self.render_brainstorm_spec_section(view, busy, p, cx))
             })
             .child(tasks_section)
             .into_any_element()
+    }
+
+    fn render_supervisor_banner(
+        &self,
+        banner: &SupervisorBannerView,
+        p: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let latest_kind = banner
+            .entries
+            .first()
+            .map(|e| e.kind)
+            .unwrap_or(SupervisorEventKind::Retry);
+        let latest_tone = supervisor_kind_tone(latest_kind);
+        let (_, border, _) = tone_colors(latest_tone, p);
+
+        let mut card = div()
+            .px(px(12.0))
+            .py(px(9.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(border)
+            .bg(p.bg_card)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(icon(IconName::Activity, p.text_secondary, px(13.5)))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child("Supervisor"),
+                            )
+                            .child(status_badge(banner.latest_kind_label, latest_tone, p))
+                            .when(!banner.latest_step_id.is_empty(), |el| {
+                                el.child(status_badge(
+                                    format!("step: {}", banner.latest_step_id),
+                                    FeatureTone::Neutral,
+                                    p,
+                                ))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_secondary)
+                                    .truncate()
+                                    .child(banner.latest_message.clone()),
+                            ),
+                    )
+                    .child(
+                        compact_button(
+                            "feat-supervisor-toggle-btn",
+                            banner.toggle_label.clone(),
+                            false,
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.features.toggle_supervisor_expanded();
+                            cx.notify();
+                        })),
+                    ),
+            );
+
+        if banner.expanded {
+            let mut log = div()
+                .pt(px(6.0))
+                .border_t_1()
+                .border_color(p.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(px(5.0));
+            for entry in &banner.entries {
+                let row_tone = supervisor_kind_tone(entry.kind);
+                log = log.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(p.bg_raised)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(status_badge(entry.kind_label, row_tone, p))
+                        .when(!entry.step_id.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .font_family("Menlo")
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_muted)
+                                    .child(entry.step_id.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(11.5))
+                                .text_color(p.text_secondary)
+                                .child(entry.message.clone()),
+                        ),
+                );
+            }
+            card = card.child(log);
+        }
+
+        card
+    }
+
+    fn render_orchestrator_policy_panel(
+        &self,
+        view: &FeatureView,
+        busy: bool,
+        show_template_btn: bool,
+        p: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let feature = &view.feature;
+        let fid = feature.id.clone();
+        let expanded = self.state.features.policy_panel_expanded;
+        let saved = &feature.execution_policy;
+        let draft = self
+            .state
+            .features
+            .policy_draft
+            .as_ref()
+            .filter(|_| {
+                self.state.features.policy_draft_feature_id.as_deref() == Some(feature.id.as_str())
+            })
+            .cloned()
+            .unwrap_or_else(|| ExecutionPolicyDraft::from_policy(saved));
+        let policy = &draft.policy;
+        let dirty = draft.is_dirty(saved);
+        let summary_text = format_policy_summary(policy);
+
+        let mut panel = div()
+            .px(px(12.0))
+            .py(px(9.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(if dirty {
+                p.accent_primary
+            } else {
+                p.border_hairline
+            })
+            .bg(p.bg_card)
+            .flex()
+            .flex_col()
+            .gap(px(9.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("feat-policy-toggle")
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(7.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.features.toggle_policy_panel();
+                                cx.notify();
+                            }))
+                            .child(icon(
+                                if expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                },
+                                p.text_muted,
+                                px(14.0),
+                            ))
+                            .child(icon(IconName::Sliders, p.text_secondary, px(13.5)))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child("Orchestrator Policy"),
+                            )
+                            .child(status_badge(summary_text, FeatureTone::Neutral, p))
+                            .when(dirty, |el| {
+                                el.child(status_badge("Unsaved", FeatureTone::Amber, p))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(show_template_btn, |el| {
+                                let tpl_fid = fid.clone();
+                                let tpl_name = default_template_name(&feature.title);
+                                el.child(
+                                    compact_button(
+                                        "feat-policy-save-template-btn",
+                                        "Lưu thành Template",
+                                        false,
+                                        false,
+                                        busy,
+                                        p,
+                                    )
+                                    .when(!busy, |btn| {
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.handle_export_feature_template(
+                                                tpl_fid.clone(),
+                                                tpl_name.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                    }),
+                                )
+                            })
+                            .when(dirty, |el| {
+                                el.child(
+                                    compact_button(
+                                        "feat-policy-reset-btn",
+                                        "Reset",
+                                        false,
+                                        false,
+                                        busy,
+                                        p,
+                                    )
+                                    .when(!busy, |btn| {
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.features.reset_policy_draft();
+                                            cx.notify();
+                                        }))
+                                    }),
+                                )
+                            })
+                            .when(dirty || expanded, |el| {
+                                let save_fid = fid.clone();
+                                let next_policy = draft.build_policy();
+                                let save_disabled = busy || !dirty;
+                                el.child(
+                                    compact_button(
+                                        "feat-policy-save-btn",
+                                        "Save Policy",
+                                        dirty,
+                                        false,
+                                        save_disabled,
+                                        p,
+                                    )
+                                    .when(
+                                        !save_disabled,
+                                        |btn| {
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.handle_save_feature_policy(
+                                                    save_fid.clone(),
+                                                    next_policy.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                        },
+                                    ),
+                                )
+                            }),
+                    ),
+            );
+
+        if !expanded {
+            return panel;
+        }
+
+        // Row 1: Autonomy Level (Mức 1/2/3), FailurePolicy, max_concurrency stepper
+        let mut autonomy_group = div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_raised);
+        for level in [
+            AutonomyLevel::Conservative,
+            AutonomyLevel::Bounded,
+            AutonomyLevel::High,
+        ] {
+            let active = policy.autonomy_level == level;
+            let short = autonomy_level_short_label(level);
+            let tooltip = autonomy_level_label(level);
+            autonomy_group = autonomy_group.child(ui_kit::with_tooltip(
+                segment_chip(
+                    gpui::ElementId::Name(format!("feat-policy-autonomy-{short}").into()),
+                    short,
+                    active,
+                    p,
+                )
+                .when(!busy, |el| {
+                    el.on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.features.sync_policy_draft();
+                        if let Some(ref mut d) = this.state.features.policy_draft {
+                            d.set_autonomy_level(level);
+                        }
+                        cx.notify();
+                    }))
+                }),
+                tooltip,
+                p,
+            ));
+        }
+
+        let mut failure_group = div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_raised);
+        for fp in [FailurePolicy::ContinueIndependent, FailurePolicy::FailFast] {
+            let active = policy.failure_policy == fp;
+            let label = failure_policy_label(fp);
+            failure_group = failure_group.child(
+                segment_chip(
+                    gpui::ElementId::Name(format!("feat-policy-failure-{label}").into()),
+                    label,
+                    active,
+                    p,
+                )
+                .when(!busy, |el| {
+                    el.on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.features.sync_policy_draft();
+                        if let Some(ref mut d) = this.state.features.policy_draft {
+                            d.set_failure_policy(fp);
+                        }
+                        cx.notify();
+                    }))
+                }),
+            );
+        }
+
+        let dec_disabled = busy || policy.max_concurrency <= MIN_CONCURRENCY;
+        let inc_disabled = busy || policy.max_concurrency >= MAX_CONCURRENCY;
+        let concurrency_ctrl =
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(p.text_muted)
+                        .child("Concurrency"),
+                )
+                .child(
+                    compact_button("feat-policy-conc-dec", "−", false, false, dec_disabled, p)
+                        .when(!dec_disabled, |btn| {
+                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.state.features.sync_policy_draft();
+                                if let Some(ref mut d) = this.state.features.policy_draft {
+                                    d.step_max_concurrency(-1);
+                                }
+                                cx.notify();
+                            }))
+                        }),
+                )
+                .child(
+                    div()
+                        .min_w(px(22.0))
+                        .text_center()
+                        .font_family("Menlo")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .child(policy.max_concurrency.to_string()),
+                )
+                .child(
+                    compact_button("feat-policy-conc-inc", "+", false, false, inc_disabled, p)
+                        .when(!inc_disabled, |btn| {
+                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.state.features.sync_policy_draft();
+                                if let Some(ref mut d) = this.state.features.policy_draft {
+                                    d.step_max_concurrency(1);
+                                }
+                                cx.notify();
+                            }))
+                        }),
+                );
+
+        // Row 2: AI Review + Auto-resolve minor conflicts toggles
+        let toggles_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.text_muted)
+                            .child("AI Review"),
+                    )
+                    .child(
+                        ui_kit::toggle_switch("feat-policy-ai-review", policy.enable_ai_review, p)
+                            .when(!busy, |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.features.sync_policy_draft();
+                                    if let Some(ref mut d) = this.state.features.policy_draft {
+                                        d.toggle_ai_review();
+                                    }
+                                    cx.notify();
+                                }))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.text_muted)
+                            .child("Auto-resolve minor conflicts"),
+                    )
+                    .child(
+                        ui_kit::toggle_switch(
+                            "feat-policy-auto-resolve",
+                            policy.allow_auto_resolve_minor_conflicts,
+                            p,
+                        )
+                        .when(!busy, |el| {
+                            el.on_click(cx.listener(|this, _, _, cx| {
+                                this.state.features.sync_policy_draft();
+                                if let Some(ref mut d) = this.state.features.policy_draft {
+                                    d.toggle_auto_resolve_minor_conflicts();
+                                }
+                                cx.notify();
+                            }))
+                        }),
+                    ),
+            );
+
+        // Row 3: Fallback agents chips
+        let mut fallback_row = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
+            div()
+                .text_size(px(11.0))
+                .text_color(p.text_muted)
+                .child("Fallback agents:"),
+        );
+        for (idx, agent) in INTEGRATED_CODING_AGENTS.iter().enumerate() {
+            let active = policy.fallback_agents.contains(agent);
+            let next_agent = agent.clone();
+            fallback_row = fallback_row.child(
+                segment_chip(
+                    gpui::ElementId::named_usize("feat-policy-fallback", idx),
+                    agent.display_name(),
+                    active,
+                    p,
+                )
+                .when(!busy, |el| {
+                    el.on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.features.sync_policy_draft();
+                        if let Some(ref mut d) = this.state.features.policy_draft {
+                            d.toggle_fallback_agent(next_agent.clone());
+                        }
+                        cx.notify();
+                    }))
+                }),
+            );
+        }
+
+        // Row 4: Evaluate commands (presets + any custom persisted commands)
+        let mut cmd_list = div().flex().flex_wrap().items_center().gap(px(5.0));
+        for (idx, preset) in EVALUATE_COMMAND_PRESETS.iter().enumerate() {
+            let active = policy.evaluate_commands.iter().any(|c| c.trim() == *preset);
+            cmd_list = cmd_list.child(
+                segment_chip(
+                    gpui::ElementId::named_usize("feat-policy-eval-preset", idx),
+                    *preset,
+                    active,
+                    p,
+                )
+                .when(!busy, |el| {
+                    el.on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.features.sync_policy_draft();
+                        if let Some(ref mut d) = this.state.features.policy_draft {
+                            d.toggle_evaluate_command(preset);
+                        }
+                        cx.notify();
+                    }))
+                }),
+            );
+        }
+        for (idx, custom) in policy.evaluate_commands.iter().enumerate() {
+            if EVALUATE_COMMAND_PRESETS
+                .iter()
+                .any(|preset| *preset == custom.trim())
+            {
+                continue;
+            }
+            let cmd_remove = custom.clone();
+            cmd_list = cmd_list.child(
+                compact_button(
+                    gpui::ElementId::named_usize("feat-policy-eval-custom", idx),
+                    format!("{custom} ×"),
+                    false,
+                    false,
+                    busy,
+                    p,
+                )
+                .when(!busy, |btn| {
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.features.sync_policy_draft();
+                        if let Some(ref mut d) = this.state.features.policy_draft {
+                            d.remove_evaluate_command(&cmd_remove);
+                        }
+                        cx.notify();
+                    }))
+                }),
+            );
+        }
+
+        panel = panel
+            .child(
+                div()
+                    .pt(px(6.0))
+                    .border_t_1()
+                    .border_color(p.border_hairline)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(autonomy_group)
+                    .child(failure_group)
+                    .child(concurrency_ctrl),
+            )
+            .child(toggles_row)
+            .child(fallback_row)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(p.text_muted)
+                            .child("Evaluate commands (click to toggle):"),
+                    )
+                    .child(cmd_list),
+            );
+
+        panel
+    }
+
+    fn render_evaluate_result_card(
+        &self,
+        view: &FeatureView,
+        summary: &EvaluateResultSummary,
+        busy: bool,
+        is_run_busy: bool,
+        p: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let fid = view.feature.id.clone();
+        let status_tone = match summary.passed {
+            Some(true) => FeatureTone::Positive,
+            Some(false) => FeatureTone::Negative,
+            None => FeatureTone::Neutral,
+        };
+        let branch_label = if !summary.feature_branch.is_empty() && !summary.base_branch.is_empty()
+        {
+            Some(format!(
+                "{} → {}",
+                summary.feature_branch, summary.base_branch
+            ))
+        } else if !summary.feature_branch.is_empty() {
+            Some(summary.feature_branch.clone())
+        } else {
+            None
+        };
+
+        let diff_disabled = !summary.can_view_diff;
+        let diff_sid = summary.diff_session_id.clone();
+        let diff_tooltip = if summary.can_view_diff {
+            "Xem Diff tổng hợp"
+        } else {
+            "Chưa có phiên chạy nào để xem diff"
+        };
+
+        let pr_branch = summary.feature_branch.clone();
+        let pr_base = summary.base_branch.clone();
+
+        let merge_disabled = busy || is_run_busy || !summary.can_merge;
+        let merge_fid = fid.clone();
+        let merge_branch = summary.feature_branch.clone();
+        let merge_base = summary.base_branch.clone();
+        let merge_tooltip = if summary.feature_branch.is_empty() || summary.base_branch.is_empty() {
+            "Chưa có nhánh feature/base để merge"
+        } else if !summary.can_merge {
+            "Commit hoặc stash thay đổi trên workspace chính trước khi merge"
+        } else {
+            "Merge feature branch về nhánh chính"
+        };
+
+        let tpl_fid = fid;
+        let tpl_name = summary.template_name_default.clone();
+
+        div()
+            .p(px(12.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(match summary.passed {
+                Some(true) => p.status_positive_border,
+                Some(false) => p.status_negative_border,
+                None => p.border_hairline,
+            })
+            .bg(p.bg_card)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(icon(IconName::CheckCircle, p.text_secondary, px(13.5)))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child("Evaluate Result"),
+                            )
+                            .child(status_badge(summary.status_label, status_tone, p))
+                            .when_some(branch_label, |el, br| {
+                                el.child(status_badge(br, FeatureTone::Accent, p))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .font_family("Menlo")
+                    .text_size(px(11.0))
+                    .line_height(px(16.0))
+                    .text_color(if summary.report.is_empty() {
+                        p.text_muted
+                    } else {
+                        p.text_secondary
+                    })
+                    .child(if summary.report.is_empty() {
+                        "No evaluation report recorded yet.".to_string()
+                    } else {
+                        summary.report.clone()
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(ui_kit::with_tooltip(
+                        compact_button(
+                            "feat-eval-diff-btn",
+                            "Xem Diff tổng hợp",
+                            false,
+                            false,
+                            diff_disabled,
+                            p,
+                        )
+                        .when(!diff_disabled, |btn| {
+                            btn.on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(ref sid) = diff_sid {
+                                    this.handle_open_feature_session(sid, true, window, cx);
+                                }
+                            }))
+                        }),
+                        diff_tooltip,
+                        p,
+                    ))
+                    .child(
+                        compact_button("feat-eval-pr-btn", "Tạo PR", false, false, busy, p).when(
+                            !busy,
+                            |btn| {
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.handle_create_feature_pr(
+                                        pr_branch.clone(),
+                                        pr_base.clone(),
+                                        cx,
+                                    );
+                                }))
+                            },
+                        ),
+                    )
+                    .child(ui_kit::with_tooltip(
+                        compact_button(
+                            "feat-eval-merge-btn",
+                            "Merge về nhánh chính",
+                            summary.can_merge,
+                            false,
+                            merge_disabled,
+                            p,
+                        )
+                        .when(!merge_disabled, |btn| {
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.handle_merge_feature_branch(
+                                    merge_fid.clone(),
+                                    merge_branch.clone(),
+                                    merge_base.clone(),
+                                    cx,
+                                );
+                            }))
+                        }),
+                        merge_tooltip,
+                        p,
+                    ))
+                    .child(
+                        compact_button(
+                            "feat-eval-template-btn",
+                            "Lưu thành Template",
+                            false,
+                            false,
+                            busy,
+                            p,
+                        )
+                        .when(!busy, |btn| {
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.handle_export_feature_template(
+                                    tpl_fid.clone(),
+                                    tpl_name.clone(),
+                                    cx,
+                                );
+                            }))
+                        }),
+                    ),
+            )
     }
 
     fn render_brainstorm_spec_section(
@@ -3162,37 +4469,115 @@ impl AgentDeskView {
             .filter(|e| e.feature_id == feature.id);
         let add_fid = fid.clone();
 
-        let mut section =
-            div().flex().flex_col().gap(px(8.0)).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child(format!(
-                                "Tasks ({}/{})",
-                                view.progress.done_tasks, view.progress.total_tasks
-                            )),
-                    )
-                    .child(
-                        compact_button("feat-add-task-btn", "+ Add Task", false, false, busy, p)
+        let has_dag = is_dag_mode(&feature.tasks);
+        let parallel_count = parallel_running_task_count(&feature.tasks);
+
+        let mut section = div().flex().flex_col().gap(px(8.0)).child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child(format!(
+                                    "Tasks ({}/{})",
+                                    view.progress.done_tasks, view.progress.total_tasks
+                                )),
+                        )
+                        .when(has_dag, |el| {
+                            el.child(status_badge("DAG Waves", FeatureTone::Accent, p))
+                        })
+                        .when(parallel_count > 1, |el| {
+                            el.child(status_badge(
+                                format!("{parallel_count} nhánh đang chạy song song"),
+                                FeatureTone::Positive,
+                                p,
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            compact_button(
+                                "feat-tasks-mode-list",
+                                "List",
+                                self.state.features.tasks_view_mode
+                                    == FeatureTasksViewMode::WaveList,
+                                false,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.features.tasks_view_mode =
+                                    FeatureTasksViewMode::WaveList;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            compact_button(
+                                "feat-tasks-mode-graph",
+                                "Graph",
+                                self.state.features.tasks_view_mode == FeatureTasksViewMode::Graph,
+                                false,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.features.tasks_view_mode = FeatureTasksViewMode::Graph;
+                                this.state.features.sync_dag_canvas();
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            compact_button(
+                                "feat-add-task-btn",
+                                "+ Add Task",
+                                false,
+                                false,
+                                busy,
+                                p,
+                            )
                             .when(!busy, |btn| {
                                 btn.on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_task_editor_for_new(add_fid.clone(), cx);
                                 }))
                             }),
-                    ),
-            );
+                        ),
+                ),
+        );
 
         if let Some(draft) = editor_for_this {
             section = section.child(self.render_task_editor_card(
                 &feature.default_agent,
                 draft.task_id.is_some(),
                 busy,
+                p,
+                cx,
+            ));
+        }
+
+        if !feature.tasks.is_empty()
+            && self.state.features.tasks_view_mode == FeatureTasksViewMode::Graph
+        {
+            let locked = busy || is_run_busy;
+            return section.child(crate::dag_canvas_view::render_dag_canvas_section(
+                feature,
+                &self.state.features.dag_canvas,
+                locked,
                 p,
                 cx,
             ));
@@ -3214,20 +4599,91 @@ impl AgentDeskView {
         }
 
         let checkpoint_task_id = active_checkpoint_review_task_id(view);
+        let waves = group_tasks_into_waves(&feature.tasks);
 
-        for (idx, task) in feature.tasks.iter().enumerate() {
-            let is_checkpoint_task = checkpoint_task_id == Some(task.id.as_str());
-            section = section.child(self.render_task_row(
-                feature,
-                task,
-                idx,
-                &all_task_ids,
-                busy,
-                is_run_busy,
-                is_checkpoint_task,
-                p,
-                cx,
-            ));
+        for wave in waves {
+            let header_tone = if wave.is_parallel_running {
+                FeatureTone::Positive
+            } else if wave.failed_count > 0 {
+                FeatureTone::Negative
+            } else if wave.doing_count > 0 {
+                FeatureTone::Accent
+            } else if wave.done_count == wave.tasks.len() && !wave.tasks.is_empty() {
+                FeatureTone::Positive
+            } else {
+                FeatureTone::Neutral
+            };
+
+            let mut wave_block = div()
+                .p(px(10.0))
+                .rounded(px(9.0))
+                .border_1()
+                .border_color(if wave.is_parallel_running {
+                    p.status_positive_border
+                } else {
+                    p.border_hairline
+                })
+                .bg(p.bg_raised)
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(status_badge(format_wave_header(&wave), header_tone, p))
+                                .when(wave.is_parallel_running, |el| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.status_positive_ink)
+                                            .child(icon(
+                                                IconName::GitBranch,
+                                                p.status_positive_ink,
+                                                px(12.0),
+                                            ))
+                                            .child(format!(
+                                                "{} nhánh chạy song song",
+                                                wave.doing_count
+                                            )),
+                                    )
+                                }),
+                        ),
+                );
+
+            for wave_task in &wave.tasks {
+                let Some(task) = feature.tasks.get(wave_task.task_index) else {
+                    continue;
+                };
+                let is_checkpoint_task = checkpoint_task_id == Some(task.id.as_str());
+                wave_block = wave_block.child(self.render_task_row(
+                    feature,
+                    task,
+                    wave_task.task_index,
+                    &all_task_ids,
+                    &wave_task.dependency_labels,
+                    busy,
+                    is_run_busy,
+                    is_checkpoint_task,
+                    p,
+                    cx,
+                ));
+            }
+
+            section = section.child(wave_block);
         }
 
         section
@@ -3444,6 +4900,7 @@ impl AgentDeskView {
         task: &FeatureTask,
         idx: usize,
         all_task_ids: &[String],
+        dependency_labels: &[String],
         busy: bool,
         is_run_busy: bool,
         is_checkpoint_task: bool,
@@ -3457,6 +4914,9 @@ impl AgentDeskView {
         let tone = task_status_tone(task.status);
         let has_session = !task.latest_session_id.trim().is_empty();
         let menu_open = self.state.features.open_menu == FeatureMenuState::TaskActions(tid.clone());
+        let deps_menu_open =
+            self.state.features.open_menu == FeatureMenuState::TaskDepsPicker(tid.clone());
+        let effective_agent = task.agent_type.as_ref().unwrap_or(&feature.default_agent);
 
         let override_label = match (&task.agent_type, task.model.trim()) {
             (Some(ag), "") => Some(ag.display_name().to_string()),
@@ -3464,6 +4924,7 @@ impl AgentDeskView {
             (None, m) if !m.is_empty() => Some(short_model_label(m)),
             _ => None,
         };
+        let worktree_branch = task.worktree_branch.trim();
 
         let mut actions = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
 
@@ -3714,10 +5175,82 @@ impl AgentDeskView {
                                                 tone,
                                                 p,
                                             ))
-                                            .when_some(override_label, |el, lbl| {
-                                                el.child(status_badge(lbl, FeatureTone::Accent, p))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(if task.agent_type.is_some() {
+                                                        p.accent_primary
+                                                    } else {
+                                                        p.border_strong
+                                                    })
+                                                    .bg(if task.agent_type.is_some() {
+                                                        Rgba {
+                                                            a: 0.12,
+                                                            ..p.accent_primary
+                                                        }
+                                                    } else {
+                                                        p.bg_raised
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if task.agent_type.is_some() {
+                                                        p.accent_primary
+                                                    } else {
+                                                        p.text_secondary
+                                                    })
+                                                    .child(agent_logo(
+                                                        effective_agent,
+                                                        if task.agent_type.is_some() {
+                                                            p.accent_primary
+                                                        } else {
+                                                            p.text_secondary
+                                                        },
+                                                        px(11.0),
+                                                    ))
+                                                    .child(override_label.unwrap_or_else(|| {
+                                                        effective_agent.display_name().to_string()
+                                                    })),
+                                            )
+                                            .when(!worktree_branch.is_empty(), |el| {
+                                                el.child(status_badge(
+                                                    worktree_branch.to_string(),
+                                                    if is_doing {
+                                                        FeatureTone::Positive
+                                                    } else {
+                                                        FeatureTone::Neutral
+                                                    },
+                                                    p,
+                                                ))
                                             }),
                                     )
+                                    .when(!dependency_labels.is_empty(), |el| {
+                                        let mut dep_row = div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.text_muted)
+                                                    .child("depends_on:"),
+                                            );
+                                        for dep_lbl in dependency_labels {
+                                            dep_row = dep_row.child(status_badge(
+                                                dep_lbl.clone(),
+                                                FeatureTone::Neutral,
+                                                p,
+                                            ));
+                                        }
+                                        el.child(dep_row)
+                                    })
                                     .when(!task.description.trim().is_empty(), |el| {
                                         el.child(
                                             div()
@@ -3777,6 +5310,28 @@ impl AgentDeskView {
                     }))
                 }),
             );
+
+            if feature.tasks.len() > 1 {
+                let deps_tid = tid.clone();
+                menu = menu.child(
+                    task_menu_item(
+                        gpui::ElementId::Name(format!("feat-task-menu-deps-{tid}").into()),
+                        "Edit dependencies (DAG)",
+                        IconName::GitBranch,
+                        false,
+                        locked,
+                        p,
+                    )
+                    .when(!locked, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.state
+                                .features
+                                .toggle_menu(FeatureMenuState::TaskDepsPicker(deps_tid.clone()));
+                            cx.notify();
+                        }))
+                    }),
+                );
+            }
 
             if feature.confirmed {
                 let run_disabled = !can_run_task_row(locked, is_run_busy, task.status);
@@ -3911,6 +5466,79 @@ impl AgentDeskView {
             );
 
             card = card.child(menu);
+        }
+
+        if deps_menu_open {
+            let mut deps_panel = div()
+                .w_full()
+                .p(px(8.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(p.border_strong)
+                .bg(ui_kit::popover_menu_bg(p))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child("Dependencies (depends_on)"),
+                        )
+                        .child(
+                            compact_button(
+                                gpui::ElementId::Name(format!("feat-task-deps-close-{tid}").into()),
+                                "Done",
+                                false,
+                                false,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.features.close_menu();
+                                cx.notify();
+                            })),
+                        ),
+                );
+            let mut chips = div().flex().flex_wrap().items_center().gap(px(5.0));
+            for (other_idx, other) in feature.tasks.iter().enumerate() {
+                if other.id == task.id {
+                    continue;
+                }
+                let is_dep = task.depends_on.iter().any(|d| d.trim() == other.id.trim());
+                let next_deps = toggle_task_dependency(&task.depends_on, &task.id, &other.id);
+                let upd_fid = fid.clone();
+                let upd_tid = tid.clone();
+                let upd_fallbacks = task.fallback_agents.clone();
+                chips = chips.child(
+                    segment_chip(
+                        gpui::ElementId::Name(format!("feat-task-dep-{tid}-{}", other.id).into()),
+                        format!("#{:02} {}", other_idx.saturating_add(1), other.title),
+                        is_dep,
+                        p,
+                    )
+                    .when(!locked, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.handle_update_task_dag(
+                                upd_fid.clone(),
+                                upd_tid.clone(),
+                                next_deps.clone(),
+                                upd_fallbacks.clone(),
+                                cx,
+                            );
+                        }))
+                    }),
+                );
+            }
+            deps_panel = deps_panel.child(chips);
+            card = card.child(deps_panel);
         }
 
         if task.status == FeatureTaskStatus::Review {

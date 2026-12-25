@@ -5,6 +5,8 @@ mod automation_view;
 mod bottom_bar;
 mod chat_view;
 mod composer;
+mod dag_canvas_state;
+mod dag_canvas_view;
 mod desktop_ux_view;
 mod diff_view;
 mod extensions_state;
