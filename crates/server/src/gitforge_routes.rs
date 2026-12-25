@@ -65,6 +65,7 @@ pub(crate) fn build_gitforge_router() -> Router<Arc<AppServerState>> {
             "/api/git/prs/{repo_id}/{number}/comment",
             post(comment_pr_handler),
         )
+        .route("/api/git/prs/{repo_id}", post(create_pr_handler))
         .route(
             "/api/git/prs/{repo_id}/{number}/review",
             post(review_pr_handler),
@@ -560,6 +561,21 @@ async fn review_pr_handler(
         .map_err(|e| GitApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| GitApiError::from_gitforge(e, None))?;
     Ok(axum::Json(json!({ "ok": true })))
+}
+
+async fn create_pr_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(repo_id): AxumPath<String>,
+    raw_body: axum::body::Bytes,
+) -> Result<axum::Json<agent_desk_core::gitforge::models::PRCreateResult>, GitApiError> {
+    let mgr = require_git_forge(&state)?;
+    let input: agent_desk_core::gitforge::models::PRCreateInput = serde_json::from_slice(&raw_body)
+        .map_err(|_| GitApiError::new(StatusCode::BAD_REQUEST, "invalid json payload"))?;
+    let result = tokio::task::spawn_blocking(move || mgr.create_pr(&repo_id, &input))
+        .await
+        .map_err(|e| GitApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| GitApiError::from_gitforge(e, None))?;
+    Ok(axum::Json(result))
 }
 
 async fn merge_pr_handler(

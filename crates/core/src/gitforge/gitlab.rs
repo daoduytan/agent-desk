@@ -11,11 +11,11 @@ use crate::gitdiff::{DiffFileStatus, DiffFileSummary, SessionFileDiff};
 use crate::gitforge::lineage::{extract_cherry_pick_parent_number, parse_pr_unified_patch};
 use crate::gitforge::models::{
     CreateRemoteRepoInput, CreatedRemoteRepo, GitAccountRecord, GitNamespace, GitProvider,
-    OpenPRsResult, PRCherryPickInput, PRCherryPickResult, PRDetailBundle, PRMergeInput,
-    PRMergeResult, PRReviewInput, PullRequestCheck, PullRequestComment, PullRequestCommit,
-    PullRequestDetail, PullRequestStage, PullRequestSummary, RemoteRepoCandidate, RepoBranch,
-    WatchedRepo, now_epoch_ms, redact_token, resolve_same_origin_url, url_encode_path_segment,
-    url_encode_query_value,
+    OpenPRsResult, PRCherryPickInput, PRCherryPickResult, PRCreateInput, PRCreateResult,
+    PRDetailBundle, PRMergeInput, PRMergeResult, PRReviewInput, PullRequestCheck,
+    PullRequestComment, PullRequestCommit, PullRequestDetail, PullRequestStage, PullRequestSummary,
+    RemoteRepoCandidate, RepoBranch, WatchedRepo, now_epoch_ms, redact_token,
+    resolve_same_origin_url, url_encode_path_segment, url_encode_query_value,
 };
 use crate::gitforge::transport::{
     ACTION_TIMEOUT, GitForgeError, GitForgeHttpRequest, GitForgeHttpResponse,
@@ -540,6 +540,55 @@ impl GitLabProvider {
                 input.action
             ))),
         }
+    }
+
+    pub fn create_pr(
+        &self,
+        acc: &GitAccountRecord,
+        repo: &WatchedRepo,
+        input: &PRCreateInput,
+    ) -> Result<PRCreateResult, GitForgeError> {
+        let project_path = escape_gitlab_project_path(&repo.full_name)?;
+        let path = format!("/projects/{project_path}/merge_requests");
+        let raw_title = input.title.trim();
+        let title = if input.draft && !raw_title.to_ascii_lowercase().starts_with("draft:") {
+            format!("Draft: {raw_title}")
+        } else {
+            raw_title.to_string()
+        };
+
+        let mut payload_map = serde_json::Map::new();
+        payload_map.insert("title".to_string(), Value::String(title));
+        payload_map.insert("description".to_string(), Value::String(input.body.clone()));
+        payload_map.insert(
+            "source_branch".to_string(),
+            Value::String(input.head_branch.trim().to_string()),
+        );
+        payload_map.insert(
+            "target_branch".to_string(),
+            Value::String(input.base_branch.trim().to_string()),
+        );
+        let payload = serde_json::to_vec(&Value::Object(payload_map))
+            .map_err(|e| GitForgeError::InvalidInput(e.to_string()))?;
+
+        let (mr, _, _) =
+            self.do_json::<GlMergeRequest>(acc, "POST", &path, "", Some(payload), ACTION_TIMEOUT)?;
+        Ok(PRCreateResult {
+            number: mr.iid,
+            title: mr.title,
+            html_url: mr.web_url,
+            head_branch: if mr.source_branch.is_empty() {
+                input.head_branch.trim().to_string()
+            } else {
+                mr.source_branch
+            },
+            base_branch: if mr.target_branch.is_empty() {
+                input.base_branch.trim().to_string()
+            } else {
+                mr.target_branch
+            },
+            draft: mr.draft || mr.work_in_progress || input.draft,
+        })
     }
 
     pub fn merge_pr(

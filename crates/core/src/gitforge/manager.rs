@@ -16,9 +16,10 @@ use crate::gitforge::lineage::{
 use crate::gitforge::models::{
     CreateRemoteRepoInput, CreatedRemoteRepo, GitAccountPublic, GitAccountRecord,
     GitForgePushAlert, GitForgeStateSnapshot, GitNamespace, GitProvider, LocalRemote,
-    PRCherryPickInput, PRCherryPickLink, PRCherryPickResult, PRDetailBundle, PRMergeInput,
-    PRMergeResult, PRReviewInput, PullRequestDetail, PullRequestSummary, RemoteRepoCandidate,
-    RepoBranch, SeenPRState, WatchedRepo, normalize_git_base_url, now_epoch_ms,
+    PRCherryPickInput, PRCherryPickLink, PRCherryPickResult, PRCreateInput, PRCreateResult,
+    PRDetailBundle, PRMergeInput, PRMergeResult, PRReviewInput, PullRequestDetail,
+    PullRequestSummary, RemoteRepoCandidate, RepoBranch, SeenPRState, WatchedRepo,
+    normalize_git_base_url, now_epoch_ms,
 };
 use crate::gitforge::store::GitForgeStore;
 use crate::gitforge::transport::{GitForgeError, GitForgeHttpTransport};
@@ -839,6 +840,47 @@ impl GitForgeManager {
             GitProvider::Gitlab => self.gitlab.submit_review(&acc, &repo, number, input),
         }
         .map_err(|e| e.scrub_secret(&acc.token))
+    }
+
+    /// Opens a new Pull Request (GitHub) or Merge Request (GitLab), clears stale open PR caches
+    /// for that repository, and notifies subscribers.
+    pub fn create_pr(
+        &self,
+        repo_id: &str,
+        input: &PRCreateInput,
+    ) -> Result<PRCreateResult, GitForgeError> {
+        let title = input.title.trim();
+        let head = input.head_branch.trim();
+        let base = input.base_branch.trim();
+        if title.is_empty() {
+            return Err(GitForgeError::InvalidInput(
+                "pull request title is required".to_string(),
+            ));
+        }
+        if head.is_empty() || base.is_empty() {
+            return Err(GitForgeError::InvalidInput(
+                "head and base branches are required".to_string(),
+            ));
+        }
+        if head == base {
+            return Err(GitForgeError::InvalidInput(
+                "head and base branches must be different".to_string(),
+            ));
+        }
+        let (acc, repo) = self.resolve_account_and_repo(repo_id)?;
+        let res = match acc.provider {
+            GitProvider::Github => self.github.create_pr(&acc, &repo, input),
+            GitProvider::Gitlab => self.gitlab.create_pr(&acc, &repo, input),
+        }
+        .map_err(|e| e.scrub_secret(&acc.token))?;
+
+        {
+            let mut cache = lock_unpoisoned(&self.cache);
+            cache.open_prs.remove(&repo.id);
+            cache.etags.remove(&repo.id);
+        }
+        self.notifier.on_state_changed();
+        Ok(res)
     }
 
     /// Merges a PR/MR, purges stale open/merged caches for that repo, and notifies subscribers.
@@ -1918,6 +1960,128 @@ mod tests {
             .unwrap_err();
         assert!(!err.to_string().contains("ghp_secret_99"));
         assert!(err.to_string().contains("[REDACTED]"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_create_pr_github_gitlab_and_validation() {
+        let (dir, store) = temp_store("create-pr-gh-gl");
+        let notifier = Arc::new(CaptureNotifier::default());
+        let transport = MockTransport::new(|req| {
+            if req.url.ends_with("/user") {
+                if req.url.contains("gitlab") {
+                    return Ok(json_resp(200, r#"{"username":"gluser"}"#));
+                }
+                return Ok(json_resp(200, r#"{"login":"octocat"}"#));
+            }
+            if req.url.ends_with("/repos/octocat/demo") {
+                return Ok(json_resp(
+                    200,
+                    r#"{"full_name":"octocat/demo","default_branch":"main","html_url":"https://github.com/octocat/demo"}"#,
+                ));
+            }
+            if req.url.ends_with("/projects/group%2Fdemo") {
+                return Ok(json_resp(
+                    200,
+                    r#"{"path_with_namespace":"group/demo","default_branch":"main","web_url":"https://gitlab.example.com/group/demo"}"#,
+                ));
+            }
+            if req.method == "POST" && req.url.ends_with("/repos/octocat/demo/pulls") {
+                return Ok(json_resp(
+                    201,
+                    r#"{"number":42,"title":"Add Hybrid DAG","html_url":"https://github.com/octocat/demo/pull/42","draft":false,"head":{"ref":"feat/hybrid"},"base":{"ref":"main"}}"#,
+                ));
+            }
+            if req.method == "POST" && req.url.ends_with("/projects/group%2Fdemo/merge_requests") {
+                let body_str = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[]));
+                assert!(body_str.contains("Draft: Add Hybrid DAG"));
+                return Ok(json_resp(
+                    201,
+                    r#"{"iid":7,"title":"Draft: Add Hybrid DAG","web_url":"https://gitlab.example.com/group/demo/-/merge_requests/7","draft":true,"source_branch":"feat/hybrid","target_branch":"main"}"#,
+                ));
+            }
+            Ok(json_resp(404, "{}"))
+        });
+
+        let mgr = GitForgeManager::new(store, transport, notifier, None);
+        let gh_acc = mgr
+            .add_account(GitProvider::Github, "GH", "", "ghp_tok")
+            .unwrap();
+        let gh_repo = mgr
+            .add_watched_repo(&gh_acc.id, "octocat/demo", false)
+            .unwrap();
+
+        // Validation: empty title / same branch.
+        assert!(
+            mgr.create_pr(
+                &gh_repo.id,
+                &PRCreateInput {
+                    title: " ".to_string(),
+                    head_branch: "feat/hybrid".to_string(),
+                    base_branch: "main".to_string(),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            mgr.create_pr(
+                &gh_repo.id,
+                &PRCreateInput {
+                    title: "Same branch".to_string(),
+                    head_branch: "main".to_string(),
+                    base_branch: "main".to_string(),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+
+        let gh_pr = mgr
+            .create_pr(
+                &gh_repo.id,
+                &PRCreateInput {
+                    title: "Add Hybrid DAG".to_string(),
+                    body: "Summary".to_string(),
+                    head_branch: "feat/hybrid".to_string(),
+                    base_branch: "main".to_string(),
+                    draft: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(gh_pr.number, 42);
+        assert_eq!(gh_pr.html_url, "https://github.com/octocat/demo/pull/42");
+
+        let gl_acc = mgr
+            .add_account(
+                GitProvider::Gitlab,
+                "GL",
+                "https://gitlab.example.com",
+                "glpat_tok",
+            )
+            .unwrap();
+        let gl_repo = mgr
+            .add_watched_repo(&gl_acc.id, "group/demo", false)
+            .unwrap();
+        let gl_mr = mgr
+            .create_pr(
+                &gl_repo.id,
+                &PRCreateInput {
+                    title: "Add Hybrid DAG".to_string(),
+                    body: "Summary".to_string(),
+                    head_branch: "feat/hybrid".to_string(),
+                    base_branch: "main".to_string(),
+                    draft: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(gl_mr.number, 7);
+        assert!(gl_mr.draft);
+        assert_eq!(
+            gl_mr.html_url,
+            "https://gitlab.example.com/group/demo/-/merge_requests/7"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

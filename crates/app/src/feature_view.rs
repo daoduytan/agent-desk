@@ -944,23 +944,136 @@ impl AgentDeskView {
 
     fn handle_create_feature_pr(
         &mut self,
+        feature_id: String,
         feature_branch: String,
         base_branch: String,
         cx: &mut Context<Self>,
     ) {
-        let f = feature_branch.trim();
-        let b = base_branch.trim();
-        if !f.is_empty() {
-            let target = if b.is_empty() {
-                f.to_string()
-            } else {
-                format!("{f} → {b}")
-            };
-            self.state.features.action_notice = Some(format!(
-                "Mở Pull Requests (gitforge) để tạo PR cho nhánh {target}."
-            ));
+        let head = feature_branch.trim().to_string();
+        let base = base_branch.trim().to_string();
+        let Some(gf) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
+            self.state.features.action_notice =
+                Some("Mở Pull Requests (gitforge) để tạo PR.".to_string());
+            self.open_pull_requests_view(true, cx);
+            return;
+        };
+        if head.is_empty() {
+            self.state.features.action_notice =
+                Some("Chưa có feature_branch để tạo PR — mở Pull Requests.".to_string());
+            self.open_pull_requests_view(true, cx);
+            return;
         }
-        self.open_pull_requests_view(true, cx);
+        let Some(view) = self
+            .state
+            .features
+            .features
+            .iter()
+            .find(|v| v.feature.id == feature_id)
+            .cloned()
+        else {
+            return;
+        };
+        let eval_report = if !view.feature.evaluation_report.trim().is_empty() {
+            view.feature.evaluation_report.clone()
+        } else {
+            self.state
+                .features
+                .detail_meta
+                .get(&feature_id)
+                .map(|m| m.run_evaluation_report.clone())
+                .unwrap_or_default()
+        };
+        let pr_title = view.feature.title.trim().to_string();
+        let pr_body = crate::feature_state::build_feature_pr_body(&view.feature, &eval_report);
+        let ws = view.feature.workspace_path.trim().to_string();
+
+        self.state.features.action_pending = true;
+        self.state.features.action_error = None;
+        self.state.features.action_notice = Some(format!("Đang push nhánh {head} và tạo PR..."));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let remote_out = std::process::Command::new("git")
+                        .args(["-C", &ws, "remote", "get-url", "origin"])
+                        .output()
+                        .map_err(|e| format!("Không đọc được git remote origin: {e}"))?;
+                    if !remote_out.status.success() {
+                        return Err("Repo chưa có remote 'origin' để tạo PR.".to_string());
+                    }
+                    let remote_url = String::from_utf8_lossy(&remote_out.stdout).to_string();
+                    let full_name =
+                        crate::feature_state::normalize_remote_repo_full_name(&remote_url)
+                            .ok_or_else(|| {
+                                format!("Không phân tích được owner/repo từ remote: {remote_url}")
+                            })?;
+                    let watched = gf
+                        .list_watched_repos()
+                        .into_iter()
+                        .find(|r| r.full_name.eq_ignore_ascii_case(&full_name))
+                        .ok_or_else(|| {
+                            format!(
+                                "Chưa theo dõi repo '{full_name}' trong GitForge. Hãy thêm repo ở tab Pull Requests."
+                            )
+                        })?;
+
+                    let target_base = if !base.is_empty() {
+                        base
+                    } else if !watched.default_branch.trim().is_empty() {
+                        watched.default_branch.trim().to_string()
+                    } else {
+                        "main".to_string()
+                    };
+
+                    let push_out = std::process::Command::new("git")
+                        .args(["-C", &ws, "push", "-u", "origin", &head])
+                        .output()
+                        .map_err(|e| format!("Lỗi chạy git push: {e}"))?;
+                    if !push_out.status.success() {
+                        let stderr = String::from_utf8_lossy(&push_out.stderr);
+                        return Err(format!("git push thất bại: {}", stderr.trim()));
+                    }
+
+                    let created = gf
+                        .create_pr(
+                            &watched.id,
+                            &agent_desk_core::gitforge::models::PRCreateInput {
+                                title: if pr_title.is_empty() {
+                                    head.clone()
+                                } else {
+                                    pr_title
+                                },
+                                body: pr_body,
+                                head_branch: head,
+                                base_branch: target_base,
+                                draft: false,
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                    Ok(created)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.state.features.action_pending = false;
+                match res {
+                    Ok(pr) => {
+                        view.state.features.action_error = None;
+                        view.state.features.action_notice =
+                            Some(format!("Đã tạo PR #{}: {}", pr.number, pr.html_url));
+                        view.sync_gitforge_snapshot(cx);
+                    }
+                    Err(err_msg) => {
+                        view.state.features.action_notice = None;
+                        view.state.features.action_error = Some(err_msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn clear_checkpoint_note(&mut self, cx: &mut Context<Self>) {
@@ -3994,6 +4107,7 @@ impl AgentDeskView {
         let agg_diff_loading = self.state.features.aggregate_diff_loading;
         let agg_diff_error = self.state.features.aggregate_diff_error.clone();
 
+        let pr_fid = view.feature.id.clone();
         let pr_branch = summary.feature_branch.clone();
         let pr_base = summary.base_branch.clone();
 
@@ -4107,6 +4221,7 @@ impl AgentDeskView {
                             |btn| {
                                 btn.on_click(cx.listener(move |this, _, _, cx| {
                                     this.handle_create_feature_pr(
+                                        pr_fid.clone(),
                                         pr_branch.clone(),
                                         pr_base.clone(),
                                         cx,

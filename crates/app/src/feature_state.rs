@@ -387,6 +387,66 @@ pub enum FeatureTasksViewMode {
     Graph,
 }
 
+/// Extracts a normalized `owner/repo` (or nested GitLab `group/sub/repo`) path from an HTTPS
+/// or SSH git remote URL.
+pub fn normalize_remote_repo_full_name(remote_url: &str) -> Option<String> {
+    let trimmed = remote_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path_part = if let Some(idx) = trimmed.find("://") {
+        let after_scheme = &trimmed[idx.saturating_add(3)..];
+        let slash_idx = after_scheme.find('/')?;
+        &after_scheme[slash_idx.saturating_add(1)..]
+    } else if let Some((_user_host, rest)) = trimmed.split_once(':') {
+        rest
+    } else {
+        return None;
+    };
+    let clean = path_part
+        .trim_start_matches('/')
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .trim_end_matches('/');
+    if clean.is_empty() || !clean.contains('/') {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
+/// Builds a concise Pull Request / Merge Request description from a feature's tasks and
+/// evaluation report.
+pub fn build_feature_pr_body(
+    feature: &agent_desk_core::feature::Feature,
+    evaluation_report: &str,
+) -> String {
+    let mut lines = Vec::new();
+    let req = feature.requirement.trim();
+    if !req.is_empty() {
+        lines.push("## Requirement".to_string());
+        lines.push(req.to_string());
+        lines.push(String::new());
+    }
+    if !feature.tasks.is_empty() {
+        lines.push("## Tasks".to_string());
+        for task in &feature.tasks {
+            let mark = if task.status == FeatureTaskStatus::Done {
+                "x"
+            } else {
+                " "
+            };
+            lines.push(format!("- [{mark}] {}", task.title.trim()));
+        }
+        lines.push(String::new());
+    }
+    let eval = evaluation_report.trim();
+    if !eval.is_empty() {
+        lines.push("## Evaluate Result".to_string());
+        lines.push(eval.to_string());
+    }
+    lines.join("\n").trim().to_string()
+}
+
 /// Pure UI state for the Desktop Features screen.
 #[derive(Debug, Clone)]
 pub struct FeatureUiState {
@@ -2280,5 +2340,42 @@ mod tests {
             ui.policy_draft.as_ref().unwrap().policy.autonomy_level,
             AutonomyLevel::Conservative
         );
+    }
+
+    #[test]
+    fn test_normalize_remote_repo_full_name_and_pr_body() {
+        assert_eq!(
+            normalize_remote_repo_full_name("https://github.com/octocat/demo.git"),
+            Some("octocat/demo".to_string())
+        );
+        assert_eq!(
+            normalize_remote_repo_full_name("git@gitlab.example.com:group/sub/repo.git"),
+            Some("group/sub/repo".to_string())
+        );
+        assert_eq!(normalize_remote_repo_full_name(""), None);
+        assert_eq!(normalize_remote_repo_full_name("not-a-url"), None);
+
+        let f = Feature {
+            title: "Hybrid DAG".to_string(),
+            requirement: "Run tasks in parallel".to_string(),
+            tasks: vec![
+                FeatureTask {
+                    title: "Task A".to_string(),
+                    status: FeatureTaskStatus::Done,
+                    ..Default::default()
+                },
+                FeatureTask {
+                    title: "Task B".to_string(),
+                    status: FeatureTaskStatus::Todo,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let body = build_feature_pr_body(&f, "[PASS] cargo test");
+        assert!(body.contains("## Requirement"));
+        assert!(body.contains("- [x] Task A"));
+        assert!(body.contains("- [ ] Task B"));
+        assert!(body.contains("[PASS] cargo test"));
     }
 }
