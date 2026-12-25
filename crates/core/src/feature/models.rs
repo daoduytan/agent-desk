@@ -7,7 +7,7 @@ use crate::models::{
     AgentType, deserialize_null_default, deserialize_opt_agent_type, deserialize_opt_timestamp_ms,
     deserialize_timestamp_ms,
 };
-use crate::workflow::WorkflowRunStatus;
+use crate::workflow::{ExecutionPolicy, WorkflowNodeLayout, WorkflowRunStatus};
 
 /// Maximum Unicode scalar characters allowed in a feature title.
 pub const MAX_FEATURE_TITLE_CHARS: usize = 160;
@@ -220,6 +220,26 @@ pub struct FeatureTask {
         deserialize_with = "deserialize_opt_timestamp_ms"
     )]
     pub finished_at_ms: Option<i64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub depends_on: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub fallback_agents: Vec<AgentType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<WorkflowNodeLayout>,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub worktree_branch: String,
 }
 
 /// Persisted Feature record containing the user requirement, execution settings, and tasks.
@@ -319,6 +339,36 @@ pub struct Feature {
         deserialize_with = "deserialize_null_default"
     )]
     pub group_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub template_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub feature_branch: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub base_branch: String,
+    #[serde(
+        default,
+        skip_serializing_if = "is_default_execution_policy",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub execution_policy: ExecutionPolicy,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub evaluation_report: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tasks: Vec<FeatureTask>,
     #[serde(
@@ -344,6 +394,26 @@ pub struct Feature {
         deserialize_with = "deserialize_opt_timestamp_ms"
     )]
     pub finished_at_ms: Option<i64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub depends_on: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub fallback_agents: Vec<AgentType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<WorkflowNodeLayout>,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub worktree_branch: String,
 }
 
 /// Computed progress summary returned alongside a [`Feature`] in API and UI snapshots.
@@ -499,6 +569,10 @@ fn next_prefixed_id(prefix: &str, now_ms: i64) -> String {
     format!("{prefix}-{ts:x}-{seq}")
 }
 
+fn is_default_execution_policy(policy: &ExecutionPolicy) -> bool {
+    *policy == ExecutionPolicy::default()
+}
+
 fn current_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -512,7 +586,7 @@ mod tests {
     use super::*;
     use crate::models::AgentType;
     use crate::time_parse::parse_rfc3339_to_millis;
-    use crate::workflow::WorkflowRunStatus;
+    use crate::workflow::{ExecutionPolicy, WorkflowNodeLayout, WorkflowRunStatus};
 
     fn make_task(id: &str, title: &str, status: FeatureTaskStatus, order: usize) -> FeatureTask {
         FeatureTask {
@@ -944,5 +1018,65 @@ mod tests {
             serde_json::from_str::<FeatureStartMode>("\"manual\"").unwrap(),
             FeatureStartMode::Manual
         );
+    }
+
+    #[test]
+    fn test_feature_legacy_json_defaults_dag_fields() {
+        let raw = r#"{
+            "id": "feat-legacy-dag",
+            "projectName": "agent-desk",
+            "workspacePath": "/ws/agent-desk",
+            "title": "Legacy Feature",
+            "requirement": "Old feature JSON without DAG fields",
+            "confirmed": true,
+            "tasks": [
+                {
+                    "id": "ftask-1",
+                    "title": "Task 1",
+                    "status": "todo",
+                    "order": 0,
+                    "createdAt": 1700000000000,
+                    "updatedAt": 1700000000000
+                }
+            ],
+            "createdAt": 1700000000000,
+            "updatedAt": 1700000000000
+        }"#;
+
+        let parsed: Feature = serde_json::from_str(raw).unwrap();
+        assert!(parsed.template_id.is_empty());
+        assert!(parsed.feature_branch.is_empty());
+        assert!(parsed.base_branch.is_empty());
+        assert_eq!(parsed.execution_policy, ExecutionPolicy::default());
+        assert!(parsed.evaluation_report.is_empty());
+
+        let task = &parsed.tasks[0];
+        assert!(task.depends_on.is_empty());
+        assert!(task.fallback_agents.is_empty());
+        assert_eq!(task.layout, None);
+        assert!(task.worktree_branch.is_empty());
+
+        let serialized_default = serde_json::to_value(&parsed).unwrap();
+        assert!(serialized_default.get("executionPolicy").is_none());
+        assert!(serialized_default.get("featureBranch").is_none());
+        assert!(serialized_default["tasks"][0].get("dependsOn").is_none());
+
+        let mut custom = parsed.clone();
+        custom.template_id = "wft-1".to_string();
+        custom.base_branch = "main".to_string();
+        custom.feature_branch = "feat/hybrid".to_string();
+        custom.execution_policy.max_concurrency = 5;
+        custom.evaluation_report = "Passed".to_string();
+        custom.tasks[0].depends_on = vec!["ftask-0".to_string()];
+        custom.tasks[0].fallback_agents = vec![AgentType::Codex];
+        custom.tasks[0].layout = Some(WorkflowNodeLayout { x: 10, y: 20 });
+        custom.tasks[0].worktree_branch = "ad/ftask-1".to_string();
+
+        let encoded = serde_json::to_value(&custom).unwrap();
+        assert_eq!(encoded["templateId"], "wft-1");
+        assert_eq!(encoded["executionPolicy"]["maxConcurrency"], 5);
+        assert_eq!(encoded["tasks"][0]["layout"]["x"], 10);
+        let roundtripped: Feature = serde_json::from_value(encoded).unwrap();
+        assert_eq!(roundtripped, custom);
     }
 }

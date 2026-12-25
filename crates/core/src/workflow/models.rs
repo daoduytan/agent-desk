@@ -47,6 +47,7 @@ pub enum WorkflowStepKind {
     AgentPrompt,
     Checkpoint,
     UpdateTaskStatus,
+    EvaluateResult,
 }
 
 impl WorkflowStepKind {
@@ -56,8 +57,197 @@ impl WorkflowStepKind {
             Self::AgentPrompt => "agent_prompt",
             Self::Checkpoint => "checkpoint",
             Self::UpdateTaskStatus => "update_task_status",
+            Self::EvaluateResult => "evaluate_result",
         }
     }
+}
+
+/// Optional 2D canvas coordinates for DAG node layout persistence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WorkflowNodeLayout {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub x: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub y: i32,
+}
+
+/// Supervisor autonomy level governing automatic retries, fallbacks, and fix steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutonomyLevel {
+    Conservative,
+    #[default]
+    Bounded,
+    High,
+}
+
+impl AutonomyLevel {
+    /// Returns the wire-format identifier for this autonomy level.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Conservative => "conservative",
+            Self::Bounded => "bounded",
+            Self::High => "high",
+        }
+    }
+}
+
+/// Behavior when a branch fails while independent sibling branches are still running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailurePolicy {
+    #[default]
+    ContinueIndependent,
+    FailFast,
+}
+
+impl FailurePolicy {
+    /// Returns the wire-format identifier for this failure policy.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ContinueIndependent => "continue_independent",
+            Self::FailFast => "fail_fast",
+        }
+    }
+}
+
+const DEFAULT_EXECUTION_MAX_CONCURRENCY: usize = 3;
+const MIN_EXECUTION_MAX_CONCURRENCY: usize = 1;
+const MAX_EXECUTION_MAX_CONCURRENCY: usize = 6;
+const DEFAULT_EXECUTION_MAX_RETRIES_PER_STEP: usize = 2;
+const DEFAULT_EXECUTION_MAX_FIX_STEPS: usize = 2;
+
+/// Execution and supervision policy attached to a [`WorkflowTemplate`], [`WorkflowRun`], or [`Feature`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExecutionPolicy {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub autonomy_level: AutonomyLevel,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub failure_policy: FailurePolicy,
+    #[serde(
+        default = "default_max_concurrency",
+        deserialize_with = "deserialize_null_default_max_concurrency"
+    )]
+    pub max_concurrency: usize,
+    #[serde(
+        default = "default_max_retries_per_step",
+        deserialize_with = "deserialize_null_default_max_retries_per_step"
+    )]
+    pub max_retries_per_step: usize,
+    #[serde(
+        default = "default_max_fix_steps",
+        deserialize_with = "deserialize_null_default_max_fix_steps"
+    )]
+    pub max_fix_steps: usize,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub fallback_agents: Vec<AgentType>,
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_null_default_true"
+    )]
+    pub allow_auto_resolve_minor_conflicts: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub evaluate_commands: Vec<String>,
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_null_default_true"
+    )]
+    pub enable_ai_review: bool,
+}
+
+impl Default for ExecutionPolicy {
+    fn default() -> Self {
+        Self {
+            autonomy_level: AutonomyLevel::Bounded,
+            failure_policy: FailurePolicy::ContinueIndependent,
+            max_concurrency: DEFAULT_EXECUTION_MAX_CONCURRENCY,
+            max_retries_per_step: DEFAULT_EXECUTION_MAX_RETRIES_PER_STEP,
+            max_fix_steps: DEFAULT_EXECUTION_MAX_FIX_STEPS,
+            fallback_agents: Vec::new(),
+            allow_auto_resolve_minor_conflicts: true,
+            evaluate_commands: Vec::new(),
+            enable_ai_review: true,
+        }
+    }
+}
+
+impl ExecutionPolicy {
+    /// Returns a copy with `max_concurrency` clamped to `1..=6`.
+    pub fn normalized(&self) -> Self {
+        let mut out = self.clone();
+        out.max_concurrency = out
+            .max_concurrency
+            .clamp(MIN_EXECUTION_MAX_CONCURRENCY, MAX_EXECUTION_MAX_CONCURRENCY);
+        out
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Discriminator for automated recovery/supervision actions recorded on a [`WorkflowRun`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupervisorEventKind {
+    #[default]
+    Retry,
+    FallbackAgent,
+    InjectFixStep,
+    AutoResolveConflict,
+    PauseForUser,
+}
+
+impl SupervisorEventKind {
+    /// Returns the wire-format identifier for this supervisor event kind.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Retry => "retry",
+            Self::FallbackAgent => "fallback_agent",
+            Self::InjectFixStep => "inject_fix_step",
+            Self::AutoResolveConflict => "auto_resolve_conflict",
+            Self::PauseForUser => "pause_for_user",
+        }
+    }
+}
+
+/// Audit log entry emitted by the DAG supervisor during a [`WorkflowRun`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SupervisorEvent {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub step_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub kind: SupervisorEventKind,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub message: String,
+    #[serde(
+        rename = "createdAt",
+        alias = "createdAtMs",
+        alias = "created_at_ms",
+        deserialize_with = "deserialize_timestamp_ms"
+    )]
+    pub created_at_ms: i64,
 }
 
 /// Session targeting mode for an `agent_prompt` workflow step.
@@ -234,6 +424,32 @@ pub struct WorkflowStepSpec {
         deserialize_with = "deserialize_null_default"
     )]
     pub task_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub depends_on: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub fallback_agents: Vec<AgentType>,
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub worktree_isolated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<WorkflowNodeLayout>,
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub injected_by_supervisor: bool,
 }
 
 /// Reusable multi-step workflow definition persisted in `state.db` or read from `hub.db`.
@@ -266,6 +482,12 @@ pub struct WorkflowTemplate {
     pub auto_approve: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub steps: Vec<WorkflowStepSpec>,
+    #[serde(
+        default,
+        skip_serializing_if = "ExecutionPolicy::is_default",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub execution_policy: ExecutionPolicy,
     #[serde(
         rename = "createdAt",
         alias = "createdAtMs",
@@ -351,6 +573,24 @@ pub struct WorkflowStepRun {
         deserialize_with = "deserialize_opt_timestamp_ms"
     )]
     pub finished_at_ms: Option<i64>,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub worktree_path: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub worktree_branch: String,
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub merged_into_feature: bool,
 }
 
 /// Live or completed multi-step workflow execution state.
@@ -478,6 +718,42 @@ pub struct WorkflowRun {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub steps: Vec<WorkflowStepRun>,
     #[serde(
+        default,
+        skip_serializing_if = "ExecutionPolicy::is_default",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub execution_policy: ExecutionPolicy,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub base_branch: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub feature_branch: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub supervisor_events: Vec<SupervisorEvent>,
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero_usize",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub fix_steps_used: usize,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub evaluation_report: String,
+    #[serde(
         rename = "createdAt",
         alias = "createdAtMs",
         alias = "created_at_ms",
@@ -500,6 +776,24 @@ pub struct WorkflowRun {
         deserialize_with = "deserialize_opt_timestamp_ms"
     )]
     pub finished_at_ms: Option<i64>,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub worktree_path: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub worktree_branch: String,
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub merged_into_feature: bool,
 }
 
 /// Generates a unique `wft-<hex>-<seq>` template identifier.
@@ -578,6 +872,7 @@ pub fn validate_workflow_step_specs(
             || sp.subagent_id.contains('\0')
             || sp.target_status.contains('\0')
             || sp.task_id.contains('\0')
+            || sp.depends_on.iter().any(|dep| dep.contains('\0'))
         {
             return Err(WorkflowError::InvalidInput {
                 code: "invalid_step",
@@ -606,6 +901,16 @@ pub fn validate_workflow_step_specs(
             title: clean_title.to_string(),
             kind: sp.kind,
             task_id: sp.task_id.trim().to_string(),
+            depends_on: sp
+                .depends_on
+                .iter()
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty())
+                .collect(),
+            fallback_agents: sp.fallback_agents.clone(),
+            worktree_isolated: sp.worktree_isolated,
+            layout: sp.layout,
+            injected_by_supervisor: sp.injected_by_supervisor,
             ..Default::default()
         };
 
@@ -805,6 +1110,17 @@ pub fn validate_workflow_step_specs(
                 }
                 out.target_status = target_status;
             }
+            WorkflowStepKind::EvaluateResult => {
+                if !attachments.is_empty() {
+                    return Err(WorkflowError::InvalidInput {
+                        code: "invalid_step",
+                        message: format!(
+                            "Step {} attachments are only supported for agent_prompt steps",
+                            idx.saturating_add(1)
+                        ),
+                    });
+                }
+            }
         }
 
         normalized.push(out);
@@ -869,6 +1185,59 @@ where
         "new" => Ok(Some(WorkflowRetrySessionMode::New)),
         other => Err(serde::de::Error::unknown_variant(other, &["reuse", "new"])),
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_concurrency() -> usize {
+    DEFAULT_EXECUTION_MAX_CONCURRENCY
+}
+
+fn default_max_retries_per_step() -> usize {
+    DEFAULT_EXECUTION_MAX_RETRIES_PER_STEP
+}
+
+fn default_max_fix_steps() -> usize {
+    DEFAULT_EXECUTION_MAX_FIX_STEPS
+}
+
+fn deserialize_null_default_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
+fn deserialize_null_default_max_concurrency<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<usize>::deserialize(deserializer)?.unwrap_or(DEFAULT_EXECUTION_MAX_CONCURRENCY))
+}
+
+fn deserialize_null_default_max_retries_per_step<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<usize>::deserialize(deserializer)?
+        .unwrap_or(DEFAULT_EXECUTION_MAX_RETRIES_PER_STEP))
+}
+
+fn deserialize_null_default_max_fix_steps<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<usize>::deserialize(deserializer)?.unwrap_or(DEFAULT_EXECUTION_MAX_FIX_STEPS))
 }
 
 fn current_epoch_ms() -> i64 {
@@ -1309,5 +1678,169 @@ mod tests {
         let decoded: WorkflowRun = serde_json::from_value(val).unwrap();
         assert_eq!(decoded.feature_id, "feat-42");
         assert!(decoded.is_feature_planning);
+    }
+
+    #[test]
+    fn test_legacy_workflow_template_json_defaults_execution_policy_and_dag_fields() {
+        let legacy_tpl_json = r#"{
+            "id": "wft-legacy",
+            "name": "Legacy Template",
+            "steps": [
+                {
+                    "id": "s1",
+                    "title": "Step 1",
+                    "kind": "agent_prompt",
+                    "prompt": "Do work"
+                }
+            ],
+            "createdAt": 1700000000000,
+            "updatedAt": 1700000000000
+        }"#;
+
+        let tpl: WorkflowTemplate = serde_json::from_str(legacy_tpl_json).unwrap();
+        assert!(tpl.steps[0].depends_on.is_empty());
+        assert!(tpl.steps[0].fallback_agents.is_empty());
+        assert!(!tpl.steps[0].worktree_isolated);
+        assert_eq!(tpl.steps[0].layout, None);
+        assert!(!tpl.steps[0].injected_by_supervisor);
+        assert_eq!(tpl.execution_policy.autonomy_level, AutonomyLevel::Bounded);
+        assert_eq!(
+            tpl.execution_policy.failure_policy,
+            FailurePolicy::ContinueIndependent
+        );
+        assert_eq!(tpl.execution_policy.max_concurrency, 3);
+        assert_eq!(tpl.execution_policy.max_retries_per_step, 2);
+        assert_eq!(tpl.execution_policy.max_fix_steps, 2);
+        assert!(tpl.execution_policy.allow_auto_resolve_minor_conflicts);
+        assert!(tpl.execution_policy.enable_ai_review);
+
+        // Null values for ExecutionPolicy fields must still use policy defaults.
+        let null_policy_json = r#"{
+            "autonomyLevel": null,
+            "failurePolicy": null,
+            "maxConcurrency": null,
+            "maxRetriesPerStep": null,
+            "maxFixSteps": null,
+            "fallbackAgents": null,
+            "allowAutoResolveMinorConflicts": null,
+            "evaluateCommands": null,
+            "enableAiReview": null
+        }"#;
+        let policy: ExecutionPolicy = serde_json::from_str(null_policy_json).unwrap();
+        assert_eq!(policy, ExecutionPolicy::default());
+
+        // Legacy WorkflowRun JSON defaults & round-trip of new DAG/Supervisor fields.
+        let legacy_run_json = r#"{
+            "id": "wfr-legacy",
+            "name": "Legacy Run",
+            "steps": [
+                {
+                    "id": "s1",
+                    "kind": "agent_prompt",
+                    "prompt": "Run",
+                    "status": "pending"
+                }
+            ],
+            "createdAt": 1700000000000,
+            "updatedAt": 1700000000000
+        }"#;
+        let legacy_run: WorkflowRun = serde_json::from_str(legacy_run_json).unwrap();
+        assert_eq!(legacy_run.execution_policy, ExecutionPolicy::default());
+        assert!(legacy_run.base_branch.is_empty());
+        assert!(legacy_run.feature_branch.is_empty());
+        assert!(legacy_run.supervisor_events.is_empty());
+        assert_eq!(legacy_run.fix_steps_used, 0);
+        assert!(legacy_run.evaluation_report.is_empty());
+        assert!(legacy_run.steps[0].worktree_path.is_empty());
+        assert!(legacy_run.steps[0].worktree_branch.is_empty());
+        assert!(!legacy_run.steps[0].merged_into_feature);
+
+        let legacy_run_val = serde_json::to_value(&legacy_run).unwrap();
+        assert!(legacy_run_val.get("executionPolicy").is_none());
+        assert!(legacy_run_val.get("baseBranch").is_none());
+        assert!(legacy_run_val.get("supervisorEvents").is_none());
+        assert!(legacy_run_val.get("fixStepsUsed").is_none());
+
+        let populated_run = WorkflowRun {
+            id: "wfr-dag".to_string(),
+            execution_policy: ExecutionPolicy {
+                autonomy_level: AutonomyLevel::High,
+                failure_policy: FailurePolicy::FailFast,
+                max_concurrency: 4,
+                max_retries_per_step: 3,
+                max_fix_steps: 1,
+                fallback_agents: vec![AgentType::Codex, AgentType::OpenCode],
+                allow_auto_resolve_minor_conflicts: false,
+                evaluate_commands: vec!["cargo test".to_string()],
+                enable_ai_review: false,
+            },
+            base_branch: "main".to_string(),
+            feature_branch: "feat/dag".to_string(),
+            supervisor_events: vec![SupervisorEvent {
+                id: "ev-1".to_string(),
+                step_id: "s2".to_string(),
+                kind: SupervisorEventKind::InjectFixStep,
+                message: "Injected fix step".to_string(),
+                created_at_ms: 1_700_000_001_000,
+            }],
+            fix_steps_used: 1,
+            evaluation_report: "All checks passed".to_string(),
+            steps: vec![WorkflowStepRun {
+                spec: WorkflowStepSpec {
+                    id: "s1".to_string(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    prompt: "Implement".to_string(),
+                    depends_on: vec!["s0".to_string()],
+                    fallback_agents: vec![AgentType::Codex],
+                    worktree_isolated: true,
+                    layout: Some(WorkflowNodeLayout { x: 120, y: 240 }),
+                    injected_by_supervisor: true,
+                    ..Default::default()
+                },
+                worktree_path: "/tmp/wt/s1".to_string(),
+                worktree_branch: "ad/s1".to_string(),
+                merged_into_feature: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&populated_run).unwrap();
+        assert_eq!(encoded["executionPolicy"]["autonomyLevel"], "high");
+        assert_eq!(encoded["executionPolicy"]["failurePolicy"], "fail_fast");
+        assert_eq!(encoded["supervisorEvents"][0]["kind"], "inject_fix_step");
+        assert_eq!(encoded["steps"][0]["layout"]["x"], 120);
+        assert_eq!(encoded["steps"][0]["layout"]["y"], 240);
+        let roundtripped: WorkflowRun = serde_json::from_value(encoded).unwrap();
+        assert_eq!(roundtripped, populated_run);
+    }
+
+    #[test]
+    fn test_execution_policy_normalized_clamps_concurrency() {
+        let zero = ExecutionPolicy {
+            max_concurrency: 0,
+            ..Default::default()
+        };
+        assert_eq!(zero.normalized().max_concurrency, 1);
+
+        let too_high = ExecutionPolicy {
+            max_concurrency: 99,
+            ..Default::default()
+        };
+        assert_eq!(too_high.normalized().max_concurrency, 6);
+
+        let in_range = ExecutionPolicy {
+            max_concurrency: 4,
+            ..Default::default()
+        };
+        assert_eq!(in_range.normalized().max_concurrency, 4);
+    }
+
+    #[test]
+    fn test_evaluate_result_step_kind_wire_format() {
+        assert_eq!(WorkflowStepKind::EvaluateResult.as_str(), "evaluate_result");
+        let serialized = serde_json::to_string(&WorkflowStepKind::EvaluateResult).unwrap();
+        assert_eq!(serialized, "\"evaluate_result\"");
+        let deserialized: WorkflowStepKind = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(deserialized, WorkflowStepKind::EvaluateResult);
     }
 }

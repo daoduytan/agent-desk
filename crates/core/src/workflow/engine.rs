@@ -1028,6 +1028,7 @@ impl WorkflowEngine {
             steps: validated.steps,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
+            ..Default::default()
         };
         {
             let _guard = self.lock_mu();
@@ -1394,6 +1395,7 @@ impl WorkflowEngine {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             finished_at_ms: None,
+            ..Default::default()
         };
 
         let mut task_cache = TaskStatusCache::default();
@@ -2708,6 +2710,18 @@ impl WorkflowEngine {
                     run.updated_at_ms = now_ms;
                     upsert_workflow_run(store, run)?;
                     eff.pushes.push(build_checkpoint_push_alert(run, idx));
+                    return Ok(AdvanceOutcome::Ready(eff));
+                }
+                WorkflowStepKind::EvaluateResult => {
+                    let (alert, events) = fail_step_and_run_locked(
+                        run,
+                        idx,
+                        "EvaluateResult execution is not yet implemented",
+                        now_ms,
+                    );
+                    upsert_workflow_run(store, run)?;
+                    eff.pushes.push(alert);
+                    eff.hook_events.extend(events);
                     return Ok(AdvanceOutcome::Ready(eff));
                 }
                 WorkflowStepKind::AgentPrompt => {
