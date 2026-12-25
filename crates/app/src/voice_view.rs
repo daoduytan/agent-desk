@@ -947,22 +947,40 @@ impl AgentDeskView {
     ) -> Stateful<Div> {
         let is_listening_here = self.state.voice.listening && self.state.voice.stt_origin == origin;
         let is_starting_here = self.voice_stt_starting && self.state.voice.stt_origin == origin;
-        let (bg, hover_bg, border, ink) = if is_listening_here {
-            (
+        let mic_state = crate::voice_state::resolve_voice_mic_button_state(
+            is_listening_here,
+            is_starting_here,
+            self.state.voice.speaking,
+        );
+        let (bg, hover_bg, border, ink, icon_name) = match mic_state {
+            crate::voice_state::VoiceMicButtonState::Listening => (
                 p.status_negative_surface,
                 crate::theme::status_tint_for_hex(0xef4444, 0.24, p),
                 p.status_negative_border,
                 p.status_negative_ink,
-            )
-        } else if is_starting_here {
-            (
+                IconName::Mic,
+            ),
+            crate::voice_state::VoiceMicButtonState::Starting => (
                 p.accent_amber_surface,
                 p.accent_amber_hover,
                 p.accent_amber_border,
                 p.accent_amber_ink,
-            )
-        } else {
-            (p.bg_raised, p.bg_hover, p.border_hairline, p.text_secondary)
+                IconName::Mic,
+            ),
+            crate::voice_state::VoiceMicButtonState::Speaking => (
+                crate::theme::status_tint_for_hex(0x2563eb, 0.16, p),
+                crate::theme::status_tint_for_hex(0x2563eb, 0.26, p),
+                crate::theme::status_tint_for_hex(0x3b82f6, 0.45, p),
+                crate::theme::status_ink_for_hex(0xbfdbfe, p),
+                IconName::Volume2,
+            ),
+            crate::voice_state::VoiceMicButtonState::Idle => (
+                p.bg_raised,
+                p.bg_hover,
+                p.border_hairline,
+                p.text_secondary,
+                IconName::Mic,
+            ),
         };
 
         let mut btn = div()
@@ -982,11 +1000,15 @@ impl AgentDeskView {
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 if this.state.voice.listening {
                     this.handle_stop_voice_listening(false, cx);
+                } else if this.voice_stt_starting {
+                    this.handle_toggle_voice_listening(origin, cx);
+                } else if this.state.voice.speaking {
+                    this.handle_stop_voice_speaking(cx);
                 } else {
                     this.handle_toggle_voice_listening(origin, cx);
                 }
             }))
-            .child(icon(IconName::Mic, ink, px(13.0)));
+            .child(icon(icon_name, ink, px(13.0)));
 
         if let Some(text) = label {
             btn = btn
@@ -994,20 +1016,18 @@ impl AgentDeskView {
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(ink)
-                .child(if is_listening_here {
-                    "Stop"
-                } else if is_starting_here {
-                    "Starting..."
-                } else {
-                    text
+                .child(match mic_state {
+                    crate::voice_state::VoiceMicButtonState::Listening => "Stop",
+                    crate::voice_state::VoiceMicButtonState::Starting => "Starting...",
+                    crate::voice_state::VoiceMicButtonState::Speaking => "Stop",
+                    crate::voice_state::VoiceMicButtonState::Idle => text,
                 });
         } else {
-            let tip = if is_listening_here {
-                "Stop voice listening"
-            } else if is_starting_here {
-                "Starting voice..."
-            } else {
-                "Start voice input"
+            let tip = match mic_state {
+                crate::voice_state::VoiceMicButtonState::Listening => "Stop voice listening",
+                crate::voice_state::VoiceMicButtonState::Starting => "Starting voice...",
+                crate::voice_state::VoiceMicButtonState::Speaking => "Speaking… Click to stop",
+                crate::voice_state::VoiceMicButtonState::Idle => "Start voice input",
             };
             btn = crate::ui_kit::with_tooltip(btn.w(px(size_px)), tip, p);
         }
@@ -1023,9 +1043,9 @@ impl AgentDeskView {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let listening = self.state.voice.listening;
         let starting = self.voice_stt_starting;
-        let speaking = self.state.voice.speaking;
         let hint = self.state.voice.status_hint.clone();
-        if !listening && !starting && !speaking && hint.is_none() {
+        if !crate::voice_state::should_show_voice_status_strip(listening, starting, hint.is_some())
+        {
             return None;
         }
 
@@ -1114,35 +1134,6 @@ impl AgentDeskView {
             bar = bar.child(pill);
         }
 
-        if speaking {
-            bar = bar.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(999.0))
-                    .border_1()
-                    .border_color(crate::theme::status_tint_for_hex(0x3b82f6, 0.400, p))
-                    .bg(crate::theme::status_tint_for_hex(0x2563eb, 0.133, p))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(crate::theme::status_ink_for_hex(0xbfdbfe, p))
-                            .child("Speaking..."),
-                    )
-                    .child(
-                        voice_pill_button("voice-strip-stop", "Stop", false, p).on_click(
-                            cx.listener(|this, _event, _window, cx| {
-                                this.handle_stop_voice_speaking(cx);
-                            }),
-                        ),
-                    ),
-            );
-        }
-
         if let Some(hint_text) = hint {
             bar = bar.child(
                 div()
@@ -1176,7 +1167,11 @@ impl AgentDeskView {
             );
         }
 
-        if !listening && !starting && !speaking && self.state.voice.last_announcement.is_some() {
+        if !listening
+            && !starting
+            && !self.state.voice.speaking
+            && self.state.voice.last_announcement.is_some()
+        {
             bar = bar.child(
                 voice_pill_button("voice-strip-replay", "Replay", false, p).on_click(cx.listener(
                     |this, _event, _window, cx| {

@@ -2,9 +2,13 @@
 //! `impl AgentDeskView` render/interaction code (spec §4.5/§4.6).
 
 use std::collections::{HashMap, HashSet};
+use std::process::{Command, Stdio};
 
+use agent_desk_core::gitforge::{
+    GitAccountPublic, GitProvider, WatchedRepo, parse_git_remote_repo,
+};
 use agent_desk_core::metadata::VALID_LABEL_COLORS;
-use agent_desk_core::models::{Session, SessionLifecycleState};
+use agent_desk_core::models::{Project, Session, SessionLifecycleState};
 use agent_desk_core::settings_store::SettingsStore;
 use gpui::Rgba;
 use serde::{Deserialize, Serialize};
@@ -15,7 +19,6 @@ use crate::theme::ThemeTokens;
 // ---- Task 9 render/interaction imports (spec §4.6) ----
 use agent_desk_core::auto_approve::AutoApproveScope;
 use agent_desk_core::models::SessionStatus;
-use agent_desk_core::workflow::WorkflowRunStatus;
 use gpui::{
     AnyElement, Context, Div, ElementId, FontWeight, MouseButton, MouseDownEvent, Pixels, Point,
     SharedString, Stateful, Window, div, prelude::*, px, size,
@@ -29,7 +32,6 @@ use crate::state::{ActiveModal, ChatViewMode, SessionStatusFilter, WorkspaceStat
 use crate::theme;
 use crate::ui_kit;
 use crate::view::AgentDeskView;
-use crate::workflow_state::WorkflowTab;
 
 pub const PROJECT_APPEARANCE_SETTING_BUCKET: &str = "setting";
 pub const PROJECT_APPEARANCE_SETTING_KEY: &str = "desktop_project_appearance_v1";
@@ -502,12 +504,183 @@ pub fn is_project_auto_approve_enabled(
         .any(|(key, &enabled)| enabled && normalize_project_key(key) == proj_key)
 }
 
+/// Resolved external GitHub or GitLab repository link for a sidebar project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRemoteLink {
+    pub provider: GitProvider,
+    pub url: String,
+}
+
+fn is_safe_http_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+fn open_external_url_safe(raw: &str) {
+    let trimmed = raw.trim();
+    if !is_safe_http_url(trimmed) {
+        return;
+    }
+    let _ = Command::new("open")
+        .arg(trimmed)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+fn default_provider_web_url(provider: GitProvider) -> &'static str {
+    match provider {
+        GitProvider::Github => "https://github.com",
+        GitProvider::Gitlab => "https://gitlab.com",
+    }
+}
+
+fn join_repo_web_url(base_url: &str, full_name: &str) -> Option<String> {
+    let base = base_url.trim().trim_end_matches('/');
+    let repo = full_name.trim().trim_matches('/');
+    if repo.is_empty() || !is_safe_http_url(base) {
+        return None;
+    }
+    Some(format!("{base}/{repo}"))
+}
+
+fn extract_url_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next()?.trim();
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+fn account_matches_host(acc: &GitAccountPublic, host: &str) -> bool {
+    let matches = |candidate: &str| {
+        extract_url_host(candidate)
+            .is_some_and(|h| h == host || h.split(':').next() == host.split(':').next())
+    };
+    matches(&acc.web_url) || matches(&acc.base_url)
+}
+
+/// Resolves a linked GitHub or GitLab repository web URL for a sidebar project from:
+/// 1. Explicit `project.git_account_id` + `project.remote_full_name` paired with a
+///    connected `GitAccountPublic`,
+/// 2. Explicit `project.remote_full_name` matching a `WatchedRepo`,
+/// 3. Fallback local git `origin` remote URL matching a connected account,
+///    a `WatchedRepo`, or `github.com` / `gitlab.com`.
+pub fn resolve_project_remote_link(
+    project: Option<&Project>,
+    accounts: &[GitAccountPublic],
+    watched_repos: &[WatchedRepo],
+    local_remote_url: Option<&str>,
+) -> Option<ProjectRemoteLink> {
+    if let Some(proj) = project {
+        let full_name = proj.remote_full_name.trim().trim_matches('/');
+        let account_id = proj.git_account_id.trim();
+
+        if !full_name.is_empty()
+            && !account_id.is_empty()
+            && let Some(acc) = accounts.iter().find(|a| a.id == account_id)
+        {
+            let base = if is_safe_http_url(&acc.web_url) {
+                acc.web_url.as_str()
+            } else {
+                default_provider_web_url(acc.provider)
+            };
+            if let Some(url) = join_repo_web_url(base, full_name) {
+                return Some(ProjectRemoteLink {
+                    provider: acc.provider,
+                    url,
+                });
+            }
+        }
+
+        if !full_name.is_empty() {
+            let watched = watched_repos
+                .iter()
+                .find(|r| {
+                    !account_id.is_empty()
+                        && r.account_id == account_id
+                        && r.full_name.eq_ignore_ascii_case(full_name)
+                })
+                .or_else(|| {
+                    watched_repos
+                        .iter()
+                        .find(|r| r.full_name.eq_ignore_ascii_case(full_name))
+                });
+            if let Some(repo) = watched {
+                let url = if is_safe_http_url(&repo.web_url) {
+                    Some(repo.web_url.trim().to_string())
+                } else {
+                    let base = accounts
+                        .iter()
+                        .find(|a| a.id == repo.account_id)
+                        .map(|a| a.web_url.as_str())
+                        .filter(|u| is_safe_http_url(u))
+                        .unwrap_or_else(|| default_provider_web_url(repo.provider));
+                    join_repo_web_url(base, &repo.full_name)
+                };
+                if let Some(url) = url {
+                    return Some(ProjectRemoteLink {
+                        provider: repo.provider,
+                        url,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(raw_remote) = local_remote_url
+        && let Some((host, full_name)) = parse_git_remote_repo(raw_remote)
+    {
+        if let Some(acc) = accounts.iter().find(|a| account_matches_host(a, &host)) {
+            let base = if is_safe_http_url(&acc.web_url) {
+                acc.web_url.as_str()
+            } else {
+                default_provider_web_url(acc.provider)
+            };
+            if let Some(url) = join_repo_web_url(base, &full_name) {
+                return Some(ProjectRemoteLink {
+                    provider: acc.provider,
+                    url,
+                });
+            }
+        }
+
+        if let Some(repo) = watched_repos.iter().find(|r| {
+            r.full_name.eq_ignore_ascii_case(&full_name)
+                && extract_url_host(&r.web_url).is_some_and(|h| h == host)
+        }) {
+            return Some(ProjectRemoteLink {
+                provider: repo.provider,
+                url: repo.web_url.trim().to_string(),
+            });
+        }
+
+        let host_no_port = host.split(':').next().unwrap_or(host.as_str());
+        let provider = match host_no_port {
+            "github.com" => Some(GitProvider::Github),
+            "gitlab.com" => Some(GitProvider::Gitlab),
+            _ => None,
+        };
+        if let Some(provider) = provider
+            && let Some(url) = join_repo_web_url(default_provider_web_url(provider), &full_name)
+        {
+            return Some(ProjectRemoteLink { provider, url });
+        }
+    }
+
+    None
+}
+
 /// Clickable actions inside the project `…` menu (spec §4.6.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectMenuAction {
     NewSession,
     OpenInEditor,
     OpenInFinder,
+    OpenRemoteRepo,
     Groups,
     AutoApprove,
     Hide,
@@ -520,6 +693,7 @@ impl ProjectMenuAction {
             Self::NewSession => "n",
             Self::OpenInEditor => "e",
             Self::OpenInFinder => "f",
+            Self::OpenRemoteRepo => "o",
             Self::Groups => "g",
             Self::AutoApprove => "a",
             Self::Hide => "h",
@@ -533,6 +707,7 @@ pub fn project_menu_action_for_key(key: &str) -> Option<ProjectMenuAction> {
         "n" => Some(ProjectMenuAction::NewSession),
         "e" => Some(ProjectMenuAction::OpenInEditor),
         "f" => Some(ProjectMenuAction::OpenInFinder),
+        "o" => Some(ProjectMenuAction::OpenRemoteRepo),
         "g" => Some(ProjectMenuAction::Groups),
         "a" => Some(ProjectMenuAction::AutoApprove),
         "h" => Some(ProjectMenuAction::Hide),
@@ -561,13 +736,15 @@ pub enum ProjectMenuItem {
 
 /// Builds the project `…` menu model (spec §4.6.4). `New session` and
 /// Editor/Finder require a workspace path; the editor item additionally
-/// requires an available editor; `Add group` requires a managed project id;
-/// `Auto-Approve` carries the check.
+/// requires an available editor; `Open on GitHub` / `Open on GitLab` appears
+/// when the project is linked to a remote forge; `Add group` requires a
+/// managed project id; `Auto-Approve` carries the check.
 pub fn project_menu_model(
     has_workspace: bool,
     has_editor: bool,
     has_project_id: bool,
     auto_approve_enabled: bool,
+    remote_provider: Option<GitProvider>,
 ) -> Vec<ProjectMenuItem> {
     let mut items = Vec::new();
     if has_workspace {
@@ -593,6 +770,19 @@ pub fn project_menu_model(
             action: ProjectMenuAction::OpenInFinder,
             icon: IconName::FolderOpen,
             label: "Open in Finder",
+            checked: false,
+            danger: false,
+        });
+    }
+    if let Some(provider) = remote_provider {
+        let label = match provider {
+            GitProvider::Github => "Open on GitHub",
+            GitProvider::Gitlab => "Open on GitLab",
+        };
+        items.push(ProjectMenuItem::Action {
+            action: ProjectMenuAction::OpenRemoteRepo,
+            icon: IconName::ExternalLink,
+            label,
             checked: false,
             danger: false,
         });
@@ -809,16 +999,6 @@ fn sidebar_optional_count(count: usize) -> Option<usize> {
     (count > 0).then_some(count)
 }
 
-fn sidebar_pr_count_display(count: usize) -> (Option<usize>, Option<&'static str>) {
-    if count == 0 {
-        (None, None)
-    } else if count > 99 {
-        (None, Some("99+"))
-    } else {
-        (Some(count), None)
-    }
-}
-
 fn sidebar_count_text(count: usize, active: bool, p: &ThemeTokens) -> Div {
     let count_color = if active {
         p.text_secondary
@@ -884,7 +1064,6 @@ pub enum SidebarNavItem {
     AllSessions,
     RunningSessions,
     RecentlyFinished,
-    Features,
     Project {
         name: String,
     },
@@ -896,9 +1075,6 @@ pub enum SidebarNavItem {
     Label {
         label_id: String,
     },
-    Workflows,
-    Extensions,
-    PullRequests,
 }
 
 /// Builds the ordered list of currently visible Sidebar rows for `↑`/`↓`/`j`/`k` navigation.
@@ -908,7 +1084,6 @@ pub fn build_sidebar_nav_items(state: &WorkspaceState) -> Vec<SidebarNavItem> {
         SidebarNavItem::AllSessions,
         SidebarNavItem::RunningSessions,
         SidebarNavItem::RecentlyFinished,
-        SidebarNavItem::Features,
     ];
     if !state
         .shell_layout
@@ -954,21 +1129,11 @@ pub fn build_sidebar_nav_items(state: &WorkspaceState) -> Vec<SidebarNavItem> {
             });
         }
     }
-    items.push(SidebarNavItem::Workflows);
-    items.push(SidebarNavItem::Extensions);
-    items.push(SidebarNavItem::PullRequests);
     items
 }
 
 /// Returns the Sidebar item that best matches the active view/filter state.
 pub fn active_sidebar_nav_item(state: &WorkspaceState) -> SidebarNavItem {
-    match state.chat_view_mode {
-        ChatViewMode::Features => return SidebarNavItem::Features,
-        ChatViewMode::Workflows => return SidebarNavItem::Workflows,
-        ChatViewMode::Extensions => return SidebarNavItem::Extensions,
-        ChatViewMode::PullRequests => return SidebarNavItem::PullRequests,
-        _ => {}
-    }
     if let (Some(project), Some(group_id)) = (
         state.selected_project.as_ref(),
         state.selected_group_id.as_ref(),
@@ -1145,11 +1310,53 @@ impl AgentDeskView {
         self.handle_close_composer_pickers(cx);
         self.menu_nav_index = None;
         self.sidebar_popover = Some(SidebarPopoverState {
-            target: SidebarPopoverTarget::Project { project_name },
+            target: SidebarPopoverTarget::Project {
+                project_name: project_name.clone(),
+            },
             position,
         });
+        if let Some(workspace) = self.sidebar_project_workspace_path(&project_name)
+            && !self.sidebar_project_remote_cache.contains_key(&workspace)
+        {
+            self.fetch_sidebar_project_origin_remote(workspace, cx);
+        }
         window.focus(&self.focus_handle);
         cx.notify();
+    }
+
+    fn fetch_sidebar_project_origin_remote(&mut self, workspace: String, cx: &mut Context<Self>) {
+        // Insert placeholder so rapid re-opens don't spawn duplicate git calls.
+        self.sidebar_project_remote_cache
+            .insert(workspace.clone(), None);
+        let ws_bg = workspace.clone();
+        cx.spawn(async move |this, cx| {
+            let origin = cx
+                .background_executor()
+                .spawn(async move {
+                    let output = Command::new("git")
+                        .args(["-C", &ws_bg, "remote", "get-url", "origin"])
+                        .env("GIT_TERMINAL_PROMPT", "0")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .output()
+                        .ok()?;
+                    if !output.status.success() {
+                        return None;
+                    }
+                    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    (!text.is_empty()).then_some(text)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let changed = view.sidebar_project_remote_cache.get(&workspace) != Some(&origin);
+                view.sidebar_project_remote_cache.insert(workspace, origin);
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn open_sidebar_group_menu(
@@ -1388,9 +1595,6 @@ impl AgentDeskView {
             SidebarNavItem::RecentlyFinished => {
                 self.sidebar_nav_status_filter(SessionStatusFilter::RecentlyFinished, cx);
             }
-            SidebarNavItem::Features => {
-                self.handle_open_features(None, window, cx);
-            }
             SidebarNavItem::Project { name } => {
                 let is_row_active = self
                     .state
@@ -1441,15 +1645,6 @@ impl AgentDeskView {
                     sidebar_return_to_chat(state);
                     state.toggle_label(label_id);
                 });
-            }
-            SidebarNavItem::Workflows => {
-                self.handle_open_workflows(WorkflowTab::Runs, None, window, cx);
-            }
-            SidebarNavItem::Extensions => {
-                self.open_extensions_view(self.state.extensions.active_tab, false, cx);
-            }
-            SidebarNavItem::PullRequests => {
-                self.open_pull_requests_view(true, cx);
             }
         }
     }
@@ -1639,152 +1834,6 @@ impl AgentDeskView {
             this.sidebar_nav_status_filter(SessionStatusFilter::RecentlyFinished, cx);
         }));
 
-        let feat_summary =
-            crate::feature_state::top_bar_feature_indicators(&self.state.features.features);
-        let features_active = self.state.chat_view_mode == ChatViewMode::Features;
-        let (feat_dot, feat_count) = if feat_summary.has_waiting_confirm {
-            (
-                Some(p.accent_amber),
-                sidebar_optional_count(feat_summary.active_count),
-            )
-        } else if self.state.features.offline_unavailable {
-            (
-                Some(p.text_muted),
-                sidebar_optional_count(feat_summary.active_count),
-            )
-        } else if feat_summary.has_running {
-            (
-                Some(p.status_positive),
-                sidebar_optional_count(feat_summary.active_count),
-            )
-        } else {
-            (None, sidebar_optional_count(feat_summary.active_count))
-        };
-        let feat_trailing = sidebar_trailing_with_shortcut(
-            feat_dot,
-            feat_count,
-            None,
-            sidebar_shortcut_label(&effective_shortcuts, ShortcutActionId::OpenFeatures),
-            features_active,
-            p,
-        );
-        let features_row = ui_kit::with_menu_focus_highlight(
-            ui_kit::sidebar_row(
-                "sidebar-nav-features",
-                Some(ui_kit::SidebarRowLeading::Icon {
-                    name: IconName::Layers,
-                    accent: None,
-                }),
-                "Features",
-                None,
-                features_active,
-                feat_trailing,
-                p,
-            ),
-            self.is_sidebar_item_kb_focused(&SidebarNavItem::Features),
-            p,
-        )
-        .on_click(cx.listener(|this, _event, window, cx| {
-            this.handle_open_features(None, window, cx);
-        }));
-
-        // --- Tools group (Workflows / Extensions / Merge-Pull Request) ---
-        let active_wf_count = self.state.active_workflow_runs_count();
-        let has_waiting_checkpoint = self
-            .state
-            .workflows
-            .runs
-            .iter()
-            .any(|run| run.status == WorkflowRunStatus::WaitingCheckpoint);
-        let workflows_active = self.state.chat_view_mode == ChatViewMode::Workflows;
-        let (wf_dot, wf_count) = if self.state.workflows.offline_unavailable {
-            (Some(p.text_muted), sidebar_optional_count(active_wf_count))
-        } else if has_waiting_checkpoint {
-            (Some(p.accent_amber), Some(active_wf_count))
-        } else {
-            (None, sidebar_optional_count(active_wf_count))
-        };
-        let wf_trailing = sidebar_trailing_with_shortcut(
-            wf_dot,
-            wf_count,
-            None,
-            sidebar_shortcut_label(&effective_shortcuts, ShortcutActionId::OpenWorkflows),
-            workflows_active,
-            p,
-        );
-        let workflows_row = ui_kit::with_menu_focus_highlight(
-            ui_kit::sidebar_row(
-                "sidebar-tool-workflows",
-                Some(ui_kit::SidebarRowLeading::Icon {
-                    name: IconName::Workflow,
-                    accent: None,
-                }),
-                "Workflows",
-                None,
-                workflows_active,
-                wf_trailing,
-                p,
-            ),
-            self.is_sidebar_item_kb_focused(&SidebarNavItem::Workflows),
-            p,
-        )
-        .on_click(cx.listener(|this, _event, window, cx| {
-            this.handle_open_workflows(WorkflowTab::Runs, None, window, cx);
-        }));
-
-        let ext_active = self.state.chat_view_mode == ChatViewMode::Extensions;
-        let extensions_row = ui_kit::with_menu_focus_highlight(
-            ui_kit::sidebar_row(
-                "sidebar-tool-extensions",
-                Some(ui_kit::SidebarRowLeading::Icon {
-                    name: IconName::Blocks,
-                    accent: None,
-                }),
-                "Extensions",
-                None,
-                ext_active,
-                sidebar_shortcut_label(&effective_shortcuts, ShortcutActionId::OpenExtensions)
-                    .map(|label| ui_kit::kbd_chip(label, p).into_any_element()),
-                p,
-            ),
-            self.is_sidebar_item_kb_focused(&SidebarNavItem::Extensions),
-            p,
-        )
-        .on_click(cx.listener(|this, _event, _window, cx| {
-            this.open_extensions_view(this.state.extensions.active_tab, false, cx);
-        }));
-
-        let pr_count = self.state.gitforge.open_pr_count;
-        let (pr_count_arg, pr_label) = sidebar_pr_count_display(pr_count);
-        let prs_active = self.state.chat_view_mode == ChatViewMode::PullRequests;
-        let pr_trailing = sidebar_trailing_with_shortcut(
-            None,
-            pr_count_arg,
-            pr_label,
-            sidebar_shortcut_label(&effective_shortcuts, ShortcutActionId::OpenPullRequests),
-            prs_active,
-            p,
-        );
-        let prs_row = ui_kit::with_menu_focus_highlight(
-            ui_kit::sidebar_row(
-                "sidebar-tool-prs",
-                Some(ui_kit::SidebarRowLeading::Icon {
-                    name: IconName::GitPullRequest,
-                    accent: None,
-                }),
-                "Merge / Pull Request",
-                None,
-                prs_active,
-                pr_trailing,
-                p,
-            ),
-            self.is_sidebar_item_kb_focused(&SidebarNavItem::PullRequests),
-            p,
-        )
-        .on_click(cx.listener(|this, _event, _window, cx| {
-            this.open_pull_requests_view(true, cx);
-        }));
-
         let mut content = div()
             .flex()
             .flex_col()
@@ -1794,25 +1843,11 @@ impl AgentDeskView {
             .child(all_row)
             .child(running_row)
             .child(finished_row)
-            .child(features_row)
             .child(self.render_sidebar_projects_section(cx, p))
             .child(self.render_sidebar_status_section(cx, p));
         if !self.state.snapshot.labels.is_empty() {
             content = content.child(self.render_sidebar_labels_section(cx, p));
         }
-        content = content
-            .child(
-                div()
-                    .h(px(1.0))
-                    .w_full()
-                    .mt(px(10.0))
-                    .mx(px(0.0))
-                    .mb(px(6.0))
-                    .bg(p.border_hairline),
-            )
-            .child(workflows_row)
-            .child(extensions_row)
-            .child(prs_row);
 
         div()
             .id("sidebar-scroll")
@@ -2458,6 +2493,30 @@ impl AgentDeskView {
             .filter(|path| !path.is_empty())
     }
 
+    /// Resolves a linked GitHub/GitLab repository URL for a sidebar project.
+    pub(crate) fn sidebar_project_remote_link(
+        &self,
+        project_name: &str,
+    ) -> Option<ProjectRemoteLink> {
+        let project = self.state.snapshot.projects.iter().find(|project| {
+            project
+                .name
+                .trim()
+                .eq_ignore_ascii_case(project_name.trim())
+        });
+        let local_remote_url = project
+            .map(|p| p.path.trim())
+            .filter(|p| !p.is_empty())
+            .and_then(|path| self.sidebar_project_remote_cache.get(path))
+            .and_then(|opt| opt.as_deref());
+        resolve_project_remote_link(
+            project,
+            &self.state.gitforge.accounts,
+            &self.state.gitforge.watched_repos,
+            local_remote_url,
+        )
+    }
+
     /// Inputs for [`project_menu_model`] resolved from live state.
     pub(crate) fn sidebar_project_menu_items(&self, project_name: &str) -> Vec<ProjectMenuItem> {
         let has_workspace = self.sidebar_project_workspace_path(project_name).is_some();
@@ -2468,11 +2527,15 @@ impl AgentDeskView {
             .is_some();
         let auto_approve_enabled =
             is_project_auto_approve_enabled(&self.state.auto_approve.projects, project_name);
+        let remote_provider = self
+            .sidebar_project_remote_link(project_name)
+            .map(|link| link.provider);
         project_menu_model(
             has_workspace,
             has_editor,
             has_project_id,
             auto_approve_enabled,
+            remote_provider,
         )
     }
 
@@ -2500,6 +2563,11 @@ impl AgentDeskView {
             ProjectMenuAction::OpenInFinder => {
                 if let Some(workspace) = self.sidebar_project_workspace_path(&project_name) {
                     self.handle_open_folder(workspace, cx);
+                }
+            }
+            ProjectMenuAction::OpenRemoteRepo => {
+                if let Some(link) = self.sidebar_project_remote_link(&project_name) {
+                    open_external_url_safe(&link.url);
                 }
             }
             ProjectMenuAction::Groups => {
@@ -3071,11 +3139,12 @@ mod tests {
      {
         // No workspace: New session / Open in Editor / Open in Finder hidden;
         // Add group hidden without project id; Auto-Approve present with check flag.
-        let model = project_menu_model(false, true, false, true);
+        let model = project_menu_model(false, true, false, true, None);
         let acts = actions(&model);
         assert!(!acts.contains(&ProjectMenuAction::NewSession));
         assert!(!acts.contains(&ProjectMenuAction::OpenInEditor));
         assert!(!acts.contains(&ProjectMenuAction::OpenInFinder));
+        assert!(!acts.contains(&ProjectMenuAction::OpenRemoteRepo));
         assert!(!acts.contains(&ProjectMenuAction::Groups));
         assert!(acts.contains(&ProjectMenuAction::AutoApprove));
         assert!(checked(&model, ProjectMenuAction::AutoApprove));
@@ -3085,7 +3154,7 @@ mod tests {
 
         // Workspace + editor + project id + auto-approve off: all actions,
         // Auto-Approve unchecked.
-        let model = project_menu_model(true, true, true, false);
+        let model = project_menu_model(true, true, true, false, None);
         let acts = actions(&model);
         assert_eq!(
             acts,
@@ -3109,7 +3178,7 @@ mod tests {
         assert!(!checked(&model, ProjectMenuAction::AutoApprove));
 
         // Workspace without editor: New session & Finder stay, Editor hidden.
-        let model = project_menu_model(true, false, true, false);
+        let model = project_menu_model(true, false, true, false, None);
         let acts = actions(&model);
         assert!(acts.contains(&ProjectMenuAction::NewSession));
         assert!(!acts.contains(&ProjectMenuAction::OpenInEditor));
@@ -3240,21 +3309,18 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_includes_features_after_recently_finished_and_highlights_active() {
-        let mut state = WorkspaceState::new(agent_desk_core::models::WorkspaceSnapshot::default());
+    fn sidebar_starts_with_search_and_session_filters_only() {
+        let state = WorkspaceState::new(agent_desk_core::models::WorkspaceSnapshot::default());
         let items = build_sidebar_nav_items(&state);
         assert_eq!(
-            &items[0..5],
+            &items[0..4],
             &[
                 SidebarNavItem::Search,
                 SidebarNavItem::AllSessions,
                 SidebarNavItem::RunningSessions,
                 SidebarNavItem::RecentlyFinished,
-                SidebarNavItem::Features,
             ]
         );
-        state.chat_view_mode = ChatViewMode::Features;
-        assert_eq!(active_sidebar_nav_item(&state), SidebarNavItem::Features);
     }
 
     #[test]
@@ -3337,8 +3403,7 @@ mod tests {
     #[test]
     fn sidebar_select_project_clears_status_and_agent_filters() {
         use agent_desk_core::models::{
-            AgentType, Session, SessionGroup, SessionLifecycleState, SessionStatus,
-            WorkspaceSnapshot,
+            AgentType, Session, SessionGroup, SessionStatus, WorkspaceSnapshot,
         };
 
         let make_session = |id: &str, project: &str, status: SessionStatus| Session {
@@ -3346,7 +3411,7 @@ mod tests {
             project_name: project.into(),
             status,
             agent_type: AgentType::Antigravity,
-            lifecycle_state: SessionLifecycleState::Active,
+            lifecycle_state: None,
             ..Session::default()
         };
 
@@ -3462,14 +3527,9 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_optional_count_and_pr_count_display_hide_zero() {
+    fn sidebar_optional_count_hides_zero() {
         assert_eq!(sidebar_optional_count(0), None);
         assert_eq!(sidebar_optional_count(5), Some(5));
-
-        assert_eq!(sidebar_pr_count_display(0), (None, None));
-        assert_eq!(sidebar_pr_count_display(1), (Some(1), None));
-        assert_eq!(sidebar_pr_count_display(99), (Some(99), None));
-        assert_eq!(sidebar_pr_count_display(100), (None, Some("99+")));
     }
 
     #[test]
@@ -3676,17 +3736,17 @@ mod tests {
         let mut state = WorkspaceState::new(agent_desk_core::models::WorkspaceSnapshot::default());
         let items = build_sidebar_nav_items(&state);
         assert_eq!(items.first(), Some(&SidebarNavItem::Search));
-        assert_eq!(items.last(), Some(&SidebarNavItem::PullRequests));
+        let last = items.last().cloned().expect("sidebar has nav items");
         assert_eq!(active_sidebar_nav_item(&state), SidebarNavItem::AllSessions);
 
-        // Wrapping backward from Search lands on PullRequests.
+        // Wrapping backward from Search lands on the last visible item.
         assert_eq!(
             step_sidebar_nav_item(&items, Some(&SidebarNavItem::Search), -1),
-            Some(SidebarNavItem::PullRequests)
+            Some(last.clone())
         );
-        // Wrapping forward from PullRequests lands on Search.
+        // Wrapping forward from the last item lands on Search.
         assert_eq!(
-            step_sidebar_nav_item(&items, Some(&SidebarNavItem::PullRequests), 1),
+            step_sidebar_nav_item(&items, Some(&last), 1),
             Some(SidebarNavItem::Search)
         );
 
@@ -3701,11 +3761,147 @@ mod tests {
     }
 
     #[test]
+    fn project_menu_model_includes_remote_link_when_linked() {
+        let gh_model = project_menu_model(true, true, true, false, Some(GitProvider::Github));
+        let gh_acts = actions(&gh_model);
+        assert!(gh_acts.contains(&ProjectMenuAction::OpenRemoteRepo));
+        assert!(gh_model.iter().any(|item| matches!(
+            item,
+            ProjectMenuItem::Action {
+                action: ProjectMenuAction::OpenRemoteRepo,
+                label: "Open on GitHub",
+                icon: IconName::ExternalLink,
+                ..
+            }
+        )));
+
+        let gl_model = project_menu_model(true, false, false, false, Some(GitProvider::Gitlab));
+        assert!(gl_model.iter().any(|item| matches!(
+            item,
+            ProjectMenuItem::Action {
+                action: ProjectMenuAction::OpenRemoteRepo,
+                label: "Open on GitLab",
+                icon: IconName::ExternalLink,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn resolve_project_remote_link_handles_account_watched_repo_and_origin() {
+        use agent_desk_core::gitforge::{GitAccountPublic, WatchedRepo};
+        use agent_desk_core::models::Project;
+
+        let gh_acc = GitAccountPublic {
+            id: "acc-gh".to_string(),
+            provider: GitProvider::Github,
+            web_url: "https://github.com".to_string(),
+            ..Default::default()
+        };
+        let gl_self_acc = GitAccountPublic {
+            id: "acc-gl".to_string(),
+            provider: GitProvider::Gitlab,
+            web_url: "https://gitlab.company.com/".to_string(),
+            ..Default::default()
+        };
+        let accounts = vec![gh_acc, gl_self_acc];
+
+        // 1. Direct project link via git_account_id + remote_full_name
+        let p_gh = Project {
+            name: "agent-desk".to_string(),
+            git_account_id: "acc-gh".to_string(),
+            remote_full_name: "acme/agent-desk".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_project_remote_link(Some(&p_gh), &accounts, &[], None),
+            Some(ProjectRemoteLink {
+                provider: GitProvider::Github,
+                url: "https://github.com/acme/agent-desk".to_string(),
+            })
+        );
+
+        // 2. Self-hosted GitLab account web_url
+        let p_gl = Project {
+            name: "svc".to_string(),
+            git_account_id: "acc-gl".to_string(),
+            remote_full_name: "team/sub/svc".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_project_remote_link(Some(&p_gl), &accounts, &[], None),
+            Some(ProjectRemoteLink {
+                provider: GitProvider::Gitlab,
+                url: "https://gitlab.company.com/team/sub/svc".to_string(),
+            })
+        );
+
+        // 3. Fallback to WatchedRepo when account is missing
+        let p_watched = Project {
+            name: "tracked".to_string(),
+            remote_full_name: "org/tracked".to_string(),
+            ..Default::default()
+        };
+        let watched = vec![WatchedRepo {
+            id: "wr-1".to_string(),
+            account_id: "deleted-acc".to_string(),
+            provider: GitProvider::Gitlab,
+            full_name: "org/tracked".to_string(),
+            web_url: "https://gitlab.com/org/tracked".to_string(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            resolve_project_remote_link(Some(&p_watched), &accounts, &watched, None),
+            Some(ProjectRemoteLink {
+                provider: GitProvider::Gitlab,
+                url: "https://gitlab.com/org/tracked".to_string(),
+            })
+        );
+
+        // 4. Fallback to local git origin URL (SSH/HTTPS) for GitHub / GitLab / connected host
+        assert_eq!(
+            resolve_project_remote_link(None, &accounts, &[], Some("git@github.com:acme/demo.git")),
+            Some(ProjectRemoteLink {
+                provider: GitProvider::Github,
+                url: "https://github.com/acme/demo".to_string(),
+            })
+        );
+        assert_eq!(
+            resolve_project_remote_link(
+                None,
+                &accounts,
+                &[],
+                Some("ssh://git@gitlab.company.com/group/sub/app.git")
+            ),
+            Some(ProjectRemoteLink {
+                provider: GitProvider::Gitlab,
+                url: "https://gitlab.company.com/group/sub/app".to_string(),
+            })
+        );
+
+        // 5. Rejects unknown hosts and non-http(s) URLs
+        assert_eq!(
+            resolve_project_remote_link(
+                None,
+                &accounts,
+                &[],
+                Some("https://bitbucket.org/acme/demo.git")
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_project_remote_link(None, &accounts, &[], Some("file:///tmp/demo.git")),
+            None
+        );
+    }
+
+    #[test]
     fn project_menu_shortcuts_are_unique_and_roundtrip() {
         let all = [
             ProjectMenuAction::NewSession,
             ProjectMenuAction::OpenInEditor,
             ProjectMenuAction::OpenInFinder,
+            ProjectMenuAction::OpenRemoteRepo,
             ProjectMenuAction::Groups,
             ProjectMenuAction::AutoApprove,
             ProjectMenuAction::Hide,

@@ -228,6 +228,38 @@ pub fn should_show_subagent_mic(
     voice_enabled && stt_supported && (subagent_perm_count == 1 || speaking || listening)
 }
 
+/// Visual and click behavior of the compact Mic button inside the composer / subagent footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceMicButtonState {
+    Idle,
+    Starting,
+    Listening,
+    Speaking,
+}
+
+/// Resolves the compact Mic button state, giving active capture precedence over TTS playback.
+pub fn resolve_voice_mic_button_state(
+    is_listening_here: bool,
+    is_starting_here: bool,
+    is_speaking: bool,
+) -> VoiceMicButtonState {
+    if is_listening_here {
+        VoiceMicButtonState::Listening
+    } else if is_starting_here {
+        VoiceMicButtonState::Starting
+    } else if is_speaking {
+        VoiceMicButtonState::Speaking
+    } else {
+        VoiceMicButtonState::Idle
+    }
+}
+
+/// Returns `true` when the top voice status strip should be displayed.
+/// Speaking (TTS) is merged directly into the composer Mic button so it never shifts layout.
+pub fn should_show_voice_status_strip(listening: bool, starting: bool, has_hint: bool) -> bool {
+    listening || starting || has_hint
+}
+
 /// GPU-free desktop Voice state, deduplication ledger, and speech planner.
 #[derive(Debug, Clone)]
 pub struct DesktopVoiceState {
@@ -1653,5 +1685,33 @@ mod tests {
             plan_spotlight_voice_toggle(&ws, false),
             SpotlightVoiceTogglePlan::Start(VoiceSttOrigin::NewSession)
         );
+    }
+
+    #[test]
+    fn resolve_voice_mic_button_state_prioritizes_listening_starting_speaking() {
+        assert_eq!(
+            resolve_voice_mic_button_state(false, false, false),
+            VoiceMicButtonState::Idle
+        );
+        assert_eq!(
+            resolve_voice_mic_button_state(false, false, true),
+            VoiceMicButtonState::Speaking
+        );
+        assert_eq!(
+            resolve_voice_mic_button_state(false, true, true),
+            VoiceMicButtonState::Starting
+        );
+        assert_eq!(
+            resolve_voice_mic_button_state(true, true, true),
+            VoiceMicButtonState::Listening
+        );
+    }
+
+    #[test]
+    fn should_show_voice_status_strip_excludes_speaking_only() {
+        assert!(!should_show_voice_status_strip(false, false, false));
+        assert!(should_show_voice_status_strip(true, false, false));
+        assert!(should_show_voice_status_strip(false, true, false));
+        assert!(should_show_voice_status_strip(false, false, true));
     }
 }

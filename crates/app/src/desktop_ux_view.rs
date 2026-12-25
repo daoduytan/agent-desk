@@ -391,6 +391,11 @@ impl AgentDeskView {
             ShortcutActionId::ToggleSidebar => {
                 self.toggle_sidebar(cx);
             }
+            ShortcutActionId::ToggleRightPane => {
+                if self.state.new_session_draft.is_none() && self.state.active_session().is_some() {
+                    self.toggle_right_pane(cx);
+                }
+            }
             ShortcutActionId::FocusSidebar => {
                 if self.state.sidebar_collapsed {
                     self.toggle_sidebar(cx);
@@ -3161,6 +3166,25 @@ mod tests {
                 None
             );
         }
+
+        // `Mod+Alt+B` toggles the right pane even when a text input is focused.
+        let cmd_alt_b = ks(
+            "b",
+            None,
+            Modifiers {
+                platform: true,
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(
+            resolve_shortcut_dispatch(&cmd_alt_b, &effective, &ActiveModal::None, false, false),
+            Some(ShortcutActionId::ToggleRightPane)
+        );
+        assert_eq!(
+            resolve_shortcut_dispatch(&cmd_alt_b, &effective, &ActiveModal::None, true, false),
+            Some(ShortcutActionId::ToggleRightPane)
+        );
 
         // `Mod+,` opens Settings even inside inputs and toggles Settings closed when already open.
         let cmd_comma = ks(

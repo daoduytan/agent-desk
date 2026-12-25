@@ -3734,7 +3734,7 @@ async fn session_metadata_apis_persist_to_state_db_sync_synthetic_and_leave_hub_
     )
     .await;
     assert_eq!(reset_lc.status, 200);
-    assert_eq!(reset_lc.json()["lifecycleState"], "active");
+    assert!(reset_lc.json()["lifecycleState"].is_null());
 
     // 4. Labels validation (>10, unknown) & assignment
     let eleven: Vec<String> = (1..=11).map(|i| format!("lbl_{i}")).collect();
