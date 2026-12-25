@@ -9529,3 +9529,67 @@ button:disabled {
     padding: 14px 16px;
   }
 }
+
+/* Simple Question Reply Suggestions (ReplySuggestionBar.tsx) */
+.reply-suggestion-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px 2px;
+  min-width: 0;
+}
+
+.reply-suggestion-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.reply-suggestion-chip {
+  appearance: none;
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.35));
+  background: var(--bg-raised, rgba(148, 163, 184, 0.1));
+  color: var(--text-primary, inherit);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 12px;
+  line-height: 1.3;
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.reply-suggestion-chip:hover:not(:disabled) {
+  background: var(--bg-hover, rgba(148, 163, 184, 0.2));
+  border-color: var(--accent-primary, #60a5fa);
+}
+
+.reply-suggestion-chip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.reply-suggestion-dismiss {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary, inherit);
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.reply-suggestion-dismiss:hover {
+  background: var(--bg-hover, rgba(148, 163, 184, 0.2));
+  color: var(--text-primary, inherit);
+}
