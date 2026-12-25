@@ -589,9 +589,11 @@ mod tests {
 
     #[test]
     fn test_screen_canvas_round_trip_with_zoom_and_pan() {
-        let mut state = DagCanvasState::default();
-        state.pan_x = 120.0;
-        state.pan_y = -45.0;
+        let mut state = DagCanvasState {
+            pan_x: 120.0,
+            pan_y: -45.0,
+            ..Default::default()
+        };
         state.set_zoom_around(1.5, 300.0, 200.0);
         let (cx, cy) = state.screen_to_canvas(412.5, 188.0);
         let (sx, sy) = state.canvas_to_screen(cx, cy);

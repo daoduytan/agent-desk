@@ -19576,13 +19576,17 @@ mod tests {
 
     #[test]
     fn dismiss_reply_suggestions_only_hides_matching_message_key() {
-        let mut sess = Session::default();
-        sess.id = "sess-rs-1".to_string();
-        sess.workspace_path = "/tmp/ws".to_string();
-        sess.agent_type = AgentType::Antigravity;
-        sess.status = SessionStatus::Idle;
-        let mut snap = WorkspaceSnapshot::default();
-        snap.sessions = vec![sess.clone()];
+        let sess = Session {
+            id: "sess-rs-1".to_string(),
+            workspace_path: "/tmp/ws".to_string(),
+            agent_type: AgentType::Antigravity,
+            status: SessionStatus::Idle,
+            ..Default::default()
+        };
+        let snap = WorkspaceSnapshot {
+            sessions: vec![sess.clone()],
+            ..Default::default()
+        };
         let mut state = WorkspaceState::new(snap);
         let msg1 = ChatMessage {
             id: "m1".to_string(),
@@ -19610,13 +19614,17 @@ mod tests {
 
     #[test]
     fn active_reply_suggestions_respects_visibility_guards() {
-        let mut sess = Session::default();
-        sess.id = "sess-rs-2".to_string();
-        sess.workspace_path = "/tmp/ws".to_string();
-        sess.agent_type = AgentType::Antigravity;
-        sess.status = SessionStatus::Idle;
-        let mut snap = WorkspaceSnapshot::default();
-        snap.sessions = vec![sess.clone()];
+        let sess = Session {
+            id: "sess-rs-2".to_string(),
+            workspace_path: "/tmp/ws".to_string(),
+            agent_type: AgentType::Antigravity,
+            status: SessionStatus::Idle,
+            ..Default::default()
+        };
+        let snap = WorkspaceSnapshot {
+            sessions: vec![sess.clone()],
+            ..Default::default()
+        };
         let mut state = WorkspaceState::new(snap);
         state.selected_session_id = Some(sess.id.clone());
         let messages = vec![ChatMessage {

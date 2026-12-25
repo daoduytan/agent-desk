@@ -3574,19 +3574,21 @@ impl AgentDeskView {
             }
         });
         let is_detached = detached_session_id.is_some();
-        let update_auto_check_task =
-            if !is_detached && update_state.settings.auto_check && update_state.effective_repo().is_some() {
-                Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(Duration::from_secs(3)).await;
-                    let _ = this.update(cx, |view, cx| {
-                        if view.update_state.settings.auto_check {
-                            view.trigger_update_check(false, cx);
-                        }
-                    });
-                }))
-            } else {
-                None
-            };
+        let update_auto_check_task = if !is_detached
+            && update_state.settings.auto_check
+            && update_state.effective_repo().is_some()
+        {
+            Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.update_state.settings.auto_check {
+                        view.trigger_update_check(false, cx);
+                    }
+                });
+            }))
+        } else {
+            None
+        };
 
         let access_urls = server_handle
             .as_ref()
@@ -13352,7 +13354,11 @@ impl AgentDeskView {
     /// Window creation is deferred with `cx.defer` because `gpui::App::open_window`
     /// synchronously invokes `window.draw(cx)`; calling it directly from inside an
     /// `AgentDeskView` event listener could panic with a double-borrow.
-    pub(crate) fn open_session_in_new_window(&mut self, session_id: String, cx: &mut Context<Self>) {
+    pub(crate) fn open_session_in_new_window(
+        &mut self,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
         let session = self
             .state
             .snapshot

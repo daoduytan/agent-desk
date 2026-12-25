@@ -1039,7 +1039,7 @@ fn split_on_separators<'a>(text: &'a str, seps: &[&str]) -> Vec<&'a str> {
     parts
 }
 
-fn expand_inline_comma_options<'a>(parts: Vec<&'a str>) -> Vec<&'a str> {
+fn expand_inline_comma_options(parts: Vec<&str>) -> Vec<&str> {
     if parts.len() != 2 {
         return parts;
     }
