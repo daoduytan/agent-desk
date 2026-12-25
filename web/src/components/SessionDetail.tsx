@@ -152,6 +152,11 @@ import { MessageQuestionsList } from "./MessageQuestionsList";
 import { extractMarkdownToolFiles } from "../lib/markdownFiles";
 import { PermissionCard } from "./PermissionCard";
 import { QuestionWizardCard } from "./QuestionWizardCard";
+import { ReplySuggestionBar } from "./ReplySuggestionBar";
+import {
+  replySuggestionMessageKey,
+  shouldShowReplySuggestions,
+} from "../lib/replySuggestions";
 import { ScrollToBottomButton } from "./ScrollToBottomButton";
 import { StreamingTurnView } from "./StreamingTurnView";
 import { ToolGroup } from "./ToolGroup";
@@ -717,6 +722,10 @@ export function SessionDetail({
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [replySuggestions, setReplySuggestions] = useState<
+    import("../types").ReplySuggestionResult | null
+  >(null);
+  const [dismissedSuggestionKey, setDismissedSuggestionKey] = useState("");
   const [decidingPermIds, setDecidingPermIds] = useState<Record<string, boolean>>({});
   const [questionDrafts, setQuestionDrafts] = useState<
     Record<string, QuestionWizardDraft>
@@ -855,6 +864,7 @@ export function SessionDetail({
       setMessages(res.messages);
       setHasMore(res.hasMore);
       setNextBeforeStep(res.nextBeforeStep);
+      setReplySuggestions(res.replySuggestions ?? null);
     } catch (err) {
       if (gen !== loadGenRef.current) return;
       setLocalError(
@@ -871,6 +881,8 @@ export function SessionDetail({
     setMessages([]);
     setHasMore(false);
     setNextBeforeStep(null);
+    setReplySuggestions(null);
+    setDismissedSuggestionKey("");
     setLocalError(null);
     setSubagentWarning(null);
     setStoppingSubagentIds({});
@@ -3036,6 +3048,38 @@ export function SessionDetail({
           </div>
 
           <VoiceStatusStrip embedded />
+          {(() => {
+            const lastMsg = messages[messages.length - 1];
+            const suggestionMessageKey = replySuggestionMessageKey(
+              session.id,
+              lastMsg
+            );
+            const showReplySuggestions = shouldShowReplySuggestions({
+              canSendPrompt,
+              sessionStatus: session.status,
+              waitingSubagents: session.waitingSubagents,
+              pendingPermissionCount: pendingPermissions.length,
+              workflowLocked,
+              hasWaitingWorkflowCheckpoint:
+                activeWorkflow?.status === "waiting_checkpoint",
+              sending,
+              draft,
+              hasAttachedWorkflow: Boolean(attachDraft),
+              readyAttachmentCount: composerAtt.readyAttachments.length,
+              voiceListening: voice.listening,
+              messageKey: suggestionMessageKey,
+              dismissedMessageKey: dismissedSuggestionKey,
+              result: replySuggestions,
+            });
+            return showReplySuggestions && replySuggestions ? (
+              <ReplySuggestionBar
+                suggestions={replySuggestions.suggestions}
+                disabled={sending}
+                onSelect={(suggestion) => void handleSend(suggestion.text)}
+                onDismiss={() => setDismissedSuggestionKey(suggestionMessageKey)}
+              />
+            ) : null;
+          })()}
           <div
             className="composer"
             onDragOver={handleComposerDragOver}

@@ -1538,11 +1538,39 @@ export interface SkillsResponse {
   skills: SkillInfo[];
 }
 
+export type ReplySuggestionKind =
+  | "option"
+  | "alternative"
+  | "proceed"
+  | "confirm";
+
+export type ReplyLanguage = "vi" | "en";
+
+export type ReplySuggestionCategory =
+  | "listed_options"
+  | "inline_choice"
+  | "proceed"
+  | "yes_no";
+
+export interface ReplySuggestion {
+  id: string;
+  label: string;
+  text: string;
+  kind: ReplySuggestionKind;
+}
+
+export interface ReplySuggestionResult {
+  language: ReplyLanguage;
+  category: ReplySuggestionCategory;
+  suggestions: ReplySuggestion[];
+}
+
 export interface MessagesResponse {
   session: Session;
   messages: ChatMessage[];
   hasMore: boolean;
   nextBeforeStep: number | null;
+  replySuggestions?: ReplySuggestionResult | null;
 }
 
 export interface SubagentMessagesResponse {
