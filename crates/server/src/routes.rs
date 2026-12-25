@@ -7931,9 +7931,13 @@ mod tests {
         );
         let tail_json = serde_json::to_value(&tail_resp).expect("serialize tail response");
         assert_eq!(tail_json["replySuggestions"]["category"], "yes_no");
-        assert_eq!(tail_json["replySuggestions"]["suggestions"][0]["label"], "Yes");
+        assert_eq!(
+            tail_json["replySuggestions"]["suggestions"][0]["label"],
+            "Yes"
+        );
 
-        let page_resp = build_messages_response(Session::default(), messages, false, Some(10), None);
+        let page_resp =
+            build_messages_response(Session::default(), messages, false, Some(10), None);
         let page_json = serde_json::to_value(&page_resp).expect("serialize paginated response");
         assert!(page_json.get("replySuggestions").is_none());
     }

@@ -126,12 +126,7 @@ fn has_word_phrase(lower: &str, phrase: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        start = idx.saturating_add(
-            lower[idx..]
-                .chars()
-                .next()
-                .map_or(1, char::len_utf8),
-        );
+        start = idx.saturating_add(lower[idx..].chars().next().map_or(1, char::len_utf8));
     }
     false
 }
@@ -174,9 +169,7 @@ fn strip_fenced_code_blocks(raw: &str) -> String {
     for line in normalized.split('\n') {
         if let Some(fence_ch) = open_char {
             let trimmed = line.trim();
-            if trimmed.len() >= open_len
-                && trimmed.chars().all(|ch| ch == fence_ch)
-            {
+            if trimmed.len() >= open_len && trimmed.chars().all(|ch| ch == fence_ch) {
                 open_char = None;
                 open_len = 0;
                 out.push("");
@@ -336,8 +329,7 @@ fn is_markdown_heading(trimmed: &str) -> bool {
 
 fn is_bullet_line(trimmed: &str) -> bool {
     let mut chars = trimmed.chars();
-    matches!(chars.next(), Some('-' | '*' | '+'))
-        && chars.next().is_some_and(char::is_whitespace)
+    matches!(chars.next(), Some('-' | '*' | '+')) && chars.next().is_some_and(char::is_whitespace)
 }
 
 fn is_structural_boundary_line(line: &str) -> bool {
@@ -423,10 +415,16 @@ fn extract_tail_info(prose: &str) -> Option<TailInfo> {
     }
 
     let sentences = split_tail_sentences(&tail_prompt);
-    let tail_sentence = sentences.last().cloned().unwrap_or_else(|| tail_prompt.clone());
+    let tail_sentence = sentences
+        .last()
+        .cloned()
+        .unwrap_or_else(|| tail_prompt.clone());
 
     Some(TailInfo {
-        lines_above_tail: raw_lines[..start].iter().map(|s| (*s).to_string()).collect(),
+        lines_above_tail: raw_lines[..start]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
         tail_prompt,
         tail_sentence,
     })
@@ -493,8 +491,31 @@ fn is_explicit_choice_prompt(text: &str) -> bool {
         return true;
     }
 
-    let vi_verbs = ["chọn", "đi theo", "muốn", "thích", "ưu tiên", "dùng", "chon", "di theo", "muon"];
-    let vi_nouns = ["hướng", "cách", "phương án", "lựa chọn", "option", "mục", "số", "cái", "huong", "cach", "phuong an", "lua chon"];
+    let vi_verbs = [
+        "chọn",
+        "đi theo",
+        "muốn",
+        "thích",
+        "ưu tiên",
+        "dùng",
+        "chon",
+        "di theo",
+        "muon",
+    ];
+    let vi_nouns = [
+        "hướng",
+        "cách",
+        "phương án",
+        "lựa chọn",
+        "option",
+        "mục",
+        "số",
+        "cái",
+        "huong",
+        "cach",
+        "phuong an",
+        "lua chon",
+    ];
     let vi_q = ["nào", "nao", "mấy", "may"];
 
     vi_verbs.iter().any(|v| has_word_phrase(&lower, v))
@@ -506,7 +527,9 @@ fn is_open_ended_question(sentence: &str, lang: ReplyLanguage) -> bool {
     let lower = sentence.to_lowercase();
     let en_open = has_any_phrase(
         &lower,
-        &["what", "which", "where", "when", "why", "how", "who", "whom", "whose"],
+        &[
+            "what", "which", "where", "when", "why", "how", "who", "whom", "whose",
+        ],
     );
     if lang == ReplyLanguage::Vi {
         let vi_open = has_any_phrase(
@@ -657,10 +680,7 @@ fn extract_lead_title(raw_body: &str) -> String {
 fn strip_leading_heading_or_bullet(line: &str) -> &str {
     let mut s = line.trim();
     let hashes = s.chars().take_while(|c| *c == '#').count();
-    if hashes > 0
-        && hashes <= 6
-        && s[hashes..].starts_with(char::is_whitespace)
-    {
+    if hashes > 0 && hashes <= 6 && s[hashes..].starts_with(char::is_whitespace) {
         s = s[hashes..].trim_start();
     }
     if is_bullet_line(s) {
@@ -702,17 +722,26 @@ fn parse_labeled_option(line: &str, line_index: usize) -> Option<ParsedOptionIte
     let token_char = rest.chars().next()?;
     let ordinal = match token_char {
         '1'..='5' => (token_char as usize).saturating_sub('0' as usize),
-        'A'..='E' => (token_char as usize).saturating_sub('A' as usize).saturating_add(1),
-        'a'..='e' => (token_char as usize).saturating_sub('a' as usize).saturating_add(1),
+        'A'..='E' => (token_char as usize)
+            .saturating_sub('A' as usize)
+            .saturating_add(1),
+        'a'..='e' => (token_char as usize)
+            .saturating_sub('a' as usize)
+            .saturating_add(1),
         _ => return None,
     };
-    let marker_end = prefix.len().saturating_add(ws_len).saturating_add(token_char.len_utf8());
+    let marker_end = prefix
+        .len()
+        .saturating_add(ws_len)
+        .saturating_add(token_char.len_utf8());
     let marker = clean_inline_markdown(&s[..marker_end]);
     let mut body = rest[token_char.len_utf8()..].trim_start();
     if let Some(stripped) = body.strip_prefix("**") {
         body = stripped;
     }
-    body = body.trim_start_matches([':', '.', ')', '—', '–', '-']).trim_start();
+    body = body
+        .trim_start_matches([':', '.', ')', '—', '–', '-'])
+        .trim_start();
     let title = extract_lead_title(body);
     Some(ParsedOptionItem {
         family: OptionFamily::Labeled,
@@ -762,7 +791,9 @@ fn parse_option_line(line: &str, line_index: usize) -> Option<ParsedOptionItem> 
         if let Some(after_delim) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')'))
             && after_delim.starts_with(char::is_whitespace)
         {
-            let ordinal = (letter as usize).saturating_sub('A' as usize).saturating_add(1);
+            let ordinal = (letter as usize)
+                .saturating_sub('A' as usize)
+                .saturating_add(1);
             let title = extract_lead_title(after_delim);
             if !title.is_empty() {
                 return Some(ParsedOptionItem {
@@ -950,7 +981,10 @@ fn split_on_separators<'a>(text: &'a str, seps: &[&str]) -> Vec<&'a str> {
         let mut matched_len = 0usize;
         for sep in seps {
             if lower[i..].starts_with(sep) {
-                let before_ws = lower[..i].chars().next_back().is_some_and(char::is_whitespace);
+                let before_ws = lower[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
                 let after_idx = i.saturating_add(sep.len());
                 let after_ws = lower[after_idx..]
                     .chars()
@@ -976,7 +1010,10 @@ fn split_on_separators<'a>(text: &'a str, seps: &[&str]) -> Vec<&'a str> {
     parts
 }
 
-fn extract_inline_choice(tail_sentence: &str, lang: ReplyLanguage) -> Option<ReplySuggestionResult> {
+fn extract_inline_choice(
+    tail_sentence: &str,
+    lang: ReplyLanguage,
+) -> Option<ReplySuggestionResult> {
     let mut body = tail_sentence.strip_suffix('?')?.trim();
     if has_binary_tail(tail_sentence)
         || is_open_ended_question(tail_sentence, lang)
@@ -1006,11 +1043,9 @@ fn extract_inline_choice(tail_sentence: &str, lang: ReplyLanguage) -> Option<Rep
     let mut cleaned_parts = Vec::with_capacity(raw_parts.len());
     let mut seen = HashSet::new();
     for raw in raw_parts {
-        let trimmed = raw
-            .trim_matches(|c: char| {
-                matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’' | ',' | ';' | ':')
-                    || c.is_whitespace()
-            });
+        let trimmed = raw.trim_matches(|c: char| {
+            matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’' | ',' | ';' | ':') || c.is_whitespace()
+        });
         if trimmed.is_empty()
             || trimmed.chars().count() > 45
             || trimmed.contains(['.', '!', '?', ';', ':'])
@@ -1077,10 +1112,8 @@ fn extract_proceed_prompt(
                         "duyệt",
                     ],
                 );
-                let has_approval = has_any_phrase(
-                    l,
-                    &["không", "nhé", "nha", "chứ", "khong", "nhe"],
-                );
+                let has_approval =
+                    has_any_phrase(l, &["không", "nhé", "nha", "chứ", "khong", "nhe"]);
                 let has_soft = has_any_phrase(l, &["thấy ổn", "đồng ý", "duyệt"])
                     && has_any_phrase(l, &["báo", "triển khai", "tiếp tục", "làm tiếp", "nhé"]);
                 (has_action && has_approval) || has_soft
@@ -1392,8 +1425,8 @@ Which option do you prefer?";
 
     #[test]
     fn inline_choice_rejects_binary_tail_and_falls_back_to_yes_no() {
-        let en = extract_reply_suggestions("Should I commit or not?")
-            .expect("expected yes_no fallback");
+        let en =
+            extract_reply_suggestions("Should I commit or not?").expect("expected yes_no fallback");
         assert_eq!(en.category, ReplySuggestionCategory::YesNo);
         assert_eq!(en.suggestions[0].label, "Yes");
         assert_eq!(en.suggestions[1].label, "No");
@@ -1438,7 +1471,10 @@ Which option do you prefer?";
     #[test]
     fn anti_false_positives_and_review_focus() {
         // Open-ended questions
-        assert_eq!(extract_reply_suggestions("What should this feature do?"), None);
+        assert_eq!(
+            extract_reply_suggestions("What should this feature do?"),
+            None
+        );
         assert_eq!(
             extract_reply_suggestions("Bạn muốn tính năng này trông như thế nào?"),
             None

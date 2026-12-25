@@ -1669,9 +1669,9 @@ impl AgentDeskView {
                     .get(&sess.id)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
-                if let Some((msg_key, suggestion_result)) = self
-                    .state
-                    .active_reply_suggestions(sess, session_msgs, composer_draft_empty)
+                if let Some((msg_key, suggestion_result)) =
+                    self.state
+                        .active_reply_suggestions(sess, session_msgs, composer_draft_empty)
                 {
                     col = col.child(self.render_reply_suggestion_bar(
                         &sess.id,
