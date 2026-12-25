@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
 
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
@@ -7,9 +8,10 @@ use crate::hub_reader::path_basename;
 use crate::models::{CoreError, SessionStatus, deserialize_null_default};
 
 use super::WorkflowError;
+use super::dag::{is_legacy_sequential, transitive_dependents};
 use super::engine::{
-    AdvanceEffects, BusyCheckOutcome, ERR_MSG_SESSION_ERROR, PendingAdvance, RunnerSessionCache,
-    TaskHookEvent, TaskStatusCache, WorkflowEngine, append_unique_string,
+    AdvanceEffects, BusyCheckOutcome, ERR_MSG_SESSION_ERROR, EngineState, PendingAdvance,
+    RunnerSessionCache, TaskHookEvent, TaskStatusCache, WorkflowEngine, append_unique_string,
     collect_missing_with_ancestors, collect_run_session_ids, collect_spec_target_session_ids,
     current_epoch_ms, extract_output_from_cache, fail_step_and_run_locked, run_terminal_hook_event,
     same_workspace_path, split_advance_outcome, valid_step_index,
@@ -17,8 +19,9 @@ use super::engine::{
 };
 use super::models::{
     WorkflowRetrySessionMode, WorkflowRun, WorkflowRunStatus, WorkflowSessionMode,
-    WorkflowStepKind, WorkflowStepSpec, WorkflowStepStatus, deserialize_opt_retry_session_mode,
-    next_step_id, step_specs_to_runs, validate_workflow_step_specs,
+    WorkflowStepKind, WorkflowStepRun, WorkflowStepSpec, WorkflowStepStatus,
+    deserialize_opt_retry_session_mode, next_step_id, step_specs_to_runs,
+    validate_workflow_step_specs,
 };
 use super::store::{
     delete_workflow_run, get_workflow_run, list_workflow_runs, upsert_workflow_run,
@@ -961,6 +964,7 @@ impl WorkflowEngine {
                 run: Box<WorkflowRun>,
                 eff: Option<AdvanceEffects>,
                 pending_advance: Option<PendingAdvance>,
+                sessions_to_stop: Vec<String>,
             },
         }
 
@@ -1047,15 +1051,33 @@ impl WorkflowEngine {
                                     run: Box::new(run),
                                     eff,
                                     pending_advance,
+                                    sessions_to_stop: Vec::new(),
                                 }
                             }
                             CheckpointDecisionAction::Retry => {
+                                let specs: Vec<WorkflowStepSpec> =
+                                    run.steps.iter().map(|s| s.spec.clone()).collect();
+                                let is_dag = !is_legacy_sequential(&specs);
+                                let cp_ancestors = if is_dag {
+                                    collect_checkpoint_ancestors(&specs, cp_idx)
+                                } else {
+                                    HashSet::new()
+                                };
+
                                 let target_idx = if let Some(explicit_idx) = input.target_step_index
                                 {
-                                    if explicit_idx >= cp_idx
-                                        || run.steps[explicit_idx].spec.kind
-                                            != WorkflowStepKind::AgentPrompt
-                                    {
+                                    let invalid = if is_dag {
+                                        explicit_idx >= run.steps.len()
+                                            || explicit_idx == cp_idx
+                                            || run.steps[explicit_idx].spec.kind
+                                                != WorkflowStepKind::AgentPrompt
+                                            || !cp_ancestors.contains(&explicit_idx)
+                                    } else {
+                                        explicit_idx >= cp_idx
+                                            || run.steps[explicit_idx].spec.kind
+                                                != WorkflowStepKind::AgentPrompt
+                                    };
+                                    if invalid {
                                         return Err(WorkflowError::InvalidInput {
                                             code: "invalid_target_step_index",
                                             message: format!(
@@ -1064,6 +1086,27 @@ impl WorkflowEngine {
                                         });
                                     }
                                     explicit_idx
+                                } else if is_dag {
+                                    (0..cp_idx)
+                                        .rev()
+                                        .find(|&i| {
+                                            cp_ancestors.contains(&i)
+                                                && run.steps[i].spec.kind
+                                                    == WorkflowStepKind::AgentPrompt
+                                        })
+                                        .or_else(|| {
+                                            (0..run.steps.len()).rev().find(|&i| {
+                                                cp_ancestors.contains(&i)
+                                                    && run.steps[i].spec.kind
+                                                        == WorkflowStepKind::AgentPrompt
+                                            })
+                                        })
+                                        .ok_or_else(|| WorkflowError::InvalidInput {
+                                            code: "no_retry_target",
+                                            message:
+                                                "No prior agent_prompt step available to retry"
+                                                    .to_string(),
+                                        })?
                                 } else {
                                     (0..cp_idx)
                                         .rev()
@@ -1088,19 +1131,34 @@ impl WorkflowEngine {
                                     target.error_message.clear();
                                     target.started_at_ms = None;
                                     target.finished_at_ms = None;
+                                    if is_dag {
+                                        target.merged_into_feature = false;
+                                    }
                                 }
 
-                                for mid in &mut run.steps[target_idx.saturating_add(1)..cp_idx] {
-                                    mid.status = WorkflowStepStatus::Pending;
-                                    mid.session_id.clear();
-                                    mid.rendered_prompt.clear();
-                                    mid.output_summary.clear();
-                                    mid.note.clear();
-                                    mid.error_message.clear();
-                                    mid.pending_retry_note.clear();
-                                    mid.pending_retry_mode = None;
-                                    mid.started_at_ms = None;
-                                    mid.finished_at_ms = None;
+                                let mut reset_indices = vec![target_idx, cp_idx];
+                                if is_dag {
+                                    let target_dependents: HashSet<usize> = transitive_dependents(
+                                        &specs,
+                                        &run.steps[target_idx].spec.id,
+                                    )
+                                    .into_iter()
+                                    .collect();
+                                    for mid_idx in 0..run.steps.len() {
+                                        if mid_idx != target_idx
+                                            && mid_idx != cp_idx
+                                            && target_dependents.contains(&mid_idx)
+                                            && cp_ancestors.contains(&mid_idx)
+                                        {
+                                            reset_intermediate_step(&mut run.steps[mid_idx]);
+                                            reset_indices.push(mid_idx);
+                                        }
+                                    }
+                                } else {
+                                    for mid in &mut run.steps[target_idx.saturating_add(1)..cp_idx]
+                                    {
+                                        reset_intermediate_step(mid);
+                                    }
                                 }
 
                                 {
@@ -1112,6 +1170,12 @@ impl WorkflowEngine {
                                     cp_step.error_message.clear();
                                     cp_step.started_at_ms = None;
                                     cp_step.finished_at_ms = None;
+                                }
+
+                                if is_dag {
+                                    for idx in reset_indices {
+                                        guard.dag_tried_agents.remove(&(run.id.clone(), idx));
+                                    }
                                 }
 
                                 run.current_step_index = isize::try_from(target_idx).unwrap_or(0);
@@ -1135,6 +1199,7 @@ impl WorkflowEngine {
                                     run: Box::new(run),
                                     eff,
                                     pending_advance,
+                                    sessions_to_stop: Vec::new(),
                                 }
                             }
                         }
@@ -1143,9 +1208,10 @@ impl WorkflowEngine {
                     if !note.is_empty() {
                         run.steps[cp_idx].note = note.clone();
                     }
+                    let sessions_to_stop = collect_active_run_session_ids(&guard, &run, false);
                     cancel_run_locked(&mut run, now_ms);
                     upsert_workflow_run(store, &run)?;
-                    guard.in_flight_dispatch.remove(&run.id);
+                    clear_dag_tracking_locked(&mut guard, &run.id);
                     self.rebuild_auto_approve_sessions_locked(store);
                     let cleanup_rid = run.id.clone();
                     let terminal_ev = run_terminal_hook_event(&run, now_ms);
@@ -1157,6 +1223,7 @@ impl WorkflowEngine {
                             ..AdvanceEffects::default()
                         }),
                         pending_advance: None,
+                        sessions_to_stop,
                     }
                 }
             };
@@ -1169,18 +1236,28 @@ impl WorkflowEngine {
                     run,
                     eff,
                     pending_advance,
+                    sessions_to_stop,
                 } => {
-                    step_result = Some((*run, eff, pending_advance));
+                    step_result = Some((*run, eff, pending_advance, sessions_to_stop));
                     break;
                 }
             }
         }
 
-        let (mut run_out, mut eff_opt, pending_advance) = step_result.ok_or_else(|| {
-            WorkflowError::RunnerUnavailable(
-                "Workflow session resolution retry limit reached".into(),
-            )
-        })?;
+        let (mut run_out, mut eff_opt, pending_advance, sessions_to_stop) = step_result
+            .ok_or_else(|| {
+                WorkflowError::RunnerUnavailable(
+                    "Workflow session resolution retry limit reached".into(),
+                )
+            })?;
+
+        if !sessions_to_stop.is_empty()
+            && let Some(ref runner) = self.inner.runner
+        {
+            for sid in &sessions_to_stop {
+                let _ = runner.stop_session(sid);
+            }
+        }
 
         if let Some(pending) = pending_advance {
             self.finish_pending_advance(
@@ -1217,7 +1294,7 @@ impl WorkflowEngine {
             });
         }
 
-        let (run_out, session_to_stop, wake_sid, terminal_ev) = {
+        let (run_out, sessions_to_stop, wake_sid, terminal_ev) = {
             let mut guard = self.lock_mu();
             let mut run = get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| {
                 WorkflowError::NotFound {
@@ -1236,29 +1313,31 @@ impl WorkflowEngine {
             }
 
             let released_sid = run.current_session_id.trim().to_string();
-            let session_to_stop = if input.stop_active_session && !released_sid.is_empty() {
-                Some(released_sid.clone())
+            let sessions_to_stop = if input.stop_active_session {
+                collect_active_run_session_ids(&guard, &run, true)
             } else {
-                None
+                Vec::new()
             };
             let wake_sid =
                 (!input.stop_active_session && !released_sid.is_empty()).then_some(released_sid);
 
             cancel_run_locked(&mut run, now_ms);
             upsert_workflow_run(store, &run)?;
-            guard.in_flight_dispatch.remove(&run.id);
+            clear_dag_tracking_locked(&mut guard, &run.id);
             self.rebuild_auto_approve_sessions_locked(store);
             let terminal_ev = run_terminal_hook_event(&run, now_ms);
-            (run, session_to_stop, wake_sid, terminal_ev)
+            (run, sessions_to_stop, wake_sid, terminal_ev)
         };
 
         // Run is now `Cancelled`: drop workflow uploads not referenced by live sessions.
         self.cleanup_terminal_run_attachments(rid);
 
-        if let Some(ref sid) = session_to_stop
+        if !sessions_to_stop.is_empty()
             && let Some(ref runner) = self.inner.runner
         {
-            let _ = runner.stop_session(sid);
+            for sid in &sessions_to_stop {
+                let _ = runner.stop_session(sid);
+            }
         }
         self.emit_hook_events(vec![terminal_ev]);
         let wake_eff = if let Some(ref sid) = wake_sid {
@@ -1794,6 +1873,44 @@ impl WorkflowEngine {
         self.notify_state_changed();
         Ok(())
     }
+
+    /// Removes `.worktrees/ad-*` directories in `workspace_path` that do not belong to any active
+    /// workflow run (or run with live in-flight/finalizing DAG entries).
+    ///
+    /// Releases `WorkflowEngine::mu` before running any git worktree cleanup command.
+    pub fn cleanup_inactive_dag_worktrees(
+        &self,
+        workspace_path: &Path,
+    ) -> Result<usize, WorkflowError> {
+        let store = self.require_store()?;
+        if workspace_path.as_os_str().is_empty() {
+            return Err(WorkflowError::InvalidInput {
+                code: "invalid_workspace",
+                message: "Workspace path is required".to_string(),
+            });
+        }
+
+        let active_run_ids: HashSet<String> = {
+            let guard = self.lock_mu();
+            let mut ids: HashSet<String> = list_workflow_runs(&self.inner.paths, store)?
+                .into_iter()
+                .filter(|run| run.status.is_active())
+                .map(|run| run.id)
+                .collect();
+            for (rid, _) in guard.dag_in_flight.keys() {
+                ids.insert(rid.clone());
+            }
+            for (rid, _) in &guard.dag_finalizing {
+                ids.insert(rid.clone());
+            }
+            ids
+        };
+
+        Ok(crate::worktree::cleanup_orphan_worktrees(
+            workspace_path,
+            &active_run_ids,
+        )?)
+    }
 }
 
 /// Resolves the workspace path of `session_id` from the runner cache,
@@ -1869,6 +1986,74 @@ fn is_editable_run_status(status: WorkflowRunStatus) -> bool {
     )
 }
 
+fn collect_active_run_session_ids(
+    guard: &EngineState,
+    run: &WorkflowRun,
+    include_current_session: bool,
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    if include_current_session {
+        append_unique_string(&mut ids, &run.current_session_id);
+    }
+    for ((rid, _), dispatch) in &guard.dag_in_flight {
+        if rid == &run.id {
+            append_unique_string(&mut ids, &dispatch.session_id);
+        }
+    }
+    for step in &run.steps {
+        if step.status == WorkflowStepStatus::Running {
+            append_unique_string(&mut ids, &step.session_id);
+        }
+    }
+    ids
+}
+
+fn clear_dag_tracking_locked(guard: &mut EngineState, run_id: &str) {
+    guard.in_flight_dispatch.remove(run_id);
+    guard.dag_in_flight.retain(|(rid, _), _| rid != run_id);
+    guard.dag_finalizing.retain(|(rid, _)| rid != run_id);
+    guard.dag_merge_locks.remove(run_id);
+    guard.dag_tried_agents.retain(|(rid, _), _| rid != run_id);
+}
+
+fn collect_checkpoint_ancestors(specs: &[WorkflowStepSpec], cp_idx: usize) -> HashSet<usize> {
+    let mut id_to_index = HashMap::with_capacity(specs.len());
+    for (idx, spec) in specs.iter().enumerate() {
+        let id = spec.id.trim();
+        if !id.is_empty() {
+            id_to_index.entry(id).or_insert(idx);
+        }
+    }
+
+    let mut ancestors = HashSet::new();
+    let mut queue = VecDeque::from([cp_idx]);
+    while let Some(node) = queue.pop_front() {
+        for raw_dep in &specs[node].depends_on {
+            if let Some(&parent_idx) = id_to_index.get(raw_dep.trim())
+                && parent_idx != cp_idx
+                && ancestors.insert(parent_idx)
+            {
+                queue.push_back(parent_idx);
+            }
+        }
+    }
+    ancestors
+}
+
+fn reset_intermediate_step(mid: &mut WorkflowStepRun) {
+    mid.status = WorkflowStepStatus::Pending;
+    mid.session_id.clear();
+    mid.rendered_prompt.clear();
+    mid.output_summary.clear();
+    mid.note.clear();
+    mid.error_message.clear();
+    mid.pending_retry_note.clear();
+    mid.pending_retry_mode = None;
+    mid.started_at_ms = None;
+    mid.finished_at_ms = None;
+    mid.merged_into_feature = false;
+}
+
 fn cancel_run_locked(run: &mut WorkflowRun, now_ms: i64) {
     for step in &mut run.steps {
         if matches!(
@@ -1891,7 +2076,159 @@ fn cancel_run_locked(run: &mut WorkflowRun, now_ms: i64) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use rusqlite::Connection;
+
     use super::*;
+    use crate::models::AgentType;
+    use crate::settings_store::SettingsStore;
+    use crate::workflow::engine::{
+        InFlightDispatch, WorkflowEngineConfig, WorkflowSendPromptParams, WorkflowSessionRef,
+        WorkflowSessionRunner, WorkflowStartSessionParams,
+    };
+    use crate::workflow::models::{ExecutionPolicy, WorkflowStepRun};
+    use crate::workspace::WorkspacePaths;
+
+    const TEST_NOW_MS: i64 = 1_700_000_100_000;
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct ControlsTestEnv {
+        dir: PathBuf,
+        paths: WorkspacePaths,
+        store: Arc<SettingsStore>,
+    }
+
+    impl ControlsTestEnv {
+        fn new(label: &str) -> Self {
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "agent-desk-wf-controls-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let hub_db = dir.join("hub.db");
+            let state_db = dir.join("state.db");
+            let conn = Connection::open(&hub_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE kv_records (
+                    bucket TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (bucket, id)
+                );",
+            )
+            .unwrap();
+            drop(conn);
+            let store = Arc::new(SettingsStore::open(state_db).unwrap());
+            let paths = WorkspacePaths {
+                hub_db,
+                antigravity_summaries_db: dir.join("summaries.db"),
+                antigravity_brain_dir: dir.join("brain"),
+            };
+            Self { dir, paths, store }
+        }
+    }
+
+    impl Drop for ControlsTestEnv {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingStopRunner {
+        stopped: Arc<Mutex<Vec<String>>>,
+        engine_slot: Arc<Mutex<Option<WorkflowEngine>>>,
+    }
+
+    impl RecordingStopRunner {
+        fn stopped(&self) -> Vec<String> {
+            self.stopped.lock().unwrap().clone()
+        }
+
+        fn set_engine(&self, engine: WorkflowEngine) {
+            *self.engine_slot.lock().unwrap() = Some(engine);
+        }
+    }
+
+    impl WorkflowSessionRunner for RecordingStopRunner {
+        fn validate_workspace_path(
+            &self,
+            raw_path: &str,
+        ) -> Result<(String, String), WorkflowError> {
+            let trimmed = raw_path.trim().trim_end_matches('/');
+            let name = path_basename(trimmed);
+            Ok((trimmed.to_string(), name))
+        }
+
+        fn get_session(&self, _session_id: &str) -> Option<WorkflowSessionRef> {
+            None
+        }
+
+        fn is_session_busy(&self, _session_id: &str) -> bool {
+            false
+        }
+
+        fn extract_session_output(&self, _session_id: &str) -> String {
+            String::new()
+        }
+
+        fn start_new_session(
+            &self,
+            _params: WorkflowStartSessionParams,
+        ) -> Result<String, WorkflowError> {
+            Ok("new-session".to_string())
+        }
+
+        fn send_prompt(&self, _params: WorkflowSendPromptParams) -> Result<(), WorkflowError> {
+            Ok(())
+        }
+
+        fn stop_session(&self, session_id: &str) -> bool {
+            // Re-enter engine lock to prove `mu` is unlocked during `stop_session`.
+            if let Some(engine) = self.engine_slot.lock().unwrap().clone() {
+                let _guard = engine.lock_mu();
+            }
+            self.stopped.lock().unwrap().push(session_id.to_string());
+            true
+        }
+    }
+
+    fn make_engine(env: &ControlsTestEnv, runner: Arc<RecordingStopRunner>) -> WorkflowEngine {
+        let engine = WorkflowEngine::new(WorkflowEngineConfig {
+            paths: env.paths.clone(),
+            settings_store: Some(Arc::clone(&env.store)),
+            runner: Some(runner.clone()),
+            notifier: None,
+            node_id: "local".to_string(),
+        });
+        runner.set_engine(engine.clone());
+        engine
+    }
+
+    fn make_step(
+        id: &str,
+        kind: WorkflowStepKind,
+        depends_on: &[&str],
+        status: WorkflowStepStatus,
+    ) -> WorkflowStepRun {
+        WorkflowStepRun {
+            spec: WorkflowStepSpec {
+                id: id.to_string(),
+                title: id.to_string(),
+                kind,
+                depends_on: depends_on.iter().map(|s| (*s).to_string()).collect(),
+                ..Default::default()
+            },
+            status,
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn control_payloads_deserialize_defaults_aliases_and_reject_missing_checkpoint_action() {
@@ -1927,5 +2264,509 @@ mod tests {
 
         let cancel_empty: CancelRunInput = serde_json::from_str("{}").unwrap();
         assert!(!cancel_empty.stop_active_session);
+    }
+
+    #[test]
+    fn test_cancel_dag_run_clears_tracking_maps_and_stops_all_in_flight_sessions() {
+        let env = ControlsTestEnv::new("cancel-dag");
+        let runner = Arc::new(RecordingStopRunner::default());
+        let engine = make_engine(&env, runner.clone());
+
+        let mut step_a = make_step(
+            "a",
+            WorkflowStepKind::AgentPrompt,
+            &[],
+            WorkflowStepStatus::Running,
+        );
+        step_a.session_id = "sess-a".to_string();
+        let mut step_b = make_step(
+            "b",
+            WorkflowStepKind::AgentPrompt,
+            &[],
+            WorkflowStepStatus::Running,
+        );
+        step_b.session_id = "sess-b".to_string();
+        let step_c = make_step(
+            "c",
+            WorkflowStepKind::AgentPrompt,
+            &["a", "b"],
+            WorkflowStepStatus::Pending,
+        );
+
+        let run = WorkflowRun {
+            id: "run-dag-1".to_string(),
+            name: "Cancel DAG".to_string(),
+            node_id: "local".to_string(),
+            workspace_path: env.dir.to_string_lossy().to_string(),
+            status: WorkflowRunStatus::Running,
+            current_session_id: "sess-a".to_string(),
+            steps: vec![step_a, step_b, step_c],
+            created_at_ms: TEST_NOW_MS,
+            updated_at_ms: TEST_NOW_MS,
+            ..Default::default()
+        };
+        upsert_workflow_run(&env.store, &run).unwrap();
+
+        {
+            let mut guard = engine.lock_mu();
+            guard.dag_in_flight.insert(
+                (run.id.clone(), 0),
+                InFlightDispatch {
+                    step_index: 0,
+                    seq: 1,
+                    session_id: "sess-a".to_string(),
+                    is_feature_planning: false,
+                    early_completed: false,
+                    early_completed_output: None,
+                    early_completed_raw_output: None,
+                    early_stopped: false,
+                    early_error: None,
+                },
+            );
+            guard.dag_in_flight.insert(
+                (run.id.clone(), 1),
+                InFlightDispatch {
+                    step_index: 1,
+                    seq: 2,
+                    session_id: "sess-in-flight-only".to_string(),
+                    is_feature_planning: false,
+                    early_completed: false,
+                    early_completed_output: None,
+                    early_completed_raw_output: None,
+                    early_stopped: false,
+                    early_error: None,
+                },
+            );
+            guard.dag_finalizing.insert((run.id.clone(), 0));
+            guard
+                .dag_merge_locks
+                .insert(run.id.clone(), Arc::new(Mutex::new(())));
+            guard
+                .dag_tried_agents
+                .insert((run.id.clone(), 0), vec![AgentType::Antigravity]);
+
+            // Unrelated run entries must survive cancel of `run-dag-1`.
+            guard.dag_in_flight.insert(
+                ("run-other".to_string(), 0),
+                InFlightDispatch {
+                    step_index: 0,
+                    seq: 3,
+                    session_id: "sess-other".to_string(),
+                    is_feature_planning: false,
+                    early_completed: false,
+                    early_completed_output: None,
+                    early_completed_raw_output: None,
+                    early_stopped: false,
+                    early_error: None,
+                },
+            );
+            guard.dag_finalizing.insert(("run-other".to_string(), 0));
+            guard
+                .dag_merge_locks
+                .insert("run-other".to_string(), Arc::new(Mutex::new(())));
+            guard
+                .dag_tried_agents
+                .insert(("run-other".to_string(), 0), vec![AgentType::OpenCode]);
+        }
+
+        let cancelled = engine
+            .cancel_run(
+                &run.id,
+                CancelRunInput {
+                    stop_active_session: true,
+                },
+                TEST_NOW_MS + 1_000,
+            )
+            .unwrap();
+        assert_eq!(cancelled.status, WorkflowRunStatus::Cancelled);
+
+        let stopped: HashSet<String> = runner.stopped().into_iter().collect();
+        let expected: HashSet<String> = ["sess-a", "sess-b", "sess-in-flight-only"]
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(stopped, expected);
+
+        let guard = engine.lock_mu();
+        assert!(!guard.dag_in_flight.keys().any(|(r, _)| r == &run.id));
+        assert!(!guard.dag_finalizing.iter().any(|(r, _)| r == &run.id));
+        assert!(!guard.dag_merge_locks.contains_key(&run.id));
+        assert!(!guard.dag_tried_agents.keys().any(|(r, _)| r == &run.id));
+
+        assert!(
+            guard
+                .dag_in_flight
+                .contains_key(&("run-other".to_string(), 0))
+        );
+        assert!(guard.dag_finalizing.contains(&("run-other".to_string(), 0)));
+        assert!(guard.dag_merge_locks.contains_key("run-other"));
+        assert!(
+            guard
+                .dag_tried_agents
+                .contains_key(&("run-other".to_string(), 0))
+        );
+        drop(guard);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn test_checkpoint_retry_in_dag_preserves_unrelated_parallel_branch() {
+        let env = ControlsTestEnv::new("cp-retry-dag");
+        let runner = Arc::new(RecordingStopRunner::default());
+        let engine = make_engine(&env, runner);
+
+        let mut step_a = make_step(
+            "a",
+            WorkflowStepKind::AgentPrompt,
+            &[],
+            WorkflowStepStatus::Completed,
+        );
+        step_a.spec.worktree_isolated = true;
+        step_a.session_id = "sess-a".to_string();
+        step_a.output_summary = "out-a".to_string();
+        step_a.merged_into_feature = true;
+
+        // Place unrelated parallel branches between `target_idx` (0) and `cp_idx` (4).
+        let mut step_b_done = make_step(
+            "b_done",
+            WorkflowStepKind::AgentPrompt,
+            &[],
+            WorkflowStepStatus::Completed,
+        );
+        step_b_done.spec.worktree_isolated = true;
+        step_b_done.session_id = "sess-b-done".to_string();
+        step_b_done.output_summary = "out-b-done".to_string();
+        step_b_done.merged_into_feature = true;
+
+        let mut step_b_running = make_step(
+            "b_running",
+            WorkflowStepKind::AgentPrompt,
+            &[],
+            WorkflowStepStatus::Running,
+        );
+        step_b_running.session_id = "sess-b-run".to_string();
+        step_b_running.output_summary = "partial-b".to_string();
+
+        let mut step_a_mid = make_step(
+            "a_mid",
+            WorkflowStepKind::AgentPrompt,
+            &["a"],
+            WorkflowStepStatus::Completed,
+        );
+        step_a_mid.spec.worktree_isolated = true;
+        step_a_mid.session_id = "sess-a-mid".to_string();
+        step_a_mid.output_summary = "out-a-mid".to_string();
+        step_a_mid.merged_into_feature = true;
+
+        let step_a_cp = make_step(
+            "a_cp",
+            WorkflowStepKind::Checkpoint,
+            &["a_mid"],
+            WorkflowStepStatus::Waiting,
+        );
+        let step_after = make_step(
+            "after",
+            WorkflowStepKind::AgentPrompt,
+            &["a_cp"],
+            WorkflowStepStatus::Pending,
+        );
+
+        let run = WorkflowRun {
+            id: "run-dag-cp".to_string(),
+            name: "DAG Checkpoint Retry".to_string(),
+            node_id: "local".to_string(),
+            workspace_path: env.dir.to_string_lossy().to_string(),
+            status: WorkflowRunStatus::WaitingCheckpoint,
+            current_step_index: 4,
+            execution_policy: ExecutionPolicy {
+                max_concurrency: 1,
+                ..Default::default()
+            },
+            steps: vec![
+                step_a,
+                step_b_done,
+                step_b_running,
+                step_a_mid,
+                step_a_cp,
+                step_after,
+            ],
+            created_at_ms: TEST_NOW_MS,
+            updated_at_ms: TEST_NOW_MS,
+            ..Default::default()
+        };
+        upsert_workflow_run(&env.store, &run).unwrap();
+
+        let retried = engine
+            .decide_checkpoint(
+                &run.id,
+                CheckpointDecisionInput {
+                    action: CheckpointDecisionAction::Retry,
+                    target_step_index: Some(0),
+                    retry_session_mode: Some(WorkflowRetrySessionMode::Reuse),
+                    note: "redo branch a".to_string(),
+                },
+                TEST_NOW_MS + 1_000,
+            )
+            .unwrap();
+
+        // Target step `a` reset while preserving session_id for Reuse.
+        assert_eq!(retried.steps[0].status, WorkflowStepStatus::Pending);
+        assert_eq!(retried.steps[0].session_id, "sess-a");
+        assert_eq!(retried.steps[0].pending_retry_note, "redo branch a");
+        assert!(!retried.steps[0].merged_into_feature);
+
+        // Unrelated parallel branches `b_done` and `b_running` MUST remain untouched.
+        assert_eq!(retried.steps[1].status, WorkflowStepStatus::Completed);
+        assert_eq!(retried.steps[1].session_id, "sess-b-done");
+        assert_eq!(retried.steps[1].output_summary, "out-b-done");
+        assert!(retried.steps[1].merged_into_feature);
+
+        assert_eq!(retried.steps[2].status, WorkflowStepStatus::Running);
+        assert_eq!(retried.steps[2].session_id, "sess-b-run");
+        assert_eq!(retried.steps[2].output_summary, "partial-b");
+
+        // Dependent intermediate step `a_mid` and checkpoint `a_cp` are reset.
+        assert_eq!(retried.steps[3].status, WorkflowStepStatus::Pending);
+        assert!(retried.steps[3].session_id.is_empty());
+        assert!(retried.steps[3].output_summary.is_empty());
+        assert!(!retried.steps[3].merged_into_feature);
+
+        assert_eq!(retried.steps[4].status, WorkflowStepStatus::Pending);
+        assert_eq!(retried.steps[4].note, "redo branch a");
+
+        // Downstream step `after` stays Pending.
+        assert_eq!(retried.steps[5].status, WorkflowStepStatus::Pending);
+
+        engine.shutdown();
+    }
+
+    #[test]
+    fn test_decide_checkpoint_cancel_stops_active_dag_sessions_and_clears_maps() {
+        let env = ControlsTestEnv::new("cp-cancel-dag");
+        let runner = Arc::new(RecordingStopRunner::default());
+        let engine = make_engine(&env, runner.clone());
+
+        let mut step_a = make_step(
+            "a",
+            WorkflowStepKind::AgentPrompt,
+            &[],
+            WorkflowStepStatus::Completed,
+        );
+        step_a.session_id = "sess-a-done".to_string();
+        let step_a_cp = make_step(
+            "a_cp",
+            WorkflowStepKind::Checkpoint,
+            &["a"],
+            WorkflowStepStatus::Waiting,
+        );
+        let mut step_b = make_step(
+            "b",
+            WorkflowStepKind::AgentPrompt,
+            &[],
+            WorkflowStepStatus::Running,
+        );
+        step_b.session_id = "sess-b-running".to_string();
+
+        let run = WorkflowRun {
+            id: "run-dag-cp-cancel".to_string(),
+            name: "DAG Checkpoint Cancel".to_string(),
+            node_id: "local".to_string(),
+            workspace_path: env.dir.to_string_lossy().to_string(),
+            status: WorkflowRunStatus::WaitingCheckpoint,
+            current_step_index: 1,
+            current_session_id: "sess-a-done".to_string(),
+            steps: vec![step_a, step_a_cp, step_b],
+            created_at_ms: TEST_NOW_MS,
+            updated_at_ms: TEST_NOW_MS,
+            ..Default::default()
+        };
+        upsert_workflow_run(&env.store, &run).unwrap();
+
+        {
+            let mut guard = engine.lock_mu();
+            guard.dag_in_flight.insert(
+                (run.id.clone(), 2),
+                InFlightDispatch {
+                    step_index: 2,
+                    seq: 1,
+                    session_id: "sess-in-flight".to_string(),
+                    is_feature_planning: false,
+                    early_completed: false,
+                    early_completed_output: None,
+                    early_completed_raw_output: None,
+                    early_stopped: false,
+                    early_error: None,
+                },
+            );
+            guard.dag_finalizing.insert((run.id.clone(), 2));
+            guard
+                .dag_merge_locks
+                .insert(run.id.clone(), Arc::new(Mutex::new(())));
+            guard
+                .dag_tried_agents
+                .insert((run.id.clone(), 2), vec![AgentType::Antigravity]);
+        }
+
+        let cancelled = engine
+            .decide_checkpoint(
+                &run.id,
+                CheckpointDecisionInput {
+                    action: CheckpointDecisionAction::Cancel,
+                    note: "stop now".to_string(),
+                    ..Default::default()
+                },
+                TEST_NOW_MS + 1_000,
+            )
+            .unwrap();
+        assert_eq!(cancelled.status, WorkflowRunStatus::Cancelled);
+        assert_eq!(cancelled.steps[1].note, "stop now");
+
+        let stopped: HashSet<String> = runner.stopped().into_iter().collect();
+        let expected: HashSet<String> = ["sess-b-running", "sess-in-flight"]
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(stopped, expected);
+
+        let guard = engine.lock_mu();
+        assert!(!guard.dag_in_flight.keys().any(|(r, _)| r == &run.id));
+        assert!(!guard.dag_finalizing.iter().any(|(r, _)| r == &run.id));
+        assert!(!guard.dag_merge_locks.contains_key(&run.id));
+        assert!(!guard.dag_tried_agents.keys().any(|(r, _)| r == &run.id));
+        drop(guard);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn test_checkpoint_retry_in_dag_default_target_picks_branch_ancestor() {
+        let env = ControlsTestEnv::new("cp-retry-default-dag");
+        let runner = Arc::new(RecordingStopRunner::default());
+        let engine = make_engine(&env, runner);
+
+        let mut step_a = make_step(
+            "a",
+            WorkflowStepKind::AgentPrompt,
+            &[],
+            WorkflowStepStatus::Completed,
+        );
+        step_a.session_id = "sess-a".to_string();
+        step_a.output_summary = "out-a".to_string();
+
+        let mut step_b = make_step(
+            "b",
+            WorkflowStepKind::AgentPrompt,
+            &[],
+            WorkflowStepStatus::Running,
+        );
+        step_b.session_id = "sess-b".to_string();
+        step_b.output_summary = "partial-b".to_string();
+
+        let step_cp = make_step(
+            "a_cp",
+            WorkflowStepKind::Checkpoint,
+            &["a"],
+            WorkflowStepStatus::Waiting,
+        );
+
+        let run = WorkflowRun {
+            id: "run-dag-default-retry".to_string(),
+            name: "DAG Default Retry Target".to_string(),
+            node_id: "local".to_string(),
+            workspace_path: env.dir.to_string_lossy().to_string(),
+            status: WorkflowRunStatus::WaitingCheckpoint,
+            current_step_index: 2,
+            execution_policy: ExecutionPolicy {
+                max_concurrency: 1,
+                ..Default::default()
+            },
+            steps: vec![step_a, step_b, step_cp],
+            created_at_ms: TEST_NOW_MS,
+            updated_at_ms: TEST_NOW_MS,
+            ..Default::default()
+        };
+        upsert_workflow_run(&env.store, &run).unwrap();
+
+        let retried = engine
+            .decide_checkpoint(
+                &run.id,
+                CheckpointDecisionInput {
+                    action: CheckpointDecisionAction::Retry,
+                    target_step_index: None,
+                    note: "retry ancestor".to_string(),
+                    ..Default::default()
+                },
+                TEST_NOW_MS + 1_000,
+            )
+            .unwrap();
+
+        assert_eq!(retried.current_step_index, 0);
+        assert_eq!(retried.steps[0].status, WorkflowStepStatus::Pending);
+        assert_eq!(retried.steps[0].pending_retry_note, "retry ancestor");
+        assert_eq!(retried.steps[1].status, WorkflowStepStatus::Running);
+        assert_eq!(retried.steps[1].session_id, "sess-b");
+        assert_eq!(retried.steps[1].output_summary, "partial-b");
+        assert_eq!(retried.steps[2].status, WorkflowStepStatus::Pending);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn test_cleanup_inactive_dag_worktrees_removes_only_inactive_runs() {
+        let env = ControlsTestEnv::new("cleanup-wt");
+        let runner = Arc::new(RecordingStopRunner::default());
+        let engine = make_engine(&env, runner);
+
+        let active_run = WorkflowRun {
+            id: "run-active".to_string(),
+            name: "Active".to_string(),
+            node_id: "local".to_string(),
+            workspace_path: env.dir.to_string_lossy().to_string(),
+            status: WorkflowRunStatus::Running,
+            created_at_ms: TEST_NOW_MS,
+            updated_at_ms: TEST_NOW_MS,
+            ..Default::default()
+        };
+        let done_run = WorkflowRun {
+            id: "run-done".to_string(),
+            name: "Done".to_string(),
+            node_id: "local".to_string(),
+            workspace_path: env.dir.to_string_lossy().to_string(),
+            status: WorkflowRunStatus::Completed,
+            created_at_ms: TEST_NOW_MS,
+            updated_at_ms: TEST_NOW_MS,
+            finished_at_ms: Some(TEST_NOW_MS),
+            ..Default::default()
+        };
+        upsert_workflow_run(&env.store, &active_run).unwrap();
+        upsert_workflow_run(&env.store, &done_run).unwrap();
+        engine
+            .lock_mu()
+            .dag_finalizing
+            .insert(("run-finalizing".to_string(), 0));
+
+        let wt_root = env.dir.join(crate::worktree::WORKTREE_DIR_NAME);
+        let active_dir = wt_root.join("ad-run-active-a");
+        let finalizing_dir = wt_root.join("ad-run-finalizing-a");
+        let done_dir = wt_root.join("ad-run-done-a");
+        let orphan_dir = wt_root.join("ad-run-orphan-a");
+        let user_dir = wt_root.join("manual-user-worktree");
+        for dir in [
+            &active_dir,
+            &finalizing_dir,
+            &done_dir,
+            &orphan_dir,
+            &user_dir,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let removed = engine.cleanup_inactive_dag_worktrees(&env.dir).unwrap();
+        assert_eq!(removed, 2);
+        assert!(active_dir.exists());
+        assert!(finalizing_dir.exists());
+        assert!(!done_dir.exists());
+        assert!(!orphan_dir.exists());
+        assert!(user_dir.exists());
+
+        engine.shutdown();
     }
 }
