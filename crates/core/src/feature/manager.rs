@@ -5506,9 +5506,9 @@ mod tests {
         let pos = crate::workflow::WorkflowNodeLayout { x: 320, y: 140 };
         let updated = env
             .manager
-            .update_feature_task_layout(&fid, &t1, Some(pos.clone()))
+            .update_feature_task_layout(&fid, &t1, Some(pos))
             .unwrap();
-        assert_eq!(updated.tasks[0].layout, Some(pos.clone()));
+        assert_eq!(updated.tasks[0].layout, Some(pos));
 
         let reloaded = env.manager.get_view(&fid).unwrap();
         assert_eq!(reloaded.feature.tasks[0].layout, Some(pos));
