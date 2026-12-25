@@ -912,7 +912,7 @@ export interface FeatureAggregateDiff {
 export async function getFeatureDiff(
   id: string
 ): Promise<FeatureAggregateDiff> {
-  return fetchJson<FeatureAggregateDiff>(
+  return requestFeatureJson<FeatureAggregateDiff>(
     `/api/features/${encodeURIComponent(id)}/diff`
   );
 }

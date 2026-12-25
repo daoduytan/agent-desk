@@ -58,7 +58,6 @@ export function FeatureCreateSheet({
   workflowTemplates,
   onClose,
   onCreated,
-  onWarning,
 }: FeatureCreateSheetProps) {
   const [workspacePath, setWorkspacePath] = useState("");
   const [title, setTitle] = useState("");
