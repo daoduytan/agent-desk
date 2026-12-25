@@ -1,5 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,17 +19,28 @@ use crate::settings_store::SettingsStore;
 use crate::workspace::WorkspacePaths;
 
 use super::WorkflowError;
+use super::dag::{is_legacy_sequential, ready_step_indices, transitive_dependents, validate_dag};
 use super::models::{
-    DEFAULT_WORKFLOW_NODE_ID, MAX_PLANNING_OUTPUT_CHARS, MAX_PREV_OUTPUT_CHARS,
-    MAX_WORKFLOW_NAME_CHARS, MAX_WORKFLOW_SESSION_TITLE_CHARS, WorkflowRetrySessionMode,
-    WorkflowRun, WorkflowRunStatus, WorkflowSessionMode, WorkflowStepKind, WorkflowStepRun,
-    WorkflowStepSpec, WorkflowStepStatus, WorkflowTemplate, next_run_id, next_template_id,
-    step_specs_to_runs, tail_chars, truncate_chars, validate_workflow_step_specs,
+    DEFAULT_WORKFLOW_NODE_ID, ExecutionPolicy, FailurePolicy, MAX_PLANNING_OUTPUT_CHARS,
+    MAX_PREV_OUTPUT_CHARS, MAX_WORKFLOW_NAME_CHARS, MAX_WORKFLOW_SESSION_TITLE_CHARS,
+    SupervisorEvent, SupervisorEventKind, WorkflowRetrySessionMode, WorkflowRun, WorkflowRunStatus,
+    WorkflowSessionMode, WorkflowStepKind, WorkflowStepRun, WorkflowStepSpec, WorkflowStepStatus,
+    WorkflowTemplate, next_run_id, next_template_id, step_specs_to_runs, tail_chars,
+    truncate_chars, validate_workflow_step_specs,
 };
 use super::store::{
     delete_workflow_template, get_workflow_run, get_workflow_template, list_workflow_runs,
     list_workflow_runs_for_state, list_workflow_templates, upsert_workflow_run,
     upsert_workflow_template,
+};
+use super::supervisor::{
+    FailureContext, FailureReason, SupervisorDecision, decide_supervisor_action,
+};
+use crate::worktree::{
+    MergeOutcome, WORKTREE_DIR_NAME, WORKTREE_PREFIX, WorktreeHandle, abort_merge,
+    commit_all_if_dirty, current_branch_and_dirty, ensure_feature_branch,
+    merge_step_into_integration, prepare_integration_worktree, prepare_step_worktree,
+    remove_worktree_and_branch, sanitize_segment,
 };
 
 const RECENT_SYNC_COMPLETED_TTL: Duration = Duration::from_secs(5);
@@ -287,6 +300,10 @@ pub struct StartRunInput {
     pub input_description: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub steps: Vec<WorkflowStepSpec>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub execution_policy: ExecutionPolicy,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub feature_branch: String,
 }
 
 /// Configuration for constructing a [`WorkflowEngine`].
@@ -341,6 +358,10 @@ pub(crate) struct EngineState {
     pub(crate) closed: bool,
     pub(crate) dispatch_seq: u64,
     pub(crate) in_flight_dispatch: HashMap<String, InFlightDispatch>,
+    pub(crate) dag_in_flight: HashMap<(String, usize), InFlightDispatch>,
+    pub(crate) dag_finalizing: HashSet<(String, usize)>,
+    pub(crate) dag_merge_locks: HashMap<String, Arc<Mutex<()>>>,
+    pub(crate) dag_tried_agents: HashMap<(String, usize), Vec<AgentType>>,
     pub(crate) recent_sync_completed: HashMap<String, Instant>,
     pub(crate) early_unmatched_events: HashMap<String, (Instant, EarlySessionEvent)>,
     pub(crate) workers: Vec<JoinHandle<()>>,
@@ -477,6 +498,14 @@ pub(crate) enum PendingAdvance {
 }
 
 #[derive(Debug, Default)]
+pub(crate) struct DagAdvanceEffects {
+    /// DAG run to schedule (plus checkpoint-gated merges) after `mu` is released.
+    pub(crate) dag_schedule: Option<(String, i64)>,
+    /// Standalone `EvaluateResult` job spawned for a legacy sequential run after `mu` is released.
+    pub(crate) eval_job: Option<(String, usize, i64)>,
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct AdvanceEffects {
     pub(crate) job: Option<Box<DispatchJob>>,
     pub(crate) pushes: Vec<WorkflowPushAlert>,
@@ -484,6 +513,8 @@ pub(crate) struct AdvanceEffects {
     /// Run IDs that reached a terminal state (`Completed`/`Cancelled`) during this
     /// advance; their unbound workflow uploads are cleaned up after `mu` is released.
     pub(crate) cleanup_run_ids: Vec<String>,
+    /// Boxed DAG/evaluate follow-up work to keep `AdvanceEffects` compact for callers.
+    pub(crate) dag: Option<Box<DagAdvanceEffects>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -673,6 +704,15 @@ pub(crate) fn append_effects(dst: &mut AdvanceEffects, src: AdvanceEffects) {
     }
     if let Some(job) = src.job {
         dst.job = Some(job);
+    }
+    if let Some(src_dag) = src.dag {
+        let dst_dag = dst.dag.get_or_insert_with(Box::default);
+        if let Some(sched) = src_dag.dag_schedule {
+            dst_dag.dag_schedule = Some(sched);
+        }
+        if let Some(eval) = src_dag.eval_job {
+            dst_dag.eval_job = Some(eval);
+        }
     }
 }
 
@@ -1200,6 +1240,18 @@ impl WorkflowEngine {
             input.steps.clone()
         };
         let norm_specs = validate_workflow_step_specs(&raw_specs, false, false, false)?;
+        let is_dag = !is_legacy_sequential(&norm_specs);
+        if is_dag {
+            validate_dag(&norm_specs)?;
+        }
+        let execution_policy = if input.execution_policy != ExecutionPolicy::default() {
+            input.execution_policy.normalized()
+        } else if let Some(ref tpl) = template {
+            tpl.execution_policy.normalized()
+        } else {
+            ExecutionPolicy::default().normalized()
+        };
+        let requested_feature_branch = input.feature_branch.trim().to_string();
         let attach_sid = input.attach_session_id.trim().to_string();
         let raw_parent = input.parent_session_id.trim().to_string();
 
@@ -1359,6 +1411,43 @@ impl WorkflowEngine {
         let step_runs = step_specs_to_runs(&normalized_specs);
         let upload_ids = crate::attachments::collect_upload_attachment_ids(&normalized_specs);
         let run_id = next_run_id(now_ms);
+        let needs_worktrees = is_dag
+            && (!requested_feature_branch.is_empty()
+                || normalized_specs.iter().any(|s| s.worktree_isolated));
+        let (base_branch, feature_branch, created_integration) = if needs_worktrees {
+            let repo_root = Path::new(&clean_ws);
+            let (cur_branch, _dirty) =
+                current_branch_and_dirty(repo_root).map_err(|err| WorkflowError::InvalidInput {
+                    code: "git_worktree_unavailable",
+                    message: format!("Cannot prepare DAG worktrees: {err}"),
+                })?;
+            let branch = if !requested_feature_branch.is_empty() {
+                requested_feature_branch.clone()
+            } else {
+                let run_seg =
+                    sanitize_segment(&run_id).map_err(|err| WorkflowError::InvalidInput {
+                        code: "invalid_run_id",
+                        message: err.to_string(),
+                    })?;
+                format!("feat/dag-{run_seg}")
+            };
+            ensure_feature_branch(repo_root, &branch).map_err(|err| {
+                WorkflowError::InvalidInput {
+                    code: "git_worktree_unavailable",
+                    message: format!("Cannot create feature branch '{branch}': {err}"),
+                }
+            })?;
+            let handle =
+                prepare_integration_worktree(repo_root, &run_id, &branch).map_err(|err| {
+                    WorkflowError::InvalidInput {
+                        code: "git_worktree_unavailable",
+                        message: format!("Cannot prepare integration worktree: {err}"),
+                    }
+                })?;
+            (cur_branch, branch, Some(handle))
+        } else {
+            (String::new(), requested_feature_branch.clone(), None)
+        };
         let pre_run = WorkflowRun {
             id: run_id.clone(),
             template_id: template.as_ref().map(|t| t.id.clone()).unwrap_or_default(),
@@ -1392,6 +1481,9 @@ impl WorkflowEngine {
             pause_reason: String::new(),
             error_message: String::new(),
             steps: step_runs,
+            execution_policy,
+            base_branch,
+            feature_branch,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             finished_at_ms: None,
@@ -1399,7 +1491,7 @@ impl WorkflowEngine {
         };
 
         let mut task_cache = TaskStatusCache::default();
-        let (mut run_out, mut eff_opt, pending_advance, should_sweep) = {
+        let start_res = {
             let mut guard = self.lock_mu();
             if guard.closed {
                 return Err(WorkflowError::RunnerUnavailable(
@@ -1488,7 +1580,7 @@ impl WorkflowEngine {
                     run.current_step_index = -1;
                     upsert_workflow_run(store, &run)?;
                     self.rebuild_auto_approve_sessions_locked(store);
-                    (run, None, None, auto_approve)
+                    Ok((run, None, None, auto_approve))
                 } else {
                     run.initial_output =
                         extract_output_from_cache(&cache, &attach_sid, &fresh_sess.summary);
@@ -1506,7 +1598,7 @@ impl WorkflowEngine {
                         Ok(outcome) => {
                             let (eff, pending) = split_advance_outcome(&run.id, outcome);
                             self.rebuild_auto_approve_sessions_locked(store);
-                            (run, eff, pending, auto_approve)
+                            Ok((run, eff, pending, auto_approve))
                         }
                         Err(err) => {
                             self.rollback_start_run_persistence(
@@ -1515,7 +1607,7 @@ impl WorkflowEngine {
                                 &upload_ids,
                                 now_ms,
                             );
-                            return Err(err);
+                            Err(err)
                         }
                     }
                 }
@@ -1532,13 +1624,22 @@ impl WorkflowEngine {
                     Ok(outcome) => {
                         let (eff, pending) = split_advance_outcome(&run.id, outcome);
                         self.rebuild_auto_approve_sessions_locked(store);
-                        (run, eff, pending, auto_approve)
+                        Ok((run, eff, pending, auto_approve))
                     }
                     Err(err) => {
                         self.rollback_start_run_persistence(store, &run_id, &upload_ids, now_ms);
-                        return Err(err);
+                        Err(err)
                     }
                 }
+            }
+        };
+        let (mut run_out, mut eff_opt, pending_advance, should_sweep) = match start_res {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                if let Some(handle) = created_integration {
+                    let _ = remove_worktree_and_branch(Path::new(&clean_ws), &handle, false);
+                }
+                return Err(err);
             }
         };
 
@@ -1574,6 +1675,10 @@ impl WorkflowEngine {
         };
         if sid.is_empty() {
             return false;
+        }
+
+        if let Some(handled) = self.try_handle_dag_session_completed(sid, now_ms) {
+            return handled;
         }
 
         let mut cache = self.new_session_cache();
@@ -1938,6 +2043,9 @@ impl WorkflowEngine {
         if sid.is_empty() {
             return false;
         }
+        if let Some(handled) = self.try_handle_dag_session_error(sid, error_msg, now_ms) {
+            return handled;
+        }
         let mut cache = self.new_session_cache();
         self.populate_cache(&mut cache, &[sid.to_string()], true);
 
@@ -2037,6 +2145,10 @@ impl WorkflowEngine {
             return false;
         }
 
+        if let Some(handled) = self.try_handle_dag_session_stopped(sid, now_ms) {
+            return handled;
+        }
+
         let (consumed, changed) = {
             let mut guard = self.lock_mu();
             guard.recent_sync_completed.remove(sid);
@@ -2122,13 +2234,21 @@ impl WorkflowEngine {
             run.status == WorkflowRunStatus::Running
                 && !run.waiting_current_turn
                 && run.waiting_target_session_id.trim().is_empty()
-                && run.current_session_id.trim() == sid
-                && valid_step_index(run).is_some_and(|idx| {
-                    let st = &run.steps[idx];
-                    st.spec.kind == WorkflowStepKind::AgentPrompt
-                        && st.status == WorkflowStepStatus::Running
-                        && st.session_id.trim() == sid
-                })
+                && ((is_dag_run(run)
+                    && run.steps.iter().any(|st| {
+                        matches!(
+                            st.spec.kind,
+                            WorkflowStepKind::AgentPrompt | WorkflowStepKind::EvaluateResult
+                        ) && st.status == WorkflowStepStatus::Running
+                            && st.session_id.trim() == sid
+                    }))
+                    || (run.current_session_id.trim() == sid
+                        && valid_step_index(run).is_some_and(|idx| {
+                            let st = &run.steps[idx];
+                            st.spec.kind == WorkflowStepKind::AgentPrompt
+                                && st.status == WorkflowStepStatus::Running
+                                && st.session_id.trim() == sid
+                        })))
         })
     }
 
@@ -2285,6 +2405,8 @@ impl WorkflowEngine {
     fn session_needs_raw_output(&self, store: &SettingsStore, sid: &str) -> bool {
         let guard = self.lock_mu();
         if guard.in_flight_dispatch.values().any(|d| {
+            d.is_feature_planning && (d.session_id.trim().is_empty() || d.session_id.trim() == sid)
+        }) || guard.dag_in_flight.values().any(|d| {
             d.is_feature_planning && (d.session_id.trim().is_empty() || d.session_id.trim() == sid)
         }) {
             return true;
@@ -2610,6 +2732,16 @@ impl WorkflowEngine {
     ) -> Result<AdvanceOutcome, WorkflowError> {
         let mut eff = AdvanceEffects::default();
 
+        if is_dag_run(run) {
+            if run.status == WorkflowRunStatus::Running && !run.waiting_current_turn {
+                eff.dag = Some(Box::new(DagAdvanceEffects {
+                    dag_schedule: Some((run.id.clone(), now_ms)),
+                    eval_job: None,
+                }));
+            }
+            return Ok(AdvanceOutcome::Ready(eff));
+        }
+
         loop {
             if run.status != WorkflowRunStatus::Running
                 || run.waiting_current_turn
@@ -2713,15 +2845,18 @@ impl WorkflowEngine {
                     return Ok(AdvanceOutcome::Ready(eff));
                 }
                 WorkflowStepKind::EvaluateResult => {
-                    let (alert, events) = fail_step_and_run_locked(
-                        run,
-                        idx,
-                        "EvaluateResult execution is not yet implemented",
-                        now_ms,
-                    );
+                    let step = &mut run.steps[idx];
+                    step.status = WorkflowStepStatus::Running;
+                    step.attempts = step.attempts.saturating_add(1);
+                    step.started_at_ms = Some(now_ms);
+                    step.finished_at_ms = None;
+                    step.error_message.clear();
+                    run.updated_at_ms = now_ms;
                     upsert_workflow_run(store, run)?;
-                    eff.pushes.push(alert);
-                    eff.hook_events.extend(events);
+                    eff.dag = Some(Box::new(DagAdvanceEffects {
+                        dag_schedule: None,
+                        eval_job: Some((run.id.clone(), idx, now_ms)),
+                    }));
                     return Ok(AdvanceOutcome::Ready(eff));
                 }
                 WorkflowStepKind::AgentPrompt => {
@@ -3064,6 +3199,14 @@ impl WorkflowEngine {
         self.emit_hook_events(eff.hook_events);
         if let Some(job) = eff.job {
             self.launch_dispatch(*job);
+        }
+        if let Some(dag) = eff.dag {
+            if let Some((run_id, step_index, now_ms)) = dag.eval_job {
+                self.spawn_evaluate_worker(run_id, step_index, false, now_ms);
+            }
+            if let Some((run_id, now_ms)) = dag.dag_schedule {
+                self.schedule_dag_after_effects(&run_id, now_ms);
+            }
         }
         for alert in eff.pushes {
             self.send_push(alert);
@@ -4053,6 +4196,2113 @@ impl WorkflowEngine {
             false
         })
     }
+
+    fn dag_merge_lock(&self, run_id: &str) -> Arc<Mutex<()>> {
+        let mut guard = self.lock_mu();
+        Arc::clone(
+            guard
+                .dag_merge_locks
+                .entry(run_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    fn schedule_dag_after_effects(&self, run_id: &str, now_ms: i64) {
+        self.merge_approved_checkpoint_branches(run_id, now_ms);
+        self.advance_dag_run_loop(run_id, now_ms);
+    }
+
+    fn merge_approved_checkpoint_branches(&self, run_id: &str, now_ms: i64) {
+        let Some(ref store) = self.inner.settings_store else {
+            return;
+        };
+        let to_merge: Vec<(usize, String, String, String)> = {
+            let _guard = self.lock_mu();
+            let Ok(Some(run)) = get_workflow_run(&self.inner.paths, store, run_id) else {
+                return;
+            };
+            if !is_dag_run(&run) {
+                return;
+            }
+            run.steps
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, step)| {
+                    if step.spec.worktree_isolated
+                        && step.status == WorkflowStepStatus::Completed
+                        && !step.merged_into_feature
+                        && !step.worktree_branch.trim().is_empty()
+                        && checkpoint_gate_approved(&run.steps, idx)
+                    {
+                        Some((
+                            idx,
+                            run.workspace_path.clone(),
+                            step.worktree_path.clone(),
+                            step.worktree_branch.clone(),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
+        for (step_idx, workspace_path, wt_path, wt_branch) in to_merge {
+            if let Err(err) = self.merge_and_cleanup_step_worktree(
+                run_id,
+                step_idx,
+                &workspace_path,
+                &wt_path,
+                &wt_branch,
+                now_ms,
+            ) {
+                self.handle_dag_step_failure(
+                    run_id,
+                    step_idx,
+                    classify_failure_reason(&err),
+                    &err,
+                    now_ms,
+                );
+                return;
+            }
+        }
+    }
+
+    fn merge_and_cleanup_step_worktree(
+        &self,
+        run_id: &str,
+        step_idx: usize,
+        workspace_path: &str,
+        wt_path: &str,
+        wt_branch: &str,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        let Some(ref store) = self.inner.settings_store else {
+            return Ok(());
+        };
+        let integration_path =
+            integration_worktree_path(workspace_path, run_id).map_err(|err| err.to_string())?;
+        let merge_lock = self.dag_merge_lock(run_id);
+        let outcome = {
+            let _merge_guard = merge_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            merge_step_into_integration(&integration_path, wt_branch)
+                .map_err(|err| err.to_string())?
+        };
+
+        match outcome {
+            MergeOutcome::Merged => {
+                if !wt_path.trim().is_empty() {
+                    let handle = WorktreeHandle {
+                        path: PathBuf::from(wt_path),
+                        branch: wt_branch.to_string(),
+                    };
+                    let _ = remove_worktree_and_branch(Path::new(workspace_path), &handle, true);
+                }
+                let _guard = self.lock_mu();
+                if let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, run_id)
+                    && let Some(step) = run.steps.get_mut(step_idx)
+                {
+                    step.merged_into_feature = true;
+                    step.worktree_path.clear();
+                    run.updated_at_ms = now_ms;
+                    let _ = upsert_workflow_run(store, &run);
+                }
+                Ok(())
+            }
+            MergeOutcome::Conflict(summary) => {
+                {
+                    let _merge_guard = merge_lock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let _ = abort_merge(&integration_path);
+                }
+                self.handle_dag_merge_conflict(run_id, step_idx, summary, now_ms);
+                // Conflict handling already applied the supervisor decision; do not re-trigger generic failure.
+                Ok(())
+            }
+        }
+    }
+
+    fn handle_dag_merge_conflict(
+        &self,
+        run_id: &str,
+        step_idx: usize,
+        summary: crate::worktree::ConflictSummary,
+        now_ms: i64,
+    ) {
+        let detail = format!("Merge conflict in files: {}", summary.files.join(", "));
+        let Some(ref store) = self.inner.settings_store else {
+            return;
+        };
+        let pause_action = {
+            let guard = self.lock_mu();
+            let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, run_id) else {
+                return;
+            };
+            let Some(step) = run.steps.get(step_idx) else {
+                return;
+            };
+            let ctx = FailureContext {
+                step_id: step.spec.id.clone(),
+                reason: FailureReason::MergeConflict(summary),
+                attempts_used: step.attempts.saturating_sub(1),
+                fix_steps_used: run.fix_steps_used,
+                current_agent: step
+                    .spec
+                    .agent_type
+                    .clone()
+                    .or_else(|| Some(run.default_agent.clone())),
+                tried_agents: guard
+                    .dag_tried_agents
+                    .get(&(run_id.to_string(), step_idx))
+                    .cloned()
+                    .unwrap_or_default(),
+                step_fallbacks: step.spec.fallback_agents.clone(),
+            };
+            let decision = decide_supervisor_action(&run.execution_policy, &ctx);
+            let event_msg = match &decision {
+                SupervisorDecision::AutoResolveConflict { files } => {
+                    format!(
+                        "Attempting auto-resolve for conflict in {}",
+                        files.join(", ")
+                    )
+                }
+                SupervisorDecision::PauseForUser { reason } => reason.clone(),
+                other => format!("{other:?}"),
+            };
+            record_supervisor_event(
+                &mut run,
+                &ctx.step_id,
+                decision.event_kind(),
+                &event_msg,
+                now_ms,
+            );
+            let _ = upsert_workflow_run(store, &run);
+            if let SupervisorDecision::AutoResolveConflict { files } = &decision
+                && self.inner.runner.is_some()
+                && !run.steps[step_idx].worktree_branch.trim().is_empty()
+            {
+                let target_id = run.steps[step_idx].spec.id.clone();
+                let wt_branch = run.steps[step_idx].worktree_branch.clone();
+                let fix_id = super::models::next_step_id(now_ms);
+                let files_label = files.join(", ");
+                let resolve_spec = WorkflowStepSpec {
+                    id: fix_id,
+                    title: format!("Auto-resolve conflict: {target_id}"),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    prompt: format!(
+                        "Merge branch '{wt_branch}' into the current integration worktree (`git merge --no-ff --no-edit {wt_branch}`), resolve conflicts in [{files_label}], verify the result, and commit the merge."
+                    ),
+                    session_mode: Some(WorkflowSessionMode::New),
+                    hidden_context: format!("{CONFLICT_RESOLVE_MARKER}{target_id}"),
+                    worktree_isolated: false,
+                    injected_by_supervisor: true,
+                    ..Default::default()
+                };
+                run.steps.push(WorkflowStepRun {
+                    spec: resolve_spec,
+                    status: WorkflowStepStatus::Pending,
+                    ..Default::default()
+                });
+                run.updated_at_ms = now_ms;
+                let _ = upsert_workflow_run(store, &run);
+                drop(guard);
+                self.notify_state_changed();
+                self.advance_dag_run_loop(run_id, now_ms);
+                return;
+            }
+            let action = self.apply_dag_pause_for_user_locked(
+                store, &mut run, step_idx, &detail, &event_msg, now_ms,
+            );
+            drop(guard);
+            action
+        };
+
+        self.execute_dag_failure_action(run_id, pause_action, now_ms);
+    }
+
+    fn advance_dag_run_loop(&self, run_id: &str, now_ms: i64) {
+        let Some(ref store) = self.inner.settings_store else {
+            return;
+        };
+        let max_iters = 64usize;
+        for _ in 0..max_iters {
+            enum DagTick {
+                Done,
+                RunTaskStatus {
+                    step_idx: usize,
+                    feature_id: String,
+                    task_id: String,
+                    target_status: String,
+                },
+                Launch(
+                    Vec<DagStepLaunch>,
+                    Vec<TaskHookEvent>,
+                    Vec<WorkflowPushAlert>,
+                    bool,
+                ),
+            }
+
+            let tick = {
+                let mut guard = self.lock_mu();
+                if guard.closed {
+                    return;
+                }
+                let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, run_id) else {
+                    return;
+                };
+                if run.status != WorkflowRunStatus::Running {
+                    return;
+                }
+
+                let mut ready = ready_step_indices(&run.steps, false);
+                for gate_idx in checkpoint_gate_ready_indices(&run.steps) {
+                    if !ready.contains(&gate_idx) {
+                        ready.push(gate_idx);
+                    }
+                }
+                ready.sort_unstable();
+
+                if let Some(&ts_idx) = ready
+                    .iter()
+                    .find(|&&i| run.steps[i].spec.kind == WorkflowStepKind::UpdateTaskStatus)
+                {
+                    DagTick::RunTaskStatus {
+                        step_idx: ts_idx,
+                        feature_id: run.feature_id.clone(),
+                        task_id: effective_step_task_id(&run, ts_idx),
+                        target_status: run.steps[ts_idx].spec.target_status.clone(),
+                    }
+                } else if let Some(&cp_idx) = ready
+                    .iter()
+                    .find(|&&i| run.steps[i].spec.kind == WorkflowStepKind::Checkpoint)
+                {
+                    let step = &mut run.steps[cp_idx];
+                    step.status = WorkflowStepStatus::Waiting;
+                    if step.started_at_ms.is_none() {
+                        step.started_at_ms = Some(now_ms);
+                    }
+                    step.finished_at_ms = None;
+                    step.error_message.clear();
+                    run.status = WorkflowRunStatus::WaitingCheckpoint;
+                    run.current_step_index = isize::try_from(cp_idx).unwrap_or(0);
+                    run.pause_reason.clear();
+                    run.updated_at_ms = now_ms;
+                    let _ = upsert_workflow_run(store, &run);
+                    let alert = build_checkpoint_push_alert(&run, cp_idx);
+                    DagTick::Launch(Vec::new(), Vec::new(), vec![alert], true)
+                } else {
+                    let max_concurrency = run.execution_policy.normalized().max_concurrency;
+                    let mut running_slots = run
+                        .steps
+                        .iter()
+                        .filter(|s| {
+                            s.status == WorkflowStepStatus::Running
+                                && matches!(
+                                    s.spec.kind,
+                                    WorkflowStepKind::AgentPrompt
+                                        | WorkflowStepKind::EvaluateResult
+                                )
+                        })
+                        .count();
+
+                    let mut launches = Vec::new();
+                    let mut hook_events = Vec::new();
+                    let mut changed = false;
+
+                    for idx in ready {
+                        if running_slots >= max_concurrency {
+                            break;
+                        }
+                        match run.steps[idx].spec.kind {
+                            WorkflowStepKind::AgentPrompt => {
+                                let retry_note = run.steps[idx].pending_retry_note.clone();
+                                let rendered = render_step_prompt(&run, idx, &retry_note);
+                                let step_spec = run.steps[idx].spec.clone();
+                                let effective_agent = step_spec
+                                    .agent_type
+                                    .clone()
+                                    .unwrap_or_else(|| run.default_agent.clone());
+                                let step_model = {
+                                    let m = step_spec.model.trim();
+                                    (!m.is_empty()).then(|| m.to_string())
+                                };
+                                let step_hidden_context = {
+                                    let hc = step_spec.hidden_context.trim();
+                                    (!hc.is_empty()).then(|| hc.to_string())
+                                };
+                                let session_title = build_new_session_title(&run, &step_spec.title);
+                                let worktree_isolated = step_spec.worktree_isolated;
+                                let existing_wt_path = run.steps[idx].worktree_path.clone();
+                                let existing_wt_branch = run.steps[idx].worktree_branch.clone();
+                                let use_integration_cwd = step_spec.injected_by_supervisor
+                                    && !run.feature_branch.trim().is_empty();
+
+                                // Force New session mode for worktree-isolated steps (DAG steps always launch fresh sessions).
+
+                                let step = &mut run.steps[idx];
+                                step.rendered_prompt = rendered.clone();
+                                step.status = WorkflowStepStatus::Running;
+                                step.attempts = step.attempts.saturating_add(1);
+                                step.started_at_ms = Some(now_ms);
+                                step.finished_at_ms = None;
+                                step.error_message.clear();
+                                step.pending_retry_note.clear();
+                                step.pending_retry_mode = None;
+                                step.session_id.clear();
+
+                                run.current_step_index = isize::try_from(idx).unwrap_or(0);
+                                run.pause_reason.clear();
+                                run.error_message.clear();
+                                run.updated_at_ms = now_ms;
+
+                                guard.dispatch_seq = guard.dispatch_seq.saturating_add(1);
+                                let seq = guard.dispatch_seq;
+                                guard.dag_in_flight.insert(
+                                    (run.id.clone(), idx),
+                                    InFlightDispatch {
+                                        step_index: idx,
+                                        seq,
+                                        session_id: String::new(),
+                                        is_feature_planning: false,
+                                        early_completed: false,
+                                        early_completed_output: None,
+                                        early_completed_raw_output: None,
+                                        early_stopped: false,
+                                        early_error: None,
+                                    },
+                                );
+                                if !run.is_feature_spec_draft {
+                                    hook_events.push(TaskHookEvent::StepStarted {
+                                        feature_id: run.feature_id.clone(),
+                                        task_id: effective_step_task_id(&run, idx),
+                                        run_id: run.id.clone(),
+                                        now_ms,
+                                    });
+                                }
+
+                                launches.push(DagStepLaunch::Agent(Box::new(DagAgentJob {
+                                    run_id: run.id.clone(),
+                                    step_index: idx,
+                                    step_id: step_spec.id.clone(),
+                                    seq,
+                                    agent_type: effective_agent,
+                                    model: step_model,
+                                    hidden_context: step_hidden_context,
+                                    session_title,
+                                    group_id: (!run.group_id.trim().is_empty())
+                                        .then(|| run.group_id.trim().to_string()),
+                                    repo_root: run.workspace_path.clone(),
+                                    feature_branch: run.feature_branch.clone(),
+                                    worktree_isolated,
+                                    use_integration_cwd,
+                                    existing_wt_path,
+                                    existing_wt_branch,
+                                    prompt: rendered,
+                                    attachments: step_spec.attachments,
+                                })));
+                                running_slots = running_slots.saturating_add(1);
+                                changed = true;
+                            }
+                            WorkflowStepKind::EvaluateResult => {
+                                let step = &mut run.steps[idx];
+                                step.status = WorkflowStepStatus::Running;
+                                step.attempts = step.attempts.saturating_add(1);
+                                step.started_at_ms = Some(now_ms);
+                                step.finished_at_ms = None;
+                                step.error_message.clear();
+                                run.current_step_index = isize::try_from(idx).unwrap_or(0);
+                                run.updated_at_ms = now_ms;
+                                launches.push(DagStepLaunch::Evaluate {
+                                    run_id: run.id.clone(),
+                                    step_index: idx,
+                                    now_ms,
+                                });
+                                running_slots = running_slots.saturating_add(1);
+                                changed = true;
+                            }
+                            WorkflowStepKind::UpdateTaskStatus | WorkflowStepKind::Checkpoint => {}
+                        }
+                    }
+
+                    if changed {
+                        let _ = upsert_workflow_run(store, &run);
+                        self.rebuild_auto_approve_sessions_locked(store);
+                        DagTick::Launch(launches, hook_events, Vec::new(), true)
+                    } else {
+                        let has_running = run
+                            .steps
+                            .iter()
+                            .any(|s| s.status == WorkflowStepStatus::Running);
+                        let has_finalizing = guard.dag_finalizing.iter().any(|(r, _)| r == &run.id);
+                        if has_running || has_finalizing {
+                            DagTick::Done
+                        } else if let Some(wait_idx) = run
+                            .steps
+                            .iter()
+                            .position(|s| s.status == WorkflowStepStatus::Waiting)
+                        {
+                            run.status = WorkflowRunStatus::WaitingCheckpoint;
+                            run.current_step_index = isize::try_from(wait_idx).unwrap_or(0);
+                            run.updated_at_ms = now_ms;
+                            let _ = upsert_workflow_run(store, &run);
+                            self.rebuild_auto_approve_sessions_locked(store);
+                            DagTick::Launch(Vec::new(), Vec::new(), Vec::new(), true)
+                        } else if run
+                            .steps
+                            .iter()
+                            .any(|s| s.status == WorkflowStepStatus::Failed)
+                        {
+                            let reason = run
+                                .steps
+                                .iter()
+                                .find(|s| s.status == WorkflowStepStatus::Failed)
+                                .map(|s| {
+                                    first_non_empty(&[
+                                        &s.error_message,
+                                        "One or more DAG branches failed",
+                                    ])
+                                })
+                                .unwrap_or_else(|| "One or more DAG branches failed".to_string());
+                            run.status = WorkflowRunStatus::Paused;
+                            run.pause_reason = reason;
+                            run.updated_at_ms = now_ms;
+                            let _ = upsert_workflow_run(store, &run);
+                            self.rebuild_auto_approve_sessions_locked(store);
+                            let alert = build_pause_push_alert(&run);
+                            DagTick::Launch(Vec::new(), Vec::new(), vec![alert], true)
+                        } else if run.steps.iter().all(|s| {
+                            matches!(
+                                s.status,
+                                WorkflowStepStatus::Completed | WorkflowStepStatus::Skipped
+                            )
+                        }) {
+                            run.status = WorkflowRunStatus::Completed;
+                            run.pause_reason.clear();
+                            run.error_message.clear();
+                            run.updated_at_ms = now_ms;
+                            run.finished_at_ms = Some(now_ms);
+                            let _ = upsert_workflow_run(store, &run);
+                            guard.dag_merge_locks.remove(&run.id);
+                            guard.dag_tried_agents.retain(|(r, _), _| r != &run.id);
+                            self.rebuild_auto_approve_sessions_locked(store);
+                            let alert = build_completed_push_alert(&run);
+                            let terminal_ev = run_terminal_hook_event(&run, now_ms);
+                            DagTick::Launch(Vec::new(), vec![terminal_ev], vec![alert], true)
+                        } else {
+                            run.status = WorkflowRunStatus::Paused;
+                            run.pause_reason =
+                                "No runnable DAG steps remaining — review dependencies".to_string();
+                            run.updated_at_ms = now_ms;
+                            let _ = upsert_workflow_run(store, &run);
+                            self.rebuild_auto_approve_sessions_locked(store);
+                            let alert = build_pause_push_alert(&run);
+                            DagTick::Launch(Vec::new(), Vec::new(), vec![alert], true)
+                        }
+                    }
+                }
+            };
+
+            match tick {
+                DagTick::Done => return,
+                DagTick::RunTaskStatus {
+                    step_idx,
+                    feature_id,
+                    task_id,
+                    target_status,
+                } => {
+                    let res = match self.task_hook() {
+                        Some(hook) => hook.on_update_task_status(
+                            &feature_id,
+                            &task_id,
+                            &target_status,
+                            run_id,
+                            now_ms,
+                        ),
+                        None => Ok(false),
+                    };
+                    let mut failed_err = None;
+                    {
+                        let _guard = self.lock_mu();
+                        if let Ok(Some(mut run)) =
+                            get_workflow_run(&self.inner.paths, store, run_id)
+                            && let Some(step) = run.steps.get_mut(step_idx)
+                        {
+                            match res {
+                                Ok(true) => {
+                                    step.started_at_ms = Some(now_ms);
+                                    step.finished_at_ms = Some(now_ms);
+                                    step.error_message.clear();
+                                    step.note.clear();
+                                    step.status = WorkflowStepStatus::Completed;
+                                }
+                                Ok(false) => {
+                                    step.started_at_ms = Some(now_ms);
+                                    step.finished_at_ms = Some(now_ms);
+                                    step.error_message.clear();
+                                    step.status = WorkflowStepStatus::Skipped;
+                                    step.note = NOTE_NO_LINKED_TASK.to_string();
+                                }
+                                Err(err) => {
+                                    failed_err = Some(err.to_string());
+                                }
+                            }
+                            run.updated_at_ms = now_ms;
+                            let _ = upsert_workflow_run(store, &run);
+                        }
+                    }
+                    self.notify_state_changed();
+                    if let Some(msg) = failed_err {
+                        self.handle_dag_step_failure(
+                            run_id,
+                            step_idx,
+                            FailureReason::Transient,
+                            &msg,
+                            now_ms,
+                        );
+                        return;
+                    }
+                }
+                DagTick::Launch(launches, hook_events, pushes, notify) => {
+                    if notify {
+                        self.notify_state_changed();
+                    }
+                    self.emit_hook_events(hook_events);
+                    for alert in pushes {
+                        self.send_push(alert);
+                    }
+                    if launches.is_empty() {
+                        return;
+                    }
+                    for launch in launches {
+                        match launch {
+                            DagStepLaunch::Agent(job) => self.spawn_dag_agent_worker(*job),
+                            DagStepLaunch::Evaluate {
+                                run_id,
+                                step_index,
+                                now_ms,
+                            } => self.spawn_evaluate_worker(run_id, step_index, true, now_ms),
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn spawn_dag_agent_worker(&self, job: DagAgentJob) {
+        let engine = self.clone();
+        let run_id_err = job.run_id.clone();
+        let step_idx_err = job.step_index;
+        let seq_err = job.seq;
+        let mut guard = self.lock_mu();
+        if guard.closed {
+            guard.dag_in_flight.remove(&(job.run_id, job.step_index));
+            return;
+        }
+        guard.workers.retain(|h| !h.is_finished());
+        match std::thread::Builder::new()
+            .name("workflow-dag-step".to_string())
+            .spawn(move || {
+                engine.execute_dag_agent_job(job);
+            }) {
+            Ok(handle) => guard.workers.push(handle),
+            Err(err) => {
+                if guard
+                    .dag_in_flight
+                    .get(&(run_id_err.clone(), step_idx_err))
+                    .is_some_and(|d| d.seq == seq_err)
+                {
+                    guard
+                        .dag_in_flight
+                        .remove(&(run_id_err.clone(), step_idx_err));
+                }
+                drop(guard);
+                self.handle_dag_step_failure(
+                    &run_id_err,
+                    step_idx_err,
+                    FailureReason::Transient,
+                    &format!("Failed to spawn DAG step worker: {err}"),
+                    current_epoch_ms(),
+                );
+            }
+        }
+    }
+
+    fn execute_dag_agent_job(&self, job: DagAgentJob) {
+        let Some(ref runner) = self.inner.runner else {
+            self.finish_dag_agent_dispatch(
+                job,
+                Err(WorkflowError::RunnerUnavailable(
+                    "Workflow session runner unavailable".to_string(),
+                )),
+            );
+            return;
+        };
+
+        let workspace_path = if job.worktree_isolated {
+            let repo_root = Path::new(&job.repo_root);
+            let existing_path = PathBuf::from(&job.existing_wt_path);
+            let handle_res = if !job.existing_wt_path.trim().is_empty() && existing_path.exists() {
+                Ok(WorktreeHandle {
+                    path: existing_path,
+                    branch: job.existing_wt_branch.clone(),
+                })
+            } else {
+                prepare_step_worktree(repo_root, &job.run_id, &job.step_id, &job.feature_branch)
+                    .map_err(|err| WorkflowError::InvalidInput {
+                        code: "git_worktree_unavailable",
+                        message: format!("Failed to prepare step worktree: {err}"),
+                    })
+            };
+            let handle = match handle_res {
+                Ok(h) => h,
+                Err(err) => {
+                    self.finish_dag_agent_dispatch(job, Err(err));
+                    return;
+                }
+            };
+            let wt_path_str = handle.path.to_string_lossy().to_string();
+            if let Some(ref store) = self.inner.settings_store {
+                let _guard = self.lock_mu();
+                if let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, &job.run_id)
+                    && let Some(step) = run.steps.get_mut(job.step_index)
+                {
+                    step.worktree_path = wt_path_str.clone();
+                    step.worktree_branch = handle.branch.clone();
+                    let _ = upsert_workflow_run(store, &run);
+                }
+            }
+            wt_path_str
+        } else if job.use_integration_cwd {
+            integration_worktree_path(&job.repo_root, &job.run_id)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| job.repo_root.clone())
+        } else {
+            job.repo_root.clone()
+        };
+
+        let res = runner.start_new_session(WorkflowStartSessionParams {
+            workflow_run_id: job.run_id.clone(),
+            agent_type: job.agent_type.clone(),
+            workspace_path,
+            prompt: job.prompt.clone(),
+            attachments: job.attachments.clone(),
+            model: job.model.clone(),
+            hidden_context: job.hidden_context.clone(),
+            session_title: job.session_title.clone(),
+            parent_session_id: None,
+            group_id: job.group_id.clone(),
+        });
+        self.finish_dag_agent_dispatch(job, res);
+    }
+
+    fn finish_dag_agent_dispatch(&self, job: DagAgentJob, result: Result<String, WorkflowError>) {
+        let Some(ref store) = self.inner.settings_store else {
+            return;
+        };
+        let now_ms = current_epoch_ms();
+        let mut cache = self.new_session_cache();
+        if let Ok(ref raw_sid) = result {
+            let trimmed = raw_sid.trim();
+            if !trimmed.is_empty() {
+                self.populate_cache(&mut cache, &[trimmed.to_string()], true);
+            }
+        }
+
+        enum PostDagDispatch {
+            None,
+            NotifyOnly(Vec<TaskHookEvent>, bool),
+            Fail(Vec<TaskHookEvent>, String),
+            Complete(Vec<TaskHookEvent>, String, String, String),
+        }
+
+        let outcome = {
+            let mut guard = self.lock_mu();
+            let key = (job.run_id.clone(), job.step_index);
+            let Some(mut in_flight) = guard.dag_in_flight.remove(&key) else {
+                return;
+            };
+            if guard.closed || in_flight.seq != job.seq {
+                return;
+            }
+            let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, &job.run_id) else {
+                return;
+            };
+            if run.status == WorkflowRunStatus::Cancelled || job.step_index >= run.steps.len() {
+                return;
+            }
+
+            let mut hook_events = Vec::new();
+            let mut bound_new_sid = false;
+            if let Ok(ref raw_sid) = result {
+                let new_sid = raw_sid.trim().to_string();
+                prune_early_unmatched_locked(&mut guard);
+                if !new_sid.is_empty()
+                    && let Some((_, ev)) = guard.early_unmatched_events.remove(&new_sid)
+                {
+                    match ev {
+                        EarlySessionEvent::Completed { output, raw_output } => {
+                            in_flight.early_completed = true;
+                            in_flight.early_completed_output = Some(output);
+                            in_flight.early_completed_raw_output = raw_output;
+                        }
+                        EarlySessionEvent::Stopped => in_flight.early_stopped = true,
+                        EarlySessionEvent::Error(msg) => {
+                            if in_flight.early_error.is_none() {
+                                in_flight.early_error = Some(msg);
+                            }
+                        }
+                    }
+                }
+                if !new_sid.is_empty() {
+                    guard.recent_sync_completed.remove(&new_sid);
+                    run.steps[job.step_index].session_id = new_sid.clone();
+                    run.current_session_id = new_sid.clone();
+                    append_unique_string(&mut run.session_ids, &new_sid);
+                    run.updated_at_ms = now_ms;
+                    let _ = upsert_workflow_run(store, &run);
+                    self.rebuild_auto_approve_sessions_locked(store);
+                    bound_new_sid = true;
+                    if !run.is_feature_spec_draft {
+                        hook_events.push(TaskHookEvent::StepSessionLinked {
+                            feature_id: run.feature_id.clone(),
+                            task_id: effective_step_task_id(&run, job.step_index),
+                            run_id: run.id.clone(),
+                            is_planning: run.is_feature_planning,
+                            session_id: new_sid,
+                            now_ms,
+                        });
+                    }
+                }
+            }
+
+            if in_flight.early_stopped {
+                let step = &mut run.steps[job.step_index];
+                step.status = WorkflowStepStatus::Failed;
+                step.error_message = ERR_MSG_MANUAL_STOP.to_string();
+                step.finished_at_ms = Some(now_ms);
+                run.status = WorkflowRunStatus::Paused;
+                run.pause_reason = PAUSE_REASON_MANUAL_STOP.to_string();
+                run.updated_at_ms = now_ms;
+                let _ = upsert_workflow_run(store, &run);
+                self.rebuild_auto_approve_sessions_locked(store);
+                PostDagDispatch::NotifyOnly(hook_events, false)
+            } else if result.is_err() || in_flight.early_error.is_some() {
+                let err_msg = match result {
+                    Err(err) => err.to_string(),
+                    Ok(_) => in_flight
+                        .early_error
+                        .unwrap_or_else(|| ERR_MSG_SESSION_ERROR.to_string()),
+                };
+                PostDagDispatch::Fail(hook_events, err_msg)
+            } else {
+                let new_sid = match result {
+                    Ok(s) => s.trim().to_string(),
+                    Err(_) => String::new(),
+                };
+                let sess_opt = cache.get_session(&new_sid);
+                if let Some(ref sess) = sess_opt
+                    && sess.status == SessionStatus::Error
+                {
+                    let err_msg = first_non_empty(&[&sess.summary, ERR_MSG_SESSION_ERROR]);
+                    PostDagDispatch::Fail(hook_events, err_msg)
+                } else if in_flight.early_completed
+                    || sess_opt
+                        .as_ref()
+                        .is_some_and(|s| s.status == SessionStatus::Idle)
+                {
+                    if !in_flight.early_completed && !new_sid.is_empty() {
+                        record_recent_sync_completed_locked(&mut guard, &new_sid);
+                    }
+                    let (output, hook_output) = resolve_step_completion_outputs(
+                        &in_flight,
+                        &cache,
+                        &run,
+                        &new_sid,
+                        sess_opt.as_ref(),
+                    );
+                    guard.dag_finalizing.insert(key);
+                    PostDagDispatch::Complete(hook_events, new_sid, output, hook_output)
+                } else if bound_new_sid && run.status.is_active() && run.auto_approve {
+                    PostDagDispatch::NotifyOnly(hook_events, true)
+                } else {
+                    PostDagDispatch::None
+                }
+            }
+        };
+
+        match outcome {
+            PostDagDispatch::None => {}
+            PostDagDispatch::NotifyOnly(hook_events, sweep) => {
+                self.notify_state_changed();
+                self.emit_hook_events(hook_events);
+                if sweep {
+                    self.sweep_auto_approve();
+                }
+            }
+            PostDagDispatch::Fail(hook_events, err_msg) => {
+                self.emit_hook_events(hook_events);
+                self.handle_dag_step_failure(
+                    &job.run_id,
+                    job.step_index,
+                    classify_failure_reason(&err_msg),
+                    &err_msg,
+                    now_ms,
+                );
+            }
+            PostDagDispatch::Complete(hook_events, sid, output, hook_output) => {
+                self.emit_hook_events(hook_events);
+                self.complete_dag_step_after_session(
+                    &job.run_id,
+                    job.step_index,
+                    &sid,
+                    output,
+                    hook_output,
+                    now_ms,
+                );
+            }
+        }
+    }
+
+    fn complete_dag_step_after_session(
+        &self,
+        run_id: &str,
+        step_index: usize,
+        _session_id: &str,
+        output: String,
+        hook_output: String,
+        now_ms: i64,
+    ) {
+        let _finalizing_guard = DagFinalizingGuard {
+            engine: self.clone(),
+            key: (run_id.to_string(), step_index),
+        };
+        let Some(ref store) = self.inner.settings_store else {
+            return;
+        };
+
+        let snapshot = {
+            let _guard = self.lock_mu();
+            let Ok(Some(run)) = get_workflow_run(&self.inner.paths, store, run_id) else {
+                return;
+            };
+            let Some(step) = run.steps.get(step_index) else {
+                return;
+            };
+            if run.status == WorkflowRunStatus::Cancelled {
+                return;
+            }
+            (
+                step.spec.kind,
+                step.spec.id.clone(),
+                step.spec.worktree_isolated,
+                step.spec.hidden_context.clone(),
+                run.workspace_path.clone(),
+                step.worktree_path.clone(),
+                step.worktree_branch.clone(),
+                has_pending_checkpoint_gate(&run.steps, step_index),
+                run.evaluation_report.clone(),
+                run.execution_policy.evaluate_commands.clone(),
+            )
+        };
+
+        let (
+            step_kind,
+            step_id,
+            worktree_isolated,
+            hidden_context,
+            workspace_path,
+            wt_path,
+            wt_branch,
+            gated_by_checkpoint,
+            existing_report,
+            eval_commands,
+        ) = snapshot;
+
+        if step_kind == WorkflowStepKind::EvaluateResult {
+            let final_report = if existing_report.trim().is_empty() {
+                format!("## AI Review\n{output}")
+            } else {
+                format!("{existing_report}\n\n## AI Review\n{output}")
+            };
+            let completed_ev = {
+                let _guard = self.lock_mu();
+                let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, run_id) else {
+                    return;
+                };
+                run.evaluation_report = final_report.clone();
+                let ev = complete_dag_step_locked(
+                    &mut run,
+                    step_index,
+                    final_report.clone(),
+                    final_report,
+                    false,
+                    now_ms,
+                );
+                let _ = upsert_workflow_run(store, &run);
+                self.rebuild_auto_approve_sessions_locked(store);
+                ev
+            };
+            self.notify_state_changed();
+            self.emit_hook_events(vec![completed_ev]);
+            self.advance_dag_run_loop(run_id, now_ms);
+            return;
+        }
+
+        // If this step was an injected conflict-resolution step, mark its target merged on success.
+        if let Some(target_step_id) = hidden_context.strip_prefix(CONFLICT_RESOLVE_MARKER) {
+            let target_id = target_step_id.trim();
+            if let Ok(integration_path) = integration_worktree_path(&workspace_path, run_id) {
+                let (_, dirty) =
+                    current_branch_and_dirty(&integration_path).unwrap_or((String::new(), true));
+                if dirty {
+                    self.handle_dag_step_failure(
+                        run_id,
+                        step_index,
+                        FailureReason::ScopeViolation,
+                        "Auto-resolve left uncommitted or conflicted files in integration worktree",
+                        now_ms,
+                    );
+                    return;
+                }
+                if !eval_commands.is_empty() {
+                    let (passed, _report, detail) =
+                        run_evaluate_commands(&integration_path, &eval_commands);
+                    if !passed {
+                        self.handle_dag_step_failure(
+                            run_id,
+                            step_index,
+                            FailureReason::VerificationFailed,
+                            &detail,
+                            now_ms,
+                        );
+                        return;
+                    }
+                }
+            }
+            let completed_ev = {
+                let _guard = self.lock_mu();
+                let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, run_id) else {
+                    return;
+                };
+                if let Some(target) = run.steps.iter_mut().find(|s| s.spec.id.trim() == target_id) {
+                    if !target.worktree_path.trim().is_empty() {
+                        let handle = WorktreeHandle {
+                            path: PathBuf::from(&target.worktree_path),
+                            branch: target.worktree_branch.clone(),
+                        };
+                        let _ =
+                            remove_worktree_and_branch(Path::new(&workspace_path), &handle, true);
+                        target.worktree_path.clear();
+                    }
+                    target.merged_into_feature = true;
+                }
+                let ev = complete_dag_step_locked(
+                    &mut run,
+                    step_index,
+                    output,
+                    hook_output,
+                    true,
+                    now_ms,
+                );
+                let _ = upsert_workflow_run(store, &run);
+                self.rebuild_auto_approve_sessions_locked(store);
+                ev
+            };
+            self.notify_state_changed();
+            self.emit_hook_events(vec![completed_ev]);
+            self.advance_dag_run_loop(run_id, now_ms);
+            return;
+        }
+
+        let mut merged_into_feature = false;
+        if worktree_isolated && !wt_path.trim().is_empty() && !wt_branch.trim().is_empty() {
+            let commit_msg = format!("chore(workflow): step {step_id}");
+            if let Err(err) = commit_all_if_dirty(Path::new(&wt_path), &commit_msg) {
+                self.handle_dag_step_failure(
+                    run_id,
+                    step_index,
+                    FailureReason::Transient,
+                    &format!("Failed to commit step worktree: {err}"),
+                    now_ms,
+                );
+                return;
+            }
+            if !gated_by_checkpoint {
+                let integration_path = match integration_worktree_path(&workspace_path, run_id) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        self.handle_dag_step_failure(
+                            run_id,
+                            step_index,
+                            FailureReason::Transient,
+                            &err.to_string(),
+                            now_ms,
+                        );
+                        return;
+                    }
+                };
+                let merge_lock = self.dag_merge_lock(run_id);
+                let outcome = {
+                    let _merge_guard = merge_lock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    merge_step_into_integration(&integration_path, &wt_branch)
+                };
+                match outcome {
+                    Ok(MergeOutcome::Merged) => {
+                        let handle = WorktreeHandle {
+                            path: PathBuf::from(&wt_path),
+                            branch: wt_branch,
+                        };
+                        let _ =
+                            remove_worktree_and_branch(Path::new(&workspace_path), &handle, true);
+                        merged_into_feature = true;
+                    }
+                    Ok(MergeOutcome::Conflict(summary)) => {
+                        {
+                            let _merge_guard = merge_lock
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let _ = abort_merge(&integration_path);
+                        }
+                        {
+                            let _guard = self.lock_mu();
+                            if let Ok(Some(mut run)) =
+                                get_workflow_run(&self.inner.paths, store, run_id)
+                            {
+                                let _ = complete_dag_step_locked(
+                                    &mut run,
+                                    step_index,
+                                    output,
+                                    hook_output,
+                                    false,
+                                    now_ms,
+                                );
+                                let _ = upsert_workflow_run(store, &run);
+                            }
+                        }
+                        self.handle_dag_merge_conflict(run_id, step_index, summary, now_ms);
+                        return;
+                    }
+                    Err(err) => {
+                        self.handle_dag_step_failure(
+                            run_id,
+                            step_index,
+                            FailureReason::Transient,
+                            &format!("Failed to merge step worktree: {err}"),
+                            now_ms,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+
+        let completed_ev = {
+            let _guard = self.lock_mu();
+            let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, run_id) else {
+                return;
+            };
+            if merged_into_feature && let Some(step) = run.steps.get_mut(step_index) {
+                step.worktree_path.clear();
+            }
+            let ev = complete_dag_step_locked(
+                &mut run,
+                step_index,
+                output,
+                hook_output,
+                merged_into_feature,
+                now_ms,
+            );
+            let _ = upsert_workflow_run(store, &run);
+            self.rebuild_auto_approve_sessions_locked(store);
+            ev
+        };
+
+        self.notify_state_changed();
+        self.emit_hook_events(vec![completed_ev]);
+        drop(_finalizing_guard);
+        self.advance_dag_run_loop(run_id, now_ms);
+    }
+
+    fn handle_dag_step_failure(
+        &self,
+        run_id: &str,
+        step_index: usize,
+        reason: FailureReason,
+        err_msg: &str,
+        now_ms: i64,
+    ) {
+        let Some(ref store) = self.inner.settings_store else {
+            return;
+        };
+
+        let action = {
+            let mut guard = self.lock_mu();
+            let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, run_id) else {
+                return;
+            };
+            if run.status == WorkflowRunStatus::Cancelled || step_index >= run.steps.len() {
+                return;
+            }
+            let step_id = run.steps[step_index].spec.id.clone();
+            let attempts_used = run.steps[step_index].attempts.saturating_sub(1);
+            let current_agent = run.steps[step_index]
+                .spec
+                .agent_type
+                .clone()
+                .or_else(|| Some(run.default_agent.clone()));
+            let tried_agents = guard
+                .dag_tried_agents
+                .get(&(run_id.to_string(), step_index))
+                .cloned()
+                .unwrap_or_default();
+            let step_fallbacks = run.steps[step_index].spec.fallback_agents.clone();
+
+            let ctx = FailureContext {
+                step_id: step_id.clone(),
+                reason,
+                attempts_used,
+                fix_steps_used: run.fix_steps_used,
+                current_agent: current_agent.clone(),
+                tried_agents,
+                step_fallbacks,
+            };
+            let decision = decide_supervisor_action(&run.execution_policy, &ctx);
+            let event_msg = match &decision {
+                SupervisorDecision::Retry => {
+                    format!("Retrying step '{step_id}' after error: {err_msg}")
+                }
+                SupervisorDecision::FallbackAgent(agent) => {
+                    format!(
+                        "Falling back step '{step_id}' to agent '{}'",
+                        agent.as_str()
+                    )
+                }
+                SupervisorDecision::InjectFixStep { reason } => reason.clone(),
+                SupervisorDecision::AutoResolveConflict { files } => {
+                    format!("Auto-resolving minor conflict in {}", files.join(", "))
+                }
+                SupervisorDecision::PauseForUser { reason } => reason.clone(),
+            };
+            record_supervisor_event(
+                &mut run,
+                &step_id,
+                decision.event_kind(),
+                &event_msg,
+                now_ms,
+            );
+
+            match decision {
+                SupervisorDecision::Retry => {
+                    let step = &mut run.steps[step_index];
+                    step.status = WorkflowStepStatus::Pending;
+                    step.error_message = err_msg.to_string();
+                    step.pending_retry_note = format!("Previous attempt failed: {err_msg}");
+                    step.finished_at_ms = None;
+                    run.updated_at_ms = now_ms;
+                    let _ = upsert_workflow_run(store, &run);
+                    DagFailureAction::Reschedule
+                }
+                SupervisorDecision::FallbackAgent(next_agent) => {
+                    if let Some(prev) = current_agent {
+                        let entry = guard
+                            .dag_tried_agents
+                            .entry((run_id.to_string(), step_index))
+                            .or_default();
+                        if !entry.contains(&prev) {
+                            entry.push(prev);
+                        }
+                    }
+                    let step = &mut run.steps[step_index];
+                    step.spec.agent_type = Some(next_agent);
+                    step.status = WorkflowStepStatus::Pending;
+                    step.error_message = err_msg.to_string();
+                    step.pending_retry_note = format!("Previous agent failed: {err_msg}");
+                    step.finished_at_ms = None;
+                    run.updated_at_ms = now_ms;
+                    let _ = upsert_workflow_run(store, &run);
+                    DagFailureAction::Reschedule
+                }
+                SupervisorDecision::InjectFixStep { reason: fix_reason } => {
+                    run.fix_steps_used = run.fix_steps_used.saturating_add(1);
+                    let fix_id = super::models::next_step_id(now_ms);
+                    let parent_deps = run.steps[step_index].spec.depends_on.clone();
+                    run.steps[step_index].spec.depends_on = vec![fix_id.clone()];
+                    run.steps[step_index].status = WorkflowStepStatus::Pending;
+                    run.steps[step_index].error_message = err_msg.to_string();
+                    run.steps[step_index].finished_at_ms = None;
+                    run.steps.push(WorkflowStepRun {
+                        spec: WorkflowStepSpec {
+                            id: fix_id,
+                            title: format!("Supervisor fix: {step_id}"),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: format!(
+                                "Fix the verification failure reported for step '{step_id}'.\n\nReason:\n{fix_reason}\n\nFailure output:\n{err_msg}"
+                            ),
+                            session_mode: Some(WorkflowSessionMode::New),
+                            depends_on: parent_deps,
+                            worktree_isolated: false,
+                            injected_by_supervisor: true,
+                            ..Default::default()
+                        },
+                        status: WorkflowStepStatus::Pending,
+                        ..Default::default()
+                    });
+                    run.updated_at_ms = now_ms;
+                    let _ = upsert_workflow_run(store, &run);
+                    DagFailureAction::Reschedule
+                }
+                SupervisorDecision::AutoResolveConflict { .. }
+                | SupervisorDecision::PauseForUser { .. } => self.apply_dag_pause_for_user_locked(
+                    store, &mut run, step_index, err_msg, &event_msg, now_ms,
+                ),
+            }
+        };
+
+        self.execute_dag_failure_action(run_id, action, now_ms);
+    }
+
+    fn apply_dag_pause_for_user_locked(
+        &self,
+        store: &SettingsStore,
+        run: &mut WorkflowRun,
+        step_index: usize,
+        err_msg: &str,
+        pause_reason: &str,
+        now_ms: i64,
+    ) -> DagFailureAction {
+        let step_id = run.steps[step_index].spec.id.clone();
+        let task_id = effective_step_task_id(run, step_index);
+        let msg = first_non_empty(&[err_msg, ERR_MSG_SESSION_ERROR]);
+        {
+            let step = &mut run.steps[step_index];
+            step.status = WorkflowStepStatus::Failed;
+            step.error_message = msg.clone();
+            step.finished_at_ms = Some(now_ms);
+        }
+        let failed_ev = TaskHookEvent::StepFailed {
+            feature_id: run.feature_id.clone(),
+            task_id,
+            run_id: run.id.clone(),
+            is_planning: run.is_feature_planning,
+            is_spec_draft: run.is_feature_spec_draft,
+            error_message: msg.clone(),
+            now_ms,
+        };
+
+        if run.execution_policy.failure_policy == FailurePolicy::FailFast {
+            let mut stop_sessions = Vec::new();
+            for (i, st) in run.steps.iter_mut().enumerate() {
+                if i == step_index {
+                    continue;
+                }
+                if st.status == WorkflowStepStatus::Running {
+                    let sid = st.session_id.trim();
+                    if !sid.is_empty() {
+                        stop_sessions.push(sid.to_string());
+                    }
+                } else if st.status == WorkflowStepStatus::Pending {
+                    st.status = WorkflowStepStatus::Skipped;
+                    st.note = format!("Skipped (fail_fast) after step '{step_id}' failed");
+                    st.finished_at_ms = Some(now_ms);
+                }
+            }
+            run.status = WorkflowRunStatus::Paused;
+            run.pause_reason = pause_reason.to_string();
+            run.updated_at_ms = now_ms;
+            let _ = upsert_workflow_run(store, run);
+            self.rebuild_auto_approve_sessions_locked(store);
+            let alert = build_pause_push_alert(run);
+            DagFailureAction::Pause {
+                stop_sessions,
+                hook_events: vec![failed_ev],
+                alert,
+            }
+        } else {
+            let specs: Vec<WorkflowStepSpec> = run.steps.iter().map(|s| s.spec.clone()).collect();
+            for dep_idx in transitive_dependents(&specs, &step_id) {
+                if let Some(dep) = run.steps.get_mut(dep_idx)
+                    && dep.status == WorkflowStepStatus::Pending
+                {
+                    dep.status = WorkflowStepStatus::Skipped;
+                    dep.note = format!("Skipped because dependency '{step_id}' failed: {msg}");
+                    dep.finished_at_ms = Some(now_ms);
+                }
+            }
+            run.updated_at_ms = now_ms;
+            let _ = upsert_workflow_run(store, run);
+            self.rebuild_auto_approve_sessions_locked(store);
+            DagFailureAction::ContinueAfterPauseDecision {
+                hook_events: vec![failed_ev],
+            }
+        }
+    }
+
+    fn execute_dag_failure_action(&self, run_id: &str, action: DagFailureAction, now_ms: i64) {
+        match action {
+            DagFailureAction::Reschedule => {
+                self.notify_state_changed();
+                self.advance_dag_run_loop(run_id, now_ms);
+            }
+            DagFailureAction::ContinueAfterPauseDecision { hook_events } => {
+                self.notify_state_changed();
+                self.emit_hook_events(hook_events);
+                self.advance_dag_run_loop(run_id, now_ms);
+            }
+            DagFailureAction::Pause {
+                stop_sessions,
+                hook_events,
+                alert,
+            } => {
+                if let Some(ref runner) = self.inner.runner {
+                    for sid in stop_sessions {
+                        let _ = runner.stop_session(&sid);
+                    }
+                }
+                self.notify_state_changed();
+                self.emit_hook_events(hook_events);
+                self.send_push(alert);
+            }
+        }
+    }
+
+    fn spawn_evaluate_worker(&self, run_id: String, step_index: usize, is_dag: bool, now_ms: i64) {
+        let engine = self.clone();
+        let run_id_for_thread = run_id.clone();
+        let mut guard = self.lock_mu();
+        if guard.closed {
+            return;
+        }
+        guard.workers.retain(|h| !h.is_finished());
+        match std::thread::Builder::new()
+            .name("workflow-evaluate".to_string())
+            .spawn(move || {
+                engine.execute_evaluate_result_step(&run_id_for_thread, step_index, is_dag, now_ms);
+            }) {
+            Ok(handle) => guard.workers.push(handle),
+            Err(err) => {
+                let msg = format!("Failed to spawn evaluate worker: {err}");
+                drop(guard);
+                if is_dag {
+                    self.handle_dag_step_failure(
+                        &run_id,
+                        step_index,
+                        FailureReason::Transient,
+                        &msg,
+                        now_ms,
+                    );
+                } else if let Some(ref store) = self.inner.settings_store {
+                    let (alert, events) = {
+                        let _g = self.lock_mu();
+                        let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, &run_id)
+                        else {
+                            return;
+                        };
+                        let res = fail_step_and_run_locked(&mut run, step_index, &msg, now_ms);
+                        let _ = upsert_workflow_run(store, &run);
+                        res
+                    };
+                    self.notify_state_changed();
+                    self.emit_hook_events(events.to_vec());
+                    self.send_push(alert);
+                }
+            }
+        }
+    }
+
+    fn execute_evaluate_result_step(
+        &self,
+        run_id: &str,
+        step_index: usize,
+        is_dag: bool,
+        now_ms: i64,
+    ) {
+        let Some(ref store) = self.inner.settings_store else {
+            return;
+        };
+        let (
+            workspace_path,
+            base_branch,
+            feature_branch,
+            commands,
+            enable_ai_review,
+            default_agent,
+            model,
+        ) = {
+            let _guard = self.lock_mu();
+            let Ok(Some(run)) = get_workflow_run(&self.inner.paths, store, run_id) else {
+                return;
+            };
+            if run.status == WorkflowRunStatus::Cancelled || step_index >= run.steps.len() {
+                return;
+            }
+            (
+                run.workspace_path.clone(),
+                run.base_branch.clone(),
+                run.feature_branch.clone(),
+                run.execution_policy.evaluate_commands.clone(),
+                run.execution_policy.enable_ai_review,
+                run.default_agent.clone(),
+                run.steps[step_index].spec.model.clone(),
+            )
+        };
+
+        let eval_cwd = integration_worktree_path(&workspace_path, run_id)
+            .ok()
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from(&workspace_path));
+
+        let (all_passed, report, failed_detail) = run_evaluate_commands(&eval_cwd, &commands);
+        if !all_passed {
+            {
+                let _guard = self.lock_mu();
+                if let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, run_id) {
+                    run.evaluation_report = report;
+                    run.updated_at_ms = now_ms;
+                    let _ = upsert_workflow_run(store, &run);
+                }
+            }
+            if is_dag {
+                self.handle_dag_step_failure(
+                    run_id,
+                    step_index,
+                    FailureReason::VerificationFailed,
+                    &failed_detail,
+                    now_ms,
+                );
+            } else {
+                let (alert, events) = {
+                    let _guard = self.lock_mu();
+                    let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, run_id)
+                    else {
+                        return;
+                    };
+                    let res =
+                        fail_step_and_run_locked(&mut run, step_index, &failed_detail, now_ms);
+                    let _ = upsert_workflow_run(store, &run);
+                    res
+                };
+                self.notify_state_changed();
+                self.emit_hook_events(events.to_vec());
+                self.send_push(alert);
+            }
+            return;
+        }
+
+        if enable_ai_review && let Some(ref runner) = self.inner.runner {
+            let diff_stat = collect_diff_stat(&eval_cwd, &base_branch);
+            let prompt = format!(
+                "Review the aggregated changes for branch '{feature_branch}'.\n\nCommand verification:\n{report}\n\nDiff summary:\n{diff_stat}\n\nProvide a concise evaluation report highlighting any risks or confirming readiness."
+            );
+            let seq = {
+                let mut guard = self.lock_mu();
+                guard.dispatch_seq = guard.dispatch_seq.saturating_add(1);
+                let seq = guard.dispatch_seq;
+                guard.dag_in_flight.insert(
+                    (run_id.to_string(), step_index),
+                    InFlightDispatch {
+                        step_index,
+                        seq,
+                        session_id: String::new(),
+                        is_feature_planning: false,
+                        early_completed: false,
+                        early_completed_output: None,
+                        early_completed_raw_output: None,
+                        early_stopped: false,
+                        early_error: None,
+                    },
+                );
+                if let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, run_id) {
+                    run.evaluation_report = report.clone();
+                    run.updated_at_ms = now_ms;
+                    let _ = upsert_workflow_run(store, &run);
+                }
+                seq
+            };
+            let res = runner.start_new_session(WorkflowStartSessionParams {
+                workflow_run_id: run_id.to_string(),
+                agent_type: default_agent.clone(),
+                workspace_path: eval_cwd.to_string_lossy().to_string(),
+                prompt: prompt.clone(),
+                attachments: Vec::new(),
+                model: (!model.trim().is_empty()).then(|| model.trim().to_string()),
+                hidden_context: None,
+                session_title: Some("Evaluate Result AI Review".to_string()),
+                parent_session_id: None,
+                group_id: None,
+            });
+            let job = DagAgentJob {
+                run_id: run_id.to_string(),
+                step_index,
+                step_id: format!("eval-{step_index}"),
+                seq,
+                agent_type: default_agent,
+                model: (!model.trim().is_empty()).then(|| model.trim().to_string()),
+                hidden_context: None,
+                session_title: Some("Evaluate Result AI Review".to_string()),
+                group_id: None,
+                repo_root: workspace_path,
+                feature_branch,
+                worktree_isolated: false,
+                use_integration_cwd: true,
+                existing_wt_path: String::new(),
+                existing_wt_branch: String::new(),
+                prompt,
+                attachments: Vec::new(),
+            };
+            self.finish_dag_agent_dispatch(job, res);
+            return;
+        }
+
+        let completed_ev = {
+            let _guard = self.lock_mu();
+            let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, run_id) else {
+                return;
+            };
+            run.evaluation_report = report.clone();
+            let ev = if is_dag {
+                complete_dag_step_locked(
+                    &mut run,
+                    step_index,
+                    report.clone(),
+                    report,
+                    false,
+                    now_ms,
+                )
+            } else {
+                complete_step_with_hook_output_locked(
+                    &mut run,
+                    step_index,
+                    report.clone(),
+                    report,
+                    now_ms,
+                )
+            };
+            let _ = upsert_workflow_run(store, &run);
+            ev
+        };
+
+        self.notify_state_changed();
+        self.emit_hook_events(vec![completed_ev]);
+        if is_dag {
+            self.advance_dag_run_loop(run_id, now_ms);
+        } else {
+            let mut cache = self.new_session_cache();
+            let mut task_cache = TaskStatusCache::default();
+            if let Some((_, eff)) =
+                self.advance_persisted_run_loop(run_id, now_ms, &mut cache, &mut task_cache)
+            {
+                self.execute_effects(eff);
+            }
+        }
+    }
+
+    fn try_handle_dag_session_completed(&self, sid: &str, now_ms: i64) -> Option<bool> {
+        let store = self.inner.settings_store.as_ref()?;
+        enum Found {
+            EarlyInFlight,
+            RunningStep(String, usize),
+        }
+        let found = {
+            let mut guard = self.lock_mu();
+            if let Some(in_flight) = guard
+                .dag_in_flight
+                .values_mut()
+                .find(|d| d.session_id.trim() == sid)
+            {
+                in_flight.early_completed = true;
+                Some(Found::EarlyInFlight)
+            } else {
+                let runs = list_workflow_runs(&self.inner.paths, store).ok()?;
+                let mut matched = None;
+                for run in runs {
+                    if !is_dag_run(&run)
+                        || !matches!(
+                            run.status,
+                            WorkflowRunStatus::Running | WorkflowRunStatus::WaitingCheckpoint
+                        )
+                    {
+                        continue;
+                    }
+                    if let Some((idx, _)) = run.steps.iter().enumerate().find(|(_, st)| {
+                        st.status == WorkflowStepStatus::Running && st.session_id.trim() == sid
+                    }) {
+                        let key = (run.id.clone(), idx);
+                        if !guard.dag_finalizing.contains(&key) {
+                            guard.dag_finalizing.insert(key);
+                            matched = Some(Found::RunningStep(run.id, idx));
+                            break;
+                        }
+                    }
+                }
+                matched
+            }
+        }?;
+
+        match found {
+            Found::EarlyInFlight => {
+                if let Some(ref runner) = self.inner.runner {
+                    let output = runner.extract_session_output(sid);
+                    let mut guard = self.lock_mu();
+                    if let Some(in_flight) = guard
+                        .dag_in_flight
+                        .values_mut()
+                        .find(|d| d.session_id.trim() == sid)
+                    {
+                        in_flight.early_completed_output = Some(output);
+                    }
+                }
+                Some(true)
+            }
+            Found::RunningStep(run_id, step_idx) => {
+                let output = self
+                    .inner
+                    .runner
+                    .as_ref()
+                    .map(|r| r.extract_session_output(sid))
+                    .unwrap_or_default();
+                let trimmed = tail_chars(output.trim(), MAX_PREV_OUTPUT_CHARS);
+                self.complete_dag_step_after_session(
+                    &run_id,
+                    step_idx,
+                    sid,
+                    trimmed.clone(),
+                    trimmed,
+                    now_ms,
+                );
+                Some(true)
+            }
+        }
+    }
+
+    fn try_handle_dag_session_error(
+        &self,
+        sid: &str,
+        error_msg: &str,
+        now_ms: i64,
+    ) -> Option<bool> {
+        let store = self.inner.settings_store.as_ref()?;
+        let found = {
+            let mut guard = self.lock_mu();
+            if let Some(in_flight) = guard
+                .dag_in_flight
+                .values_mut()
+                .find(|d| d.session_id.trim() == sid)
+            {
+                in_flight.early_error = Some(error_msg.to_string());
+                return Some(true);
+            }
+            let runs = list_workflow_runs(&self.inner.paths, store).ok()?;
+            let mut matched = None;
+            for run in runs {
+                if !is_dag_run(&run)
+                    || !matches!(
+                        run.status,
+                        WorkflowRunStatus::Running | WorkflowRunStatus::WaitingCheckpoint
+                    )
+                {
+                    continue;
+                }
+                if let Some((idx, _)) = run.steps.iter().enumerate().find(|(_, st)| {
+                    st.status == WorkflowStepStatus::Running && st.session_id.trim() == sid
+                }) {
+                    matched = Some((run.id, idx));
+                    break;
+                }
+            }
+            matched
+        }?;
+
+        let err_msg = first_non_empty(&[error_msg.trim(), ERR_MSG_SESSION_ERROR]);
+        self.handle_dag_step_failure(
+            &found.0,
+            found.1,
+            classify_failure_reason(&err_msg),
+            &err_msg,
+            now_ms,
+        );
+        Some(true)
+    }
+
+    fn try_handle_dag_session_stopped(&self, sid: &str, now_ms: i64) -> Option<bool> {
+        let store = self.inner.settings_store.as_ref()?;
+        let changed = {
+            let mut guard = self.lock_mu();
+            if let Some(in_flight) = guard
+                .dag_in_flight
+                .values_mut()
+                .find(|d| d.session_id.trim() == sid)
+            {
+                in_flight.early_stopped = true;
+                return Some(true);
+            }
+            let runs = list_workflow_runs(&self.inner.paths, store).ok()?;
+            let mut matched = None;
+            for mut run in runs {
+                if !is_dag_run(&run) || !run.status.is_active() {
+                    continue;
+                }
+                if let Some((idx, _)) = run.steps.iter().enumerate().find(|(_, st)| {
+                    st.status == WorkflowStepStatus::Running && st.session_id.trim() == sid
+                }) {
+                    run.steps[idx].status = WorkflowStepStatus::Failed;
+                    run.steps[idx].error_message = ERR_MSG_MANUAL_STOP.to_string();
+                    run.steps[idx].finished_at_ms = Some(now_ms);
+                    run.status = WorkflowRunStatus::Paused;
+                    run.pause_reason = PAUSE_REASON_MANUAL_STOP.to_string();
+                    run.updated_at_ms = now_ms;
+                    let _ = upsert_workflow_run(store, &run);
+                    self.rebuild_auto_approve_sessions_locked(store);
+                    matched = Some(true);
+                    break;
+                }
+            }
+            matched
+        }?;
+
+        if changed {
+            self.notify_state_changed();
+        }
+        Some(true)
+    }
+}
+
+const CONFLICT_RESOLVE_MARKER: &str = "ad_conflict_resolve:";
+
+enum DagFailureAction {
+    Reschedule,
+    Pause {
+        stop_sessions: Vec<String>,
+        hook_events: Vec<TaskHookEvent>,
+        alert: WorkflowPushAlert,
+    },
+    ContinueAfterPauseDecision {
+        hook_events: Vec<TaskHookEvent>,
+    },
+}
+
+enum DagStepLaunch {
+    Agent(Box<DagAgentJob>),
+    Evaluate {
+        run_id: String,
+        step_index: usize,
+        now_ms: i64,
+    },
+}
+
+struct DagAgentJob {
+    run_id: String,
+    step_index: usize,
+    step_id: String,
+    seq: u64,
+    agent_type: AgentType,
+    model: Option<String>,
+    hidden_context: Option<String>,
+    session_title: Option<String>,
+    group_id: Option<String>,
+    repo_root: String,
+    feature_branch: String,
+    worktree_isolated: bool,
+    use_integration_cwd: bool,
+    existing_wt_path: String,
+    existing_wt_branch: String,
+    prompt: String,
+    attachments: Vec<crate::models::PromptAttachment>,
+}
+
+struct DagFinalizingGuard {
+    engine: WorkflowEngine,
+    key: (String, usize),
+}
+
+impl Drop for DagFinalizingGuard {
+    fn drop(&mut self) {
+        let mut guard = self.engine.lock_mu();
+        guard.dag_finalizing.remove(&self.key);
+    }
+}
+
+fn is_dag_run(run: &WorkflowRun) -> bool {
+    let specs: Vec<WorkflowStepSpec> = run.steps.iter().map(|s| s.spec.clone()).collect();
+    !is_legacy_sequential(&specs)
+}
+
+pub(crate) fn integration_worktree_path(
+    workspace_path: &str,
+    run_id: &str,
+) -> Result<PathBuf, WorkflowError> {
+    let run_seg = sanitize_segment(run_id).map_err(|err| WorkflowError::InvalidInput {
+        code: "invalid_run_id",
+        message: err.to_string(),
+    })?;
+    Ok(Path::new(workspace_path)
+        .join(WORKTREE_DIR_NAME)
+        .join(format!("{WORKTREE_PREFIX}{run_seg}-integration")))
+}
+
+fn has_pending_checkpoint_gate(steps: &[WorkflowStepRun], prompt_idx: usize) -> bool {
+    let Some(start) = steps.get(prompt_idx) else {
+        return false;
+    };
+    let mut queue = VecDeque::from([start.spec.id.trim()]);
+    let mut visited = HashSet::new();
+    while let Some(cur_id) = queue.pop_front() {
+        if cur_id.is_empty() || !visited.insert(cur_id) {
+            continue;
+        }
+        for step in steps {
+            if !step.spec.depends_on.iter().any(|dep| dep.trim() == cur_id) {
+                continue;
+            }
+            match step.spec.kind {
+                WorkflowStepKind::Checkpoint => {
+                    if matches!(
+                        step.status,
+                        WorkflowStepStatus::Pending | WorkflowStepStatus::Waiting
+                    ) {
+                        return true;
+                    }
+                }
+                WorkflowStepKind::UpdateTaskStatus => queue.push_back(step.spec.id.trim()),
+                WorkflowStepKind::AgentPrompt | WorkflowStepKind::EvaluateResult => {}
+            }
+        }
+    }
+    false
+}
+
+fn checkpoint_gate_approved(steps: &[WorkflowStepRun], prompt_idx: usize) -> bool {
+    let Some(start) = steps.get(prompt_idx) else {
+        return false;
+    };
+    let mut queue = VecDeque::from([start.spec.id.trim()]);
+    let mut visited = HashSet::new();
+    let mut saw_completed_cp = false;
+    while let Some(cur_id) = queue.pop_front() {
+        if cur_id.is_empty() || !visited.insert(cur_id) {
+            continue;
+        }
+        for step in steps {
+            if !step.spec.depends_on.iter().any(|dep| dep.trim() == cur_id) {
+                continue;
+            }
+            match step.spec.kind {
+                WorkflowStepKind::Checkpoint => {
+                    if step.status == WorkflowStepStatus::Completed {
+                        saw_completed_cp = true;
+                    } else if matches!(
+                        step.status,
+                        WorkflowStepStatus::Pending | WorkflowStepStatus::Waiting
+                    ) {
+                        return false;
+                    }
+                }
+                WorkflowStepKind::UpdateTaskStatus => queue.push_back(step.spec.id.trim()),
+                WorkflowStepKind::AgentPrompt | WorkflowStepKind::EvaluateResult => {}
+            }
+        }
+    }
+    saw_completed_cp
+}
+
+fn checkpoint_gate_ready_indices(steps: &[WorkflowStepRun]) -> Vec<usize> {
+    let by_id: HashMap<&str, (usize, &WorkflowStepRun)> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.spec.id.trim(), (i, s)))
+        .collect();
+    steps
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, step)| {
+            if step.status != WorkflowStepStatus::Pending
+                || !matches!(
+                    step.spec.kind,
+                    WorkflowStepKind::UpdateTaskStatus | WorkflowStepKind::Checkpoint
+                )
+                || step.spec.depends_on.is_empty()
+            {
+                return None;
+            }
+            let mut has_unmerged_isolated_parent = false;
+            let all_completed = step.spec.depends_on.iter().all(|raw_dep| {
+                let Some(&(p_idx, parent)) = by_id.get(raw_dep.trim()) else {
+                    return false;
+                };
+                if parent.status != WorkflowStepStatus::Completed {
+                    return false;
+                }
+                if parent.spec.worktree_isolated && !parent.merged_into_feature {
+                    if !has_pending_checkpoint_gate(steps, p_idx) {
+                        return false;
+                    }
+                    has_unmerged_isolated_parent = true;
+                }
+                true
+            });
+            if !all_completed || !has_unmerged_isolated_parent {
+                return None;
+            }
+            let reaches_cp = step.spec.kind == WorkflowStepKind::Checkpoint
+                || has_pending_checkpoint_gate(steps, idx);
+            reaches_cp.then_some(idx)
+        })
+        .collect()
+}
+
+fn complete_dag_step_locked(
+    run: &mut WorkflowRun,
+    step_index: usize,
+    output_summary: String,
+    hook_output_summary: String,
+    merged_into_feature: bool,
+    now_ms: i64,
+) -> TaskHookEvent {
+    let task_id = effective_step_task_id(run, step_index);
+    if let Some(step) = run.steps.get_mut(step_index) {
+        step.status = WorkflowStepStatus::Completed;
+        step.output_summary = output_summary;
+        step.error_message.clear();
+        step.pending_retry_note.clear();
+        step.pending_retry_mode = None;
+        step.finished_at_ms = Some(now_ms);
+        if merged_into_feature {
+            step.merged_into_feature = true;
+        }
+    }
+    run.updated_at_ms = now_ms;
+    TaskHookEvent::StepCompleted {
+        feature_id: run.feature_id.clone(),
+        task_id,
+        run_id: run.id.clone(),
+        is_planning: run.is_feature_planning,
+        is_spec_draft: run.is_feature_spec_draft,
+        output_summary: hook_output_summary,
+        now_ms,
+    }
+}
+
+fn record_supervisor_event(
+    run: &mut WorkflowRun,
+    step_id: &str,
+    kind: SupervisorEventKind,
+    message: &str,
+    now_ms: i64,
+) {
+    run.supervisor_events.push(SupervisorEvent {
+        id: super::models::next_step_id(now_ms),
+        step_id: step_id.to_string(),
+        kind,
+        message: message.to_string(),
+        created_at_ms: now_ms,
+    });
+}
+
+fn classify_failure_reason(err_msg: &str) -> FailureReason {
+    let lower = err_msg.to_ascii_lowercase();
+    if lower.contains("scope violation") || lower.contains("out of scope") {
+        FailureReason::ScopeViolation
+    } else if lower.contains("quota")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("429")
+        || lower.contains("resource_exhausted")
+        || lower.contains("overloaded")
+    {
+        FailureReason::QuotaOrRepeatedFailure
+    } else {
+        FailureReason::Transient
+    }
+}
+
+fn run_evaluate_commands(cwd: &Path, commands: &[String]) -> (bool, String, String) {
+    let mut sections = Vec::new();
+    let mut failed_details = Vec::new();
+    let mut all_passed = true;
+    let mut ran_any = false;
+
+    for raw in commands {
+        let cmd = raw.trim();
+        if cmd.is_empty() {
+            continue;
+        }
+        ran_any = true;
+        match Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .current_dir(cwd)
+            .output()
+        {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+                    (false, false) => format!("{}\n{}", stdout.trim(), stderr.trim()),
+                    (false, true) => stdout.trim().to_string(),
+                    (true, false) => stderr.trim().to_string(),
+                    (true, true) => String::new(),
+                };
+                let tail = tail_chars(&combined, 1500);
+                if out.status.success() {
+                    if tail.is_empty() {
+                        sections.push(format!("[PASS] `{cmd}`"));
+                    } else {
+                        sections.push(format!("[PASS] `{cmd}`\n{tail}"));
+                    }
+                } else {
+                    all_passed = false;
+                    let code = out
+                        .status
+                        .code()
+                        .map_or_else(|| "signal".to_string(), |c| c.to_string());
+                    let detail = if tail.is_empty() {
+                        format!("[FAIL] `{cmd}` (exit {code})")
+                    } else {
+                        format!("[FAIL] `{cmd}` (exit {code})\n{tail}")
+                    };
+                    sections.push(detail.clone());
+                    failed_details.push(detail);
+                }
+            }
+            Err(err) => {
+                all_passed = false;
+                let detail = format!("[FAIL] `{cmd}` (spawn error: {err})");
+                sections.push(detail.clone());
+                failed_details.push(detail);
+            }
+        }
+    }
+
+    if !ran_any {
+        sections.push("No evaluate commands configured — shell verification skipped.".to_string());
+    }
+    (
+        all_passed,
+        sections.join("\n\n"),
+        failed_details.join("\n\n"),
+    )
+}
+
+fn collect_diff_stat(cwd: &Path, base_branch: &str) -> String {
+    let base = base_branch.trim();
+    if base.is_empty() {
+        return String::new();
+    }
+    let range = format!("{base}...HEAD");
+    Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["diff", "--stat", &range])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_default()
 }
 
 /// Renders a workflow step prompt using single-pass substitution for `{{title}}`,
@@ -4066,7 +6316,8 @@ pub fn render_step_prompt(run: &WorkflowRun, step_index: usize, retry_note: &str
         .unwrap_or("");
     let title = run.input_title.trim();
     let description = run.input_description.trim();
-    let prev_output = tail_chars(resolve_prev_output(run, step_index), MAX_PREV_OUTPUT_CHARS);
+    let prev_raw = resolve_prev_output(run, step_index);
+    let prev_output = tail_chars(&prev_raw, MAX_PREV_OUTPUT_CHARS);
     let checkpoint_note = resolve_checkpoint_note(run, step_index);
     let trimmed_cp = checkpoint_note.trim();
     let has_checkpoint_var = raw_prompt.contains("{{checkpoint_note}}");
@@ -4249,16 +6500,59 @@ fn validate_template_input(
     })
 }
 
-fn resolve_prev_output(run: &WorkflowRun, step_index: usize) -> &str {
+fn resolve_prev_output(run: &WorkflowRun, step_index: usize) -> String {
+    if let Some(step) = run.steps.get(step_index)
+        && !step.spec.depends_on.is_empty()
+    {
+        let mut by_id: HashMap<&str, &WorkflowStepRun> = HashMap::with_capacity(run.steps.len());
+        for st in &run.steps {
+            by_id.insert(st.spec.id.trim(), st);
+        }
+        let mut queue: VecDeque<&str> = step
+            .spec
+            .depends_on
+            .iter()
+            .map(|d| d.trim())
+            .filter(|d| !d.is_empty())
+            .collect();
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut collected: Vec<String> = Vec::new();
+        while let Some(dep_id) = queue.pop_front() {
+            if !visited.insert(dep_id) {
+                continue;
+            }
+            let Some(parent) = by_id.get(dep_id).copied() else {
+                continue;
+            };
+            if parent.spec.kind == WorkflowStepKind::AgentPrompt {
+                let summary = parent.output_summary.trim();
+                if parent.status == WorkflowStepStatus::Completed && !summary.is_empty() {
+                    let label = first_non_empty(&[parent.spec.title.trim(), parent.spec.id.trim()]);
+                    collected.push(format!("## {label}\n{summary}"));
+                }
+            } else {
+                for grand_dep in &parent.spec.depends_on {
+                    let trimmed = grand_dep.trim();
+                    if !trimmed.is_empty() {
+                        queue.push_back(trimmed);
+                    }
+                }
+            }
+        }
+        if !collected.is_empty() {
+            return collected.join("\n\n");
+        }
+        return run.initial_output.clone();
+    }
     let limit = step_index.min(run.steps.len());
     for st in run.steps[..limit].iter().rev() {
         if st.spec.kind == WorkflowStepKind::AgentPrompt
             && st.status == WorkflowStepStatus::Completed
         {
-            return &st.output_summary;
+            return st.output_summary.clone();
         }
     }
-    &run.initial_output
+    run.initial_output.clone()
 }
 
 fn resolve_checkpoint_note(run: &WorkflowRun, step_index: usize) -> String {
@@ -4350,6 +6644,7 @@ fn has_pending_new_session_dispatch(guard: &EngineState) -> bool {
     guard
         .in_flight_dispatch
         .values()
+        .chain(guard.dag_in_flight.values())
         .any(|d| d.session_id.trim().is_empty())
 }
 
@@ -4357,6 +6652,7 @@ fn has_pending_new_session_planning_dispatch(guard: &EngineState) -> bool {
     guard
         .in_flight_dispatch
         .values()
+        .chain(guard.dag_in_flight.values())
         .any(|d| d.is_feature_planning && d.session_id.trim().is_empty())
 }
 
@@ -9532,6 +11828,597 @@ mod tests {
                 },
             ]
         );
+        engine.shutdown();
+    }
+
+    struct TempGitRepo {
+        dir: PathBuf,
+    }
+
+    impl TempGitRepo {
+        fn new(label: &str) -> Self {
+            let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "agent-desk-wf-dag-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let repo = Self { dir };
+            repo.git(&["init", "-b", "main"]);
+            repo.git(&["config", "user.email", "test@agent-desk.local"]);
+            repo.git(&["config", "user.name", "Agent Desk Test"]);
+            std::fs::write(repo.dir.join("README.md"), "init\n").unwrap();
+            repo.git(&["add", "README.md"]);
+            repo.git(&["commit", "-m", "initial commit"]);
+            repo
+        }
+
+        fn path(&self) -> PathBuf {
+            self.dir.clone()
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&self.dir)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: stdout={} stderr={}",
+                args,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+    }
+
+    impl Drop for TempGitRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[derive(Clone)]
+    struct DagMockRunner {
+        repo_root: String,
+        state: Arc<Mutex<DagMockState>>,
+        pair: Arc<(Mutex<usize>, std::sync::Condvar)>,
+        fail_a_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+        fail_a_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        mode: DagMockMode,
+    }
+
+    #[derive(Clone, Copy)]
+    enum DagMockMode {
+        ParallelJoin,
+        FailAHealthB,
+        ConfirmGate,
+    }
+
+    #[derive(Default)]
+    struct DagMockState {
+        next_seq: u64,
+        sessions: HashMap<String, WorkflowSessionRef>,
+        outputs: HashMap<String, String>,
+        active_ab: usize,
+        max_active_ab: usize,
+        start_order: Vec<String>,
+        finish_order: Vec<String>,
+        prompts_by_step: HashMap<String, String>,
+        workspaces_by_step: HashMap<String, String>,
+        c_saw_ab_done: bool,
+    }
+
+    impl DagMockRunner {
+        fn new(repo_root: String, mode: DagMockMode) -> Self {
+            let (tx, rx) = std::sync::mpsc::channel();
+            Self {
+                repo_root,
+                state: Arc::new(Mutex::new(DagMockState {
+                    next_seq: 1,
+                    ..Default::default()
+                })),
+                pair: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
+                fail_a_tx: Arc::new(Mutex::new(Some(tx))),
+                fail_a_rx: Arc::new(Mutex::new(Some(rx))),
+                mode,
+            }
+        }
+    }
+
+    impl WorkflowSessionRunner for DagMockRunner {
+        fn validate_workspace_path(
+            &self,
+            raw_path: &str,
+        ) -> Result<(String, String), WorkflowError> {
+            let trimmed = raw_path.trim().trim_end_matches('/');
+            let name = trimmed.rsplit('/').next().unwrap_or(trimmed).to_string();
+            Ok((trimmed.to_string(), name))
+        }
+
+        fn get_session(&self, session_id: &str) -> Option<WorkflowSessionRef> {
+            self.state
+                .lock()
+                .unwrap()
+                .sessions
+                .get(session_id.trim())
+                .cloned()
+        }
+
+        fn is_session_busy(&self, session_id: &str) -> bool {
+            self.state
+                .lock()
+                .unwrap()
+                .sessions
+                .get(session_id.trim())
+                .is_some_and(|s| s.is_local_busy)
+        }
+
+        fn extract_session_output(&self, session_id: &str) -> String {
+            self.state
+                .lock()
+                .unwrap()
+                .outputs
+                .get(session_id.trim())
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        fn start_new_session(
+            &self,
+            params: WorkflowStartSessionParams,
+        ) -> Result<String, WorkflowError> {
+            let prompt = params.prompt.clone();
+            let step_key = if prompt.contains("TASK_A") {
+                "a"
+            } else if prompt.contains("TASK_B") {
+                "b"
+            } else if prompt.contains("TASK_C") {
+                "c"
+            } else {
+                "other"
+            };
+
+            match self.mode {
+                DagMockMode::ParallelJoin => {
+                    if step_key == "a" || step_key == "b" {
+                        {
+                            let mut st = self.state.lock().unwrap();
+                            st.active_ab += 1;
+                            if st.active_ab > st.max_active_ab {
+                                st.max_active_ab = st.active_ab;
+                            }
+                            st.start_order.push(step_key.to_string());
+                            st.prompts_by_step
+                                .insert(step_key.to_string(), prompt.clone());
+                            st.workspaces_by_step
+                                .insert(step_key.to_string(), params.workspace_path.clone());
+                        }
+                        let (lock, cvar) = &*self.pair;
+                        let mut count = lock.lock().unwrap();
+                        *count += 1;
+                        if *count >= 2 {
+                            cvar.notify_all();
+                        } else {
+                            let (guard, timeout) = cvar
+                                .wait_timeout_while(count, Duration::from_secs(2), |c| *c < 2)
+                                .unwrap();
+                            assert!(
+                                !timeout.timed_out(),
+                                "branches A and B did not run concurrently within 2s"
+                            );
+                            drop(guard);
+                        }
+                        let file_name = if step_key == "a" { "a.txt" } else { "b.txt" };
+                        std::fs::write(
+                            PathBuf::from(&params.workspace_path).join(file_name),
+                            format!("from-{step_key}\n"),
+                        )
+                        .unwrap();
+                        let mut st = self.state.lock().unwrap();
+                        st.active_ab = st.active_ab.saturating_sub(1);
+                        st.finish_order.push(step_key.to_string());
+                    } else if step_key == "c" {
+                        let mut st = self.state.lock().unwrap();
+                        st.start_order.push("c".to_string());
+                        st.prompts_by_step.insert("c".to_string(), prompt.clone());
+                        st.workspaces_by_step
+                            .insert("c".to_string(), params.workspace_path.clone());
+                        st.c_saw_ab_done = st.finish_order.iter().any(|x| x == "a")
+                            && st.finish_order.iter().any(|x| x == "b");
+                        drop(st);
+                        std::fs::write(
+                            PathBuf::from(&params.workspace_path).join("c.txt"),
+                            "from-c\n",
+                        )
+                        .unwrap();
+                        self.state
+                            .lock()
+                            .unwrap()
+                            .finish_order
+                            .push("c".to_string());
+                    }
+                }
+                DagMockMode::FailAHealthB => {
+                    if step_key == "a" {
+                        self.state.lock().unwrap().start_order.push("a".to_string());
+                        if let Some(tx) = self.fail_a_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        return Err(WorkflowError::RunnerUnavailable("boom on A".to_string()));
+                    }
+                    if step_key == "b" {
+                        self.state.lock().unwrap().start_order.push("b".to_string());
+                        if let Some(rx) = self.fail_a_rx.lock().unwrap().take() {
+                            let _ = rx.recv_timeout(Duration::from_secs(2));
+                        }
+                        std::fs::write(
+                            PathBuf::from(&params.workspace_path).join("b.txt"),
+                            "healthy-b\n",
+                        )
+                        .unwrap();
+                        self.state
+                            .lock()
+                            .unwrap()
+                            .finish_order
+                            .push("b".to_string());
+                    }
+                    if step_key == "c" {
+                        self.state.lock().unwrap().start_order.push("c".to_string());
+                        return Err(WorkflowError::RunnerUnavailable(
+                            "C must never run after A failed".to_string(),
+                        ));
+                    }
+                }
+                DagMockMode::ConfirmGate => {
+                    let file_name = if step_key == "a" { "a.txt" } else { "b.txt" };
+                    std::fs::write(
+                        PathBuf::from(&params.workspace_path).join(file_name),
+                        format!("from-{step_key}\n"),
+                    )
+                    .unwrap();
+                    let mut st = self.state.lock().unwrap();
+                    st.workspaces_by_step
+                        .insert(step_key.to_string(), params.workspace_path.clone());
+                    st.prompts_by_step
+                        .insert(step_key.to_string(), prompt.clone());
+                }
+            }
+
+            let workspace_path = params.workspace_path;
+            assert!(
+                workspace_path != self.repo_root || step_key == "other",
+                "isolated DAG step ran directly inside primary repo root"
+            );
+            let mut st = self.state.lock().unwrap();
+            let seq = st.next_seq;
+            st.next_seq += 1;
+            let sid = format!("dag-sess-{seq}");
+            let output = format!("output-from-{}", step_key.to_ascii_uppercase());
+            st.outputs.insert(sid.clone(), output.clone());
+            st.sessions.insert(
+                sid.clone(),
+                WorkflowSessionRef {
+                    id: sid.clone(),
+                    workspace_path,
+                    project_name: "dag-repo".into(),
+                    title: params.session_title.unwrap_or_default(),
+                    summary: output,
+                    agent_type: params.agent_type,
+                    status: SessionStatus::Idle,
+                    is_local_busy: false,
+                    ..Default::default()
+                },
+            );
+            Ok(sid)
+        }
+
+        fn send_prompt(&self, _params: WorkflowSendPromptParams) -> Result<(), WorkflowError> {
+            Err(WorkflowError::RunnerUnavailable(
+                "worktree_isolated steps must force WorkflowSessionMode::New".to_string(),
+            ))
+        }
+
+        fn stop_session(&self, _session_id: &str) -> bool {
+            true
+        }
+    }
+
+    fn make_dag_engine(
+        env: &TestEnv,
+        runner: Arc<dyn WorkflowSessionRunner>,
+        notifier: Arc<FakeNotifier>,
+    ) -> WorkflowEngine {
+        WorkflowEngine::new(WorkflowEngineConfig {
+            paths: env.paths.clone(),
+            settings_store: Some(Arc::clone(&env.store)),
+            runner: Some(runner),
+            notifier: Some(notifier),
+            node_id: String::new(),
+        })
+    }
+
+    #[test]
+    fn test_dag_run_executes_independent_branches_concurrently_before_join() {
+        let env = TestEnv::new("dag-parallel-join");
+        let repo = TempGitRepo::new("parallel-join");
+        let repo_path = repo.path().to_string_lossy().to_string();
+        let runner = Arc::new(DagMockRunner::new(
+            repo_path.clone(),
+            DagMockMode::ParallelJoin,
+        ));
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_dag_engine(&env, runner.clone(), notifier);
+
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Parallel DAG".into(),
+                    workspace_path: repo_path.clone(),
+                    execution_policy: crate::workflow::ExecutionPolicy {
+                        max_concurrency: 3,
+                        evaluate_commands: vec![
+                            "test -f a.txt && test -f b.txt && test -f c.txt".into(),
+                        ],
+                        enable_ai_review: false,
+                        ..Default::default()
+                    },
+                    steps: vec![
+                        WorkflowStepSpec {
+                            id: "a".into(),
+                            title: "Branch A".into(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "TASK_A".into(),
+                            session_mode: Some(WorkflowSessionMode::Continue),
+                            worktree_isolated: true,
+                            ..Default::default()
+                        },
+                        WorkflowStepSpec {
+                            id: "b".into(),
+                            title: "Branch B".into(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "TASK_B".into(),
+                            session_mode: Some(WorkflowSessionMode::Continue),
+                            worktree_isolated: true,
+                            ..Default::default()
+                        },
+                        WorkflowStepSpec {
+                            id: "c".into(),
+                            title: "Join C".into(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "TASK_C\n{{prev_output}}".into(),
+                            session_mode: Some(WorkflowSessionMode::Continue),
+                            depends_on: vec!["a".into(), "b".into()],
+                            worktree_isolated: true,
+                            ..Default::default()
+                        },
+                        WorkflowStepSpec {
+                            id: "eval".into(),
+                            title: "Evaluate".into(),
+                            kind: WorkflowStepKind::EvaluateResult,
+                            depends_on: vec!["c".into()],
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+
+        engine.wait_dispatches_for_test();
+        let final_run = engine.get_run(&run.id).unwrap();
+        assert_eq!(final_run.status, WorkflowRunStatus::Completed);
+        assert!(
+            final_run
+                .steps
+                .iter()
+                .all(|s| s.status == WorkflowStepStatus::Completed)
+        );
+        assert!(final_run.steps[0].merged_into_feature);
+        assert!(final_run.steps[1].merged_into_feature);
+        assert!(final_run.steps[2].merged_into_feature);
+        assert!(!final_run.feature_branch.is_empty());
+        assert_eq!(final_run.base_branch, "main");
+        assert!(
+            final_run.evaluation_report.contains("[PASS]"),
+            "expected PASS in evaluation report, got: {}",
+            final_run.evaluation_report
+        );
+
+        let st = runner.state.lock().unwrap();
+        assert!(
+            st.max_active_ab >= 2,
+            "expected A and B to overlap concurrently"
+        );
+        assert!(
+            st.c_saw_ab_done,
+            "C must start only after A and B completed"
+        );
+        let c_prompt = st.prompts_by_step.get("c").unwrap();
+        assert!(c_prompt.contains("output-from-A"), "c_prompt={c_prompt}");
+        assert!(c_prompt.contains("output-from-B"), "c_prompt={c_prompt}");
+        let ws_a = st.workspaces_by_step.get("a").unwrap();
+        let ws_b = st.workspaces_by_step.get("b").unwrap();
+        assert_ne!(ws_a, ws_b, "parallel branches must use separate worktrees");
+        drop(st);
+
+        // Primary repo root must remain clean on main without a.txt/b.txt/c.txt.
+        let (branch, dirty) = crate::worktree::current_branch_and_dirty(&repo.path()).unwrap();
+        assert_eq!(branch, "main");
+        assert!(!dirty);
+        assert!(!repo.path().join("a.txt").exists());
+        assert!(!repo.path().join("b.txt").exists());
+        assert!(!repo.path().join("c.txt").exists());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn test_dag_run_continue_independent_finishes_healthy_branch_then_pauses() {
+        let env = TestEnv::new("dag-continue-independent");
+        let repo = TempGitRepo::new("continue-independent");
+        let repo_path = repo.path().to_string_lossy().to_string();
+        let runner = Arc::new(DagMockRunner::new(
+            repo_path.clone(),
+            DagMockMode::FailAHealthB,
+        ));
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_dag_engine(&env, runner.clone(), notifier);
+
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Continue Independent DAG".into(),
+                    workspace_path: repo_path,
+                    execution_policy: crate::workflow::ExecutionPolicy {
+                        autonomy_level: crate::workflow::AutonomyLevel::Bounded,
+                        failure_policy: crate::workflow::FailurePolicy::ContinueIndependent,
+                        max_concurrency: 2,
+                        max_retries_per_step: 0,
+                        enable_ai_review: false,
+                        ..Default::default()
+                    },
+                    steps: vec![
+                        WorkflowStepSpec {
+                            id: "a".into(),
+                            title: "Failing A".into(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "TASK_A".into(),
+                            worktree_isolated: true,
+                            ..Default::default()
+                        },
+                        WorkflowStepSpec {
+                            id: "b".into(),
+                            title: "Healthy B".into(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "TASK_B".into(),
+                            worktree_isolated: true,
+                            ..Default::default()
+                        },
+                        WorkflowStepSpec {
+                            id: "c".into(),
+                            title: "Blocked C".into(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "TASK_C".into(),
+                            depends_on: vec!["a".into()],
+                            worktree_isolated: true,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+
+        engine.wait_dispatches_for_test();
+        let final_run = engine.get_run(&run.id).unwrap();
+        assert_eq!(final_run.status, WorkflowRunStatus::Paused);
+        assert_eq!(final_run.steps[0].status, WorkflowStepStatus::Failed);
+        assert_eq!(final_run.steps[1].status, WorkflowStepStatus::Completed);
+        assert!(final_run.steps[1].merged_into_feature);
+        assert_eq!(final_run.steps[2].status, WorkflowStepStatus::Skipped);
+        assert!(
+            final_run.supervisor_events.iter().any(|e| e.step_id == "a"
+                && e.kind == crate::workflow::SupervisorEventKind::PauseForUser),
+            "expected PauseForUser supervisor event for step a, got {:?}",
+            final_run.supervisor_events
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn test_dag_run_confirm_mode_merges_only_after_checkpoint_approval() {
+        let env = TestEnv::new("dag-confirm-gate");
+        let repo = TempGitRepo::new("confirm-gate");
+        let repo_path = repo.path().to_string_lossy().to_string();
+        let runner = Arc::new(DagMockRunner::new(
+            repo_path.clone(),
+            DagMockMode::ConfirmGate,
+        ));
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_dag_engine(&env, runner, notifier);
+
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Confirm DAG".into(),
+                    workspace_path: repo_path.clone(),
+                    execution_policy: crate::workflow::ExecutionPolicy {
+                        max_concurrency: 2,
+                        enable_ai_review: false,
+                        ..Default::default()
+                    },
+                    steps: vec![
+                        WorkflowStepSpec {
+                            id: "a".into(),
+                            title: "Step A".into(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "TASK_A".into(),
+                            worktree_isolated: true,
+                            ..Default::default()
+                        },
+                        WorkflowStepSpec {
+                            id: "a_cp".into(),
+                            title: "Approve A".into(),
+                            kind: WorkflowStepKind::Checkpoint,
+                            depends_on: vec!["a".into()],
+                            ..Default::default()
+                        },
+                        WorkflowStepSpec {
+                            id: "b".into(),
+                            title: "Step B".into(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "TASK_B".into(),
+                            depends_on: vec!["a_cp".into()],
+                            worktree_isolated: true,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+
+        engine.wait_dispatches_for_test();
+        let waiting = engine.get_run(&run.id).unwrap();
+        assert_eq!(waiting.status, WorkflowRunStatus::WaitingCheckpoint);
+        assert_eq!(waiting.steps[0].status, WorkflowStepStatus::Completed);
+        assert!(!waiting.steps[0].merged_into_feature);
+        assert_eq!(waiting.steps[1].status, WorkflowStepStatus::Waiting);
+        assert_eq!(waiting.steps[2].status, WorkflowStepStatus::Pending);
+
+        let integration_path = integration_worktree_path(&repo_path, &run.id).unwrap();
+        assert!(
+            !integration_path.join("a.txt").exists(),
+            "a.txt must not be merged into integration worktree before checkpoint approval"
+        );
+
+        engine
+            .decide_checkpoint(
+                &run.id,
+                CheckpointDecisionInput {
+                    action: CheckpointDecisionAction::Continue,
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        engine.wait_dispatches_for_test();
+
+        let done = engine.get_run(&run.id).unwrap();
+        assert_eq!(done.status, WorkflowRunStatus::Completed);
+        assert!(done.steps[0].merged_into_feature);
+        assert_eq!(done.steps[1].status, WorkflowStepStatus::Completed);
+        assert_eq!(done.steps[2].status, WorkflowStepStatus::Completed);
+        assert!(done.steps[2].merged_into_feature);
+        assert!(integration_path.join("a.txt").exists());
+        assert!(integration_path.join("b.txt").exists());
         engine.shutdown();
     }
 }

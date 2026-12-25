@@ -313,6 +313,8 @@ pub fn compile_feature_run(
         input_title: feature.title.clone(),
         input_description: feature.requirement.clone(),
         steps,
+        execution_policy: feature.execution_policy.clone(),
+        feature_branch: feature.feature_branch.clone(),
         ..Default::default()
     })
 }
