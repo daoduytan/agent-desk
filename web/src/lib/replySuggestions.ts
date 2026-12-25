@@ -12,6 +12,7 @@ export interface ReplySuggestionVisibilityInput {
   hasAttachedWorkflow: boolean;
   readyAttachmentCount: number;
   voiceListening: boolean;
+  pickerOpen?: boolean;
   messageKey: string;
   dismissedMessageKey: string;
   result: ReplySuggestionResult | null;
@@ -42,6 +43,7 @@ export function shouldShowReplySuggestions(
       !input.hasAttachedWorkflow &&
       input.readyAttachmentCount === 0 &&
       !input.voiceListening &&
+      !input.pickerOpen &&
       input.messageKey &&
       input.dismissedMessageKey !== input.messageKey &&
       input.result &&
