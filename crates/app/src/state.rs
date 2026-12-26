@@ -472,6 +472,9 @@ impl SessionWorktreeNudge {
 
     /// Returns a concise single-line Vietnamese nudge message when isolation is suggested.
     pub fn message(&self) -> Option<String> {
+        if !self.should_suggest() {
+            return None;
+        }
         match (self.active_sibling_count, self.workspace_dirty) {
             (n, true) if n > 0 => Some(format!(
                 "Đang có {n} session khác chạy và có thay đổi chưa commit — nên tách worktree"

@@ -1692,6 +1692,110 @@ impl AgentDeskView {
                     ));
                 }
             }
+            if let Some(d) = self.state.new_session_draft.as_ref()
+                && d.branch_source.is_none()
+                && d.parent_session_id.is_none()
+                && !d.submitting
+            {
+                let isolate = d.isolate_worktree;
+                let nudge_msg = if isolate {
+                    None
+                } else {
+                    self.state.worktree_nudge_for_draft().message()
+                };
+                let (bg, border, fg) = if isolate {
+                    (
+                        p.status_positive_surface,
+                        p.status_positive,
+                        p.status_positive_ink,
+                    )
+                } else {
+                    (p.bg_raised, p.border_hairline, p.text_secondary)
+                };
+                let mut bar = div()
+                    .w_full()
+                    .px(px(16.0))
+                    .pb(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("draft-isolate-worktree-toggle")
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(border)
+                            .bg(bg)
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                if let Some(draft) = this.state.new_session_draft.as_mut() {
+                                    draft.isolate_worktree = !draft.isolate_worktree;
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon(IconName::GitBranch, fg, px(12.0)))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child(if isolate {
+                                        "Tách worktree: Bật"
+                                    } else {
+                                        "Tách worktree"
+                                    }),
+                            ),
+                    );
+                if isolate {
+                    bar = bar.child(
+                        div()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(p.text_muted)
+                            .child("Tạo branch mới ad/session-… trong .worktrees/"),
+                    );
+                } else if let Some(msg) = nudge_msg {
+                    bar = bar
+                        .child(
+                            div()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(p.accent_amber_ink)
+                                .child(msg),
+                        )
+                        .child(
+                            div()
+                                .id("draft-isolate-worktree-nudge-enable")
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(p.accent_amber)
+                                .bg(p.accent_amber_surface)
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.accent_amber_ink)
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    if let Some(draft) = this.state.new_session_draft.as_mut() {
+                                        draft.isolate_worktree = true;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Bật"),
+                        );
+                }
+                col = col.child(bar);
+            }
             col = col.child(self.render_composer_bar(composer_pane_width, window, cx));
             col.on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.handle_external_file_drop(paths.paths(), cx);
@@ -3554,6 +3658,33 @@ impl AgentDeskView {
                                     .opacity(0.65),
                             ),
                     )
+                    .when_some(sess.worktree.as_ref(), |el, wt| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(220.0))
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(p.border_hairline)
+                                .bg(p.bg_raised)
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    icon(IconName::GitBranch, p.text_muted, px(11.0))
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_secondary)
+                                        .child(wt.worktree_branch.clone()),
+                                ),
+                        )
+                    })
             };
 
             let parent_sid = sess.parent_session_id.trim();

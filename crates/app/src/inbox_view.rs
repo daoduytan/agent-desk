@@ -2557,6 +2557,31 @@ impl AgentDeskView {
             );
         }
 
+        if let Some(wt) = sess.worktree.as_ref() {
+            meta_left = meta_left.child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(150.0))
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .flex()
+                    .items_center()
+                    .gap(px(3.5))
+                    .child(icon(IconName::GitBranch, p.text_muted, px(10.0)).flex_shrink_0())
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(10.0))
+                            .text_color(p.text_secondary)
+                            .child(wt.worktree_branch.clone()),
+                    ),
+            );
+        }
+
         if let Some(grp) = (!sess.group_id.trim().is_empty())
             .then(|| self.groups_by_id.get(sess.group_id.trim()))
             .flatten()
