@@ -34,8 +34,9 @@ use crate::feature_state::{
     top_bar_feature_indicators,
 };
 use crate::icons::{IconName, agent_logo, icon};
-use crate::state::ChatViewMode;
-use crate::theme::ThemeTokens;
+use crate::sidebar_view::{project_color_name, project_icon_name};
+use crate::state::{ChatViewMode, format_relative_time};
+use crate::theme::{ThemeMode, ThemeTokens, label_color_tokens};
 use crate::ui_kit;
 use crate::view::{AgentDeskView, now_epoch_ms};
 
@@ -118,6 +119,93 @@ fn status_badge(label: impl Into<SharedString>, tone: FeatureTone, p: &ThemeToke
         .font_weight(FontWeight::MEDIUM)
         .text_color(ink)
         .child(label.into())
+}
+
+fn compact_status_pill(label: impl Into<SharedString>, tone: FeatureTone, p: &ThemeTokens) -> Div {
+    let (bg, border, ink) = tone_colors(tone, p);
+    div()
+        .flex_shrink_0()
+        .px(px(6.0))
+        .py(px(1.5))
+        .rounded_full()
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_size(px(10.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(ink)
+        .child(label.into())
+}
+
+/// Computes `(card_bg, accent_bar_color, hover_bg)` for a Column 2 feature row,
+/// matching the session card visual language (`render_session_card_v2`).
+fn feature_card_palette(
+    status: FeatureStatus,
+    is_selected: bool,
+    mode: ThemeMode,
+    p: &ThemeTokens,
+) -> (Rgba, Option<Rgba>, Rgba) {
+    if is_selected {
+        let accent = match status {
+            FeatureStatus::WaitingConfirm | FeatureStatus::Paused | FeatureStatus::SpecReview => {
+                p.accent_amber_ink
+            }
+            FeatureStatus::PlanFailed => p.status_negative_ink,
+            FeatureStatus::Running => p.status_positive,
+            _ => p.accent_primary,
+        };
+        let (bg, hover) = match status {
+            FeatureStatus::WaitingConfirm | FeatureStatus::Paused | FeatureStatus::SpecReview => {
+                (p.accent_amber_surface, p.accent_amber_hover)
+            }
+            FeatureStatus::PlanFailed => (p.status_negative_surface, p.status_negative_surface),
+            _ => match mode {
+                ThemeMode::Light => (p.bg_card, p.bg_card),
+                ThemeMode::Dark => (p.bg_raised, p.bg_raised),
+            },
+        };
+        return (bg, Some(accent), hover);
+    }
+
+    match status {
+        FeatureStatus::Running => (
+            Rgba {
+                a: 0.42,
+                ..p.status_positive_surface
+            },
+            Some(p.status_positive),
+            p.bg_session_hover,
+        ),
+        FeatureStatus::WaitingConfirm | FeatureStatus::Paused | FeatureStatus::SpecReview => (
+            p.accent_amber_surface,
+            Some(p.accent_amber_ink),
+            p.accent_amber_hover,
+        ),
+        FeatureStatus::PlanFailed => (
+            p.status_negative_surface,
+            Some(p.status_negative),
+            Rgba {
+                a: 0.22,
+                ..p.status_negative
+            },
+        ),
+        FeatureStatus::Planning | FeatureStatus::Brainstorming => (
+            Rgba {
+                a: 0.0,
+                ..p.bg_card
+            },
+            Some(p.accent_primary),
+            p.bg_session_hover,
+        ),
+        FeatureStatus::Done | FeatureStatus::Draft | FeatureStatus::Ready => (
+            Rgba {
+                a: 0.0,
+                ..p.bg_card
+            },
+            None,
+            p.bg_session_hover,
+        ),
+    }
 }
 
 fn compact_button(
@@ -1559,16 +1647,12 @@ impl AgentDeskView {
     }
 
     /// Renders Column 3 when [`ChatViewMode::Features`] is active.
-    pub(crate) fn render_features_view(&self, _now_ms: i64, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_features_view(&self, now_ms: i64, cx: &mut Context<Self>) -> Div {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let ui = &self.state.features;
         let (active_path, active_name) = active_project_context(self);
         let filtered = ui.filtered_features(active_path.as_deref(), active_name.as_deref());
         let active_banners = ui.active_banners();
-        let active_count = top_bar_feature_indicators(&ui.features).active_count;
-
-        let header = self.render_features_header(active_count, p, cx);
-        let toolbar = self.render_features_toolbar(filtered.len(), active_name.as_deref(), p, cx);
 
         let mut root = div()
             .relative()
@@ -1586,11 +1670,21 @@ impl AgentDeskView {
                         cx.notify();
                     }
                 }),
-            )
-            .child(header);
+            );
+
+        let master_list = self.render_feature_master_list(&filtered, now_ms, p, cx);
+        let detail_pane = self.render_feature_detail_pane(p, cx);
+
+        let mut col3 = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden();
 
         if ui.offline_unavailable {
-            root = root.child(
+            col3 = col3.child(
                 div()
                     .mx(px(16.0))
                     .mt(px(10.0))
@@ -1611,7 +1705,7 @@ impl AgentDeskView {
         }
 
         if let Some(ref err) = ui.action_error {
-            root = root.child(
+            col3 = col3.child(
                 div()
                     .mx(px(16.0))
                     .mt(px(8.0))
@@ -1650,7 +1744,7 @@ impl AgentDeskView {
         }
 
         if let Some(ref notice) = ui.action_notice {
-            root = root.child(
+            col3 = col3.child(
                 div()
                     .mx(px(16.0))
                     .mt(px(8.0))
@@ -1689,23 +1783,33 @@ impl AgentDeskView {
         }
 
         if !active_banners.is_empty() {
-            root = root.child(self.render_active_feature_banner(&active_banners, p, cx));
+            col3 = col3.child(self.render_active_feature_banner(&active_banners, p, cx));
         }
 
-        root = root.child(toolbar);
-
-        let master_list = self.render_feature_master_list(&filtered, p, cx);
-        let detail_pane = self.render_feature_detail_pane(p, cx);
+        col3 = col3.child(
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(detail_pane),
+        );
 
         let mut columns = div().flex_1().min_h(px(0.0)).w_full().flex().flex_row();
 
         if !ui.sidebar_collapsed {
-            columns = columns.child(self.render_feature_sidebar_pane(p, cx));
+            columns = columns.child(self.render_feature_sidebar_pane(
+                active_path.as_deref(),
+                active_name.as_deref(),
+                p,
+                cx,
+            ));
         }
 
-        columns = columns.child(master_list).child(detail_pane);
+        columns = columns.child(master_list).child(col3);
 
-        let mut root = root.child(columns);
+        root = root.child(columns);
 
         if ui.new_modal_open {
             root = root.child(
@@ -1738,127 +1842,6 @@ impl AgentDeskView {
         }
 
         root
-    }
-
-    fn render_features_header(
-        &self,
-        active_count: usize,
-        p: &ThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let ui = &self.state.features;
-        let subtitle = if ui.offline_unavailable {
-            "Local server offline · read-only".to_string()
-        } else {
-            format!("{} features · {} active", ui.features.len(), active_count)
-        };
-
-        let mut left = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex()
-            .items_center()
-            .gap(px(10.0));
-        if self.state.selected_session_id.is_some() {
-            left = left.child(
-                compact_button("feat-back-to-chat-btn", "← Chat", false, false, false, p).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
-                    }),
-                ),
-            );
-        }
-        left = left.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(1.0))
-                .min_w(px(0.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(icon(IconName::Layers, p.text_secondary, px(15.0)))
-                        .child(
-                            div()
-                                .text_size(px(14.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .child("Features"),
-                        )
-                        .when(active_count > 0, |el| {
-                            el.child(status_badge(
-                                format!("{active_count} active"),
-                                FeatureTone::Positive,
-                                p,
-                            ))
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(p.text_muted)
-                        .truncate()
-                        .child(subtitle),
-                ),
-        );
-
-        let right = div()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .flex_shrink_0()
-            .child(
-                ui_kit::with_tooltip(
-                    ui_kit::icon_button(
-                        "feat-refresh-btn",
-                        IconName::RefreshCw,
-                        px(28.0),
-                        px(14.0),
-                        false,
-                        p,
-                    ),
-                    "Refresh features",
-                    p,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.refresh_features_from_manager(cx);
-                })),
-            )
-            .child(
-                compact_button(
-                    "feat-new-btn",
-                    "+ New Feature",
-                    true,
-                    false,
-                    ui.offline_unavailable,
-                    p,
-                )
-                .when(!ui.offline_unavailable, |btn| {
-                    btn.on_click(cx.listener(|this, _, _, cx| {
-                        if this.state.features.new_modal_open {
-                            this.state.features.new_modal_open = false;
-                            cx.notify();
-                        } else {
-                            this.open_new_feature_panel(cx);
-                        }
-                    }))
-                }),
-            );
-
-        div()
-            .px(px(16.0))
-            .py(px(10.0))
-            .border_b_1()
-            .border_color(p.border_hairline)
-            .bg(p.bg_deep)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(left)
-            .child(right)
     }
 
     fn render_active_feature_banner(
@@ -2049,11 +2032,14 @@ impl AgentDeskView {
 
     fn render_feature_sidebar_pane(
         &self,
+        active_project_path: Option<&str>,
+        active_project_name: Option<&str>,
         p: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let ui = &self.state.features;
         let all_selected = ui.selected_project_name.is_none();
+        let feat_summary = top_bar_feature_indicators(&ui.features);
 
         let projects: Vec<_> = self
             .state
@@ -2065,25 +2051,109 @@ impl AgentDeskView {
 
         let mut col = div()
             .id("feat-sidebar-scroll")
-            .w(px(240.0))
+            .w(px(self.state.shell_layout.sidebar_width))
             .flex_shrink_0()
             .h_full()
             .bg(p.bg_deep)
             .border_r_1()
             .border_color(p.border_hairline)
             .overflow_y_scroll()
-            .px(px(6.0))
-            .py(px(8.0))
+            .overflow_x_hidden()
+            .px(px(10.0))
+            .pt(px(8.0))
+            .pb(px(6.0))
             .flex()
             .flex_col()
-            .child(ui_kit::section_header(
+            .gap(px(2.0));
+
+        if self.state.selected_session_id.is_some() {
+            col = col.child(
+                ui_kit::sidebar_row(
+                    "feat-back-to-chat-btn",
+                    Some(ui_kit::SidebarRowLeading::Icon {
+                        name: IconName::ArrowLeft,
+                        accent: None,
+                    }),
+                    "Back to chat",
+                    None,
+                    false,
+                    None,
+                    p,
+                )
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
+                })),
+            );
+        }
+
+        for filter in FeatureStatusFilter::ALL {
+            let active = ui.status_filter == filter;
+            let count =
+                ui.count_features_for_status(filter, active_project_path, active_project_name);
+            let (label, icon_name) = match filter {
+                FeatureStatusFilter::All => ("All features", IconName::Layers),
+                FeatureStatusFilter::Active => ("Active", IconName::Activity),
+                FeatureStatusFilter::Draft => ("Draft", IconName::Pencil),
+                FeatureStatusFilter::Done => ("Done", IconName::CheckCircle),
+            };
+            let (count_arg, trailing) = if filter == FeatureStatusFilter::Active && count > 0 {
+                let dot_color = if feat_summary.has_waiting_confirm {
+                    p.accent_amber
+                } else if ui.offline_unavailable {
+                    p.text_muted
+                } else {
+                    p.status_positive
+                };
+                (
+                    None,
+                    Some(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(if active { p.text_primary } else { p.text_muted })
+                                    .child(count.to_string()),
+                            )
+                            .into_any_element(),
+                    ),
+                )
+            } else {
+                (Some(count), None)
+            };
+
+            col = col.child(
+                ui_kit::sidebar_row(
+                    gpui::ElementId::Name(format!("feat-filter-status-{}", filter.label()).into()),
+                    Some(ui_kit::SidebarRowLeading::Icon {
+                        name: icon_name,
+                        accent: None,
+                    }),
+                    label,
+                    count_arg,
+                    active,
+                    trailing,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.features.status_filter = filter;
+                    cx.notify();
+                })),
+            );
+        }
+
+        col = col
+            .child(div().mt(px(8.0)).child(ui_kit::section_header(
                 "feat-sidebar-section-projects",
                 "Projects",
                 false,
                 Some(SharedString::from(projects.len().to_string())),
                 None,
                 p,
-            ))
+            )))
             .child(
                 ui_kit::sidebar_row(
                     "feat-sidebar-proj-all",
@@ -2139,59 +2209,6 @@ impl AgentDeskView {
         }
 
         col
-    }
-
-    fn render_features_toolbar(
-        &self,
-        visible_count: usize,
-        _active_project_name: Option<&str>,
-        p: &ThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let ui = &self.state.features;
-
-        let mut status_group = div()
-            .flex()
-            .items_center()
-            .gap(px(2.0))
-            .p(px(2.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(p.border_hairline)
-            .bg(p.bg_raised);
-        for filter in FeatureStatusFilter::ALL {
-            let active = ui.status_filter == filter;
-            status_group = status_group.child(
-                segment_chip(
-                    gpui::ElementId::Name(format!("feat-filter-status-{}", filter.label()).into()),
-                    filter.label(),
-                    active,
-                    p,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.features.status_filter = filter;
-                    cx.notify();
-                })),
-            );
-        }
-
-        div()
-            .px(px(16.0))
-            .py(px(8.0))
-            .border_b_1()
-            .border_color(p.border_hairline)
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(status_group)
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(p.text_muted)
-                    .child(format!("{visible_count} shown")),
-            )
     }
 
     fn render_agent_picker_menu<F>(
@@ -2768,27 +2785,127 @@ impl AgentDeskView {
     fn render_feature_master_list(
         &self,
         filtered: &[&FeatureView],
+        now_ms: i64,
         p: &ThemeTokens,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let selected_id = self.state.features.selected_feature_id.as_deref();
+    ) -> Div {
+        let ui = &self.state.features;
+        let selected_id = ui.selected_feature_id.as_deref();
+        let mode = self.state.theme.mode;
+
+        let (header_title, header_icon) = match ui.status_filter {
+            FeatureStatusFilter::All => ("All features", IconName::Layers),
+            FeatureStatusFilter::Active => ("Active", IconName::Activity),
+            FeatureStatusFilter::Draft => ("Draft", IconName::Pencil),
+            FeatureStatusFilter::Done => ("Done", IconName::CheckCircle),
+        };
+        let header_title = ui
+            .selected_project_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|proj| proj.trim().to_string())
+            .unwrap_or_else(|| header_title.to_string());
+
+        let refresh_btn = ui_kit::with_tooltip(
+            ui_kit::icon_button(
+                "feat-refresh-btn",
+                IconName::RefreshCw,
+                px(28.0),
+                px(14.0),
+                false,
+                p,
+            ),
+            "Refresh features",
+            p,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.refresh_features_from_manager(cx);
+        }));
+
+        let new_btn = ui_kit::with_tooltip(
+            ui_kit::icon_button(
+                "feat-new-btn",
+                IconName::Plus,
+                px(28.0),
+                px(16.0),
+                ui.new_modal_open,
+                p,
+            ),
+            if ui.offline_unavailable {
+                "New feature (offline)"
+            } else {
+                "New feature"
+            },
+            p,
+        )
+        .when(!ui.offline_unavailable, |btn| {
+            btn.on_click(cx.listener(|this, _, _, cx| {
+                if this.state.features.new_modal_open {
+                    this.state.features.new_modal_open = false;
+                    cx.notify();
+                } else {
+                    this.open_new_feature_panel(cx);
+                }
+            }))
+        });
+
+        let header = div()
+            .h(px(50.0))
+            .px(px(12.0))
+            .border_b_1()
+            .border_color(p.border_hairline)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon(header_icon, p.text_muted, px(14.0)).flex_shrink_0())
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(header_title),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.5))
+                            .text_color(p.text_muted)
+                            .child(format!("{}", filtered.len())),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_shrink_0()
+                    .child(refresh_btn)
+                    .child(new_btn),
+            );
+
         let mut list = div()
             .id("feat-master-scroll")
-            .w(px(FEATURE_LIST_WIDTH_PX))
-            .flex_shrink_0()
-            .h_full()
-            .border_r_1()
-            .border_color(p.border_hairline)
-            .bg(p.bg_session_list)
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
             .overflow_y_scroll()
             .track_scroll(&self.feat_list_scroll)
-            .p(px(10.0))
             .flex()
-            .flex_col()
-            .gap(px(6.0));
+            .flex_col();
 
         if filtered.is_empty() {
-            list = list.child(
+            list = list.p(px(10.0)).child(
                 div()
                     .p(px(14.0))
                     .rounded(px(8.0))
@@ -2799,125 +2916,258 @@ impl AgentDeskView {
                     .text_color(p.text_muted)
                     .child("No features match the current filters."),
             );
-            return list;
+            return div()
+                .w(px(FEATURE_LIST_WIDTH_PX))
+                .flex_shrink_0()
+                .h_full()
+                .border_r_1()
+                .border_color(p.border_hairline)
+                .bg(p.bg_session_list)
+                .flex()
+                .flex_col()
+                .child(header)
+                .child(list);
         }
 
         for view in filtered {
             let fid = view.feature.id.clone();
             let selected = selected_id == Some(fid.as_str());
             let tone = feature_status_tone(view.progress.status);
-            let progress_text = format_progress_summary(
-                view.progress.done_tasks,
-                view.progress.total_tasks,
-                view.progress.percent,
-            );
-            let project_label = if view.feature.project_name.trim().is_empty() {
-                "Unknown project".to_string()
-            } else {
-                view.feature.project_name.trim().to_string()
-            };
+            let (card_bg, accent_bar_color, hover_bg) =
+                feature_card_palette(view.progress.status, selected, mode, p);
+            let rel_time = format_relative_time(view.feature.updated_at_ms, now_ms);
+            let emphasize_title = selected || view.progress.status.is_active();
 
-            let subtitle = view
+            // Row 1: title (left, truncated) + relative time (right, matching session cards).
+            let mut top_row = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .w_full()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(13.0))
+                        .line_height(px(18.0))
+                        .font_weight(if emphasize_title {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(p.text_primary)
+                        .child(view.feature.title.clone()),
+                );
+            if !rel_time.is_empty() {
+                top_row = top_row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .line_height(px(16.0))
+                        .text_color(if selected {
+                            p.text_secondary
+                        } else {
+                            p.text_muted
+                        })
+                        .child(rel_time),
+                );
+            }
+
+            // Row 2 (optional): active task summary line matching session activity row.
+            let current_task_line = view
                 .progress
                 .current_task_title
                 .as_deref()
+                .map(str::trim)
                 .filter(|s| !s.is_empty() && view.progress.status.is_active())
-                .map(|t| format!("Current: {t}"))
-                .unwrap_or(project_label.clone());
+                .map(|t| {
+                    let is_running = view.progress.status == FeatureStatus::Running;
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .w_full()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .child(ui_kit::status_dot(
+                            if is_running {
+                                p.status_positive
+                            } else {
+                                p.accent_amber
+                            },
+                            px(6.0),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(if is_running {
+                                    p.status_positive_ink
+                                } else {
+                                    p.text_muted
+                                })
+                                .child(t.to_string()),
+                        )
+                });
 
-            list = list.child(
-                div()
-                    .id(gpui::ElementId::Name(format!("feat-card-{fid}").into()))
-                    .px(px(11.0))
-                    .py(px(9.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(if selected {
-                        p.accent_primary
-                    } else {
-                        Rgba {
-                            r: 0.0,
-                            g: 0.0,
-                            b: 0.0,
-                            a: 0.0,
+            // Row 3: meta row matching session card (agent logo + project chip on left; progress + status pill on right).
+            let mut meta_left = div()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .child(agent_logo(
+                            &view.feature.default_agent,
+                            p.text_secondary,
+                            px(13.0),
+                        )),
+                );
+
+            let proj = view.feature.project_name.trim();
+            if ui.selected_project_name.is_none() && !proj.is_empty() {
+                let proj_icon = project_icon_name(&self.state.project_appearance, proj);
+                let (p_bg, p_border, p_ink, p_dot) =
+                    match project_color_name(&self.state.project_appearance, proj) {
+                        Some(c) => {
+                            let tok = label_color_tokens(c, mode);
+                            (tok.bg, tok.border, tok.ink, tok.dot)
                         }
-                    })
-                    .bg(if selected {
-                        p.bg_card
-                    } else {
-                        Rgba {
-                            r: 0.0,
-                            g: 0.0,
-                            b: 0.0,
-                            a: 0.0,
-                        }
-                    })
-                    .hover(move |s| s.bg(p.bg_card))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.features.select_feature(fid.clone());
-                        this.state.features.pending_delete_feature_id = None;
-                        this.state.features.close_task_editor();
-                        this.state.features.close_menu();
-                        this.sync_feature_checkpoint_note_input(cx);
-                        this.refresh_selected_feature_meta(cx);
-                        cx.notify();
-                    }))
-                    .child(
+                        None => (
+                            p.bg_raised,
+                            p.border_hairline,
+                            p.text_secondary,
+                            p.text_muted,
+                        ),
+                    };
+                meta_left = meta_left.child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w(px(132.0))
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(p_border)
+                        .bg(p_bg)
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(icon(proj_icon, p_dot, px(11.0)).flex_shrink_0())
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(10.0))
+                                .text_color(p_ink)
+                                .child(proj.to_string()),
+                        ),
+                );
+            }
+
+            let meta_trailing = div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .flex_shrink_0()
+                .when(view.progress.total_tasks > 0, |el| {
+                    el.child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .text_size(px(12.5))
-                                    .font_weight(if selected {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if selected {
-                                        p.text_primary
-                                    } else {
-                                        p.text_secondary
-                                    })
-                                    .truncate()
-                                    .child(view.feature.title.clone()),
-                            )
-                            .child(status_badge(
-                                feature_status_label(view.progress.status),
-                                tone,
-                                p,
+                            .flex_shrink_0()
+                            .font_family("Menlo")
+                            .text_size(px(10.0))
+                            .text_color(p.text_muted)
+                            .child(format!(
+                                "{}/{}",
+                                view.progress.done_tasks, view.progress.total_tasks
                             )),
                     )
-                    .child(
+                })
+                .child(compact_status_pill(
+                    feature_status_label(view.progress.status),
+                    tone,
+                    p,
+                ));
+
+            let meta_row = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .w_full()
+                .child(meta_left)
+                .child(meta_trailing);
+
+            let mut card = div()
+                .id(gpui::ElementId::Name(format!("feat-card-{fid}").into()))
+                .relative()
+                .overflow_hidden()
+                .w_full()
+                .px(px(14.0))
+                .py(px(12.0))
+                .border_b_1()
+                .border_color(p.border_hairline)
+                .bg(card_bg)
+                .hover(move |s| s.bg(hover_bg))
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .when_some(accent_bar_color, |el, bar_color| {
+                    el.child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .text_size(px(11.0))
-                            .text_color(p.text_muted)
-                            .child(div().flex_1().min_w(px(0.0)).truncate().child(subtitle))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family("Menlo")
-                                    .text_size(px(10.5))
-                                    .child(progress_text),
-                            ),
+                            .absolute()
+                            .top(px(0.0))
+                            .bottom(px(0.0))
+                            .left(px(0.0))
+                            .w(px(3.0))
+                            .bg(bar_color),
                     )
-                    .child(progress_bar(view.progress.percent, tone, p)),
-            );
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.features.select_feature(fid.clone());
+                    this.state.features.pending_delete_feature_id = None;
+                    this.state.features.close_task_editor();
+                    this.state.features.close_menu();
+                    this.sync_feature_checkpoint_note_input(cx);
+                    this.refresh_selected_feature_meta(cx);
+                    cx.notify();
+                }))
+                .child(top_row)
+                .when_some(current_task_line, |el, line| el.child(line))
+                .child(meta_row);
+
+            if view.progress.total_tasks > 0 {
+                card = card.child(div().pt(px(2.0)).w_full().child(progress_bar(
+                    view.progress.percent,
+                    tone,
+                    p,
+                )));
+            }
+
+            list = list.child(card);
         }
 
-        list
+        div()
+            .w(px(FEATURE_LIST_WIDTH_PX))
+            .flex_shrink_0()
+            .h_full()
+            .border_r_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_session_list)
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(list)
     }
 
     fn render_feature_detail_pane(

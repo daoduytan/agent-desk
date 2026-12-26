@@ -689,7 +689,20 @@ impl FeatureUiState {
             .count()
     }
 
-    pub fn filtered_features(
+    /// Counts features matching `filter` within the active project scope.
+    pub fn count_features_for_status(
+        &self,
+        filter: FeatureStatusFilter,
+        active_project_path: Option<&str>,
+        active_project_name: Option<&str>,
+    ) -> usize {
+        self.features_in_project_scope(active_project_path, active_project_name)
+            .into_iter()
+            .filter(|view| filter.matches(view.progress.status))
+            .count()
+    }
+
+    fn features_in_project_scope(
         &self,
         active_project_path: Option<&str>,
         active_project_name: Option<&str>,
@@ -710,7 +723,6 @@ impl FeatureUiState {
 
         self.features
             .iter()
-            .filter(|view| self.status_filter.matches(view.progress.status))
             .filter(|view| {
                 if let Some(ref sel_name) = norm_selected_name {
                     matches_active_project(
@@ -731,6 +743,17 @@ impl FeatureUiState {
                     }
                 }
             })
+            .collect()
+    }
+
+    pub fn filtered_features(
+        &self,
+        active_project_path: Option<&str>,
+        active_project_name: Option<&str>,
+    ) -> Vec<&FeatureView> {
+        self.features_in_project_scope(active_project_path, active_project_name)
+            .into_iter()
+            .filter(|view| self.status_filter.matches(view.progress.status))
             .collect()
     }
 
@@ -2428,5 +2451,60 @@ mod tests {
         assert!(body.contains("- [x] Task A"));
         assert!(body.contains("- [ ] Task B"));
         assert!(body.contains("[PASS] cargo test"));
+    }
+
+    #[test]
+    fn count_features_for_status_respects_selected_project_scope() {
+        let mut ui = FeatureUiState {
+            features: vec![
+                make_view("f1", "Alpha", false, vec![], "", None, 100),
+                make_view(
+                    "f2",
+                    "Alpha",
+                    true,
+                    vec![make_task("t1", "Task 1", FeatureTaskStatus::Doing, 0, "")],
+                    "run-1",
+                    Some(WorkflowRunStatus::Running),
+                    200,
+                ),
+                make_view(
+                    "f3",
+                    "Beta",
+                    true,
+                    vec![make_task("t2", "Task 2", FeatureTaskStatus::Done, 0, "")],
+                    "",
+                    None,
+                    300,
+                ),
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            ui.count_features_for_status(FeatureStatusFilter::All, None, None),
+            3
+        );
+        assert_eq!(
+            ui.count_features_for_status(FeatureStatusFilter::Active, None, None),
+            1
+        );
+        assert_eq!(
+            ui.count_features_for_status(FeatureStatusFilter::Draft, None, None),
+            1
+        );
+        assert_eq!(
+            ui.count_features_for_status(FeatureStatusFilter::Done, None, None),
+            1
+        );
+
+        ui.selected_project_name = Some("Alpha".to_string());
+        assert_eq!(
+            ui.count_features_for_status(FeatureStatusFilter::All, None, None),
+            2
+        );
+        assert_eq!(
+            ui.count_features_for_status(FeatureStatusFilter::Done, None, None),
+            0
+        );
     }
 }
