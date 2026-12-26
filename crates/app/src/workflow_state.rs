@@ -4439,6 +4439,7 @@ mod tests {
             group_name: Some("Group 1".into()),
             branch_source: None,
             agent_type: AgentType::Antigravity,
+            ..NewSessionDraft::default()
         });
 
         let target = state
