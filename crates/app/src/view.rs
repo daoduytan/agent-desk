@@ -21577,8 +21577,7 @@ impl Render for AgentDeskView {
         let col3: AnyElement = if self.state.chat_view_mode == ChatViewMode::Workflows {
             self.render_workflows_view(now_ms, cx).into_any_element()
         } else if self.state.chat_view_mode == ChatViewMode::PullRequests {
-            self.render_pull_requests_view(sidebar_w, inbox_w, &surfaces, cx)
-                .into_any_element()
+            self.render_pull_requests_view(cx).into_any_element()
         } else if self.state.chat_view_mode == ChatViewMode::Extensions {
             self.render_extensions_view(cx).into_any_element()
         } else if self.state.chat_view_mode == ChatViewMode::Features {

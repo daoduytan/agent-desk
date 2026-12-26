@@ -2562,7 +2562,7 @@ impl AgentDeskView {
                 format!("Worktree: {}", wt.worktree_path)
             } else {
                 format!(
-                    "Base branch: {}\nWorktree: {}",
+                    "Base branch: {} · Worktree: {}",
                     wt.base_branch, wt.worktree_path
                 )
             };
