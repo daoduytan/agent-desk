@@ -63,11 +63,10 @@ use agent_desk_core::metadata::{
 };
 use agent_desk_core::model_catalog::{AgentModelCatalog, save_cached_model_catalog};
 use agent_desk_core::models::{
-    SessionWorktreeInfo,
     AgentType, ChatMessage, CoreError, DirListing, EditorsSnapshot, PROJECT_SOURCE_LOCAL_IMPORT,
     PROJECT_SOURCE_LOCAL_NEW, Project, ProjectCloneJob, PromptAttachment, Session,
-    SessionBranchOrigin, SessionGroup, SessionLabel, SessionStatus, SubagentInfo,
-    WorkspaceSnapshot,
+    SessionBranchOrigin, SessionGroup, SessionLabel, SessionStatus, SessionWorktreeInfo,
+    SubagentInfo, WorkspaceSnapshot,
 };
 use agent_desk_core::network::AccessEndpoint;
 use agent_desk_core::projectfs::{
@@ -2490,45 +2489,48 @@ async fn create_session(
     };
 
     let original_workspace_path = launch.workspace_path.clone();
-    let prepared_worktree: Option<(PathBuf, agent_desk_core::worktree::WorktreeHandle, SessionWorktreeInfo)> =
-        if isolate_worktree {
-            let repo_root = PathBuf::from(&original_workspace_path);
-            let session_key = agent_desk_core::worktree::generate_session_worktree_key();
-            let repo_root_for_prep = repo_root.clone();
-            let branch_for_prep = requested_worktree_branch.clone();
-            let (handle, base_branch) = tokio::task::spawn_blocking(move || {
-                agent_desk_core::worktree::prepare_session_worktree(
-                    &repo_root_for_prep,
-                    &session_key,
-                    branch_for_prep.as_deref(),
-                )
-            })
-            .await
-            .map_err(|err| {
-                ApiError::with_code(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "git_worktree_unavailable",
-                    format!("worktree preparation task failed: {err}"),
-                )
-            })?
-            .map_err(|err| {
-                ApiError::with_code(
-                    StatusCode::BAD_REQUEST,
-                    "git_worktree_unavailable",
-                    err.to_string(),
-                )
-            })?;
-            let info = SessionWorktreeInfo {
-                repo_root: repo_root.to_string_lossy().into_owned(),
-                worktree_path: handle.path.to_string_lossy().into_owned(),
-                worktree_branch: handle.branch.clone(),
-                base_branch,
-            };
-            launch.workspace_path = info.worktree_path.clone();
-            Some((repo_root, handle, info))
-        } else {
-            None
+    let prepared_worktree: Option<(
+        PathBuf,
+        agent_desk_core::worktree::WorktreeHandle,
+        SessionWorktreeInfo,
+    )> = if isolate_worktree {
+        let repo_root = PathBuf::from(&original_workspace_path);
+        let session_key = agent_desk_core::worktree::generate_session_worktree_key();
+        let repo_root_for_prep = repo_root.clone();
+        let branch_for_prep = requested_worktree_branch.clone();
+        let (handle, base_branch) = tokio::task::spawn_blocking(move || {
+            agent_desk_core::worktree::prepare_session_worktree(
+                &repo_root_for_prep,
+                &session_key,
+                branch_for_prep.as_deref(),
+            )
+        })
+        .await
+        .map_err(|err| {
+            ApiError::with_code(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "git_worktree_unavailable",
+                format!("worktree preparation task failed: {err}"),
+            )
+        })?
+        .map_err(|err| {
+            ApiError::with_code(
+                StatusCode::BAD_REQUEST,
+                "git_worktree_unavailable",
+                err.to_string(),
+            )
+        })?;
+        let info = SessionWorktreeInfo {
+            repo_root: repo_root.to_string_lossy().into_owned(),
+            worktree_path: handle.path.to_string_lossy().into_owned(),
+            worktree_branch: handle.branch.clone(),
+            base_branch,
         };
+        launch.workspace_path = info.worktree_path.clone();
+        Some((repo_root, handle, info))
+    } else {
+        None
+    };
 
     if let Some(hc) = normalized_hidden_context {
         let base_prompt = launch

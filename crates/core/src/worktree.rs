@@ -730,7 +730,9 @@ mod tests {
         assert_eq!(handle.branch, "ad/session-abc12345");
         assert_eq!(
             handle.path,
-            repo.path().join(WORKTREE_DIR_NAME).join("ad-session-abc12345")
+            repo.path()
+                .join(WORKTREE_DIR_NAME)
+                .join("ad-session-abc12345")
         );
         assert!(handle.path.exists());
         let (repo_branch, dirty) = current_branch_and_dirty(repo.path()).unwrap();
@@ -750,10 +752,8 @@ mod tests {
 
     #[test]
     fn prepare_session_worktree_rejects_non_git_dir() {
-        let dir = std::env::temp_dir().join(format!(
-            "ad-non-git-{}",
-            generate_session_worktree_key()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ad-non-git-{}", generate_session_worktree_key()));
         fs::create_dir_all(&dir).unwrap();
         let err = prepare_session_worktree(&dir, "k1", None).unwrap_err();
         let _ = fs::remove_dir_all(&dir);

@@ -1704,7 +1704,10 @@ pub fn get_session_worktree(
 }
 
 /// Removes stored git worktree metadata for `session_id` from `state.db`.
-pub fn clear_session_worktree(store: &SettingsStore, session_id: &str) -> Result<(), MetadataError> {
+pub fn clear_session_worktree(
+    store: &SettingsStore,
+    session_id: &str,
+) -> Result<(), MetadataError> {
     let sid = session_id.trim();
     if sid.is_empty() {
         return Ok(());
