@@ -606,17 +606,25 @@ impl GitForgeManager {
             Err(err) => {
                 let scrubbed = err.scrub_secret(&acc.token);
                 if scrubbed.is_unauthorized() {
-                    {
+                    let changed = {
                         let _persist = lock_unpoisoned(&self.persist_mu);
+                        let mut error_changed = false;
                         if let Ok(Some(mut latest)) = self.store.get_account(&acc.id) {
-                            latest.last_error = scrubbed.to_string();
-                            let _ = self.store.upsert_account(latest);
+                            let next_err = scrubbed.to_string();
+                            if latest.last_error != next_err {
+                                latest.last_error = next_err;
+                                let _ = self.store.upsert_account(latest);
+                                error_changed = true;
+                            }
                         }
-                        lock_unpoisoned(&self.cache)
+                        let newly_marked = lock_unpoisoned(&self.cache)
                             .auth_failed
                             .insert(acc.id.clone());
+                        error_changed || newly_marked
+                    };
+                    if changed {
+                        self.notifier.on_state_changed();
                     }
-                    self.notifier.on_state_changed();
                 } else if let Some(secs) = scrubbed.rate_limit_retry_after_secs() {
                     let wait = Duration::from_secs(secs.max(DEFAULT_RATE_LIMIT_BACKOFF.as_secs()));
                     lock_unpoisoned(&self.cache)
@@ -637,6 +645,7 @@ impl GitForgeManager {
         }
 
         // Clear any stale `last_error` on successful fetch.
+        let mut state_changed = false;
         if !acc.last_error.is_empty() {
             let _persist = lock_unpoisoned(&self.persist_mu);
             if let Ok(Some(mut latest)) = self.store.get_account(&acc.id)
@@ -644,6 +653,7 @@ impl GitForgeManager {
             {
                 latest.last_error.clear();
                 let _ = self.store.upsert_account(latest);
+                state_changed = true;
             }
         }
 
@@ -691,14 +701,21 @@ impl GitForgeManager {
             for item in &open_res.prs {
                 cache_pr_summary_locked(&mut cache, &repo.id, &acc.id, item);
             }
+            let list_changed = cache.open_prs.get(&repo.id) != Some(&open_res.prs);
+            if list_changed {
+                state_changed = true;
+            }
             cache.open_prs.insert(repo.id.clone(), open_res.prs);
             alerts_to_send
         };
 
+        let has_alerts = !alerts.is_empty();
         for alert in alerts {
             self.notifier.on_push(alert);
         }
-        self.notifier.on_state_changed();
+        if state_changed || has_alerts {
+            self.notifier.on_state_changed();
+        }
         Ok(true)
     }
 
@@ -2081,6 +2098,49 @@ mod tests {
         assert_eq!(
             gl_mr.html_url,
             "https://gitlab.example.com/group/demo/-/merge_requests/7"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poll_repo_skips_state_changed_notification_when_open_prs_unchanged() {
+        let (dir, store) = temp_store("poll-no-churn");
+        let notifier = Arc::new(CaptureNotifier::default());
+
+        let transport = MockTransport::new(|req| {
+            if req.url.ends_with("/user") {
+                return Ok(json_resp(200, r#"{"login":"octocat"}"#));
+            }
+            if req.url.contains("/pulls?state=open") {
+                return Ok(json_resp(
+                    200,
+                    r#"[{"number":1,"title":"Stable PR","state":"open","draft":false,"html_url":"https://github.com/acme/one/pull/1","created_at":"2026-12-10T01:00:00Z","updated_at":"2026-12-10T02:00:00Z","user":{"login":"alice"},"head":{"ref":"a","sha":"111"},"base":{"ref":"main","sha":"000"}}]"#,
+                ));
+            }
+            if req.url.contains("/actions/runs") {
+                return Ok(json_resp(200, r#"{"workflow_runs":[]}"#));
+            }
+            Ok(json_resp(404, "{}"))
+        });
+
+        let mgr = GitForgeManager::new(
+            store,
+            transport,
+            Arc::clone(&notifier) as Arc<dyn GitForgeNotifier>,
+            None,
+        );
+        let acc = mgr
+            .add_account(GitProvider::Github, "GH", "", "ghp_tok")
+            .unwrap();
+        let repo = mgr.add_watched_repo(&acc.id, "acme/one", true).unwrap();
+
+        let changes_after_add = notifier.changes.load(Ordering::Relaxed);
+        assert!(mgr.poll_repo(&repo, true).unwrap());
+        assert_eq!(
+            notifier.changes.load(Ordering::Relaxed),
+            changes_after_add,
+            "unchanged poll must not emit on_state_changed"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -103,6 +103,7 @@ export function PullRequestsView({
   const [cherryPickError, setCherryPickError] = useState<string | null>(null);
 
   const lastVisibleRefreshRef = useRef(0);
+  const lastRefreshSignalRef = useRef(refreshSignal);
 
   const loadList = useCallback(
     async (refresh: boolean, silent = false) => {
@@ -139,9 +140,17 @@ export function PullRequestsView({
     }
   }, []);
 
-  // Load list on mount / tab switch / repo filter change (stale-while-revalidate)
+  // Load list on mount / tab switch / repo filter change (stale-while-revalidate).
+  // When triggered by WS `gitForgeUpdated` (`refreshSignal`), read server cache (`refresh=false`)
+  // instead of re-polling upstream to avoid a `refresh=true -> gitForgeUpdated -> refreshSignal++` loop.
   useEffect(() => {
     if (selectedRepoId && selectedNumber) return;
+    const isSignalTriggered = refreshSignal !== lastRefreshSignalRef.current;
+    lastRefreshSignalRef.current = refreshSignal;
+    if (isSignalTriggered) {
+      void loadList(false, true);
+      return;
+    }
     const hasExisting = prs.length > 0;
     void loadList(true, hasExisting);
     // eslint-disable-next-line react-hooks/exhaustive-deps

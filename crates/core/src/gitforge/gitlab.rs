@@ -1127,9 +1127,67 @@ fn extract_gitlab_error_message(body: &[u8], status: u16) -> String {
     }
     let raw = String::from_utf8_lossy(body).trim().to_string();
     if !raw.is_empty() {
+        if let Some(summary) = summarize_html_error(&raw, status) {
+            return summary;
+        }
         return raw;
     }
     format!("GitLab API error (HTTP {status})")
+}
+
+fn summarize_html_error(raw: &str, status: u16) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    if !lower.contains("<!doctype html") && !lower.contains("<html") {
+        return None;
+    }
+    let title = extract_html_tag_text(raw, &lower, "title");
+    let request_id = extract_gitlab_request_id(raw, &lower);
+    let base = title
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("GitLab server error (HTTP {status})"));
+    if let Some(req_id) = request_id {
+        Some(format!("{base} (Request ID: {req_id})"))
+    } else {
+        Some(base)
+    }
+}
+
+fn extract_html_tag_text(raw: &str, lower: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let start_idx = lower.find(&open)?;
+    let after_open = raw.get(start_idx..)?;
+    let gt_rel = after_open.find('>')?;
+    let content_start = start_idx + gt_rel + 1;
+    let end_rel = lower.get(content_start..)?.find(&close)?;
+    let inner = raw.get(content_start..content_start + end_rel)?;
+    let collapsed = inner.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+fn extract_gitlab_request_id(raw: &str, lower: &str) -> Option<String> {
+    let marker = "request id:";
+    let idx = lower.find(marker)?;
+    let rest = raw.get(idx + marker.len()..)?;
+    let rest_lower = rest.to_ascii_lowercase();
+    if let Some(code_start_rel) = rest_lower.find("<code") {
+        let after_code = rest.get(code_start_rel..)?;
+        if let Some(gt_rel) = after_code.find('>') {
+            let val_start = code_start_rel + gt_rel + 1;
+            if let Some(val_end_rel) = rest_lower.get(val_start..)?.find("</code>") {
+                let id = rest.get(val_start..val_start + val_end_rel)?.trim();
+                if !id.is_empty() && id.len() <= 128 {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+    let id = rest
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || c == '<')
+        .next()?
+        .trim();
+    (!id.is_empty() && id.len() <= 128).then_some(id.to_string())
 }
 
 fn next_gitlab_page(
@@ -1905,5 +1963,30 @@ mod tests {
             .unwrap();
         assert_eq!(group_repo.full_name, "org/platform/svc");
         assert!(group_repo.private);
+    }
+
+    #[test]
+    fn extract_gitlab_error_message_summarizes_html_error_page() {
+        let html = br#"<!DOCTYPE html>
+<html>
+<head>
+  <title>Something went wrong (500)</title>
+</head>
+<body>
+  <h1>500: We're sorry, something went wrong on our end</h1>
+  <p>Request ID: <code>01MAQXWMXJCQFDKQFBMJ4RFQYH</code></p>
+</body>
+</html>"#;
+        let msg = extract_gitlab_error_message(html, 500);
+        assert_eq!(
+            msg,
+            "Something went wrong (500) (Request ID: 01MAQXWMXJCQFDKQFBMJ4RFQYH)"
+        );
+
+        let html_no_id = br#"<html><head><title>Bad Gateway</title></head><body>502</body></html>"#;
+        assert_eq!(extract_gitlab_error_message(html_no_id, 502), "Bad Gateway");
+
+        let plain = b"upstream timeout";
+        assert_eq!(extract_gitlab_error_message(plain, 504), "upstream timeout");
     }
 }
