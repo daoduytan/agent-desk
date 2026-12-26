@@ -7776,6 +7776,20 @@ impl AgentDeskView {
         cx.notify();
     }
 
+    pub(crate) fn refresh_new_session_draft_git_dirty(&mut self) {
+        let Some(draft) = self.state.new_session_draft.as_mut() else {
+            return;
+        };
+        let ws = draft.workspace_path.trim();
+        draft.workspace_git_dirty = if ws.is_empty() {
+            false
+        } else {
+            agent_desk_core::worktree::current_branch_and_dirty(Path::new(ws))
+                .map(|(_, dirty)| dirty)
+                .unwrap_or(false)
+        };
+    }
+
     pub(crate) fn handle_begin_new_session_draft(
         &mut self,
         window: &mut Window,
@@ -7794,6 +7808,7 @@ impl AgentDeskView {
         self.flush_wizard_input_to_draft(cx);
         match self.state.begin_new_session_draft() {
             Ok(()) => {
+                self.refresh_new_session_draft_git_dirty();
                 self.state.load_error = None;
                 self.sync_composer_state(cx);
                 self.sync_wizard_input_to_active_step(cx);
@@ -7827,6 +7842,7 @@ impl AgentDeskView {
         self.flush_wizard_input_to_draft(cx);
         match self.state.begin_new_session_draft_for_project(project_name) {
             Ok(()) => {
+                self.refresh_new_session_draft_git_dirty();
                 self.state.load_error = None;
                 self.sync_composer_state(cx);
                 self.sync_wizard_input_to_active_step(cx);
@@ -7864,6 +7880,7 @@ impl AgentDeskView {
             .begin_new_session_draft_for_group(project_name, group_id)
         {
             Ok(()) => {
+                self.refresh_new_session_draft_git_dirty();
                 self.state.load_error = None;
                 self.sync_composer_state(cx);
                 self.sync_wizard_input_to_active_step(cx);
@@ -8781,6 +8798,7 @@ impl AgentDeskView {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
+        let has_parent_id = clean_parent_id.is_some();
         let on_created = if let Some(parent_id) = clean_parent_id {
             let Some(store) = self.settings_store.clone() else {
                 self.state.clear_draft_submitting();
@@ -8884,6 +8902,105 @@ impl AgentDeskView {
             (Some(wrapped), Some(failed))
         };
 
+        let isolate_worktree =
+            draft.isolate_worktree && draft.branch_source.is_none() && !has_parent_id;
+        let requested_wt_branch = {
+            let trimmed = draft.worktree_branch_input.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let prepared_worktree = if isolate_worktree {
+            if self.settings_store.is_none() {
+                unprotect_upload_ids_for_create(self.server_handle.as_deref(), &protected_ids);
+                self.state.clear_draft_submitting();
+                self.state.load_error = Some(
+                    "Không thể mở cơ sở dữ liệu state.db để lưu thông tin git worktree."
+                        .to_string(),
+                );
+                self.composer.update(cx, |composer, cx| {
+                    composer.restore_text(prompt, cx);
+                });
+                self.sync_composer_state(cx);
+                cx.notify();
+                return;
+            }
+            let repo_root = PathBuf::from(draft.workspace_path.trim());
+            let session_key = agent_desk_core::worktree::generate_session_worktree_key();
+            match agent_desk_core::worktree::prepare_session_worktree(
+                &repo_root,
+                &session_key,
+                requested_wt_branch.as_deref(),
+            ) {
+                Ok((handle, base_branch)) => {
+                    let info = agent_desk_core::models::SessionWorktreeInfo {
+                        repo_root: repo_root.to_string_lossy().into_owned(),
+                        worktree_path: handle.path.to_string_lossy().into_owned(),
+                        worktree_branch: handle.branch.clone(),
+                        base_branch,
+                    };
+                    Some((repo_root, handle, info))
+                }
+                Err(err) => {
+                    unprotect_upload_ids_for_create(self.server_handle.as_deref(), &protected_ids);
+                    self.state.clear_draft_submitting();
+                    self.state.load_error = Some(format!("Không thể tạo git worktree: {err}"));
+                    self.composer.update(cx, |composer, cx| {
+                        composer.restore_text(prompt, cx);
+                    });
+                    self.sync_composer_state(cx);
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let launch_workspace_path = prepared_worktree
+            .as_ref()
+            .map(|(_, _, info)| info.worktree_path.clone())
+            .unwrap_or_else(|| draft.workspace_path.clone());
+
+        let (on_created, on_create_failed) = if let Some((repo_root_wt, handle_wt, info_wt)) =
+            prepared_worktree.clone()
+        {
+            let store_for_wt = self.settings_store.clone();
+            let server_for_wt = self.server_handle.clone();
+            let inner_created = on_created;
+            let wrapped_created: SessionCreatedCallback = Box::new(move |new_sid: &str| {
+                if let Some(store) = store_for_wt.as_deref()
+                    && let Err(err) =
+                        agent_desk_core::metadata::set_session_worktree(store, new_sid, &info_wt)
+                {
+                    eprintln!(
+                        "[agent-desk] warning: failed to save session worktree for {new_sid}: {err}"
+                    );
+                }
+                if let Some(cb) = inner_created {
+                    cb(new_sid);
+                }
+                if let Some(handle) = server_for_wt {
+                    handle.broadcast_resync();
+                }
+            });
+            let inner_failed = on_create_failed;
+            let wrapped_failed: SessionCreateFailedCallback = Box::new(move |err_msg: String| {
+                let _ = agent_desk_core::worktree::remove_worktree_and_branch(
+                    &repo_root_wt,
+                    &handle_wt,
+                    true,
+                );
+                if let Some(cb) = inner_failed {
+                    cb(err_msg);
+                }
+            });
+            (Some(wrapped_created), Some(wrapped_failed))
+        } else {
+            (on_created, on_create_failed)
+        };
+
         self.begin_draft_submission(prompt.clone(), pending_attachments, now_epoch_ms());
         self.sync_composer_state(cx);
         let start_agent = draft.agent_type.clone();
@@ -8894,7 +9011,7 @@ impl AgentDeskView {
         };
         let start_result = self.acp.start_session_for_agent(
             start_agent,
-            draft.workspace_path,
+            launch_workspace_path,
             prompt.clone(),
             StartSessionOptions {
                 model: start_model,
@@ -8906,6 +9023,13 @@ impl AgentDeskView {
             },
         );
         if start_result.is_err() {
+            if let Some((repo_root_wt, handle_wt, _)) = prepared_worktree {
+                let _ = agent_desk_core::worktree::remove_worktree_and_branch(
+                    &repo_root_wt,
+                    &handle_wt,
+                    true,
+                );
+            }
             unprotect_upload_ids_for_create(self.server_handle.as_deref(), &protected_ids);
         }
         if let Err(err) = start_result {
@@ -17874,6 +17998,7 @@ impl AgentDeskView {
                                         .state
                                         .set_draft_project(pick_name.clone(), pick_ws.clone())
                                     {
+                                        this.refresh_new_session_draft_git_dirty();
                                         this.sync_composer_state(cx);
                                         this.request_skills_discovery(cx);
                                     }
@@ -21452,7 +21577,8 @@ impl Render for AgentDeskView {
         let col3: AnyElement = if self.state.chat_view_mode == ChatViewMode::Workflows {
             self.render_workflows_view(now_ms, cx).into_any_element()
         } else if self.state.chat_view_mode == ChatViewMode::PullRequests {
-            self.render_pull_requests_view(cx).into_any_element()
+            self.render_pull_requests_view(sidebar_w, inbox_w, &surfaces, cx)
+                .into_any_element()
         } else if self.state.chat_view_mode == ChatViewMode::Extensions {
             self.render_extensions_view(cx).into_any_element()
         } else if self.state.chat_view_mode == ChatViewMode::Features {

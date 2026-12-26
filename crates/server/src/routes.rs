@@ -2481,6 +2481,9 @@ async fn create_session(
             "Worktree isolation is not supported for branched or sub-sessions",
         ));
     }
+    if isolate_worktree {
+        let _ = require_settings_store(&state)?;
+    }
 
     let mut launch = if let Some(branch_from_id) = clean_branch_from {
         prepare_branched_session_launch(&state, branch_from_id, body, normalized_model).await?
@@ -2489,6 +2492,33 @@ async fn create_session(
     };
 
     let original_workspace_path = launch.workspace_path.clone();
+
+    if let Some(hc) = normalized_hidden_context {
+        let base_prompt = launch
+            .options
+            .dispatched_prompt
+            .clone()
+            .unwrap_or_else(|| launch.display_prompt.clone());
+        launch.options.dispatched_prompt = Some(agent_desk_core::branch::prepend_hidden_context(
+            &hc,
+            &base_prompt,
+        ));
+    }
+
+    if agent == AgentType::Cline
+        && launch
+            .options
+            .attachments
+            .iter()
+            .any(|item| item.attachment.is_image)
+    {
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            CLINE_IMAGE_UNSUPPORTED_CODE,
+            "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.",
+        ));
+    }
+
     let prepared_worktree: Option<(
         PathBuf,
         agent_desk_core::worktree::WorktreeHandle,
@@ -2531,32 +2561,6 @@ async fn create_session(
     } else {
         None
     };
-
-    if let Some(hc) = normalized_hidden_context {
-        let base_prompt = launch
-            .options
-            .dispatched_prompt
-            .clone()
-            .unwrap_or_else(|| launch.display_prompt.clone());
-        launch.options.dispatched_prompt = Some(agent_desk_core::branch::prepend_hidden_context(
-            &hc,
-            &base_prompt,
-        ));
-    }
-
-    if agent == AgentType::Cline
-        && launch
-            .options
-            .attachments
-            .iter()
-            .any(|item| item.attachment.is_image)
-    {
-        return Err(ApiError::with_code(
-            StatusCode::BAD_REQUEST,
-            CLINE_IMAGE_UNSUPPORTED_CODE,
-            "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.",
-        ));
-    }
 
     if matches!(
         agent,

@@ -249,7 +249,7 @@ pub fn apply_state_overrides_to_session(
     }
 
     if let Some(wt) = overrides.session_worktrees.get(&sess.id) {
-        if !wt.repo_root.trim().is_empty() {
+        if !overrides.session_projects.contains_key(&sess.id) && !wt.repo_root.trim().is_empty() {
             sess.project_name = workspace_basename(&wt.repo_root);
         }
         sess.worktree = Some(wt.clone());
@@ -902,14 +902,29 @@ pub fn resolve_root_session_id(sessions: &[Session], session_id: &str) -> Option
     Some(cur.to_string())
 }
 
+/// Returns the path used to associate `sess` with a project: `worktree.repo_root` when isolated
+/// (and not explicitly moved via `session_projects`), otherwise `sess.workspace_path`.
+pub(crate) fn effective_session_project_path(sess: &Session) -> &str {
+    if let Some(wt) = sess.worktree.as_ref()
+        && !wt.repo_root.trim().is_empty()
+        && (wt.worktree_path.trim().is_empty()
+            || normalize_project_path(&sess.workspace_path)
+                == normalize_project_path(&wt.worktree_path))
+    {
+        return wt.repo_root.trim();
+    }
+    &sess.workspace_path
+}
+
 /// Returns `true` when `sess` belongs to `proj` by matching normalized workspace paths (when
 /// usable) or case-insensitive project names.
 pub fn session_belongs_to_project(sess: &Session, proj: &Project) -> bool {
-    if is_usable_workspace_path(&sess.workspace_path) && is_usable_workspace_path(&proj.path) {
-        return normalize_project_path(&sess.workspace_path) == normalize_project_path(&proj.path);
+    let sess_path = effective_session_project_path(sess);
+    if is_usable_workspace_path(sess_path) && is_usable_workspace_path(&proj.path) {
+        return normalize_project_path(sess_path) == normalize_project_path(&proj.path);
     }
-    if is_usable_workspace_path(&sess.workspace_path) && !proj.path.trim().is_empty() {
-        return normalize_project_path(&sess.workspace_path) == normalize_project_path(&proj.path);
+    if is_usable_workspace_path(sess_path) && !proj.path.trim().is_empty() {
+        return normalize_project_path(sess_path) == normalize_project_path(&proj.path);
     }
 
     let sess_name = effective_session_project_name(sess);
@@ -1833,6 +1848,13 @@ fn build_effective_sessions_for_tx(
             sess.workspace_path = proj_override.workspace_path.clone();
             sess.project_name = proj_override.project_name.clone();
             sess.group_id.clear();
+        }
+        if let Some(wt) = overrides.session_worktrees.get(&sess.id) {
+            if !overrides.session_projects.contains_key(&sess.id) && !wt.repo_root.trim().is_empty()
+            {
+                sess.project_name = workspace_basename(&wt.repo_root);
+            }
+            sess.worktree = Some(wt.clone());
         }
         if let Some(group_override) = overrides.session_groups.get(&sess.id) {
             match group_override {
@@ -4941,5 +4963,81 @@ mod tests {
         };
         apply_state_overrides_to_session(&mut sess, "", &overrides, &HashSet::new());
         assert_eq!(sess.worktree, Some(info));
+        assert_eq!(sess.project_name, "repo");
+    }
+
+    #[test]
+    fn session_worktree_belongs_to_project_and_keeps_group_id() {
+        let proj = Project {
+            id: "p-custom".into(),
+            name: "Custom Display Name".into(),
+            path: "/tmp/my-repo".into(),
+            ..Project::default()
+        };
+        let group = SessionGroup {
+            id: "g-1".into(),
+            project_id: "p-custom".into(),
+            name: "Feature Group".into(),
+        };
+        let mut sessions = vec![Session {
+            id: "s-wt-grp".into(),
+            workspace_path: "/tmp/my-repo/.worktrees/ad-session-abcd1234".into(),
+            project_name: "my-repo".into(),
+            group_id: "g-1".into(),
+            worktree: Some(SessionWorktreeInfo {
+                repo_root: "/tmp/my-repo".into(),
+                worktree_path: "/tmp/my-repo/.worktrees/ad-session-abcd1234".into(),
+                worktree_branch: "ad/session-abcd1234".into(),
+                base_branch: "main".into(),
+            }),
+            ..Session::default()
+        }];
+        assert!(session_belongs_to_project(&sessions[0], &proj));
+        normalize_session_hierarchy_and_groups(&mut sessions, &[group], &[proj]);
+        assert_eq!(sessions[0].group_id, "g-1");
+    }
+
+    #[test]
+    fn session_worktree_respects_session_projects_override() {
+        let env = TempEnv::new("wt-proj-override");
+        let store = env.open_store();
+        let wt_info = SessionWorktreeInfo {
+            repo_root: "/tmp/repo-a".into(),
+            worktree_path: "/tmp/repo-a/.worktrees/ad-session-12345678".into(),
+            worktree_branch: "ad/session-12345678".into(),
+            base_branch: "main".into(),
+        };
+        set_session_worktree(&store, "s-wt-moved", &wt_info).unwrap();
+        let mut overrides = read_state_overrides(&store).unwrap().0;
+        overrides.session_projects.insert(
+            "s-wt-moved".into(),
+            SessionProjectOverride {
+                workspace_path: "/tmp/repo-b".into(),
+                project_name: "RepoB".into(),
+            },
+        );
+        let mut sess = Session {
+            id: "s-wt-moved".into(),
+            workspace_path: wt_info.worktree_path.clone(),
+            ..Session::default()
+        };
+        apply_state_overrides_to_session(&mut sess, "", &overrides, &HashSet::new());
+        assert_eq!(sess.workspace_path, "/tmp/repo-b");
+        assert_eq!(sess.project_name, "RepoB");
+
+        let proj_a = Project {
+            id: "p-a".into(),
+            name: "RepoA".into(),
+            path: "/tmp/repo-a".into(),
+            ..Project::default()
+        };
+        let proj_b = Project {
+            id: "p-b".into(),
+            name: "RepoB".into(),
+            path: "/tmp/repo-b".into(),
+            ..Project::default()
+        };
+        assert!(!session_belongs_to_project(&sess, &proj_a));
+        assert!(session_belongs_to_project(&sess, &proj_b));
     }
 }

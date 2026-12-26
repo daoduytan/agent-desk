@@ -1277,8 +1277,9 @@ fn collect_projects(
 
     for sess in sessions {
         let pname = sess.project_name.trim();
-        let sess_path_key = crate::metadata::normalize_project_path(&sess.workspace_path);
-        if is_project_hidden(hidden_projects, pname, &sess.workspace_path) {
+        let sess_proj_path = crate::metadata::effective_session_project_path(sess);
+        let sess_path_key = crate::metadata::normalize_project_path(sess_proj_path);
+        if is_project_hidden(hidden_projects, pname, sess_proj_path) {
             continue;
         }
         if !sess_path_key.is_empty() && path_to_index.contains_key(&sess_path_key) {
@@ -1289,8 +1290,8 @@ fn collect_projects(
         }
         let name_key = pname.to_lowercase();
         if let Some(&idx) = name_to_index.get(&name_key) {
-            if projects[idx].path.trim().is_empty() && !sess.workspace_path.trim().is_empty() {
-                projects[idx].path = sess.workspace_path.clone();
+            if projects[idx].path.trim().is_empty() && !sess_proj_path.trim().is_empty() {
+                projects[idx].path = sess_proj_path.to_string();
                 if !sess_path_key.is_empty() {
                     path_to_index.entry(sess_path_key).or_insert(idx);
                 }
@@ -1306,7 +1307,7 @@ fn collect_projects(
         projects.push(Project {
             id: format!("inferred:{name_key}"),
             name: pname.to_string(),
-            path: sess.workspace_path.clone(),
+            path: sess_proj_path.to_string(),
             source: PROJECT_SOURCE_INFERRED.to_string(),
             ..Project::default()
         });

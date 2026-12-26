@@ -3659,31 +3659,38 @@ impl AgentDeskView {
                             ),
                     )
                     .when_some(sess.worktree.as_ref(), |el, wt| {
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .max_w(px(220.0))
-                                .px(px(6.0))
-                                .py(px(1.5))
-                                .rounded(px(4.0))
-                                .border_1()
-                                .border_color(p.border_hairline)
-                                .bg(p.bg_raised)
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(
-                                    icon(IconName::GitBranch, p.text_muted, px(11.0))
-                                        .flex_shrink_0(),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(11.0))
-                                        .text_color(p.text_secondary)
-                                        .child(wt.worktree_branch.clone()),
-                                ),
-                        )
+                        let tooltip = if wt.base_branch.trim().is_empty() {
+                            format!("Worktree: {}", wt.worktree_path)
+                        } else {
+                            format!(
+                                "Base branch: {}\nWorktree: {}",
+                                wt.base_branch, wt.worktree_path
+                            )
+                        };
+                        let badge = div()
+                            .id("chat-header-worktree-badge")
+                            .flex_shrink_0()
+                            .max_w(px(220.0))
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_raised)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                icon(IconName::GitBranch, p.text_muted, px(11.0)).flex_shrink_0(),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_secondary)
+                                    .child(wt.worktree_branch.clone()),
+                            );
+                        el.child(crate::ui_kit::with_tooltip(badge, tooltip, p))
                     })
             };
 
