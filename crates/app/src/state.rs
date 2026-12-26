@@ -449,6 +449,45 @@ pub struct NewSessionDraft {
     pub branch_source: Option<BranchDraftSource>,
     /// Coding agent used when creating this new session (Antigravity or Cline).
     pub agent_type: AgentType,
+    /// When `true`, launches the new session inside a dedicated git worktree and branch.
+    pub isolate_worktree: bool,
+    /// Optional custom branch name when `isolate_worktree` is enabled.
+    pub worktree_branch_input: String,
+    /// Cached git dirty status for `workspace_path` used for the smart-nudge banner.
+    pub workspace_git_dirty: bool,
+}
+
+/// Objective signals used to suggest isolating a new session into its own git worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionWorktreeNudge {
+    pub active_sibling_count: usize,
+    pub workspace_dirty: bool,
+}
+
+impl SessionWorktreeNudge {
+    /// Returns `true` when at least one objective collision signal is present.
+    pub fn should_suggest(&self) -> bool {
+        self.active_sibling_count > 0 || self.workspace_dirty
+    }
+
+    /// Returns a concise single-line Vietnamese nudge message when isolation is suggested.
+    pub fn message(&self) -> Option<String> {
+        if !self.should_suggest() {
+            return None;
+        }
+        match (self.active_sibling_count, self.workspace_dirty) {
+            (n, true) if n > 0 => Some(format!(
+                "Đang có {n} session khác chạy và có thay đổi chưa commit — nên tách worktree"
+            )),
+            (n, false) if n > 0 => Some(format!(
+                "Đang có {n} session khác chạy trên project này — nên tách worktree"
+            )),
+            (0, true) => {
+                Some("Project đang có thay đổi chưa commit — nên tách worktree".to_string())
+            }
+            _ => None,
+        }
+    }
 }
 
 impl NewSessionDraft {
@@ -3360,6 +3399,7 @@ impl WorkspaceState {
             group_name,
             branch_source: None,
             agent_type: self.coding_agent_settings.effective_default_agent(),
+            ..NewSessionDraft::default()
         });
         self.chat_view_mode = ChatViewMode::Chat;
         self.subagent_loading = None;
@@ -3402,6 +3442,7 @@ impl WorkspaceState {
             group_name: None,
             branch_source: None,
             agent_type: self.coding_agent_settings.effective_default_agent(),
+            ..NewSessionDraft::default()
         });
         self.chat_view_mode = ChatViewMode::Chat;
         self.subagent_loading = None;
@@ -3455,6 +3496,7 @@ impl WorkspaceState {
             group_name: Some(group.name.clone()),
             branch_source: None,
             agent_type: self.coding_agent_settings.effective_default_agent(),
+            ..NewSessionDraft::default()
         });
         self.chat_view_mode = ChatViewMode::Chat;
         self.subagent_loading = None;
@@ -3528,6 +3570,7 @@ impl WorkspaceState {
             group_name: None,
             branch_source: None,
             agent_type: AgentType::Antigravity,
+            ..NewSessionDraft::default()
         });
         self.chat_view_mode = ChatViewMode::Chat;
         self.subagent_loading = None;
@@ -3603,6 +3646,7 @@ impl WorkspaceState {
                 snapshot_count,
             }),
             agent_type: AgentType::Antigravity,
+            ..NewSessionDraft::default()
         });
         self.chat_view_mode = ChatViewMode::Chat;
         self.subagent_loading = None;
@@ -3678,6 +3722,7 @@ impl WorkspaceState {
         draft.workspace_path = ws.to_string();
         draft.group_id = None;
         draft.group_name = None;
+        draft.workspace_git_dirty = false;
         true
     }
 
@@ -3731,6 +3776,37 @@ impl WorkspaceState {
             .unwrap_or_else(|| {
                 agent_type_from_session_id(session_id).unwrap_or(AgentType::Antigravity)
             })
+    }
+
+    /// Returns objective worktree-isolation nudge signals for the currently open standalone
+    /// new-session draft (active sibling sessions sharing the same workspace and cached git dirty).
+    pub fn worktree_nudge_for_draft(&self) -> SessionWorktreeNudge {
+        let Some(draft) = self.new_session_draft.as_ref() else {
+            return SessionWorktreeNudge::default();
+        };
+        if draft.branch_source.is_some() || draft.parent_session_id.is_some() {
+            return SessionWorktreeNudge::default();
+        }
+        let target_ws = draft.workspace_path.trim();
+        let active_sibling_count = if target_ws.is_empty() {
+            0
+        } else {
+            self.snapshot
+                .sessions
+                .iter()
+                .filter(|sess| {
+                    sess.workspace_path.trim() == target_ws
+                        && matches!(
+                            sess.status,
+                            SessionStatus::Running | SessionStatus::WaitingPermission
+                        )
+                })
+                .count()
+        };
+        SessionWorktreeNudge {
+            active_sibling_count,
+            workspace_dirty: draft.workspace_git_dirty,
+        }
     }
 
     /// Cancels the active new-session draft, closes composer pickers, clears any draft error, and returns Column 3 to the previously selected session.
@@ -19764,5 +19840,132 @@ mod tests {
                 .active_reply_suggestions(&sess, &messages, true)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn worktree_nudge_silent_when_clean_and_no_active_sibling() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.new_session_draft = Some(NewSessionDraft {
+            project_name: "ProjA".into(),
+            workspace_path: "/tmp/proj-a".into(),
+            ..NewSessionDraft::default()
+        });
+        let nudge = state.worktree_nudge_for_draft();
+        assert_eq!(nudge.active_sibling_count, 0);
+        assert!(!nudge.workspace_dirty);
+        assert!(!nudge.should_suggest());
+        assert!(nudge.message().is_none());
+    }
+
+    #[test]
+    fn worktree_nudge_suggests_when_active_session_shares_workspace() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.snapshot.sessions.push(Session {
+            id: "s-run".into(),
+            workspace_path: "/tmp/proj-a".into(),
+            status: SessionStatus::Running,
+            ..Session::default()
+        });
+        state.new_session_draft = Some(NewSessionDraft {
+            project_name: "ProjA".into(),
+            workspace_path: "/tmp/proj-a".into(),
+            ..NewSessionDraft::default()
+        });
+        let nudge = state.worktree_nudge_for_draft();
+        assert_eq!(nudge.active_sibling_count, 1);
+        assert!(nudge.should_suggest());
+        let msg = nudge.message().expect("expected nudge message");
+        assert!(msg.contains("session khác"));
+    }
+
+    #[test]
+    fn worktree_nudge_suggests_when_workspace_git_dirty() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.new_session_draft = Some(NewSessionDraft {
+            project_name: "ProjA".into(),
+            workspace_path: "/tmp/proj-a".into(),
+            workspace_git_dirty: true,
+            ..NewSessionDraft::default()
+        });
+        let nudge = state.worktree_nudge_for_draft();
+        assert!(nudge.workspace_dirty);
+        assert!(nudge.should_suggest());
+        let msg = nudge.message().expect("expected nudge message");
+        assert!(msg.contains("thay đổi chưa commit"));
+    }
+
+    #[test]
+    fn worktree_nudge_ignores_other_workspaces_and_idle_sessions() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.snapshot.sessions.push(Session {
+            id: "s-idle".into(),
+            workspace_path: "/tmp/proj-a".into(),
+            status: SessionStatus::Idle,
+            ..Session::default()
+        });
+        state.snapshot.sessions.push(Session {
+            id: "s-other".into(),
+            workspace_path: "/tmp/proj-b".into(),
+            status: SessionStatus::Running,
+            ..Session::default()
+        });
+        state.new_session_draft = Some(NewSessionDraft {
+            project_name: "ProjA".into(),
+            workspace_path: "/tmp/proj-a".into(),
+            ..NewSessionDraft::default()
+        });
+        let nudge = state.worktree_nudge_for_draft();
+        assert_eq!(nudge.active_sibling_count, 0);
+        assert!(!nudge.should_suggest());
+        assert!(nudge.message().is_none());
+    }
+
+    #[test]
+    fn worktree_nudge_returns_default_for_branch_and_sub_session_drafts() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.snapshot.sessions.push(Session {
+            id: "s-run".into(),
+            workspace_path: "/tmp/proj-a".into(),
+            status: SessionStatus::Running,
+            ..Session::default()
+        });
+        state.new_session_draft = Some(NewSessionDraft {
+            project_name: "ProjA".into(),
+            workspace_path: "/tmp/proj-a".into(),
+            parent_session_id: Some("s-run".into()),
+            workspace_git_dirty: true,
+            ..NewSessionDraft::default()
+        });
+        assert!(!state.worktree_nudge_for_draft().should_suggest());
+
+        state.new_session_draft = Some(NewSessionDraft {
+            project_name: "ProjA".into(),
+            workspace_path: "/tmp/proj-a".into(),
+            branch_source: Some(BranchDraftSource {
+                session_id: "s-run".into(),
+                session_title: "Run".into(),
+                step_index: 1,
+                preview_snippet: "hi".into(),
+                snapshot_count: 1,
+            }),
+            workspace_git_dirty: true,
+            ..NewSessionDraft::default()
+        });
+        assert!(!state.worktree_nudge_for_draft().should_suggest());
+    }
+
+    #[test]
+    fn set_draft_project_clears_stale_workspace_git_dirty() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.new_session_draft = Some(NewSessionDraft {
+            project_name: "ProjA".into(),
+            workspace_path: "/tmp/proj-a".into(),
+            workspace_git_dirty: true,
+            ..NewSessionDraft::default()
+        });
+        assert!(state.set_draft_project("ProjB".into(), "/tmp/proj-b".into()));
+        let draft = state.new_session_draft.as_ref().unwrap();
+        assert_eq!(draft.workspace_path, "/tmp/proj-b");
+        assert!(!draft.workspace_git_dirty);
     }
 }

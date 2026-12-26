@@ -562,6 +562,7 @@ impl AgentDeskView {
                         self.composer_draft_project_menu_open = false;
                         self.menu_nav_index = None;
                         if self.state.set_draft_project(name.clone(), ws_path.clone()) {
+                            self.refresh_new_session_draft_git_dirty();
                             self.sync_composer_state(cx);
                             self.request_skills_discovery(cx);
                         }

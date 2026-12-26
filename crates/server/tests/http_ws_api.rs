@@ -14950,3 +14950,346 @@ async fn session_markdown_file_git_changes_route_handles_statuses_and_guards() {
     handle.shutdown();
     runtime.shutdown();
 }
+
+#[tokio::test]
+async fn create_session_isolate_worktree_validation_and_creation() {
+    use agent_desk_core::metadata::get_session_worktree;
+    use std::process::Command;
+
+    let temp = TempDir::new("create-session-wt");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let non_git_dir = temp.path().join("repos").join("PlainDir");
+    let git_dir = temp.path().join("repos").join("GitProj");
+    std::fs::create_dir_all(&non_git_dir).unwrap();
+    std::fs::create_dir_all(&git_dir).unwrap();
+
+    // Initialize a minimal git repo in git_dir on branch `main`.
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["config", "user.name", "Test User"],
+    ] {
+        let st = Command::new("git")
+            .args(&args)
+            .current_dir(&git_dir)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    }
+    std::fs::write(git_dir.join("README.md"), "# test\n").unwrap();
+    let st = Command::new("git")
+        .args(["add", "."])
+        .current_dir(&git_dir)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let st = Command::new("git")
+        .args(["commit", "-m", "init"])
+        .current_dir(&git_dir)
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+    let (acp, _recorded_prompts) = make_recording_acp("s-wt", "Worktree reply");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("wt-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer wt-pin");
+    let json_ct = ("Content-Type", "application/json");
+
+    // 1. isolateWorktree: true on non-git dir -> 400 git_worktree_unavailable
+    let non_git_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": non_git_dir.display().to_string(),
+                "prompt": "Try isolate on plain dir",
+                "isolateWorktree": true
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(non_git_resp.status, 400, "body={}", non_git_resp.body);
+    assert_eq!(non_git_resp.json()["code"], "git_worktree_unavailable");
+
+    // 2. isolateWorktree: true combined with parentSessionId -> 400 invalid_worktree_request
+    let sub_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": git_dir.display().to_string(),
+                "prompt": "Try isolate on sub",
+                "parentSessionId": "s-parent",
+                "isolateWorktree": true
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(sub_resp.status, 400, "body={}", sub_resp.body);
+    assert_eq!(sub_resp.json()["code"], "invalid_worktree_request");
+
+    // 2b. isolateWorktree: true combined with branchFromSessionId -> 400 invalid_worktree_request
+    let branch_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": git_dir.display().to_string(),
+                "prompt": "Try isolate on branch",
+                "branchFromSessionId": "s-src",
+                "branchFromStepIndex": 1,
+                "isolateWorktree": true
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(branch_resp.status, 400, "body={}", branch_resp.body);
+    assert_eq!(branch_resp.json()["code"], "invalid_worktree_request");
+
+    // 3. isolateWorktree: true on valid git repo -> 202 and persists worktree metadata
+    let ok_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": git_dir.display().to_string(),
+                "prompt": "Work on isolated branch",
+                "isolateWorktree": true,
+                "worktreeBranch": "feat/api-isolated"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(ok_resp.status, 202, "body={}", ok_resp.body);
+
+    // Wait briefly for async on_created callback.
+    let mut persisted = None;
+    for _ in 0..40 {
+        if let Ok(Some(wt)) = get_session_worktree(&store, "s-wt-1") {
+            persisted = Some(wt);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let wt = persisted.expect("session worktree metadata should be saved in state.db");
+    assert_eq!(wt.worktree_branch, "feat/api-isolated");
+    assert_eq!(wt.base_branch, "main");
+    assert!(std::path::Path::new(&wt.worktree_path).exists());
+
+    // 3b. Duplicate branch name -> 400 git_worktree_unavailable and no extra worktree created
+    let wt_entries_before = std::fs::read_dir(git_dir.join(".worktrees"))
+        .unwrap()
+        .count();
+    let dup_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": git_dir.display().to_string(),
+                "prompt": "Duplicate branch",
+                "isolateWorktree": true,
+                "worktreeBranch": "feat/api-isolated"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(dup_resp.status, 400, "body={}", dup_resp.body);
+    assert_eq!(dup_resp.json()["code"], "git_worktree_unavailable");
+    assert_eq!(
+        std::fs::read_dir(git_dir.join(".worktrees"))
+            .unwrap()
+            .count(),
+        wt_entries_before
+    );
+
+    // 4. isolateWorktree: false on git repo keeps direct behavior (no extra .worktrees entry)
+    let direct_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": git_dir.display().to_string(),
+                "prompt": "Direct session on git dir",
+                "isolateWorktree": false
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(direct_resp.status, 202, "body={}", direct_resp.body);
+    assert_eq!(
+        std::fs::read_dir(git_dir.join(".worktrees"))
+            .unwrap()
+            .count(),
+        wt_entries_before
+    );
+
+    // 5. Sync launch failure after ACP shutdown rolls back worktree directory and branch
+    acp.shutdown();
+    let fail_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": git_dir.display().to_string(),
+                "prompt": "Should fail and rollback",
+                "isolateWorktree": true,
+                "worktreeBranch": "feat/should-rollback"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert!(
+        fail_resp.status >= 400,
+        "expected failure after shutdown, got {} {}",
+        fail_resp.status,
+        fail_resp.body
+    );
+    assert_eq!(
+        std::fs::read_dir(git_dir.join(".worktrees"))
+            .unwrap()
+            .count(),
+        wt_entries_before,
+        "worktree directory should have been rolled back"
+    );
+    let branches_out = Command::new("git")
+        .args(["branch", "--list", "feat/should-rollback"])
+        .current_dir(&git_dir)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&branches_out.stdout)
+            .trim()
+            .is_empty(),
+        "rollback branch should have been deleted"
+    );
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn create_session_isolate_worktree_returns_503_without_settings_store() {
+    use std::process::Command;
+
+    let temp = TempDir::new("create-session-wt-503");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let git_dir = temp.path().join("repos").join("GitProj");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["config", "user.name", "Test User"],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(&args)
+                .current_dir(&git_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(git_dir.join("README.md"), "# test\n").unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&git_dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&git_dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let (acp, _) = make_recording_acp("s-wt-503", "noop");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("wt-503-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        None,
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let resp = send_http(
+        handle.local_addr(),
+        "POST",
+        "/api/sessions",
+        &[
+            ("Authorization", "Bearer wt-503-pin"),
+            ("Content-Type", "application/json"),
+        ],
+        Some(
+            &json!({
+                "workspacePath": git_dir.display().to_string(),
+                "prompt": "No store",
+                "isolateWorktree": true
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status, 503, "body={}", resp.body);
+    assert!(!git_dir.join(".worktrees").exists());
+
+    handle.shutdown();
+    acp.shutdown();
+}
