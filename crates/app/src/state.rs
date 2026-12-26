@@ -560,6 +560,7 @@ pub enum ActiveModal {
     GitForgeMergeConfirm,
     GitForgeCherryPick,
     VoiceSettings,
+    Scripts,
 }
 
 /// Fullscreen image lightbox state, rendered as an overlay independent of
@@ -607,6 +608,7 @@ pub enum SpotlightActionKind {
     ToggleVoiceMode,
     ToggleVoiceListening,
     OpenVoiceSettings,
+    OpenScripts,
     StopVoiceSpeaking,
     ReplayVoiceAnnouncement,
 }
@@ -1254,6 +1256,7 @@ pub struct WorkspaceState {
     pub group_form: GroupFormState,
     pub workflows: WorkflowUiState,
     pub automations: AutomationUiState,
+    pub scripts: crate::scripts_state::ScriptsState,
     pub features: FeatureUiState,
     pub remote_access: RemoteAccessModalState,
     pub project_manager: ProjectManagerState,
@@ -1388,6 +1391,7 @@ impl WorkspaceState {
             group_form: GroupFormState::default(),
             workflows: WorkflowUiState::default(),
             automations: AutomationUiState::default(),
+            scripts: crate::scripts_state::ScriptsState::default(),
             features: FeatureUiState::default(),
             remote_access: RemoteAccessModalState::default(),
             project_manager: ProjectManagerState::default(),
@@ -7563,7 +7567,7 @@ fn spotlight_quick_actions(
     sidebar_collapsed: bool,
     keep_awake: bool,
     global_auto_approve: bool,
-) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 25] {
+) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 26] {
     [
         (
             SpotlightActionKind::NewSession,
@@ -7753,6 +7757,13 @@ fn spotlight_quick_actions(
             "Cài đặt Voice".to_string(),
             "Chọn giọng macOS say, tốc độ đọc, ngôn ngữ và phạm vi thông báo".to_string(),
             &["voice settings", "cai dat voice", "giong doc", "tts", "say"],
+        ),
+        (
+            SpotlightActionKind::OpenScripts,
+            "Scripts (0-token)".to_string(),
+            "Quản lý và chạy nhanh shell script (git push, build, lint...) không tốn token"
+                .to_string(),
+            &["scripts", "script", "run script", "push", "shell", "sh"],
         ),
         (
             SpotlightActionKind::StopVoiceSpeaking,
@@ -13467,9 +13478,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(counts_by_section, vec![6, 6, 6, 25]);
+        assert_eq!(counts_by_section, vec![6, 6, 6, 26]);
 
-        // Ensure quick actions contain all 25 expected SpotlightActionKind variants.
+        // Ensure quick actions contain all 26 expected SpotlightActionKind variants.
         let action_kinds: Vec<SpotlightActionKind> = empty_rows
             .iter()
             .filter_map(|row| match row.as_item() {
@@ -13506,6 +13517,7 @@ mod tests {
                 SpotlightActionKind::ToggleVoiceMode,
                 SpotlightActionKind::ToggleVoiceListening,
                 SpotlightActionKind::OpenVoiceSettings,
+                SpotlightActionKind::OpenScripts,
                 SpotlightActionKind::StopVoiceSpeaking,
                 SpotlightActionKind::ReplayVoiceAnnouncement,
             ]
@@ -17370,8 +17382,8 @@ mod tests {
         state.refresh_spotlight(false, false, "");
         assert_eq!(state.spotlight.type_counts.sessions, 2);
         assert_eq!(state.spotlight.type_counts.projects, 1);
-        assert_eq!(state.spotlight.type_counts.actions, 25);
-        assert_eq!(state.spotlight.type_counts.all, 2 + 1 + 25);
+        assert_eq!(state.spotlight.type_counts.actions, 26);
+        assert_eq!(state.spotlight.type_counts.all, 2 + 1 + 26);
 
         // Filtering to Sessions keeps unfiltered chip counts intact (like Go)
         state

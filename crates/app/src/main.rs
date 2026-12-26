@@ -33,6 +33,7 @@ mod quote_reply;
 mod remote_access_state;
 mod remote_access_view;
 mod scripts_state;
+mod scripts_view;
 mod shell_layout;
 mod shortcuts;
 mod sidebar_view;

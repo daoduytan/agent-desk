@@ -1702,6 +1702,7 @@ fn spotlight_action_icon(action: SpotlightActionKind) -> crate::icons::IconName 
             IconName::Mic
         }
         SpotlightActionKind::OpenVoiceSettings => IconName::Sliders,
+        SpotlightActionKind::OpenScripts => IconName::Terminal,
         SpotlightActionKind::StopVoiceSpeaking => IconName::Square,
         SpotlightActionKind::ReplayVoiceAnnouncement => IconName::Volume2,
     }
@@ -2072,6 +2073,9 @@ pub struct AgentDeskView {
     pub(crate) aut_prompt_input: Entity<ComposerView>,
     pub(crate) aut_input_title_input: Entity<ComposerView>,
     pub(crate) aut_input_desc_input: Entity<ComposerView>,
+    pub(crate) script_name_input: Entity<ComposerView>,
+    pub(crate) script_command_input: Entity<ComposerView>,
+    pub(crate) script_timeout_input: Entity<ComposerView>,
     pub(crate) ra_pin_input: Entity<ComposerView>,
     pub(crate) ra_name_input: Entity<ComposerView>,
     pub(crate) ra_port_input: Entity<ComposerView>,
@@ -2811,6 +2815,10 @@ impl AgentDeskView {
             false,
             cx,
         );
+        let script_name_input = make_wf_modal_input("Tên script (VD: Check & Push)...", true, cx);
+        let script_command_input =
+            make_wf_modal_input("Lệnh shell (VD: git status && git push)...", false, cx);
+        let script_timeout_input = make_wf_modal_input("Timeout (giây, VD: 60)...", true, cx);
         let ra_pin_input = make_wf_modal_input("Nhập mã PIN / token truy cập...", true, cx);
         let ra_name_input = make_wf_modal_input("VD: Mac mini Phòng làm việc...", true, cx);
         let ra_port_input = make_wf_modal_input("VD: 7420...", true, cx);
@@ -3397,6 +3405,18 @@ impl AgentDeskView {
                 let text = input.read(cx).content().to_string();
                 this.handle_automation_editor_text_changed(AutomationEditorField::Name, text, cx);
             }),
+            cx.observe(&script_name_input, |this, input, cx| {
+                this.state.scripts.form.name = input.read(cx).content().to_string();
+                cx.notify();
+            }),
+            cx.observe(&script_command_input, |this, input, cx| {
+                this.state.scripts.form.command = input.read(cx).content().to_string();
+                cx.notify();
+            }),
+            cx.observe(&script_timeout_input, |this, input, cx| {
+                this.state.scripts.form.timeout_secs_input = input.read(cx).content().to_string();
+                cx.notify();
+            }),
             cx.observe(&aut_once_datetime_input, |this, input, cx| {
                 let text = input.read(cx).content().to_string();
                 this.handle_automation_editor_text_changed(
@@ -3709,6 +3729,9 @@ impl AgentDeskView {
             aut_prompt_input,
             aut_input_title_input,
             aut_input_desc_input,
+            script_name_input,
+            script_command_input,
+            script_timeout_input,
             ra_pin_input,
             ra_name_input,
             ra_port_input,
@@ -4781,6 +4804,9 @@ impl AgentDeskView {
             self.aut_prompt_input.read(cx).focus_handle(),
             self.aut_input_title_input.read(cx).focus_handle(),
             self.aut_input_desc_input.read(cx).focus_handle(),
+            self.script_name_input.read(cx).focus_handle(),
+            self.script_command_input.read(cx).focus_handle(),
+            self.script_timeout_input.read(cx).focus_handle(),
             self.ra_pin_input.read(cx).focus_handle(),
             self.ra_name_input.read(cx).focus_handle(),
             self.ra_port_input.read(cx).focus_handle(),
@@ -4814,7 +4840,7 @@ impl AgentDeskView {
         }
     }
 
-    fn restore_previous_focus(&mut self, window: &mut Window, cx: &App) {
+    pub(crate) fn restore_previous_focus(&mut self, window: &mut Window, cx: &App) {
         let composer_handle = self.composer.read(cx).focus_handle();
         let target = match self.modal_previous_focus.take() {
             Some(prev)
@@ -5637,6 +5663,10 @@ impl AgentDeskView {
                     SpotlightActionKind::OpenVoiceSettings => {
                         self.close_active_modal_without_focus(cx);
                         self.open_voice_settings_modal(window, cx);
+                    }
+                    SpotlightActionKind::OpenScripts => {
+                        self.close_active_modal_without_focus(cx);
+                        self.open_scripts_modal(window, cx);
                     }
                     SpotlightActionKind::StopVoiceSpeaking => {
                         self.close_active_modal_without_focus(cx);
@@ -18361,6 +18391,7 @@ impl AgentDeskView {
                 "voice-settings-backdrop",
                 self.render_voice_settings_modal(cx),
             ),
+            ActiveModal::Scripts => ("scripts-backdrop", self.render_scripts_modal(cx)),
         };
 
         let is_spotlight = self.state.active_modal == ActiveModal::Spotlight;
@@ -21095,6 +21126,9 @@ impl AgentDeskView {
             &self.aut_prompt_input,
             &self.aut_input_title_input,
             &self.aut_input_desc_input,
+            &self.script_name_input,
+            &self.script_command_input,
+            &self.script_timeout_input,
             &self.ra_pin_input,
             &self.ra_name_input,
             &self.ra_port_input,
