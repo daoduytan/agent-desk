@@ -32,6 +32,7 @@ pub mod projects;
 pub mod qr;
 pub mod questions;
 pub mod reply_suggestions;
+pub mod scripts;
 pub mod session_files;
 pub mod settings_store;
 pub mod shell_env;
