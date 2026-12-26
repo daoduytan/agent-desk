@@ -3220,6 +3220,52 @@ impl AgentDeskView {
         }
     }
 
+    fn handle_wf_step_set_script(
+        &mut self,
+        target: WorkflowStepEditorTarget,
+        step_idx: usize,
+        script_id: String,
+        script_command: String,
+        timeout_secs: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let step = match target {
+            WorkflowStepEditorTarget::Template => {
+                self.state.workflows.template_editor.steps.get_mut(step_idx)
+            }
+            WorkflowStepEditorTarget::CustomRun => self
+                .state
+                .workflows
+                .run_launcher
+                .custom_steps
+                .get_mut(step_idx),
+            WorkflowStepEditorTarget::Attach => self
+                .state
+                .workflows
+                .attach
+                .as_mut()
+                .and_then(|a| a.steps.get_mut(step_idx)),
+            WorkflowStepEditorTarget::RunEditor => self
+                .state
+                .workflows
+                .run_editor
+                .as_mut()
+                .and_then(|e| e.steps.get_mut(step_idx)),
+            WorkflowStepEditorTarget::AutomationFollowUp => self
+                .state
+                .automations
+                .editor
+                .as_mut()
+                .and_then(|e| e.follow_up_steps.get_mut(step_idx)),
+        };
+        if let Some(step) = step {
+            step.script_id = script_id;
+            step.script_command = script_command;
+            step.script_timeout_secs = Some(timeout_secs);
+            cx.notify();
+        }
+    }
+
     fn handle_wf_step_set_model(
         &mut self,
         target: WorkflowStepEditorTarget,
@@ -7142,6 +7188,85 @@ impl AgentDeskView {
                             "Bước này sẽ chuyển Task liên kết sang trạng thái \"{target_status}\" (tự bỏ qua nếu không có Task liên kết)."
                         )),
                 );
+            } else if active_step.kind == WorkflowStepKind::RunScript {
+                let ws_path = self
+                    .state
+                    .active_session()
+                    .map(|s| s.workspace_path.as_str())
+                    .unwrap_or(self.state.default_workspace_dir.as_str());
+                let scripts = self.state.scripts.visible_scripts(ws_path);
+                let mut chips = div().flex().flex_wrap().gap(px(6.0));
+                for def in &scripts {
+                    let selected = active_step.script_id == def.id;
+                    let sid = def.id.clone();
+                    let scmd = def.command.clone();
+                    let stimeout = def.timeout_secs;
+                    chips = chips.child(
+                        workflow_action_button(
+                            SharedString::from(format!("wf-step-script-{active_idx}-{}", def.id)),
+                            def.name.clone(),
+                            if selected { 0x0284c7 } else { 0x27272a },
+                            if selected { 0x0369a1 } else { 0x3f3f46 },
+                            if selected { 0xffffff } else { 0xe4e4e7 },
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.handle_wf_step_set_script(
+                                    target,
+                                    active_idx,
+                                    sid.clone(),
+                                    scmd.clone(),
+                                    stimeout,
+                                    cx,
+                                );
+                            },
+                        )),
+                    );
+                }
+                if scripts.is_empty() {
+                    inspector =
+                        inspector.child(div().text_xs().text_color(p.text_muted).child(
+                            "Chưa có script nào. Mở Cmd+K → Scripts (0-token) để tạo trước.",
+                        ));
+                } else {
+                    inspector = inspector.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_secondary)
+                                    .child("Chọn script (0-token):"),
+                            )
+                            .child(chips),
+                    );
+                }
+                let preview = if !active_step.script_command.trim().is_empty() {
+                    Some(active_step.script_command.trim().to_string())
+                } else {
+                    scripts
+                        .iter()
+                        .find(|s| s.id == active_step.script_id)
+                        .map(|s| s.command.clone())
+                };
+                if let Some(cmd) = preview {
+                    inspector = inspector.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_raised)
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(cmd),
+                    );
+                }
             } else {
                 inspector = inspector.child(
                     div()
@@ -7441,6 +7566,28 @@ impl AgentDeskView {
                             target,
                             WorkflowStepKind::AgentPrompt,
                             WorkflowSessionMode::New,
+                            cx,
+                        );
+                    }))
+                }),
+            )
+            .child(
+                workflow_action_button(
+                    "wf-step-add-script",
+                    "+ Script",
+                    0x0c4a6e,
+                    0x075985,
+                    0xe0f2fe,
+                    add_disabled,
+                    p,
+                )
+                .when(!add_disabled, |btn| {
+                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.reload_scripts_from_store();
+                        this.handle_wf_step_add(
+                            target,
+                            WorkflowStepKind::RunScript,
+                            WorkflowSessionMode::Continue,
                             cx,
                         );
                     }))

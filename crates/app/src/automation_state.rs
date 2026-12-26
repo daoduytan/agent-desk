@@ -95,6 +95,9 @@ pub struct AutomationJobEditorState {
     pub template_name: String,
     pub input_title: String,
     pub input_description: String,
+    pub script_id: String,
+    pub script_command: String,
+    pub script_timeout_secs: Option<u64>,
 
     // -- Follow-up chain (optional, max 5 templates + 10 custom steps) ----
     pub follow_up_template_ids: Vec<String>,
@@ -246,6 +249,9 @@ impl AutomationJobEditorState {
         ed.session_id = act.session_id.clone();
         ed.prompt = act.prompt.clone();
         ed.template_id = act.template_id.clone();
+        ed.script_id = act.script_id.clone();
+        ed.script_command = act.script_command.clone();
+        ed.script_timeout_secs = act.script_timeout_secs;
         ed.template_name = act.template_name.clone();
         ed.input_title = act.input_title.clone();
         ed.input_description = act.input_description.clone();
@@ -744,9 +750,9 @@ impl AutomationJobEditorState {
             group_name: self.group_name.trim().to_string(),
             follow_up_template_ids: self.follow_up_template_ids.clone(),
             follow_up_template_names,
-            script_id: String::new(),
-            script_command: String::new(),
-            script_timeout_secs: None,
+            script_id: self.script_id.trim().to_string(),
+            script_command: self.script_command.trim().to_string(),
+            script_timeout_secs: self.script_timeout_secs,
             follow_up_steps,
         };
         normalize_automation_action(act, true).map_err(|err| err.to_string())
@@ -863,6 +869,9 @@ impl AutomationJobEditorState {
             template_name: String::new(),
             input_title: String::new(),
             input_description: String::new(),
+            script_id: String::new(),
+            script_command: String::new(),
+            script_timeout_secs: None,
             follow_up_template_ids: Vec::new(),
             follow_up_template_names: Vec::new(),
             follow_up_steps: Vec::new(),

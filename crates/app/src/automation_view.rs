@@ -1495,6 +1495,21 @@ impl AgentDeskView {
                         cx.notify();
                     }
                 })),
+            )
+            .child(
+                automation_chip_button(
+                    "aut-action-script",
+                    "Script (0-token)",
+                    draft.action_kind == AutomationActionKind::Script,
+                    p,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.reload_scripts_from_store();
+                    if let Some(ed) = this.state.automations.editor.as_mut() {
+                        ed.action_kind = AutomationActionKind::Script;
+                        cx.notify();
+                    }
+                })),
             );
         body = body.child(
             div()
@@ -1581,7 +1596,7 @@ impl AgentDeskView {
                     )
                     .child(self.aut_prompt_input.clone()),
             );
-        } else {
+        } else if draft.action_kind == AutomationActionKind::Workflow {
             body = body
                 .child(self.render_automation_template_picker(cx))
                 .child(self.render_automation_project_picker(cx))
@@ -1614,6 +1629,73 @@ impl AgentDeskView {
                         )
                         .child(self.aut_input_desc_input.clone()),
                 );
+        } else {
+            let scripts = self.state.scripts.visible_scripts(&draft.workspace_path);
+            let mut script_chips = div().flex().flex_wrap().gap(px(6.0));
+            for def in &scripts {
+                let selected = draft.script_id == def.id;
+                let sid = def.id.clone();
+                let scmd = def.command.clone();
+                let stimeout = def.timeout_secs;
+                script_chips = script_chips.child(
+                    automation_chip_button(
+                        SharedString::from(format!("aut-script-{}", def.id)),
+                        def.name.clone(),
+                        selected,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        if let Some(ed) = this.state.automations.editor.as_mut() {
+                            ed.script_id = sid.clone();
+                            ed.script_command = scmd.clone();
+                            ed.script_timeout_secs = Some(stimeout);
+                            cx.notify();
+                        }
+                    })),
+                );
+            }
+            let selected_preview = scripts
+                .iter()
+                .find(|s| s.id == draft.script_id)
+                .map(|s| s.command.clone())
+                .or_else(|| {
+                    let c = draft.script_command.trim();
+                    (!c.is_empty()).then(|| c.to_string())
+                });
+            let mut script_box = div().flex().flex_col().gap(px(6.0)).child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .child("Chọn script (0-token)"),
+            );
+            if scripts.is_empty() {
+                script_box = script_box.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child("Chưa có script nào. Mở Cmd+K → Scripts (0-token) để tạo trước."),
+                );
+            } else {
+                script_box = script_box.child(script_chips);
+            }
+            if let Some(cmd) = selected_preview {
+                script_box = script_box.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_raised)
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(cmd),
+                );
+            }
+            body = body
+                .child(self.render_automation_project_picker(cx))
+                .child(script_box);
         }
 
         // -- Toggles -----------------------------------------------------------
