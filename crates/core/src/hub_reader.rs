@@ -107,11 +107,28 @@ pub struct HubData {
 }
 
 /// Opens a SQLite database strictly read-only with a 5-second busy timeout.
+///
+/// Retries briefly on transient `SQLITE_CANTOPEN` / `SQLITE_BUSY` / `SQLITE_LOCKED`
+/// errors when the file exists (e.g. concurrent WAL `-shm` initialization races),
+/// and includes the database path and SQLite error codes in returned errors.
 pub fn open_sqlite_readonly(path: &Path) -> Result<Connection, CoreError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(path, flags).map_err(sqlite_err)?;
+    let backoff_ms = [25_u64, 50_u64];
+    let mut attempt = 0_usize;
+    let conn = loop {
+        match Connection::open_with_flags(path, flags) {
+            Ok(conn) => break conn,
+            Err(err)
+                if attempt < backoff_ms.len() && path.exists() && is_transient_open_err(&err) =>
+            {
+                std::thread::sleep(Duration::from_millis(backoff_ms[attempt]));
+                attempt = attempt.saturating_add(1);
+            }
+            Err(err) => return Err(sqlite_err_with_path(path, err)),
+        }
+    };
     conn.busy_timeout(Duration::from_secs(5))
-        .map_err(sqlite_err)?;
+        .map_err(|err| sqlite_err_with_path(path, err))?;
     Ok(conn)
 }
 
@@ -167,16 +184,27 @@ pub(crate) fn read_hub_workflow_data(db_path: &Path) -> Result<HubWorkflowData, 
         Err(err) if is_missing_kv_records_table(&err) => {
             return Ok((HashMap::new(), HashMap::new()));
         }
-        Err(err) => return Err(sqlite_err(err)),
+        Err(err) => return Err(sqlite_err_with_path(db_path, err)),
     };
 
     let mut templates = HashMap::new();
     let mut runs = HashMap::new();
-    let mut rows = stmt.query([]).map_err(sqlite_err)?;
-    while let Some(row) = rows.next().map_err(sqlite_err)? {
-        let bucket: String = row.get(0).map_err(sqlite_err)?;
-        let id: String = row.get(1).map_err(sqlite_err)?;
-        let payload: String = row.get(2).map_err(sqlite_err)?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|err| sqlite_err_with_path(db_path, err))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| sqlite_err_with_path(db_path, err))?
+    {
+        let bucket: String = row
+            .get(0)
+            .map_err(|err| sqlite_err_with_path(db_path, err))?;
+        let id: String = row
+            .get(1)
+            .map_err(|err| sqlite_err_with_path(db_path, err))?;
+        let payload: String = row
+            .get(2)
+            .map_err(|err| sqlite_err_with_path(db_path, err))?;
         apply_hub_workflow_record(&mut templates, &mut runs, None, &bucket, &id, &payload);
     }
     Ok((templates, runs))
@@ -200,16 +228,27 @@ pub fn read_hub_automation_data(hub_db_path: &Path) -> Result<HubAutomationData,
         Err(err) if is_missing_kv_records_table(&err) => {
             return Ok((HashMap::new(), HashMap::new()));
         }
-        Err(err) => return Err(sqlite_err(err)),
+        Err(err) => return Err(sqlite_err_with_path(hub_db_path, err)),
     };
 
     let mut jobs = HashMap::new();
     let mut runs = HashMap::new();
-    let mut rows = stmt.query([]).map_err(sqlite_err)?;
-    while let Some(row) = rows.next().map_err(sqlite_err)? {
-        let bucket: String = row.get(0).map_err(sqlite_err)?;
-        let id: String = row.get(1).map_err(sqlite_err)?;
-        let payload: String = row.get(2).map_err(sqlite_err)?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|err| sqlite_err_with_path(hub_db_path, err))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| sqlite_err_with_path(hub_db_path, err))?
+    {
+        let bucket: String = row
+            .get(0)
+            .map_err(|err| sqlite_err_with_path(hub_db_path, err))?;
+        let id: String = row
+            .get(1)
+            .map_err(|err| sqlite_err_with_path(hub_db_path, err))?;
+        let payload: String = row
+            .get(2)
+            .map_err(|err| sqlite_err_with_path(hub_db_path, err))?;
         apply_hub_automation_record(&mut jobs, &mut runs, None, &bucket, &id, &payload);
     }
     Ok((jobs, runs))
@@ -1020,6 +1059,31 @@ fn sqlite_err(err: rusqlite::Error) -> CoreError {
     CoreError::Sqlite(err.to_string())
 }
 
+pub(crate) fn sqlite_err_with_path(path: &Path, err: rusqlite::Error) -> CoreError {
+    match &err {
+        rusqlite::Error::SqliteFailure(ffi, _) => CoreError::Sqlite(format!(
+            "{err} (path={}, code={:?}/{})",
+            path.display(),
+            ffi.code,
+            ffi.extended_code
+        )),
+        _ => CoreError::Sqlite(format!("{err} (path={})", path.display())),
+    }
+}
+
+fn is_transient_open_err(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(ffi, _)
+            if matches!(
+                ffi.code,
+                rusqlite::ErrorCode::CannotOpen
+                    | rusqlite::ErrorCode::DatabaseBusy
+                    | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -1547,6 +1611,21 @@ mod tests {
         let ro = open_sqlite_readonly(db.path()).unwrap();
         let write_res = ro.execute("DELETE FROM kv_records", []);
         assert!(write_res.is_err());
+    }
+
+    #[test]
+    fn open_sqlite_readonly_error_includes_path_and_code() {
+        let db = TempDb::new("missing-readonly");
+        let err = open_sqlite_readonly(db.path()).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&db.path().display().to_string()),
+            "expected db path in error message, got: {msg}"
+        );
+        assert!(
+            msg.contains("code="),
+            "expected SQLite error code in error message, got: {msg}"
+        );
     }
 
     #[test]

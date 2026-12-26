@@ -216,8 +216,10 @@ impl SettingsStore {
             std::fs::create_dir_all(parent)?;
         }
 
-        let conn = Connection::open(&db_path).map_err(sqlite_err)?;
-        conn.execute_batch(INIT_SCHEMA_SQL).map_err(sqlite_err)?;
+        let conn = Connection::open(&db_path)
+            .map_err(|err| crate::hub_reader::sqlite_err_with_path(&db_path, err))?;
+        conn.execute_batch(INIT_SCHEMA_SQL)
+            .map_err(|err| crate::hub_reader::sqlite_err_with_path(&db_path, err))?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -1147,6 +1149,22 @@ mod tests {
         assert_eq!(
             store.load_desktop_notification_settings().unwrap(),
             DesktopNotificationSettings::default()
+        );
+    }
+
+    #[test]
+    fn settings_store_open_error_includes_path_and_code() {
+        let dir = TempDir::new("open-err-dir");
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let err = SettingsStore::open(dir.path().to_path_buf()).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&dir.path().display().to_string()),
+            "expected db path in error message, got: {msg}"
+        );
+        assert!(
+            msg.contains("code="),
+            "expected SQLite error code in error message, got: {msg}"
         );
     }
 }
