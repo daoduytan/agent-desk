@@ -1714,6 +1714,7 @@ pub struct WorkflowUiState {
     pub in_flight_upload_ids: HashSet<String>,
     pub pending_delete_template_id: Option<String>,
     pub pending_delete_run_id: Option<String>,
+    pub detail_menu_open: bool,
     pub checkpoint_retry_target_index: Option<usize>,
     pub checkpoint_retry_mode: WorkflowRetrySessionMode,
     pub cancel_stop_active_session: bool,
@@ -1855,6 +1856,7 @@ impl WorkflowUiState {
         self.action_error = None;
         self.pending_delete_run_id = None;
         self.pending_delete_template_id = None;
+        self.detail_menu_open = false;
         if let Some(raw_id) = run_id {
             let trimmed = raw_id.trim();
             if !trimmed.is_empty() {
@@ -1874,6 +1876,7 @@ impl WorkflowUiState {
         self.selected_run_id = run_id;
         self.checkpoint_retry_target_index = None;
         self.pending_delete_run_id = None;
+        self.detail_menu_open = false;
         self.reconcile_selection();
         if self
             .run_editor
@@ -1894,12 +1897,14 @@ impl WorkflowUiState {
     /// Switches between Runs and Templates tabs.
     pub fn set_tab(&mut self, tab: WorkflowTab) {
         self.tab = tab;
+        self.detail_menu_open = false;
     }
 
     /// Updates the run list filter (`Active` vs `All`) and reconciles selection.
     pub fn set_filter(&mut self, filter: WorkflowRunFilter) {
         self.filter = filter;
         self.pending_delete_run_id = None;
+        self.detail_menu_open = false;
         self.reconcile_selection();
     }
 
