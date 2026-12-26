@@ -125,7 +125,7 @@ interface NewSessionPreset {
 
 const DEFAULT_APP_INFO: AppInfo = {
   name: "Agent Desk",
-  version: "0.5.0",
+  version: "0.5.1",
   defaultDataDirName: ".agent-manager",
 };
 
