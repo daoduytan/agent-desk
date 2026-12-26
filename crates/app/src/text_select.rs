@@ -695,6 +695,10 @@ impl SelectableText {
             registry,
         }
     }
+
+    pub fn layout_clone(&self) -> Option<TextLayout> {
+        Some(self.inner.layout().clone())
+    }
 }
 
 impl IntoElement for SelectableText {

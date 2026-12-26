@@ -6,14 +6,19 @@
 //! [`gpui::StyledText::with_highlights`]. Unclosed fences and delimiters during
 //! live streaming degrade gracefully without panicking.
 
+use std::cell::{Cell, RefCell};
+#[cfg(test)]
 use std::collections::HashSet;
 use std::ops::Range;
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ClipboardItem, CursorStyle, Div, Entity, FontStyle, FontWeight, HighlightStyle,
-    Hsla, MouseButton, MouseDownEvent, Rgba, SharedString, StrikethroughStyle, Styled, StyledText,
-    UnderlineStyle, div, prelude::*, px,
+    AnyElement, App, Bounds, ClipboardItem, CursorStyle, Div, Element, ElementId, Entity,
+    FontStyle, FontWeight, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Rgba, SharedString, StrikethroughStyle, Styled, StyledText,
+    TextLayout, UnderlineStyle, Window, div, prelude::*, px,
 };
 
 use crate::attachment_state::is_valid_preceding_boundary;
@@ -27,9 +32,7 @@ use crate::text_select::{
 use crate::theme::{ThemeMode, ThemeTokens};
 use crate::view::AgentDeskView;
 use agent_desk_core::models::AgentType;
-use agent_desk_core::session_files::{
-    ParsedSessionFileHref, SessionFileKind, parse_session_file_href,
-};
+use agent_desk_core::session_files::{ParsedSessionFileHref, parse_session_file_href};
 
 /// Context enabling clickable local/artifact file links inside rendered Markdown.
 #[derive(Clone, Copy)]
@@ -1187,15 +1190,68 @@ impl ActiveStyle {
     }
 }
 
+/// Target opened when clicking an inline Markdown link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineLinkTarget {
+    SessionFile(ParsedSessionFileHref),
+    ExternalUrl(String),
+}
+
+/// UTF-8 byte range inside flattened `StyledText` mapped to a clickable link target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineLinkSpan {
+    pub range: Range<usize>,
+    pub target: InlineLinkTarget,
+}
+
+fn resolve_inline_link_target(url: &str, allow_file_links: bool) -> Option<InlineLinkTarget> {
+    if allow_file_links && let Some(parsed) = parse_session_file_href(url) {
+        return Some(InlineLinkTarget::SessionFile(parsed));
+    }
+    if is_safe_http_url(url) {
+        return Some(InlineLinkTarget::ExternalUrl(url.trim().to_string()));
+    }
+    None
+}
+
+/// Returns the first inline link target covering `byte_idx` (`start <= byte_idx < end`).
+pub fn find_inline_link_at_byte(
+    links: &[InlineLinkSpan],
+    byte_idx: usize,
+) -> Option<&InlineLinkTarget> {
+    links
+        .iter()
+        .find(|span| span.range.start <= byte_idx && byte_idx < span.range.end)
+        .map(|span| &span.target)
+}
+
 /// Flattens inline AST nodes into plain text plus strictly ascending,
 /// non-overlapping UTF-8 char-boundary highlight ranges.
+#[cfg(test)]
 pub fn flatten_inlines(
     nodes: &[InlineNode],
     p: &ThemeTokens,
     base_color: Rgba,
 ) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
+    let (text, highlights, _) = flatten_inlines_with_links(nodes, p, base_color, false);
+    (text, highlights)
+}
+
+/// Flattens inline AST nodes into plain text, highlight ranges, and clickable
+/// UTF-8 byte-range link spans (safe HTTP/HTTPS and, when enabled, session files).
+pub fn flatten_inlines_with_links(
+    nodes: &[InlineNode],
+    p: &ThemeTokens,
+    base_color: Rgba,
+    allow_file_links: bool,
+) -> (
+    String,
+    Vec<(Range<usize>, HighlightStyle)>,
+    Vec<InlineLinkSpan>,
+) {
     let mut text = String::new();
     let mut highlights = Vec::new();
+    let mut links = Vec::new();
     flatten_rec(
         nodes,
         ActiveStyle::default(),
@@ -1203,10 +1259,13 @@ pub fn flatten_inlines(
         base_color,
         &mut text,
         &mut highlights,
+        &mut links,
+        allow_file_links,
     );
-    (text, highlights)
+    (text, highlights, links)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flatten_rec(
     nodes: &[InlineNode],
     style: ActiveStyle,
@@ -1214,6 +1273,8 @@ fn flatten_rec(
     base_color: Rgba,
     text: &mut String,
     highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
+    links: &mut Vec<InlineLinkSpan>,
+    allow_file_links: bool,
 ) {
     for node in nodes {
         match node {
@@ -1238,6 +1299,8 @@ fn flatten_rec(
                     base_color,
                     text,
                     highlights,
+                    links,
+                    allow_file_links,
                 );
             }
             InlineNode::Italic(children) => {
@@ -1251,6 +1314,8 @@ fn flatten_rec(
                     base_color,
                     text,
                     highlights,
+                    links,
+                    allow_file_links,
                 );
             }
             InlineNode::Strike(children) => {
@@ -1264,9 +1329,12 @@ fn flatten_rec(
                     base_color,
                     text,
                     highlights,
+                    links,
+                    allow_file_links,
                 );
             }
-            InlineNode::Link { label, .. } => {
+            InlineNode::Link { label, url } => {
+                let start = text.len();
                 flatten_rec(
                     label,
                     ActiveStyle {
@@ -1277,7 +1345,18 @@ fn flatten_rec(
                     base_color,
                     text,
                     highlights,
+                    links,
+                    allow_file_links,
                 );
+                let end = text.len();
+                if start < end
+                    && let Some(target) = resolve_inline_link_target(url, allow_file_links)
+                {
+                    links.push(InlineLinkSpan {
+                        range: start..end,
+                        target,
+                    });
+                }
             }
             InlineNode::SkillToken { raw, .. } => {
                 let start = text.len();
@@ -1337,16 +1416,271 @@ fn push_segment(
     }
 }
 
+const INLINE_LINK_CLICK_SLOP_PX: f32 = 4.0;
+
+fn is_point_over_inline_link(
+    layout_slot: &Rc<RefCell<Option<TextLayout>>>,
+    links: &[InlineLinkSpan],
+    position: Point<Pixels>,
+) -> bool {
+    let guard = layout_slot.borrow();
+    let Some(layout) = guard.as_ref() else {
+        return false;
+    };
+    matches!(
+        layout.index_for_position(position),
+        Ok(idx) if find_inline_link_at_byte(links, idx).is_some()
+    )
+}
+
+fn apply_inline_link_cursor(
+    hovered_link: &Cell<bool>,
+    hitbox: &Hitbox,
+    layout_slot: &Rc<RefCell<Option<TextLayout>>>,
+    links: &[InlineLinkSpan],
+    window: &mut Window,
+) {
+    let over = hitbox.is_hovered(window)
+        && is_point_over_inline_link(layout_slot, links, window.mouse_position());
+    hovered_link.set(over);
+    if over {
+        window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+    }
+}
+
+struct InlineLinkStyledText {
+    inner: StyledText,
+    layout_slot: Rc<RefCell<Option<TextLayout>>>,
+    hovered_link: Rc<Cell<bool>>,
+    links: Rc<[InlineLinkSpan]>,
+}
+
+impl IntoElement for InlineLinkStyledText {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for InlineLinkStyledText {
+    type RequestLayoutState = <StyledText as Element>::RequestLayoutState;
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        self.inner.id()
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        self.inner.source_location()
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.inner.request_layout(id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.inner
+            .prepaint(id, inspector_id, bounds, request_layout, window, cx);
+        *self.layout_slot.borrow_mut() = Some(self.inner.layout().clone());
+        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner.paint(
+            id,
+            inspector_id,
+            bounds,
+            request_layout,
+            &mut (),
+            window,
+            cx,
+        );
+        apply_inline_link_cursor(
+            &self.hovered_link,
+            prepaint,
+            &self.layout_slot,
+            &self.links,
+            window,
+        );
+    }
+}
+
+struct InlineLinkSelectableText {
+    inner: SelectableText,
+    layout_slot: Rc<RefCell<Option<TextLayout>>>,
+    hovered_link: Rc<Cell<bool>>,
+    links: Rc<[InlineLinkSpan]>,
+}
+
+impl IntoElement for InlineLinkSelectableText {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for InlineLinkSelectableText {
+    type RequestLayoutState = <SelectableText as Element>::RequestLayoutState;
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        self.inner.id()
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        self.inner.source_location()
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.inner.request_layout(id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.inner
+            .prepaint(id, inspector_id, bounds, request_layout, window, cx);
+        if let Some(layout) = self.inner.layout_clone() {
+            *self.layout_slot.borrow_mut() = Some(layout);
+        }
+        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner.paint(
+            id,
+            inspector_id,
+            bounds,
+            request_layout,
+            &mut (),
+            window,
+            cx,
+        );
+        apply_inline_link_cursor(
+            &self.hovered_link,
+            prepaint,
+            &self.layout_slot,
+            &self.links,
+            window,
+        );
+    }
+}
+
+fn is_link_click(press_pos: Point<Pixels>, release_pos: Point<Pixels>) -> bool {
+    let dx = f32::from(release_pos.x) - f32::from(press_pos.x);
+    let dy = f32::from(release_pos.y) - f32::from(press_pos.y);
+    dx.abs() <= INLINE_LINK_CLICK_SLOP_PX && dy.abs() <= INLINE_LINK_CLICK_SLOP_PX
+}
+
+fn dispatch_inline_link_click(
+    layout_slot: &Rc<RefCell<Option<TextLayout>>>,
+    links: &[InlineLinkSpan],
+    position: Point<Pixels>,
+    file_link_handler: &Option<(Entity<AgentDeskView>, String)>,
+    cx: &mut App,
+) -> bool {
+    let byte_idx = {
+        let guard = layout_slot.borrow();
+        let Some(layout) = guard.as_ref() else {
+            return false;
+        };
+        match layout.index_for_position(position) {
+            Ok(idx) => idx,
+            Err(_) => return false,
+        }
+    };
+    let Some(target) = find_inline_link_at_byte(links, byte_idx) else {
+        return false;
+    };
+    match target {
+        InlineLinkTarget::SessionFile(parsed) => {
+            if let Some((entity, sid)) = file_link_handler {
+                let s = sid.clone();
+                let path = parsed.path.clone();
+                let line = parsed.line;
+                let end_line = parsed.end_line;
+                entity.update(cx, |this, cx| {
+                    this.handle_open_session_file(s, path, line, end_line, cx);
+                });
+                return true;
+            }
+            false
+        }
+        InlineLinkTarget::ExternalUrl(url) => {
+            open_external_url_safe(url);
+            true
+        }
+    }
+}
+
 fn wrap_selectable_text(
     text: String,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
     block_id: &str,
     base_color: Rgba,
     sel_ctx: Option<&MarkdownSelectionCtx<'_>>,
+    links: Vec<InlineLinkSpan>,
+    file_link_ctx: Option<MarkdownFileLinkCtx<'_>>,
 ) -> AnyElement {
-    wrap_selectable_text_sized(text, highlights, block_id, base_color, sel_ctx, true)
+    wrap_selectable_text_sized(
+        text,
+        highlights,
+        block_id,
+        base_color,
+        sel_ctx,
+        true,
+        links,
+        file_link_ctx,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wrap_selectable_text_sized(
     text: String,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
@@ -1354,22 +1688,91 @@ fn wrap_selectable_text_sized(
     base_color: Rgba,
     sel_ctx: Option<&MarkdownSelectionCtx<'_>>,
     full_width: bool,
+    links: Vec<InlineLinkSpan>,
+    file_link_ctx: Option<MarkdownFileLinkCtx<'_>>,
 ) -> AnyElement {
+    let has_links = !links.is_empty();
+    let file_link_handler =
+        file_link_ctx.map(|c| (c.view_entity.clone(), c.session_id.to_string()));
+
     let Some(ctx) = sel_ctx else {
         let el = if highlights.is_empty() {
             StyledText::new(text)
         } else {
             StyledText::new(text).with_highlights(highlights)
         };
+        if !has_links {
+            return div()
+                .when(full_width, |d| d.w_full().min_w(px(0.0)))
+                // Inline segments sit inside a `flex().flex_wrap()` row alongside
+                // `flex_shrink_0()` chips/pills. Keeping `min_w(0)` with default
+                // `flex_shrink: 1` lets Taffy collapse `StyledText` to 1-char-wide
+                // vertical columns and miscalculate wrapped height.
+                .when(!full_width, |d| d.max_w_full().flex_shrink_0())
+                .text_color(base_color)
+                .child(el)
+                .into_any_element();
+        }
+        let layout_slot: Rc<RefCell<Option<TextLayout>>> = Rc::new(RefCell::new(None));
+        let hovered_link: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+        let links_rc: Rc<[InlineLinkSpan]> = Rc::from(links);
+        let press_pos: Rc<Cell<Option<Point<Pixels>>>> = Rc::new(Cell::new(None));
+        let press_down = press_pos.clone();
+        let press_up = press_pos;
+        let layout_up = layout_slot.clone();
+        let layout_move = layout_slot.clone();
+        let hovered_move = hovered_link.clone();
+        let links_up = links_rc.clone();
+        let links_move = links_rc.clone();
         return div()
+            .id(SharedString::from(format!("link-block-{block_id}")))
             .when(full_width, |d| d.w_full().min_w(px(0.0)))
-            // Inline segments sit inside a `flex().flex_wrap()` row alongside
-            // `flex_shrink_0()` chips/pills. Keeping `min_w(0)` with default
-            // `flex_shrink: 1` lets Taffy collapse `StyledText` to 1-char-wide
-            // vertical columns and miscalculate wrapped height.
             .when(!full_width, |d| d.max_w_full().flex_shrink_0())
             .text_color(base_color)
-            .child(el)
+            .on_mouse_move(move |event: &MouseMoveEvent, window, _cx| {
+                let over = is_point_over_inline_link(&layout_move, &links_move, event.position);
+                if hovered_move.replace(over) != over {
+                    window.refresh();
+                }
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                move |event: &MouseDownEvent, _window, cx| {
+                    if event.click_count == 1 && !event.modifiers.shift {
+                        press_down.set(Some(event.position));
+                    } else {
+                        press_down.set(None);
+                    }
+                    cx.stop_propagation();
+                },
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                move |event: &MouseUpEvent, _window, cx| {
+                    let Some(start) = press_up.take() else {
+                        return;
+                    };
+                    if event.click_count == 1
+                        && !event.modifiers.shift
+                        && is_link_click(start, event.position)
+                        && dispatch_inline_link_click(
+                            &layout_up,
+                            &links_up,
+                            event.position,
+                            &file_link_handler,
+                            cx,
+                        )
+                    {
+                        cx.stop_propagation();
+                    }
+                },
+            )
+            .child(InlineLinkStyledText {
+                inner: el,
+                layout_slot,
+                hovered_link,
+                links: links_rc,
+            })
             .into_any_element();
     };
 
@@ -1402,12 +1805,98 @@ fn wrap_selectable_text_sized(
     let full_text = text;
     let view_down = ctx.view_entity.clone();
 
-    div()
+    let mut container = div()
         .id(SharedString::from(format!("sel-block-{block_id}")))
         .when(full_width, |d| d.w_full().min_w(px(0.0)))
         .when(!full_width, |d| d.max_w_full().flex_shrink_0())
         .cursor(CursorStyle::IBeam)
-        .text_color(base_color)
+        .text_color(base_color);
+
+    if has_links {
+        let layout_slot: Rc<RefCell<Option<TextLayout>>> = Rc::new(RefCell::new(None));
+        let hovered_link: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+        let links_rc: Rc<[InlineLinkSpan]> = Rc::from(links);
+        let press_pos: Rc<Cell<Option<Point<Pixels>>>> = Rc::new(Cell::new(None));
+        let press_down = press_pos.clone();
+        let press_up = press_pos;
+        let layout_up = layout_slot.clone();
+        let layout_move = layout_slot.clone();
+        let hovered_move = hovered_link.clone();
+        let links_up = links_rc.clone();
+        let links_move = links_rc.clone();
+        container = container
+            .on_mouse_move(move |event: &MouseMoveEvent, window, _cx| {
+                let over = is_point_over_inline_link(&layout_move, &links_move, event.position);
+                if hovered_move.replace(over) != over {
+                    window.refresh();
+                }
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                move |event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count == 1 && !event.modifiers.shift {
+                        press_down.set(Some(event.position));
+                    } else {
+                        press_down.set(None);
+                    }
+                    let bid = bid.clone();
+                    let sid = sid.clone();
+                    let mid = mid.clone();
+                    let author = author.clone();
+                    let full_text = full_text.clone();
+                    let pos = event.position;
+                    let click_count = event.click_count;
+                    let shift = event.modifiers.shift;
+                    view_down.update(cx, |this, cx| {
+                        this.begin_chat_text_selection_with_click(
+                            SelectionTarget {
+                                block_id: bid,
+                                session_id: sid,
+                                message_id: mid,
+                                author,
+                                full_text,
+                            },
+                            pos,
+                            click_count,
+                            shift,
+                            window,
+                            cx,
+                        );
+                    });
+                },
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                move |event: &MouseUpEvent, _window, cx| {
+                    let Some(start) = press_up.take() else {
+                        return;
+                    };
+                    if event.click_count == 1
+                        && !event.modifiers.shift
+                        && is_link_click(start, event.position)
+                        && dispatch_inline_link_click(
+                            &layout_up,
+                            &links_up,
+                            event.position,
+                            &file_link_handler,
+                            cx,
+                        )
+                    {
+                        cx.stop_propagation();
+                    }
+                },
+            )
+            .child(InlineLinkSelectableText {
+                inner: selectable,
+                layout_slot,
+                hovered_link,
+                links: links_rc,
+            });
+        return container.into_any_element();
+    }
+
+    container
         .on_mouse_down(
             MouseButton::Left,
             move |event: &MouseDownEvent, window, cx| {
@@ -1602,6 +2091,7 @@ pub fn serialize_blockquote_text(blocks: &[MarkdownBlock]) -> String {
 }
 
 /// Extracts unique safe `http://` / `https://` links from parsed inline nodes.
+#[cfg(test)]
 pub fn extract_safe_http_links(nodes: &[InlineNode]) -> Vec<(String, String)> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -1638,6 +2128,7 @@ pub fn extract_safe_http_links(nodes: &[InlineNode]) -> Vec<(String, String)> {
 
 /// Extracts unique local/artifact session file links (`#L10`, `#L10-L20`, `file://`,
 /// `@artifact/...`, workspace-relative code & markdown paths) from parsed inline nodes.
+#[cfg(test)]
 pub fn extract_session_file_links(nodes: &[InlineNode]) -> Vec<(String, ParsedSessionFileHref)> {
     let mut seen: HashSet<(String, Option<usize>, Option<usize>)> = HashSet::new();
     let mut out = Vec::new();
@@ -1671,6 +2162,7 @@ pub fn extract_session_file_links(nodes: &[InlineNode]) -> Vec<(String, ParsedSe
     out
 }
 
+#[cfg(test)]
 fn format_session_file_link_label(label: &[InlineNode], parsed: &ParsedSessionFileHref) -> String {
     let mut label_text = String::new();
     plain_inline_text(label, &mut label_text);
@@ -1690,68 +2182,11 @@ fn format_session_file_link_label(label: &[InlineNode], parsed: &ParsedSessionFi
     }
 }
 
-fn render_link_chips(
-    nodes: &[InlineNode],
-    id: &str,
-    p: &ThemeTokens,
-    file_link_ctx: Option<MarkdownFileLinkCtx<'_>>,
-) -> Option<Div> {
-    let http_links = extract_safe_http_links(nodes);
-    let file_links = if file_link_ctx.is_some() {
-        extract_session_file_links(nodes)
-    } else {
-        Vec::new()
-    };
-    if http_links.is_empty() && file_links.is_empty() {
-        return None;
-    }
-    let hover_bg = p.bg_hover;
-    let mut row = div().flex().flex_wrap().items_center().gap(px(5.0));
-    if let Some(ctx) = file_link_ctx {
-        for (idx, (label, target)) in file_links.into_iter().enumerate() {
-            let btn_id = format!("{id}-file-link-{idx}");
-            row = row.child(render_inline_file_link_button(
-                btn_id, label, target, p, ctx,
-            ));
-        }
-    }
-    for (idx, (label, url)) in http_links.into_iter().enumerate() {
-        let open_url = url.clone();
-        row = row.child(
-            div()
-                .id(SharedString::from(format!("{id}-link-{idx}")))
-                .max_w(px(260.0))
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded(px(5.0))
-                .border_1()
-                .border_color(p.border_hairline)
-                .bg(p.bg_raised)
-                .hover(move |s| s.bg(hover_bg))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .text_size(px(11.0))
-                .text_color(p.link_ink)
-                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(move |_event, _window, cx| {
-                    cx.stop_propagation();
-                    open_external_url_safe(&open_url);
-                })
-                .child(icon(IconName::ExternalLink, p.link_ink, px(11.0)).flex_shrink_0())
-                .child(div().min_w(px(0.0)).truncate().child(label)),
-        );
-    }
-    Some(row)
-}
-
 enum InlinePiece {
     Text {
         text: String,
         style: ActiveStyle,
+        link_target: Option<InlineLinkTarget>,
     },
     Skill {
         raw: String,
@@ -1760,26 +2195,19 @@ enum InlinePiece {
         agent_type: AgentType,
         raw: String,
     },
-    FileLink {
-        label: String,
-        target: ParsedSessionFileHref,
-    },
 }
 
-fn has_inline_widgets(nodes: &[InlineNode], inline_file_links: bool) -> bool {
+fn has_inline_widgets(nodes: &[InlineNode]) -> bool {
     for node in nodes {
         match node {
             InlineNode::SkillToken { .. } | InlineNode::AgentMention { .. } => return true,
-            InlineNode::Link { label, url } => {
-                if inline_file_links && parse_session_file_href(url).is_some() {
-                    return true;
-                }
-                if has_inline_widgets(label, inline_file_links) {
+            InlineNode::Link { label, .. } => {
+                if has_inline_widgets(label) {
                     return true;
                 }
             }
             InlineNode::Bold(c) | InlineNode::Italic(c) | InlineNode::Strike(c) => {
-                if has_inline_widgets(c, inline_file_links) {
+                if has_inline_widgets(c) {
                     return true;
                 }
             }
@@ -1792,7 +2220,8 @@ fn has_inline_widgets(nodes: &[InlineNode], inline_file_links: bool) -> bool {
 fn collect_inline_pieces(
     nodes: &[InlineNode],
     style: ActiveStyle,
-    inline_file_links: bool,
+    link_target: Option<&InlineLinkTarget>,
+    allow_file_links: bool,
     out: &mut Vec<InlinePiece>,
 ) {
     for node in nodes {
@@ -1802,6 +2231,7 @@ fn collect_inline_pieces(
                     out.push(InlinePiece::Text {
                         text: s.clone(),
                         style,
+                        link_target: link_target.cloned(),
                     });
                 }
             }
@@ -1813,6 +2243,7 @@ fn collect_inline_pieces(
                             code: true,
                             ..style
                         },
+                        link_target: link_target.cloned(),
                     });
                 }
             }
@@ -1822,7 +2253,8 @@ fn collect_inline_pieces(
                     bold: true,
                     ..style
                 },
-                inline_file_links,
+                link_target,
+                allow_file_links,
                 out,
             ),
             InlineNode::Italic(c) => collect_inline_pieces(
@@ -1831,7 +2263,8 @@ fn collect_inline_pieces(
                     italic: true,
                     ..style
                 },
-                inline_file_links,
+                link_target,
+                allow_file_links,
                 out,
             ),
             InlineNode::Strike(c) => collect_inline_pieces(
@@ -1840,27 +2273,23 @@ fn collect_inline_pieces(
                     strike: true,
                     ..style
                 },
-                inline_file_links,
+                link_target,
+                allow_file_links,
                 out,
             ),
             InlineNode::Link { label, url } => {
-                if inline_file_links && let Some(parsed) = parse_session_file_href(url) {
-                    let display = format_session_file_link_label(label, &parsed);
-                    out.push(InlinePiece::FileLink {
-                        label: display,
-                        target: parsed,
-                    });
-                } else {
-                    collect_inline_pieces(
-                        label,
-                        ActiveStyle {
-                            link: true,
-                            ..style
-                        },
-                        inline_file_links,
-                        out,
-                    );
-                }
+                let resolved = resolve_inline_link_target(url, allow_file_links);
+                let next_target = resolved.as_ref().or(link_target);
+                collect_inline_pieces(
+                    label,
+                    ActiveStyle {
+                        link: true,
+                        ..style
+                    },
+                    next_target,
+                    allow_file_links,
+                    out,
+                );
             }
             InlineNode::SkillToken { raw, .. } => {
                 out.push(InlinePiece::Skill { raw: raw.clone() });
@@ -1924,58 +2353,6 @@ fn render_agent_mention_pill(agent_type: &AgentType, raw: String, p: &ThemeToken
         .into_any_element()
 }
 
-fn render_inline_file_link_button(
-    id: String,
-    label: String,
-    target: ParsedSessionFileHref,
-    p: &ThemeTokens,
-    ctx: MarkdownFileLinkCtx<'_>,
-) -> AnyElement {
-    let hover_bg = p.bg_hover;
-    let entity = ctx.view_entity.clone();
-    let sid = ctx.session_id.to_string();
-    let target_path = target.path;
-    let target_line = target.line;
-    let target_end = target.end_line;
-    let chip_icon = if target.kind == SessionFileKind::Markdown {
-        IconName::Book
-    } else {
-        IconName::Code
-    };
-    div()
-        .id(SharedString::from(id))
-        .flex_shrink_0()
-        .max_w(px(300.0))
-        .px(px(5.5))
-        .py(px(1.0))
-        .rounded(px(5.0))
-        .border_1()
-        .border_color(p.border_hairline)
-        .bg(p.bg_raised)
-        .hover(move |s| s.bg(hover_bg))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .text_size(px(12.0))
-        .line_height(px(16.0))
-        .text_color(p.link_ink)
-        .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-            cx.stop_propagation();
-        })
-        .on_click(move |_event, _window, cx| {
-            cx.stop_propagation();
-            let s = sid.clone();
-            let path = target_path.clone();
-            entity.update(cx, |this, cx| {
-                this.handle_open_session_file(s, path, target_line, target_end, cx);
-            });
-        })
-        .child(icon(chip_icon, p.accent_primary, px(11.0)).flex_shrink_0())
-        .child(div().min_w(px(0.0)).truncate().child(label))
-        .into_any_element()
-}
-
 fn styled_inlines_with_widgets(
     nodes: &[InlineNode],
     block_id: &str,
@@ -1984,21 +2361,27 @@ fn styled_inlines_with_widgets(
     sel_ctx: Option<&MarkdownSelectionCtx<'_>>,
     file_link_ctx: Option<MarkdownFileLinkCtx<'_>>,
 ) -> AnyElement {
-    // Keep session file links inside the single native `StyledText` run so long
-    // sentences and list items always wrap cleanly at word boundaries without
-    // triggering Taffy `flex_wrap` + `StyledText` collapse. Clickable chips are
-    // rendered right below the block in `render_link_chips`.
-    let inline_file_links = false;
-    if !has_inline_widgets(nodes, inline_file_links) {
-        let (text, highlights) = flatten_inlines(nodes, p, base_color);
-        return wrap_selectable_text(text, highlights, block_id, base_color, sel_ctx);
+    let allow_file_links = file_link_ctx.is_some();
+    if !has_inline_widgets(nodes) {
+        let (text, highlights, links) =
+            flatten_inlines_with_links(nodes, p, base_color, allow_file_links);
+        return wrap_selectable_text(
+            text,
+            highlights,
+            block_id,
+            base_color,
+            sel_ctx,
+            links,
+            file_link_ctx,
+        );
     }
 
     let mut pieces = Vec::new();
     collect_inline_pieces(
         nodes,
         ActiveStyle::default(),
-        inline_file_links,
+        None,
+        allow_file_links,
         &mut pieces,
     );
 
@@ -2007,7 +2390,11 @@ fn styled_inlines_with_widgets(
     let mut lines: Vec<Vec<InlinePiece>> = vec![Vec::new()];
     for piece in pieces {
         match piece {
-            InlinePiece::Text { text, style } if text.contains('\n') => {
+            InlinePiece::Text {
+                text,
+                style,
+                link_target,
+            } if text.contains('\n') => {
                 let mut parts = text.split('\n').peekable();
                 while let Some(part) = parts.next() {
                     if !part.is_empty()
@@ -2016,6 +2403,7 @@ fn styled_inlines_with_widgets(
                         cur.push(InlinePiece::Text {
                             text: part.to_string(),
                             style,
+                            link_target: link_target.clone(),
                         });
                     }
                     if parts.peek().is_some() {
@@ -2032,7 +2420,6 @@ fn styled_inlines_with_widgets(
     }
 
     let mut rendered_lines: Vec<AnyElement> = Vec::with_capacity(lines.len());
-    let mut file_link_seq = 0usize;
 
     for (line_idx, line_pieces) in lines.into_iter().enumerate() {
         let mut row = div()
@@ -2046,24 +2433,28 @@ fn styled_inlines_with_widgets(
 
         let mut seg_text = String::new();
         let mut seg_highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+        let mut seg_links: Vec<InlineLinkSpan> = Vec::new();
         let mut seg_idx = 0usize;
 
         let flush_text_seg = |row: &mut Div,
                               seg_text: &mut String,
                               seg_highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
+                              seg_links: &mut Vec<InlineLinkSpan>,
                               seg_idx: &mut usize| {
             let trimmed = seg_text.trim();
             if trimmed.is_empty() {
                 seg_text.clear();
                 seg_highlights.clear();
+                seg_links.clear();
                 return;
             }
             let raw = std::mem::take(seg_text);
             let hls = std::mem::take(seg_highlights);
+            let raw_links = std::mem::take(seg_links);
             // Trim single leading/trailing spaces next to pill gaps while keeping highlight bounds valid.
             let trim_start = raw.len().saturating_sub(raw.trim_start_matches(' ').len());
             let trimmed_end = raw.trim_end_matches(' ').len();
-            let (clean_text, clean_hls) = if trim_start < trimmed_end {
+            let (clean_text, clean_hls, clean_links) = if trim_start < trimmed_end {
                 let slice = raw[trim_start..trimmed_end].to_string();
                 let shifted = hls
                     .into_iter()
@@ -2074,21 +2465,46 @@ fn styled_inlines_with_widgets(
                             .then_some((s..e, st))
                     })
                     .collect();
-                (slice, shifted)
+                let shifted_links = raw_links
+                    .into_iter()
+                    .filter_map(|l| {
+                        let s = l.range.start.max(trim_start).saturating_sub(trim_start);
+                        let e = l.range.end.min(trimmed_end).saturating_sub(trim_start);
+                        (s < e && slice.is_char_boundary(s) && slice.is_char_boundary(e)).then_some(
+                            InlineLinkSpan {
+                                range: s..e,
+                                target: l.target,
+                            },
+                        )
+                    })
+                    .collect();
+                (slice, shifted, shifted_links)
             } else {
-                (raw, hls)
+                (raw, hls, raw_links)
             };
             let sub_id = format!("{block_id}-l{line_idx}-s{}", *seg_idx);
             *seg_idx = seg_idx.saturating_add(1);
             let el = wrap_selectable_text_sized(
-                clean_text, clean_hls, &sub_id, base_color, sel_ctx, false,
+                clean_text,
+                clean_hls,
+                &sub_id,
+                base_color,
+                sel_ctx,
+                false,
+                clean_links,
+                file_link_ctx,
             );
             *row = std::mem::replace(row, div()).child(el);
         };
 
         for piece in line_pieces {
             match piece {
-                InlinePiece::Text { text, style } => {
+                InlinePiece::Text {
+                    text,
+                    style,
+                    link_target,
+                } => {
+                    let start = seg_text.len();
                     push_segment(
                         &text,
                         style,
@@ -2097,28 +2513,45 @@ fn styled_inlines_with_widgets(
                         &mut seg_text,
                         &mut seg_highlights,
                     );
+                    let end = seg_text.len();
+                    if start < end
+                        && let Some(target) = link_target
+                    {
+                        seg_links.push(InlineLinkSpan {
+                            range: start..end,
+                            target,
+                        });
+                    }
                 }
                 InlinePiece::Skill { raw } => {
-                    flush_text_seg(&mut row, &mut seg_text, &mut seg_highlights, &mut seg_idx);
+                    flush_text_seg(
+                        &mut row,
+                        &mut seg_text,
+                        &mut seg_highlights,
+                        &mut seg_links,
+                        &mut seg_idx,
+                    );
                     row = row.child(render_skill_pill(raw, p));
                 }
                 InlinePiece::Agent { agent_type, raw } => {
-                    flush_text_seg(&mut row, &mut seg_text, &mut seg_highlights, &mut seg_idx);
+                    flush_text_seg(
+                        &mut row,
+                        &mut seg_text,
+                        &mut seg_highlights,
+                        &mut seg_links,
+                        &mut seg_idx,
+                    );
                     row = row.child(render_agent_mention_pill(&agent_type, raw, p));
-                }
-                InlinePiece::FileLink { label, target } => {
-                    flush_text_seg(&mut row, &mut seg_text, &mut seg_highlights, &mut seg_idx);
-                    if let Some(ctx) = file_link_ctx {
-                        let btn_id = format!("{block_id}-inline-file-{file_link_seq}");
-                        file_link_seq = file_link_seq.saturating_add(1);
-                        row = row.child(render_inline_file_link_button(
-                            btn_id, label, target, p, ctx,
-                        ));
-                    }
                 }
             }
         }
-        flush_text_seg(&mut row, &mut seg_text, &mut seg_highlights, &mut seg_idx);
+        flush_text_seg(
+            &mut row,
+            &mut seg_text,
+            &mut seg_highlights,
+            &mut seg_links,
+            &mut seg_idx,
+        );
         rendered_lines.push(row.into_any_element());
     }
 
@@ -2303,7 +2736,7 @@ fn render_block(
                 3 => (14.5, FontWeight::SEMIBOLD, 2.0),
                 _ => (13.5, FontWeight::SEMIBOLD, 1.0),
             };
-            let heading = div()
+            div()
                 .w_full()
                 .min_w(px(0.0))
                 .pt(px(pt_px))
@@ -2318,37 +2751,11 @@ fn render_block(
                     text_color,
                     sel_ctx,
                     file_link_ctx,
-                ));
-            if let Some(chips) = render_link_chips(inlines, id, p, file_link_ctx) {
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(heading)
-                    .child(chips)
-                    .into_any_element()
-            } else {
-                heading.into_any_element()
-            }
+                ))
+                .into_any_element()
         }
         MarkdownBlock::Paragraph(inlines) => {
-            let body =
-                styled_inlines_with_widgets(inlines, id, p, text_color, sel_ctx, file_link_ctx);
-            if let Some(chips) = render_link_chips(inlines, id, p, file_link_ctx) {
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(body)
-                    .child(chips)
-                    .into_any_element()
-            } else {
-                body
-            }
+            styled_inlines_with_widgets(inlines, id, p, text_color, sel_ctx, file_link_ctx)
         }
         MarkdownBlock::HorizontalRule => div()
             .w_full()
@@ -2472,11 +2879,7 @@ fn render_block(
                                     text_color,
                                     sel_ctx,
                                     file_link_ctx,
-                                ))
-                                .when_some(
-                                    render_link_chips(&item.inlines, &item_id, p, file_link_ctx),
-                                    |el, c| el.child(c),
-                                ),
+                                )),
                         ),
                 );
             }
@@ -2518,11 +2921,7 @@ fn render_block(
                                     text_color,
                                     sel_ctx,
                                     file_link_ctx,
-                                ))
-                                .when_some(
-                                    render_link_chips(&item.inlines, &item_id, p, file_link_ctx),
-                                    |el, c| el.child(c),
-                                ),
+                                )),
                         ),
                 );
             }
@@ -2603,6 +3002,8 @@ fn render_block(
                             &code_block_id,
                             p.text_primary,
                             sel_ctx,
+                            Vec::new(),
+                            None,
                         )),
                 )
                 .into_any_element()
@@ -2931,6 +3332,47 @@ mod tests {
                 ("http".to_string(), "http://localhost:7420".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn flatten_inlines_with_links_tracks_utf8_ranges_and_filters_targets() {
+        let p = dark();
+        let nodes = parse_inline(
+            "Xem [kế hoạch **chi tiết**](@artifact/plan.md#L12-L20), \
+             [tài liệu](https://example.com/docs), [mã](file:///tmp/app.rs#L3), \
+             [ẩn](.env), và [xấu](javascript:alert(1)).",
+        );
+        let (text, highlights, links) = flatten_inlines_with_links(&nodes, p, p.text_primary, true);
+        assert_highlight_invariants(&text, &highlights);
+        assert_eq!(links.len(), 3);
+
+        let art_slice = &text[links[0].range.clone()];
+        assert_eq!(art_slice, "kế hoạch chi tiết");
+        assert!(matches!(
+            &links[0].target,
+            InlineLinkTarget::SessionFile(parsed)
+                if parsed.path == "@artifact/plan.md"
+                    && parsed.line == Some(12)
+                    && parsed.end_line == Some(20)
+        ));
+        assert_eq!(
+            find_inline_link_at_byte(&links, links[0].range.start),
+            Some(&links[0].target)
+        );
+        assert_eq!(find_inline_link_at_byte(&links, links[0].range.end), None);
+
+        assert_eq!(&text[links[1].range.clone()], "tài liệu");
+        assert_eq!(
+            links[1].target,
+            InlineLinkTarget::ExternalUrl("https://example.com/docs".to_string())
+        );
+
+        assert_eq!(&text[links[2].range.clone()], "mã");
+        assert!(matches!(
+            &links[2].target,
+            InlineLinkTarget::SessionFile(parsed)
+                if parsed.path == "/tmp/app.rs" && parsed.line == Some(3)
+        ));
     }
 
     #[test]

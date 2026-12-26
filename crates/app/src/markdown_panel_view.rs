@@ -191,6 +191,8 @@ impl AgentDeskView {
         end_line: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        self.right_pane_files_visible = true;
+        self.right_pane_tab = crate::shell_layout::RightPaneTab::Files;
         if self.state.chat_view_mode == ChatViewMode::Diff {
             self.state.set_chat_view_mode(ChatViewMode::Chat);
             self.sync_chat_list_reset();
