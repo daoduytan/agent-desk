@@ -59,10 +59,11 @@ use agent_desk_core::metadata::{
     normalize_session_hierarchy_and_groups, rename_group, resolve_root_session_id,
     save_session_branch_and_parent, session_belongs_to_project, set_group_sessions,
     set_session_group, set_session_labels, set_session_lifecycle, set_session_parent,
-    set_session_pin, set_session_project, set_session_title, update_label,
+    set_session_pin, set_session_project, set_session_title, set_session_worktree, update_label,
 };
 use agent_desk_core::model_catalog::{AgentModelCatalog, save_cached_model_catalog};
 use agent_desk_core::models::{
+    SessionWorktreeInfo,
     AgentType, ChatMessage, CoreError, DirListing, EditorsSnapshot, PROJECT_SOURCE_LOCAL_IMPORT,
     PROJECT_SOURCE_LOCAL_NEW, Project, ProjectCloneJob, PromptAttachment, Session,
     SessionBranchOrigin, SessionGroup, SessionLabel, SessionStatus, SubagentInfo,
@@ -2351,6 +2352,10 @@ struct CreateSessionRequest {
     attachments: Vec<PromptAttachment>,
     #[serde(default)]
     hidden_context: Option<String>,
+    #[serde(default)]
+    isolate_worktree: bool,
+    #[serde(default)]
+    worktree_branch: Option<String>,
 }
 
 const MAX_HIDDEN_CONTEXT_BYTES: usize = 64 * 1024;
@@ -2468,11 +2473,62 @@ async fn create_session(
                 .map(str::to_string)
         });
 
+    let isolate_worktree = body.isolate_worktree;
+    let requested_worktree_branch = body.worktree_branch.clone();
+    if isolate_worktree && (clean_branch_from.is_some() || has_parent) {
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            "invalid_worktree_request",
+            "Worktree isolation is not supported for branched or sub-sessions",
+        ));
+    }
+
     let mut launch = if let Some(branch_from_id) = clean_branch_from {
         prepare_branched_session_launch(&state, branch_from_id, body, normalized_model).await?
     } else {
         prepare_standard_session_launch(&state, body, normalized_model).await?
     };
+
+    let original_workspace_path = launch.workspace_path.clone();
+    let prepared_worktree: Option<(PathBuf, agent_desk_core::worktree::WorktreeHandle, SessionWorktreeInfo)> =
+        if isolate_worktree {
+            let repo_root = PathBuf::from(&original_workspace_path);
+            let session_key = agent_desk_core::worktree::generate_session_worktree_key();
+            let repo_root_for_prep = repo_root.clone();
+            let branch_for_prep = requested_worktree_branch.clone();
+            let (handle, base_branch) = tokio::task::spawn_blocking(move || {
+                agent_desk_core::worktree::prepare_session_worktree(
+                    &repo_root_for_prep,
+                    &session_key,
+                    branch_for_prep.as_deref(),
+                )
+            })
+            .await
+            .map_err(|err| {
+                ApiError::with_code(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "git_worktree_unavailable",
+                    format!("worktree preparation task failed: {err}"),
+                )
+            })?
+            .map_err(|err| {
+                ApiError::with_code(
+                    StatusCode::BAD_REQUEST,
+                    "git_worktree_unavailable",
+                    err.to_string(),
+                )
+            })?;
+            let info = SessionWorktreeInfo {
+                repo_root: repo_root.to_string_lossy().into_owned(),
+                worktree_path: handle.path.to_string_lossy().into_owned(),
+                worktree_branch: handle.branch.clone(),
+                base_branch,
+            };
+            launch.workspace_path = info.worktree_path.clone();
+            Some((repo_root, handle, info))
+        } else {
+            None
+        };
 
     if let Some(hc) = normalized_hidden_context {
         let base_prompt = launch
@@ -2513,7 +2569,7 @@ async fn create_session(
         let inner_on_created = launch.options.on_created.take();
         let ws_for_cb = launch.workspace_path.clone();
         let prompt_for_cb = launch.display_prompt.clone();
-        let project_for_cb = Path::new(&ws_for_cb)
+        let project_for_cb = Path::new(&original_workspace_path)
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("workspace")
@@ -2559,12 +2615,47 @@ async fn create_session(
         }));
     }
 
+    if let Some((repo_root_wt, handle_wt, info_wt)) = prepared_worktree.clone() {
+        let store_for_wt = state.settings_store.clone();
+        let inner_on_created = launch.options.on_created.take();
+        launch.options.on_created = Some(Box::new(move |new_sid: &str| {
+            if let Some(store) = store_for_wt.as_deref()
+                && let Err(err) = set_session_worktree(store, new_sid, &info_wt)
+            {
+                eprintln!(
+                    "[agent-desk-server] warning: failed to save session worktree for {new_sid}: {err}"
+                );
+            }
+            if let Some(cb) = inner_on_created {
+                cb(new_sid);
+            }
+        }));
+        let inner_on_failed = launch.options.on_create_failed.take();
+        launch.options.on_create_failed = Some(Box::new(move |err_msg: String| {
+            let _ = agent_desk_core::worktree::remove_worktree_and_branch(
+                &repo_root_wt,
+                &handle_wt,
+                true,
+            );
+            if let Some(cb) = inner_on_failed {
+                cb(err_msg);
+            }
+        }));
+    }
+
     if let Err(err) = state.acp.start_session_for_agent(
         agent,
         launch.workspace_path,
         launch.display_prompt,
         launch.options,
     ) {
+        if let Some((repo_root_wt, handle_wt, _)) = prepared_worktree {
+            let _ = agent_desk_core::worktree::remove_worktree_and_branch(
+                &repo_root_wt,
+                &handle_wt,
+                true,
+            );
+        }
         unprotect_attachment_ids(&state, &protected_ids);
         return Err(map_acp_error(err));
     }

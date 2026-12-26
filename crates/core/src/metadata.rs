@@ -249,6 +249,9 @@ pub fn apply_state_overrides_to_session(
     }
 
     if let Some(wt) = overrides.session_worktrees.get(&sess.id) {
+        if !wt.repo_root.trim().is_empty() {
+            sess.project_name = workspace_basename(&wt.repo_root);
+        }
         sess.worktree = Some(wt.clone());
     }
 
