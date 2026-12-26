@@ -79,6 +79,7 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) {
         self.state.open_extensions(tab);
+        self.reload_scripts_from_store();
         self.handle_voice_target_changed(cx);
         self.load_extensions_snapshot(rescan, cx);
         cx.notify();
@@ -100,6 +101,7 @@ impl AgentDeskView {
             let _ = this.update(cx, |view, cx| {
                 view.state.extensions.apply_snapshot(snap);
                 if rescan {
+                    view.reload_scripts_from_store();
                     view.state.extensions.notice =
                         Some("Rescanned Extensions & Skills.".to_string());
                     view.request_skills_discovery(cx);
@@ -692,6 +694,7 @@ impl AgentDeskView {
             .as_ref()
             .map(|s| s.mcp_servers.len())
             .unwrap_or(ext.summary.mcp_count);
+        let scripts_count = self.state.scripts.scripts.len();
 
         let header =
             div()
@@ -790,6 +793,7 @@ impl AgentDeskView {
             (ExtensionsTab::Subagents, format!("Subagents ({sub_count})")),
             (ExtensionsTab::Skills, format!("Skills ({skill_count})")),
             (ExtensionsTab::Mcp, format!("MCP ({mcp_count})")),
+            (ExtensionsTab::Scripts, format!("Scripts ({scripts_count})")),
         ]
         .into_iter()
         .enumerate()
@@ -825,6 +829,29 @@ impl AgentDeskView {
 
         let mut actions = div().flex().items_center().py(px(6.0)).gap(px(6.0));
         match ext.active_tab {
+            ExtensionsTab::Scripts => {
+                actions = actions.child(
+                    div()
+                        .id("ext-create-script-btn")
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(p.btn_primary_bg)
+                        .hover(|s| s.bg(p.btn_primary_hover))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.btn_primary_ink)
+                        .on_click(cx.listener(|this, _e, window, cx| {
+                            let target_ws = match &this.state.extensions.scope_filter {
+                                ExtensionsScopeFilter::Project(ws) => Some(ws.clone()),
+                                _ => None,
+                            };
+                            this.handle_scripts_begin_create_with_scope(target_ws, window, cx);
+                        }))
+                        .child("+ New Script"),
+                );
+            }
             ExtensionsTab::Subagents => {
                 actions = actions.child(
                     div()
@@ -992,6 +1019,7 @@ impl AgentDeskView {
             ExtensionsTab::Subagents => content = self.render_ext_subagents(content, cx),
             ExtensionsTab::Skills => content = self.render_ext_skills(content, cx),
             ExtensionsTab::Mcp => content = self.render_ext_mcp(content, cx),
+            ExtensionsTab::Scripts => content = self.render_ext_scripts(content, cx),
         }
 
         let main_pane = div()
@@ -2300,6 +2328,282 @@ impl AgentDeskView {
                 );
             }
         }
+        container
+    }
+
+    fn render_ext_scripts(
+        &self,
+        mut container: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let ext = &self.state.extensions;
+        let scripts = self
+            .state
+            .scripts
+            .filtered_scripts(&ext.scope_filter, &ext.search_query);
+        let is_running = self.state.scripts.is_running;
+
+        if let Some(err) = self.state.scripts.last_error.as_ref() {
+            container = container.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(crate::theme::status_tint_for_hex(0xef4444, 0.267, p))
+                    .bg(crate::theme::status_tint_for_hex(0xef4444, 0.086, p))
+                    .text_xs()
+                    .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
+                    .child(err.clone()),
+            );
+        }
+
+        if self.state.scripts.form_open {
+            container = container.child(self.render_scripts_form_box(cx));
+        }
+
+        if scripts.is_empty() {
+            container = container.child(
+                div()
+                    .p(px(16.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_card)
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child(if self.state.scripts.scripts.is_empty() {
+                        "Chưa có script nào. Bấm “+ New Script” để thêm tác vụ nhanh 0-token."
+                    } else {
+                        "Không có script nào khớp bộ lọc hoặc từ khóa tìm kiếm hiện tại."
+                    }),
+            );
+        } else {
+            for def in scripts {
+                let def_run = def.clone();
+                let id_edit = def.id.clone();
+                let id_del = def.id.clone();
+                let id_del_confirm = def.id.clone();
+                let pending_delete = matches!(
+                    &ext.pending_delete,
+                    Some(PendingExtensionDelete::Script(pid)) if pid == &def.id
+                );
+                let scope_label = if def.is_global() {
+                    "Global".to_string()
+                } else {
+                    let short = std::path::Path::new(&def.workspace_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&def.workspace_path);
+                    format!("Project: {short}")
+                };
+
+                container = container.child(
+                    div()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_card)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.text_primary)
+                                                .child(def.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(p.bg_raised)
+                                                .text_size(px(10.5))
+                                                .text_color(p.text_muted)
+                                                .child(scope_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(p.text_muted)
+                                                .child(format!("{}s timeout", def.timeout_secs)),
+                                        ),
+                                )
+                                .when(!def.description.trim().is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_secondary)
+                                            .child(def.description.clone()),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child(def.command.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "ext-script-run-{}",
+                                            def.id
+                                        )))
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .bg(if is_running {
+                                            p.bg_raised
+                                        } else {
+                                            p.btn_primary_bg
+                                        })
+                                        .hover(|s| {
+                                            s.bg(if is_running {
+                                                p.bg_raised
+                                            } else {
+                                                p.btn_primary_hover
+                                            })
+                                        })
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if is_running {
+                                            p.text_muted
+                                        } else {
+                                            p.btn_primary_ink
+                                        })
+                                        .child(if is_running { "..." } else { "Chạy" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.handle_scripts_run(def_run.clone(), cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "ext-script-edit-{}",
+                                            def.id
+                                        )))
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(p.border_hairline)
+                                        .bg(p.bg_raised)
+                                        .hover(|s| s.bg(p.bg_hover))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .child("Sửa")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.handle_scripts_begin_edit(
+                                                id_edit.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .when(pending_delete, |el| {
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "ext-script-del-confirm-{}",
+                                                def.id
+                                            )))
+                                            .px(px(8.0))
+                                            .py(px(5.0))
+                                            .rounded(px(6.0))
+                                            .bg(p.status_negative)
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xffffff))
+                                            .child("Xác nhận xoá")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.handle_scripts_delete(
+                                                    id_del_confirm.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "ext-script-del-cancel-{}",
+                                                def.id
+                                            )))
+                                            .px(px(8.0))
+                                            .py(px(5.0))
+                                            .rounded(px(6.0))
+                                            .bg(p.bg_raised)
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(p.text_secondary)
+                                            .child("Hủy")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.state.extensions.pending_delete = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .when(!pending_delete, |el| {
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "ext-script-del-{}",
+                                                def.id
+                                            )))
+                                            .px(px(8.0))
+                                            .py(px(5.0))
+                                            .rounded(px(6.0))
+                                            .bg(p.bg_raised)
+                                            .hover(|s| s.bg(p.bg_hover))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(p.status_negative)
+                                            .child("Xoá")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.state.extensions.pending_delete = Some(
+                                                    PendingExtensionDelete::Script(id_del.clone()),
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        ),
+                );
+            }
+        }
+
+        if let Some(out_box) = self.render_scripts_output_box(cx) {
+            container = container.child(out_box);
+        }
+
         container
     }
 

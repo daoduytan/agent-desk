@@ -604,6 +604,7 @@ pub enum SpotlightActionKind {
     OpenExtensionsSubagents,
     OpenExtensionsSkills,
     OpenExtensionsMcp,
+    OpenExtensionsScripts,
     RescanExtensions,
     ToggleVoiceMode,
     ToggleVoiceListening,
@@ -7569,7 +7570,7 @@ fn spotlight_quick_actions(
     sidebar_collapsed: bool,
     keep_awake: bool,
     global_auto_approve: bool,
-) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 26] {
+) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 27] {
     [
         (
             SpotlightActionKind::NewSession,
@@ -7735,6 +7736,12 @@ fn spotlight_quick_actions(
             "Mở Extensions: MCP Servers".to_string(),
             "Cấu hình, nhập JSON, đồng bộ và kiểm tra kết nối MCP stdio/http".to_string(),
             &["extension", "mcp", "server", "probe", "tool"],
+        ),
+        (
+            SpotlightActionKind::OpenExtensionsScripts,
+            "Mở Extensions: Scripts (0-token)".to_string(),
+            "Quản lý, lọc theo project, tạo/sửa/xoá và chạy thử script nội bộ".to_string(),
+            &["extension", "script", "shell", "quan ly script"],
         ),
         (
             SpotlightActionKind::RescanExtensions,
@@ -13480,9 +13487,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(counts_by_section, vec![6, 6, 6, 26]);
+        assert_eq!(counts_by_section, vec![6, 6, 6, 27]);
 
-        // Ensure quick actions contain all 26 expected SpotlightActionKind variants.
+        // Ensure quick actions contain all 27 expected SpotlightActionKind variants.
         let action_kinds: Vec<SpotlightActionKind> = empty_rows
             .iter()
             .filter_map(|row| match row.as_item() {
@@ -13515,6 +13522,7 @@ mod tests {
                 SpotlightActionKind::OpenExtensionsSubagents,
                 SpotlightActionKind::OpenExtensionsSkills,
                 SpotlightActionKind::OpenExtensionsMcp,
+                SpotlightActionKind::OpenExtensionsScripts,
                 SpotlightActionKind::RescanExtensions,
                 SpotlightActionKind::ToggleVoiceMode,
                 SpotlightActionKind::ToggleVoiceListening,
@@ -17384,8 +17392,8 @@ mod tests {
         state.refresh_spotlight(false, false, "");
         assert_eq!(state.spotlight.type_counts.sessions, 2);
         assert_eq!(state.spotlight.type_counts.projects, 1);
-        assert_eq!(state.spotlight.type_counts.actions, 26);
-        assert_eq!(state.spotlight.type_counts.all, 2 + 1 + 26);
+        assert_eq!(state.spotlight.type_counts.actions, 27);
+        assert_eq!(state.spotlight.type_counts.all, 2 + 1 + 27);
 
         // Filtering to Sessions keeps unfiltered chip counts intact (like Go)
         state

@@ -57,7 +57,16 @@ impl AgentDeskView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.state.scripts.begin_create(true);
+        self.handle_scripts_begin_create_with_scope(None, window, cx);
+    }
+
+    pub(crate) fn handle_scripts_begin_create_with_scope(
+        &mut self,
+        workspace_path: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.scripts.begin_create_with_scope(workspace_path);
         self.sync_script_inputs_from_form(cx);
         window.focus(self.script_name_input.read(cx).focus_handle());
         cx.notify();
@@ -119,6 +128,13 @@ impl AgentDeskView {
             } else {
                 if self.state.scripts.selected_script_id.as_deref() == Some(id.as_str()) {
                     self.state.scripts.selected_script_id = None;
+                }
+                if matches!(
+                    &self.state.extensions.pending_delete,
+                    Some(crate::extensions_state::PendingExtensionDelete::Script(pid))
+                        if pid == &id
+                ) {
+                    self.state.extensions.pending_delete = None;
                 }
                 self.reload_scripts_from_store();
             }
@@ -222,6 +238,26 @@ impl AgentDeskView {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .child(
+                        div()
+                            .id("scripts-open-ext-btn")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(p.bg_raised)
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .cursor_pointer()
+                            .child("Quản lý trong Extensions")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_active_modal_without_focus(cx);
+                                this.open_extensions_view(
+                                    crate::extensions_state::ExtensionsTab::Scripts,
+                                    false,
+                                    cx,
+                                );
+                            })),
+                    )
                     .child(
                         div()
                             .id("scripts-new-btn")
@@ -438,197 +474,219 @@ impl AgentDeskView {
         }
 
         if self.state.scripts.form_open {
-            let is_global = self.state.scripts.form.is_global;
-            let form_err = self.state.scripts.form.validation_error.clone();
-            let mut form_box = div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_3()
-                .rounded_md()
-                .border_1()
-                .border_color(p.border_hairline)
-                .bg(p.bg_raised)
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_primary)
-                        .child(if self.state.scripts.form.editing_id.is_some() {
-                            "Sửa script"
-                        } else {
-                            "Tạo script mới"
-                        }),
-                )
-                .child(self.script_name_input.clone())
-                .child(self.script_command_input.clone())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().w(px(140.0)).child(self.script_timeout_input.clone()))
-                        .child(
-                            div()
-                                .id("scripts-scope-toggle")
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(p.border_hairline)
-                                .bg(p.bg_card)
-                                .text_xs()
-                                .text_color(p.text_primary)
-                                .cursor_pointer()
-                                .child(if is_global {
-                                    "Phạm vi: Global"
-                                } else {
-                                    "Phạm vi: Project hiện tại"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.scripts.form.is_global =
-                                        !this.state.scripts.form.is_global;
-                                    cx.notify();
-                                })),
-                        ),
-                );
-            if let Some(err) = form_err {
-                form_box = form_box.child(div().text_xs().text_color(p.status_negative).child(err));
-            }
-            form_box = form_box.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("scripts-form-cancel")
-                            .px_2p5()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(p.bg_card)
-                            .text_xs()
-                            .text_color(p.text_secondary)
-                            .cursor_pointer()
-                            .child("Hủy")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.scripts.close_form();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("scripts-form-save")
-                            .px_2p5()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(p.btn_primary_bg)
-                            .text_xs()
-                            .text_color(p.btn_primary_ink)
-                            .cursor_pointer()
-                            .child("Lưu")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.handle_scripts_save_form(cx);
-                            })),
-                    ),
-            );
-            body = body.child(form_box);
+            body = body.child(self.render_scripts_form_box(cx));
         }
 
-        if let Some(result) = self.state.scripts.last_result.as_ref() {
-            let (badge, badge_color) = match result.status {
-                ScriptRunStatus::Succeeded => ("PASS", p.status_positive),
-                ScriptRunStatus::Failed => ("FAIL", p.status_negative),
-                ScriptRunStatus::TimedOut => ("TIMEOUT", p.accent_amber),
-                ScriptRunStatus::SpawnError => ("ERROR", p.status_negative),
-            };
-            let exit_label = result
-                .exit_code
-                .map_or_else(|| "none".to_string(), |c| c.to_string());
-
-            let mut out_box = div()
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .p_3()
-                .rounded_md()
-                .border_1()
-                .border_color(p.border_hairline)
-                .bg(p.bg_card)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py(px(1.0))
-                                        .rounded_sm()
-                                        .bg(badge_color)
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(0xffffff))
-                                        .child(badge),
-                                )
-                                .child(div().text_xs().text_color(p.text_secondary).child(
-                                    format!(
-                                        "{} • exit {exit_label} • {}ms",
-                                        self.state.scripts.last_run_script_name, result.duration_ms
-                                    ),
-                                )),
-                        )
-                        .when(!result.is_success(), |el| {
-                            el.child(
-                                div()
-                                    .id("scripts-handoff-btn")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .bg(p.btn_primary_bg)
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.btn_primary_ink)
-                                    .cursor_pointer()
-                                    .child("Nhờ agent sửa")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.handle_scripts_handoff_to_agent(window, cx);
-                                    })),
-                            )
-                        }),
-                );
-
-            if !result.stdout.trim().is_empty() {
-                out_box = out_box.child(
-                    div()
-                        .id("scripts-stdout-scroll")
-                        .text_size(px(11.0))
-                        .text_color(p.text_primary)
-                        .max_h(px(120.0))
-                        .overflow_y_scroll()
-                        .child(result.stdout.clone()),
-                );
-            }
-            if !result.stderr.trim().is_empty() {
-                out_box = out_box.child(
-                    div()
-                        .id("scripts-stderr-scroll")
-                        .text_size(px(11.0))
-                        .text_color(p.status_negative)
-                        .max_h(px(120.0))
-                        .overflow_y_scroll()
-                        .child(result.stderr.clone()),
-                );
-            }
+        if let Some(out_box) = self.render_scripts_output_box(cx) {
             body = body.child(out_box);
         }
 
         body
+    }
+
+    pub(crate) fn render_scripts_form_box(&self, cx: &mut Context<Self>) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let is_global = self.state.scripts.form.is_global;
+        let scope_label = if is_global {
+            "Phạm vi: Global".to_string()
+        } else if let Some(target_ws) = self
+            .state
+            .scripts
+            .form
+            .workspace_path_override
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let short = std::path::Path::new(target_ws)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(target_ws);
+            format!("Phạm vi: Project ({short})")
+        } else {
+            "Phạm vi: Project hiện tại".to_string()
+        };
+        let form_err = self.state.scripts.form.validation_error.clone();
+        let mut form_box = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_raised)
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child(if self.state.scripts.form.editing_id.is_some() {
+                        "Sửa script"
+                    } else {
+                        "Tạo script mới"
+                    }),
+            )
+            .child(self.script_name_input.clone())
+            .child(self.script_command_input.clone())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(140.0)).child(self.script_timeout_input.clone()))
+                    .child(
+                        div()
+                            .id("scripts-scope-toggle")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_card)
+                            .text_xs()
+                            .text_color(p.text_primary)
+                            .cursor_pointer()
+                            .child(scope_label)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.scripts.form.is_global =
+                                    !this.state.scripts.form.is_global;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        if let Some(err) = form_err {
+            form_box = form_box.child(div().text_xs().text_color(p.status_negative).child(err));
+        }
+        form_box.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .child(
+                    div()
+                        .id("scripts-form-cancel")
+                        .px_2p5()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(p.bg_card)
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .cursor_pointer()
+                        .child("Hủy")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.scripts.close_form();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("scripts-form-save")
+                        .px_2p5()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(p.btn_primary_bg)
+                        .text_xs()
+                        .text_color(p.btn_primary_ink)
+                        .cursor_pointer()
+                        .child("Lưu")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.handle_scripts_save_form(cx);
+                        })),
+                ),
+        )
+    }
+
+    pub(crate) fn render_scripts_output_box(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let result = self.state.scripts.last_result.as_ref()?;
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let (badge, badge_color) = match result.status {
+            ScriptRunStatus::Succeeded => ("PASS", p.status_positive),
+            ScriptRunStatus::Failed => ("FAIL", p.status_negative),
+            ScriptRunStatus::TimedOut => ("TIMEOUT", p.accent_amber),
+            ScriptRunStatus::SpawnError => ("ERROR", p.status_negative),
+        };
+        let exit_label = result
+            .exit_code
+            .map_or_else(|| "none".to_string(), |c| c.to_string());
+
+        let mut out_box = div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded_sm()
+                                    .bg(badge_color)
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .child(badge),
+                            )
+                            .child(div().text_xs().text_color(p.text_secondary).child(format!(
+                                "{} • exit {exit_label} • {}ms",
+                                self.state.scripts.last_run_script_name, result.duration_ms
+                            ))),
+                    )
+                    .when(!result.is_success(), |el| {
+                        el.child(
+                            div()
+                                .id("scripts-handoff-btn")
+                                .px_2p5()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(p.btn_primary_bg)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.btn_primary_ink)
+                                .cursor_pointer()
+                                .child("Nhờ agent sửa")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.handle_scripts_handoff_to_agent(window, cx);
+                                })),
+                        )
+                    }),
+            );
+
+        if !result.stdout.trim().is_empty() {
+            out_box = out_box.child(
+                div()
+                    .id("scripts-stdout-scroll")
+                    .text_size(px(11.0))
+                    .text_color(p.text_primary)
+                    .max_h(px(120.0))
+                    .overflow_y_scroll()
+                    .child(result.stdout.clone()),
+            );
+        }
+        if !result.stderr.trim().is_empty() {
+            out_box = out_box.child(
+                div()
+                    .id("scripts-stderr-scroll")
+                    .text_size(px(11.0))
+                    .text_color(p.status_negative)
+                    .max_h(px(120.0))
+                    .overflow_y_scroll()
+                    .child(result.stderr.clone()),
+            );
+        }
+        Some(out_box)
     }
 }

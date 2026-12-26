@@ -1697,6 +1697,7 @@ fn spotlight_action_icon(action: SpotlightActionKind) -> crate::icons::IconName 
         SpotlightActionKind::OpenExtensionsSubagents => IconName::Bot,
         SpotlightActionKind::OpenExtensionsSkills => IconName::Book,
         SpotlightActionKind::OpenExtensionsMcp => IconName::Server,
+        SpotlightActionKind::OpenExtensionsScripts => IconName::Terminal,
         SpotlightActionKind::RescanExtensions => IconName::Blocks,
         SpotlightActionKind::ToggleVoiceMode | SpotlightActionKind::ToggleVoiceListening => {
             IconName::Mic
@@ -5627,6 +5628,13 @@ impl AgentDeskView {
                     SpotlightActionKind::OpenExtensionsMcp => {
                         self.open_extensions_view(
                             crate::extensions_state::ExtensionsTab::Mcp,
+                            false,
+                            cx,
+                        );
+                    }
+                    SpotlightActionKind::OpenExtensionsScripts => {
+                        self.open_extensions_view(
+                            crate::extensions_state::ExtensionsTab::Scripts,
                             false,
                             cx,
                         );

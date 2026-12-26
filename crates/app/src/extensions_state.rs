@@ -17,6 +17,7 @@ pub enum ExtensionsTab {
     Subagents,
     Skills,
     Mcp,
+    Scripts,
 }
 
 impl ExtensionsTab {}
@@ -49,6 +50,7 @@ pub enum PendingExtensionDelete {
     Subagent(String),
     Skill(String),
     Mcp(String),
+    Script(String),
 }
 
 #[derive(Debug, Clone, Default)]
