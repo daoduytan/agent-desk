@@ -438,6 +438,20 @@ pub struct SubagentInfo {
     pub updated_at_ms: i64,
 }
 
+/// Git worktree metadata attached to an isolated regular session.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SessionWorktreeInfo {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub repo_root: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub worktree_path: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub worktree_branch: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub base_branch: String,
+}
+
 /// Unified coding agent session after merging `hub.db` overlays and Antigravity summaries.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -462,6 +476,8 @@ pub struct Session {
     pub parent_session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_origin: Option<SessionBranchOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<SessionWorktreeInfo>,
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
@@ -1149,5 +1165,38 @@ mod tests {
         let serialized = serde_json::to_value(&with_usage).unwrap();
         assert_eq!(serialized["contextUsage"]["source"], "exact");
         assert_eq!(serialized["contextUsage"]["totalTokens"], 1500);
+    }
+
+    #[test]
+    fn session_worktree_serde_roundtrip_and_omitted_when_none() {
+        let plain: Session = serde_json::from_str(r#"{"id":"s-direct"}"#).unwrap();
+        assert_eq!(plain.worktree, None);
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert!(plain_json.get("worktree").is_none());
+
+        let wt = SessionWorktreeInfo {
+            repo_root: "/tmp/repo".into(),
+            worktree_path: "/tmp/repo/.worktrees/ad-session-abc12345".into(),
+            worktree_branch: "ad/session-abc12345".into(),
+            base_branch: "main".into(),
+        };
+        let with_wt = Session {
+            id: "s-wt".into(),
+            worktree: Some(wt.clone()),
+            ..Session::default()
+        };
+        let serialized = serde_json::to_value(&with_wt).unwrap();
+        assert_eq!(serialized["worktree"]["repoRoot"], "/tmp/repo");
+        assert_eq!(
+            serialized["worktree"]["worktreePath"],
+            "/tmp/repo/.worktrees/ad-session-abc12345"
+        );
+        assert_eq!(
+            serialized["worktree"]["worktreeBranch"],
+            "ad/session-abc12345"
+        );
+        assert_eq!(serialized["worktree"]["baseBranch"], "main");
+        let roundtrip: Session = serde_json::from_value(serialized).unwrap();
+        assert_eq!(roundtrip.worktree, Some(wt));
     }
 }

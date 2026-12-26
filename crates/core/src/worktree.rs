@@ -3,6 +3,8 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::models::CoreError;
 
@@ -11,6 +13,11 @@ pub const WORKTREE_DIR_NAME: &str = ".worktrees";
 
 /// Prefix applied to all worktree directories and step branches managed by Agent Desk.
 pub const WORKTREE_PREFIX: &str = "ad-";
+
+/// Prefix applied to standalone session worktree directories so DAG cleanup skips them.
+pub const SESSION_WORKTREE_PREFIX: &str = "ad-session-";
+
+static SESSION_WT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const BINARY_PROBE_BYTES: usize = 8192;
 
@@ -157,6 +164,71 @@ pub fn prepare_step_worktree(
     })
 }
 
+/// Generates an 8-character lowercase hex key guaranteed to pass [`sanitize_segment`].
+pub fn generate_session_worktree_key() -> String {
+    let seq = SESSION_WT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mixed = (nanos.rotate_left(13) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)) & 0xFFFF_FFFF;
+    format!("{mixed:08x}")
+}
+
+/// Prepares an isolated worktree for a regular session branched from the current `HEAD` branch
+/// without switching the checked-out branch of `repo_root`.
+///
+/// Returns `(handle, base_branch)`. Rejects non-git directories, detached `HEAD`, invalid
+/// segment/branch names, and already-existing target branches.
+pub fn prepare_session_worktree(
+    repo_root: &Path,
+    session_key: &str,
+    branch_name: Option<&str>,
+) -> Result<(WorktreeHandle, String), CoreError> {
+    let key_seg = sanitize_segment(session_key)?;
+    let (base_branch, _dirty) = current_branch_and_dirty(repo_root)?;
+    if base_branch == "HEAD" {
+        return Err(CoreError::Git(
+            "cannot isolate worktree from detached HEAD; checkout a branch first".into(),
+        ));
+    }
+
+    let target_branch = match branch_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => validate_branch_name(custom)?.to_string(),
+        None => format!("ad/session-{key_seg}"),
+    };
+    if branch_exists(repo_root, &target_branch)? {
+        return Err(CoreError::Git(format!(
+            "branch '{target_branch}' already exists"
+        )));
+    }
+
+    let worktrees_dir = repo_root.join(WORKTREE_DIR_NAME);
+    fs::create_dir_all(&worktrees_dir)?;
+
+    let path = worktrees_dir.join(format!("{SESSION_WORKTREE_PREFIX}{key_seg}"));
+    let path_str = path.to_string_lossy();
+    run_git_checked(
+        repo_root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            &target_branch,
+            path_str.as_ref(),
+            "HEAD",
+        ],
+    )?;
+
+    Ok((
+        WorktreeHandle {
+            path,
+            branch: target_branch,
+        },
+        base_branch,
+    ))
+}
+
 /// Stages and commits all changes in `worktree_path` if it has uncommitted modifications.
 /// Returns `Ok(true)` when a commit was created and `Ok(false)` when already clean.
 pub fn commit_all_if_dirty(worktree_path: &Path, message: &str) -> Result<bool, CoreError> {
@@ -268,7 +340,7 @@ pub fn cleanup_orphan_worktrees(
     for entry in fs::read_dir(&worktrees_dir)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with(WORKTREE_PREFIX) {
+        if !name.starts_with(WORKTREE_PREFIX) || name.starts_with(SESSION_WORKTREE_PREFIX) {
             continue;
         }
         let is_active = active_segments.iter().any(|seg| {
@@ -647,5 +719,102 @@ mod tests {
         let diff = diff_feature_against_base(repo.path(), "main", "feat/diff-test").unwrap();
         assert!(diff.contains("hello.txt"));
         assert!(diff.contains("+hello world"));
+    }
+
+    #[test]
+    fn prepare_session_worktree_creates_branch_and_dir_without_switching_repo_head() {
+        let repo = TempGitRepo::new("sess-wt-basic");
+        let (handle, base_branch) =
+            prepare_session_worktree(repo.path(), "abc12345", None).unwrap();
+        assert_eq!(base_branch, "main");
+        assert_eq!(handle.branch, "ad/session-abc12345");
+        assert_eq!(
+            handle.path,
+            repo.path().join(WORKTREE_DIR_NAME).join("ad-session-abc12345")
+        );
+        assert!(handle.path.exists());
+        let (repo_branch, dirty) = current_branch_and_dirty(repo.path()).unwrap();
+        assert_eq!(repo_branch, "main");
+        assert!(!dirty);
+    }
+
+    #[test]
+    fn prepare_session_worktree_respects_custom_branch_name() {
+        let repo = TempGitRepo::new("sess-wt-custom");
+        let (handle, base_branch) =
+            prepare_session_worktree(repo.path(), "k2", Some("feat/my-task")).unwrap();
+        assert_eq!(base_branch, "main");
+        assert_eq!(handle.branch, "feat/my-task");
+        assert!(handle.path.exists());
+    }
+
+    #[test]
+    fn prepare_session_worktree_rejects_non_git_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "ad-non-git-{}",
+            generate_session_worktree_key()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let err = prepare_session_worktree(&dir, "k1", None).unwrap_err();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(matches!(err, CoreError::Git(_)));
+    }
+
+    #[test]
+    fn prepare_session_worktree_rejects_invalid_segment() {
+        let repo = TempGitRepo::new("sess-wt-invalid-seg");
+        let err = prepare_session_worktree(repo.path(), "../escape", None).unwrap_err();
+        assert!(matches!(err, CoreError::Git(_)));
+    }
+
+    #[test]
+    fn prepare_session_worktree_rejects_detached_head() {
+        let repo = TempGitRepo::new("sess-wt-detached");
+        run_git_checked(repo.path(), &["checkout", "--detach", "HEAD"]).unwrap();
+        let err = prepare_session_worktree(repo.path(), "k1", None).unwrap_err();
+        assert!(matches!(err, CoreError::Git(msg) if msg.contains("detached")));
+    }
+
+    #[test]
+    fn prepare_session_worktree_rejects_existing_branch() {
+        let repo = TempGitRepo::new("sess-wt-dup-branch");
+        ensure_feature_branch(repo.path(), "feat/taken").unwrap();
+        let err = prepare_session_worktree(repo.path(), "k1", Some("feat/taken")).unwrap_err();
+        assert!(matches!(err, CoreError::Git(_)));
+        assert!(
+            !repo
+                .path()
+                .join(WORKTREE_DIR_NAME)
+                .join("ad-session-k1")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn test_cleanup_orphan_worktrees_preserves_session_worktrees() {
+        let repo = TempGitRepo::new("cleanup-preserves-session");
+        let worktrees_dir = repo.path().join(WORKTREE_DIR_NAME);
+        fs::create_dir_all(&worktrees_dir).unwrap();
+
+        let session_dir = worktrees_dir.join("ad-session-abc12345");
+        let orphan_dag_dir = worktrees_dir.join("ad-run-old-step-1");
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::create_dir_all(&orphan_dag_dir).unwrap();
+
+        let removed = cleanup_orphan_worktrees(repo.path(), &HashSet::new()).unwrap();
+        assert_eq!(removed, 1);
+        assert!(session_dir.exists());
+        assert!(!orphan_dag_dir.exists());
+    }
+
+    #[test]
+    fn generate_session_worktree_key_returns_unique_valid_segments() {
+        let k1 = generate_session_worktree_key();
+        let k2 = generate_session_worktree_key();
+        assert_eq!(k1.len(), 8);
+        assert_eq!(k2.len(), 8);
+        assert_ne!(k1, k2);
+        assert!(sanitize_segment(&k1).is_ok());
+        assert!(sanitize_segment(&k2).is_ok());
     }
 }
