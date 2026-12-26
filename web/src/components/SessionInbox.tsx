@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { setSessionLifecycle } from "../api";
 import { matchesSearchQuery } from "../lib/search";
 import {
@@ -6,6 +6,19 @@ import {
   stripMarkdownPreview,
 } from "../lib/notifications";
 import { CodingAgentIcon } from "./CodingAgentIcon";
+import {
+  CloseIcon,
+  MenuIcon,
+  MoreHorizontalIcon,
+  PinIcon,
+  PlusIcon,
+  SearchIcon,
+  SlidersIcon,
+} from "./MobileIcons";
+import {
+  MobileNavDrawer,
+  type DrawerProjectItem,
+} from "./MobileNavDrawer";
 import { StatusSpinner } from "./StatusSpinner";
 import { formatActiveSubagentsSummary } from "../lib/subagents";
 import {
@@ -199,6 +212,9 @@ export function SessionInbox({
   >("all");
   const [selectedLabelId, setSelectedLabelId] = useState<string>("all");
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [collapsedParentIds, setCollapsedParentIds] = useState<Set<string>>(
     () => new Set()
   );
@@ -264,11 +280,42 @@ export function SessionInbox({
     }
   };
 
+  useEffect(() => {
+    if (!filtersOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".inbox-filter-popover-wrap")) return;
+      if (target?.closest("[data-filter-toggle]")) return;
+      setFiltersOpen(false);
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setFiltersOpen(false);
+    };
+    document.addEventListener("mousedown", handleOutside);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [filtersOpen]);
+
+  useEffect(() => {
+    if (searchOpen) {
+      const timer = window.setTimeout(() => {
+        searchInputRef.current?.focus();
+      }, 30);
+      return () => window.clearTimeout(timer);
+    }
+  }, [searchOpen]);
+
   const activeSecondaryFilterCount =
     (selectedLifecycle !== "all" ? 1 : 0) +
     (selectedLabelId !== "all" ? 1 : 0) +
     (selectedProject !== "all" ? 1 : 0) +
     (selectedGroupId !== "all" ? 1 : 0);
+
+  const totalActiveFilterCount =
+    (quickFilter !== "all" ? 1 : 0) + activeSecondaryFilterCount;
 
   const labelsById = useMemo(() => {
     const map = new Map<string, SessionLabel>();
@@ -388,6 +435,54 @@ export function SessionInbox({
     finishedClockMs,
     unreadCompletedIds,
   ]);
+
+  const drawerProjectItems = useMemo<DrawerProjectItem[]>(() => {
+    const map = new Map<string, DrawerProjectItem>();
+    for (const name of projectNames) {
+      map.set(name, {
+        name,
+        sessionCount: 0,
+        hasWaitingPermission: false,
+        hasRunning: false,
+      });
+    }
+    for (const sess of sessions) {
+      const name = sess.projectName.trim();
+      if (!name) continue;
+      let item = map.get(name);
+      if (!item) {
+        item = {
+          name,
+          sessionCount: 0,
+          hasWaitingPermission: false,
+          hasRunning: false,
+        };
+        map.set(name, item);
+      }
+      item.sessionCount += 1;
+      const st = effectiveStatus(
+        sess,
+        permsBySession.get(sess.id)?.length ?? 0,
+        Boolean(streamingTurns[sess.id])
+      );
+      if (st === "waiting_permission") item.hasWaitingPermission = true;
+      if (st === "running") item.hasRunning = true;
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      a.name.localeCompare(b.name)
+    );
+  }, [projectNames, sessions, permsBySession, streamingTurns]);
+
+  const menuAlertLevel: "danger" | "warn" | null = error
+    ? "danger"
+    : counts.attention > 0 ||
+        waitingCheckpointCount > 0 ||
+        waitingFeatureConfirmCount > 0
+      ? "warn"
+      : null;
+
+  const headerTitle =
+    selectedProject !== "all" ? selectedProject : "Tất cả phiên";
 
   const visibleSessions = useMemo(() => {
     const filtered = sessions.filter((sess) => {
@@ -871,7 +966,7 @@ export function SessionInbox({
                     );
                   }}
                 >
-                  ⋯
+                  <MoreHorizontalIcon size={16} />
                 </button>
                 {lifecyclePopover?.sessionId === session.id &&
                   lifecyclePopover.mode === "menu" && (
@@ -951,7 +1046,12 @@ export function SessionInbox({
         )}
 
         <div className="session-card-meta">
-          {pinned && <span className="pin-badge">📌 Đã ghim</span>}
+          {pinned && (
+            <span className="pin-badge">
+              <PinIcon size={11} />
+              Đã ghim
+            </span>
+          )}
           {isBranch ? (
             <span className="branch-badge">⑂ Nhánh</span>
           ) : (
@@ -1079,129 +1179,287 @@ export function SessionInbox({
 
   return (
     <>
-      <header className="top-header top-header--inbox">
-        <div className="top-header-row">
-          <div className="brand-row">
-            <img className="brand-icon" src="/favicon.svg" alt={appName} />
-            <div className="brand-text">
-              <span className="brand-title">{appName}</span>
-              <span className="brand-ws">
-                <span className={`ws-dot ws-dot--${wsStatus}`} />
-                <span>{wsLabel(wsStatus)}</span>
-              </span>
-            </div>
+      <MobileNavDrawer
+        open={drawerOpen}
+        appName={appName}
+        wsStatus={wsStatus}
+        wsStatusLabel={wsLabel(wsStatus)}
+        loading={loading}
+        totalSessions={sessions.length}
+        selectedProject={selectedProject}
+        projectItems={drawerProjectItems}
+        activeFeatureCount={activeFeatureCount}
+        waitingFeatureConfirmCount={waitingFeatureConfirmCount}
+        activeWorkflowCount={activeWorkflowCount}
+        waitingCheckpointCount={waitingCheckpointCount}
+        openPrCount={openPrCount}
+        activeCloneCount={activeCloneCount}
+        extensionsCount={extensionsCount}
+        onClose={() => setDrawerOpen(false)}
+        onSelectAllSessions={() => {
+          setSelectedProject("all");
+          setSelectedGroupId("all");
+        }}
+        onSelectProject={(projectName) => {
+          setSelectedProject(projectName);
+          setSelectedGroupId("all");
+        }}
+        onOpenNewSession={handleOpenCreateSession}
+        onOpenFeatures={onOpenFeatures}
+        onOpenWorkflows={onOpenWorkflows}
+        onOpenPullRequests={onOpenPullRequests}
+        onOpenProjects={onOpenProjects}
+        onOpenExtensions={onOpenExtensions}
+        onOpenSettings={onOpenSettings}
+        onRefresh={onRefresh}
+      />
+
+      <header className="home-topbar">
+        <button
+          type="button"
+          className="home-topbar-icon-btn"
+          aria-label="Mở menu điều hướng"
+          aria-controls="mobile-nav-drawer"
+          aria-expanded={drawerOpen}
+          title="Menu"
+          onClick={() => setDrawerOpen(true)}
+        >
+          <MenuIcon size={19} />
+          {menuAlertLevel && (
+            <span
+              className={`home-menu-dot home-menu-dot--${menuAlertLevel}`}
+              aria-hidden="true"
+            />
+          )}
+        </button>
+
+        <button
+          type="button"
+          className="home-topbar-title-btn"
+          title={selectedProject !== "all" ? "Bấm để xem tất cả phiên" : headerTitle}
+          onClick={() => {
+            if (selectedProject !== "all") {
+              setSelectedProject("all");
+              setSelectedGroupId("all");
+            }
+          }}
+        >
+          <span className={`ws-dot ws-dot--${wsStatus}`} aria-hidden="true" />
+          <span className="home-topbar-title-text">{headerTitle}</span>
+          <span className="home-topbar-count tabular">
+            {visibleSessions.length}
+          </span>
+        </button>
+
+        <div className="home-topbar-actions">
+          <button
+            type="button"
+            className={`home-topbar-icon-btn${
+              searchOpen || search.length > 0 ? " is-active" : ""
+            }`}
+            aria-label={searchOpen ? "Ẩn tìm kiếm" : "Tìm kiếm phiên"}
+            aria-expanded={searchOpen || search.length > 0}
+            title="Tìm kiếm"
+            onClick={() => {
+              if (searchOpen && search.length === 0) {
+                setSearchOpen(false);
+              } else {
+                setFiltersOpen(false);
+                setSearchOpen(true);
+              }
+            }}
+          >
+            <SearchIcon size={17} />
+          </button>
+
+          <div className="inbox-filter-anchor">
+            <button
+              type="button"
+              data-filter-toggle="true"
+              className={`home-topbar-icon-btn${
+                filtersOpen || totalActiveFilterCount > 0 ? " is-active" : ""
+              }`}
+              aria-label="Bộ lọc phiên"
+              aria-expanded={filtersOpen}
+              title="Bộ lọc"
+              onClick={() => setFiltersOpen((prev) => !prev)}
+            >
+              <SlidersIcon size={17} />
+              {totalActiveFilterCount > 0 && (
+                <span className="home-filter-badge tabular">
+                  {totalActiveFilterCount}
+                </span>
+              )}
+            </button>
+
+            {filtersOpen && (
+              <div
+                className="inbox-filter-popover-wrap"
+                role="dialog"
+                aria-label="Bộ lọc phiên"
+              >
+                <div className="inbox-filter-popover-head">
+                  <span className="inbox-filter-popover-title">Bộ lọc</span>
+                  <div className="inbox-filter-popover-head-actions">
+                    {totalActiveFilterCount > 0 && (
+                      <button
+                        type="button"
+                        className="inbox-clear-filters-btn"
+                        onClick={clearAllFilters}
+                      >
+                        Xóa lọc
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="drawer-icon-btn drawer-icon-btn--sm"
+                      aria-label="Đóng bộ lọc"
+                      onClick={() => setFiltersOpen(false)}
+                    >
+                      <CloseIcon size={15} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="inbox-filter-field">
+                  <span className="inbox-filter-field-label">Trạng thái</span>
+                  <div className="inbox-status-grid" role="group" aria-label="Lọc trạng thái">
+                    <button
+                      type="button"
+                      className={`chip ${quickFilter === "all" ? "chip--active" : ""}`}
+                      onClick={() => setQuickFilter("all")}
+                    >
+                      <span>Tất cả</span>
+                      <span className="chip-count tabular">{sessions.length}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`chip ${counts.attention > 0 ? "chip--alert" : ""} ${
+                        quickFilter === "attention" ? "chip--active" : ""
+                      }`}
+                      onClick={() => setQuickFilter("attention")}
+                    >
+                      <span>Cần duyệt</span>
+                      <span className="chip-count tabular">{counts.attention}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`chip ${quickFilter === "running" ? "chip--active" : ""}`}
+                      onClick={() => setQuickFilter("running")}
+                    >
+                      <span>Đang chạy</span>
+                      <span className="chip-count tabular">{counts.running}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`chip ${counts.finished > 0 ? "chip--done" : ""} ${
+                        quickFilter === "finished" ? "chip--active" : ""
+                      }`}
+                      onClick={() => setQuickFilter("finished")}
+                    >
+                      <span>Vừa xong</span>
+                      <span className="chip-count tabular">{counts.finished}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {projectNames.length > 0 && (
+                  <label className="inbox-filter-field">
+                    <span className="inbox-filter-field-label">Dự án</span>
+                    <select
+                      className="inbox-filter-select"
+                      aria-label="Lọc theo dự án"
+                      value={selectedProject}
+                      onChange={(e) => setSelectedProject(e.target.value)}
+                    >
+                      <option value="all">Tất cả dự án</option>
+                      {projectNames.map((name) => (
+                        <option key={name} value={name}>
+                          {name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                {selectedProject !== "all" && selectedProjectGroups.length > 0 && (
+                  <label className="inbox-filter-field">
+                    <span className="inbox-filter-field-label">Nhóm</span>
+                    <select
+                      className="inbox-filter-select"
+                      aria-label="Lọc theo nhóm"
+                      value={selectedGroupId}
+                      onChange={(e) => setSelectedGroupId(e.target.value)}
+                    >
+                      <option value="all">Tất cả nhóm</option>
+                      {selectedProjectGroups.map((grp) => (
+                        <option key={grp.id} value={grp.id}>
+                          {grp.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                <div className="inbox-filter-field">
+                  <span className="inbox-filter-field-label">Tiến độ</span>
+                  <div className="inbox-filter-chip-wrap" aria-label="Lọc theo tiến độ">
+                    {SESSION_LIFECYCLE_ORDER.map((lc) => (
+                      <button
+                        key={lc}
+                        type="button"
+                        className={`chip ${selectedLifecycle === lc ? "chip--active" : ""}`}
+                        onClick={() =>
+                          setSelectedLifecycle((prev) => (prev === lc ? "all" : lc))
+                        }
+                      >
+                        <span>{getLifecycleLabel(lc)}</span>
+                        {counts.lifecycle[lc] > 0 && (
+                          <span className="chip-count tabular">{counts.lifecycle[lc]}</span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {labels.length > 0 && (
+                  <div className="inbox-filter-field">
+                    <span className="inbox-filter-field-label">Nhãn</span>
+                    <div className="inbox-filter-chip-wrap" aria-label="Lọc theo nhãn">
+                      {labels.map((label) => (
+                        <button
+                          key={label.id}
+                          type="button"
+                          className={`chip chip--label ${getLabelColorClass(label.color)} ${
+                            selectedLabelId === label.id ? "chip--active" : ""
+                          }`}
+                          onClick={() =>
+                            setSelectedLabelId((prev) =>
+                              prev === label.id ? "all" : label.id
+                            )
+                          }
+                        >
+                          <span className="label-dot" aria-hidden="true" />
+                          <span>{label.name}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
-          <div className="header-actions">
-            <button
-              type="button"
-              className="icon-btn icon-btn--ghost"
-              aria-label="Làm mới danh sách"
-              title="Làm mới"
-              disabled={loading}
-              onClick={onRefresh}
-            >
-              ↻
-            </button>
-            <button
-              type="button"
-              className="icon-btn icon-btn--primary"
-              aria-label="Tạo phiên mới"
-              title="Tạo phiên mới"
-              onClick={handleOpenCreateSession}
-            >
-              +
-            </button>
-            <button
-              type="button"
-              className="icon-btn"
-              aria-label="Cài đặt"
-              title="Cài đặt"
-              onClick={onOpenSettings}
-            >
-              ⚙
-            </button>
-          </div>
+          <button
+            type="button"
+            className="home-topbar-icon-btn home-topbar-icon-btn--primary"
+            aria-label="Tạo phiên mới"
+            title="Tạo phiên mới"
+            onClick={handleOpenCreateSession}
+          >
+            <PlusIcon size={19} />
+          </button>
         </div>
-
-        <nav className="top-nav-row" aria-label="Điều hướng chính">
-          <button
-            type="button"
-            className={`wf-header-btn ${
-              waitingFeatureConfirmCount > 0
-                ? "wf-header-btn--warn"
-                : activeFeatureCount > 0
-                  ? "wf-header-btn--active"
-                  : ""
-            }`}
-            aria-label="Mở Features"
-            title="Features"
-            onClick={onOpenFeatures}
-          >
-            <span className="wf-header-label">Features</span>
-            {activeFeatureCount > 0 && (
-              <span className="wf-header-badge">{activeFeatureCount}</span>
-            )}
-          </button>
-          <button
-            type="button"
-            className={`wf-header-btn ${
-              waitingCheckpointCount > 0
-                ? "wf-header-btn--warn"
-                : activeWorkflowCount > 0
-                  ? "wf-header-btn--active"
-                  : ""
-            }`}
-            aria-label="Mở Workflows"
-            title="Workflows"
-            onClick={onOpenWorkflows}
-          >
-            <span className="wf-header-label">Workflows</span>
-            {activeWorkflowCount > 0 && (
-              <span className="wf-header-badge">{activeWorkflowCount}</span>
-            )}
-          </button>
-          <button
-            type="button"
-            className={`wf-header-btn ${
-              openPrCount > 0 ? "wf-header-btn--active" : ""
-            }`}
-            aria-label="GitHub & GitLab PR/MR"
-            title="PR / MR"
-            onClick={onOpenPullRequests}
-          >
-            <span className="wf-header-label">PR / MR</span>
-            {openPrCount > 0 && (
-              <span className="wf-header-badge">{openPrCount}</span>
-            )}
-          </button>
-          <button
-            type="button"
-            className={`wf-header-btn ${
-              activeCloneCount > 0 ? "wf-header-btn--active" : ""
-            }`}
-            aria-label="Quản lý dự án"
-            title="Dự án"
-            onClick={onOpenProjects}
-          >
-            <span className="wf-header-label">Dự án</span>
-            {activeCloneCount > 0 && (
-              <span className="wf-header-badge">{activeCloneCount}</span>
-            )}
-          </button>
-          <button
-            type="button"
-            className="wf-header-btn"
-            aria-label="Extensions"
-            title="Extensions"
-            onClick={onOpenExtensions}
-          >
-            <span className="wf-header-label">Ext</span>
-            {extensionsCount > 0 && (
-              <span className="wf-header-badge">{extensionsCount}</span>
-            )}
-          </button>
-        </nav>
       </header>
 
       {error && (
@@ -1218,221 +1476,147 @@ export function SessionInbox({
         </div>
       )}
 
-      <div className="inbox-controls">
-        <div className="search-wrap">
-          <input
-            type="search"
-            className="search-input"
-            placeholder="Tìm phiên, dự án, nhóm, nhãn (hỗ trợ không dấu)..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            aria-label="Tìm kiếm phiên"
-          />
-          {search.length > 0 && (
+      {(searchOpen || search.length > 0) && (
+        <div className="home-search-strip">
+          <div className="search-wrap">
+            <input
+              ref={searchInputRef}
+              type="search"
+              className="search-input"
+              placeholder="Tìm phiên, dự án, nhóm, nhãn..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              aria-label="Tìm kiếm phiên"
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  if (search.length > 0) {
+                    setSearch("");
+                  } else {
+                    setSearchOpen(false);
+                  }
+                }
+              }}
+            />
             <button
               type="button"
               className="search-clear"
-              aria-label="Xóa tìm kiếm"
-              onClick={() => setSearch("")}
+              aria-label={search.length > 0 ? "Xóa tìm kiếm" : "Đóng tìm kiếm"}
+              onClick={() => {
+                if (search.length > 0) {
+                  setSearch("");
+                  searchInputRef.current?.focus();
+                } else {
+                  setSearchOpen(false);
+                }
+              }}
             >
               ×
             </button>
-          )}
-        </div>
-
-        <div className="chip-row" role="tablist" aria-label="Lọc trạng thái">
-          <button
-            type="button"
-            className={`chip ${quickFilter === "all" ? "chip--active" : ""}`}
-            onClick={() => setQuickFilter("all")}
-          >
-            Tất cả <span className="chip-count">{sessions.length}</span>
-          </button>
-          <button
-            type="button"
-            className={`chip ${counts.attention > 0 ? "chip--alert" : ""} ${
-              quickFilter === "attention" ? "chip--active" : ""
-            }`}
-            onClick={() => setQuickFilter("attention")}
-          >
-            Cần duyệt <span className="chip-count">{counts.attention}</span>
-          </button>
-          <button
-            type="button"
-            className={`chip ${quickFilter === "running" ? "chip--active" : ""}`}
-            onClick={() => setQuickFilter("running")}
-          >
-            Đang chạy <span className="chip-count">{counts.running}</span>
-          </button>
-          <button
-            type="button"
-            className={`chip ${counts.finished > 0 ? "chip--done" : ""} ${
-              quickFilter === "finished" ? "chip--active" : ""
-            }`}
-            onClick={() => setQuickFilter("finished")}
-          >
-            Vừa xong <span className="chip-count">{counts.finished}</span>
-          </button>
-          <button
-            type="button"
-            className={`chip chip--filter-toggle ${
-              filtersOpen || activeSecondaryFilterCount > 0
-                ? "chip--filter-active"
-                : ""
-            }`}
-            aria-expanded={filtersOpen}
-            onClick={() => setFiltersOpen((prev) => !prev)}
-          >
-            <span>Lọc</span>
-            {activeSecondaryFilterCount > 0 && (
-              <span className="chip-count">{activeSecondaryFilterCount}</span>
-            )}
-          </button>
-        </div>
-
-        {!filtersOpen && activeSecondaryFilterCount > 0 && (
-          <div className="inbox-active-filters">
-            {selectedLifecycle !== "all" && (
-              <span className="inbox-active-filter-tag">
-                {getLifecycleLabel(selectedLifecycle)}
-              </span>
-            )}
-            {selectedLabelId !== "all" && (
-              <span className="inbox-active-filter-tag">
-                {labelsById.get(selectedLabelId)?.name ?? "Nhãn"}
-              </span>
-            )}
-            {selectedProject !== "all" && (
-              <span className="inbox-active-filter-tag">{selectedProject}</span>
-            )}
-            {selectedGroupId !== "all" && (
-              <span className="inbox-active-filter-tag">
-                {groupsById.get(selectedGroupId)?.name ?? "Nhóm"}
-              </span>
-            )}
-            <button
-              type="button"
-              className="inbox-clear-filters-btn"
-              onClick={clearAllFilters}
-            >
-              Xóa lọc
-            </button>
           </div>
-        )}
+        </div>
+      )}
 
-        {filtersOpen && (
-          <div className="inbox-secondary-filters">
-            <div className="chip-row" aria-label="Lọc theo tiến độ">
+      {totalActiveFilterCount > 0 && (
+        <div className="home-active-filters" aria-label="Bộ lọc đang bật">
+          {quickFilter !== "all" && (
+            <span className="home-active-pill">
+              <span>
+                {quickFilter === "attention"
+                  ? "Cần duyệt"
+                  : quickFilter === "running"
+                    ? "Đang chạy"
+                    : "Vừa xong"}
+              </span>
               <button
                 type="button"
-                className={`chip ${selectedLifecycle === "all" ? "chip--active" : ""}`}
+                className="home-active-pill-clear"
+                aria-label="Bỏ lọc trạng thái"
+                onClick={() => setQuickFilter("all")}
+              >
+                ×
+              </button>
+            </span>
+          )}
+          {selectedProject !== "all" && (
+            <span className="home-active-pill">
+              <span>{selectedProject}</span>
+              <button
+                type="button"
+                className="home-active-pill-clear"
+                aria-label="Bỏ lọc dự án"
+                onClick={() => {
+                  setSelectedProject("all");
+                  setSelectedGroupId("all");
+                }}
+              >
+                ×
+              </button>
+            </span>
+          )}
+          {selectedGroupId !== "all" && (
+            <span className="home-active-pill">
+              <span>{groupsById.get(selectedGroupId)?.name ?? "Nhóm"}</span>
+              <button
+                type="button"
+                className="home-active-pill-clear"
+                aria-label="Bỏ lọc nhóm"
+                onClick={() => setSelectedGroupId("all")}
+              >
+                ×
+              </button>
+            </span>
+          )}
+          {selectedLifecycle !== "all" && (
+            <span className="home-active-pill">
+              <span>{getLifecycleLabel(selectedLifecycle)}</span>
+              <button
+                type="button"
+                className="home-active-pill-clear"
+                aria-label="Bỏ lọc tiến độ"
                 onClick={() => setSelectedLifecycle("all")}
               >
-                Mọi tiến độ
+                ×
               </button>
-              {SESSION_LIFECYCLE_ORDER.map((lc) => (
-                <button
-                  key={lc}
-                  type="button"
-                  className={`chip ${selectedLifecycle === lc ? "chip--active" : ""}`}
-                  onClick={() =>
-                    setSelectedLifecycle((prev) => (prev === lc ? "all" : lc))
-                  }
-                >
-                  <span>{getLifecycleLabel(lc)}</span>
-                  {counts.lifecycle[lc] > 0 && (
-                    <span className="chip-count">{counts.lifecycle[lc]}</span>
-                  )}
-                </button>
-              ))}
-            </div>
-
-            {labels.length > 0 && (
-              <div className="chip-row" aria-label="Lọc theo nhãn">
-                <button
-                  type="button"
-                  className={`chip ${selectedLabelId === "all" ? "chip--active" : ""}`}
-                  onClick={() => setSelectedLabelId("all")}
-                >
-                  Mọi nhãn
-                </button>
-                {labels.map((label) => (
-                  <button
-                    key={label.id}
-                    type="button"
-                    className={`chip chip--label ${getLabelColorClass(label.color)} ${
-                      selectedLabelId === label.id ? "chip--active" : ""
-                    }`}
-                    onClick={() =>
-                      setSelectedLabelId((prev) =>
-                        prev === label.id ? "all" : label.id
-                      )
-                    }
-                  >
-                    <span className="label-dot" aria-hidden="true" />
-                    <span>{label.name}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {projectNames.length > 0 && (
-              <div className="chip-row" aria-label="Lọc theo dự án">
-                <button
-                  type="button"
-                  className={`chip ${selectedProject === "all" ? "chip--active" : ""}`}
-                  onClick={() => setSelectedProject("all")}
-                >
-                  Mọi dự án
-                </button>
-                {projectNames.map((name) => (
-                  <button
-                    key={name}
-                    type="button"
-                    className={`chip ${selectedProject === name ? "chip--active" : ""}`}
-                    onClick={() =>
-                      setSelectedProject((prev) => (prev === name ? "all" : name))
-                    }
-                  >
-                    {name}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {selectedProject !== "all" && selectedProjectGroups.length > 0 && (
-              <div className="chip-row" aria-label="Lọc theo nhóm">
-                <button
-                  type="button"
-                  className={`chip ${selectedGroupId === "all" ? "chip--active" : ""}`}
-                  onClick={() => setSelectedGroupId("all")}
-                >
-                  Mọi nhóm
-                </button>
-                {selectedProjectGroups.map((grp) => (
-                  <button
-                    key={grp.id}
-                    type="button"
-                    className={`chip chip--group ${
-                      selectedGroupId === grp.id ? "chip--active" : ""
-                    }`}
-                    onClick={() =>
-                      setSelectedGroupId((prev) =>
-                        prev === grp.id ? "all" : grp.id
-                      )
-                    }
-                  >
-                    <span className="group-dot" aria-hidden="true" />
-                    <span>{grp.name}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+            </span>
+          )}
+          {selectedLabelId !== "all" && (
+            <span className="home-active-pill">
+              <span>{labelsById.get(selectedLabelId)?.name ?? "Nhãn"}</span>
+              <button
+                type="button"
+                className="home-active-pill-clear"
+                aria-label="Bỏ lọc nhãn"
+                onClick={() => setSelectedLabelId("all")}
+              >
+                ×
+              </button>
+            </span>
+          )}
+          <button
+            type="button"
+            className="inbox-clear-filters-btn"
+            onClick={clearAllFilters}
+          >
+            Xóa hết
+          </button>
+        </div>
+      )}
 
       <main className="scroll-area">
+        {counts.attention > 0 && quickFilter === "all" && (
+          <button
+            type="button"
+            className="inbox-attention-banner"
+            onClick={() => setQuickFilter("attention")}
+          >
+            <span className="inbox-attention-banner-left">
+              <span className="home-menu-dot-inline" aria-hidden="true" />
+              <span>{counts.attention} phiên đang chờ duyệt</span>
+            </span>
+            <span className="inbox-attention-banner-cta">Xem</span>
+          </button>
+        )}
+
         {loading && sessions.length === 0 ? (
           <div className="empty-state">
             <p className="empty-state-title">Đang tải danh sách phiên...</p>
@@ -1442,7 +1626,7 @@ export function SessionInbox({
             <p className="empty-state-title">Không có phiên phù hợp</p>
             <p className="empty-state-desc">
               {sessions.length === 0
-                ? "Bấm nút + ở góc phải trên để bắt đầu phiên Antigravity mới."
+                ? "Bấm nút + ở góc phải trên để bắt đầu phiên mới."
                 : "Thử xóa bộ lọc hoặc từ khóa tìm kiếm."}
             </p>
             <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
@@ -1471,7 +1655,10 @@ export function SessionInbox({
         ) : pinnedThreads.length > 0 ? (
           <>
             <div className="inbox-section-header">
-              <span>📌 Đã ghim</span>
+              <span className="inbox-section-label">
+                <PinIcon size={12} />
+                Đã ghim
+              </span>
               <span className="inbox-section-count">{pinnedSessionCount}</span>
             </div>
             {pinnedThreads.map(renderThread)}

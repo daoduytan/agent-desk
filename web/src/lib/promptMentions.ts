@@ -408,3 +408,72 @@ export function applyFileMentionSelection(
     cursor,
   };
 }
+
+/**
+ * Detects an active `/skill` autocomplete query ending at `cursorPos`.
+ * Only triggers when `/` is at start of text or preceded by whitespace/opening
+ * punctuation (so paths like `src/app` never trigger it), and outside code blocks.
+ */
+export function extractActiveSlashCommandQuery(
+  text: string,
+  cursorPos: number
+): ActiveFileMentionQuery | null {
+  const pos = clampBoundary(text, cursorPos);
+  if (pos === 0 || text.length === 0) return null;
+
+  let runStart = pos;
+  while (runStart > 0) {
+    const p = prevCharBefore(text, runStart);
+    if (!p) break;
+    if (!isBaseQueryChar(p.ch)) break;
+    runStart = p.start;
+  }
+
+  if (runStart <= 0) return null;
+  const slashIdx = runStart - 1;
+  if (text.charCodeAt(slashIdx) !== 0x2f /* '/' */) {
+    return null;
+  }
+  if (!isValidPrecedingBoundary(text, slashIdx)) {
+    return null;
+  }
+
+  const excluded = findExcludedCodeRanges(text);
+  if (isIndexInRanges(slashIdx, excluded) || isIndexInRanges(pos - 1, excluded)) {
+    return null;
+  }
+
+  return {
+    start: slashIdx,
+    end: pos,
+    query: text.slice(slashIdx + 1, pos),
+  };
+}
+
+/** Replaces `query.start..query.end` with `/<skillName> `. */
+export function applySlashSkillSelection(
+  text: string,
+  query: ActiveFileMentionQuery,
+  skillName: string
+): { text: string; cursor: number } {
+  const start = clampBoundary(text, Math.min(query.start, text.length));
+  const end = clampBoundary(text, Math.max(query.end, start));
+  const token = `/${skillName}`;
+  const after = text.slice(end);
+  const hasHSpace = after.startsWith(" ") || after.startsWith("\t");
+  const insertion = hasHSpace ? token : `${token} `;
+  const cursor = hasHSpace ? start + token.length + 1 : start + insertion.length;
+  return {
+    text: text.slice(0, start) + insertion + after,
+    cursor,
+  };
+}
+
+/** Replaces `query.start..query.end` with `@<handle> `. */
+export function applySubagentMentionSelection(
+  text: string,
+  query: ActiveFileMentionQuery,
+  handle: string
+): { text: string; cursor: number } {
+  return applyFileMentionSelection(text, query, handle);
+}

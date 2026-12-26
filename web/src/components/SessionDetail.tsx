@@ -74,6 +74,13 @@ import {
 } from "../lib/extensions";
 import { useComposerAttachments } from "../lib/useComposerAttachments";
 import { useFileMentionPicker } from "../lib/useFileMentionPicker";
+import {
+  applyFileMentionSelection,
+  applySlashSkillSelection,
+  applySubagentMentionSelection,
+  extractActiveSlashCommandQuery,
+  type ActiveFileMentionQuery,
+} from "../lib/promptMentions";
 import { formatJsonPretty, formatTime, mergeMessages } from "../lib/format";
 import {
   extractQuestionsFromMessage,
@@ -121,6 +128,7 @@ import {
   type AutoApproveConfig,
   type AutoApproveScope,
   type ChatMessage,
+  type CustomSubagent,
   type EditorsSnapshot,
   type ExtensionsSummary,
   type LabelColor,
@@ -143,6 +151,7 @@ import { CodingAgentIcon } from "./CodingAgentIcon";
 import { CollapsibleBlock } from "./CollapsibleBlock";
 import { DiffPanel } from "./DiffPanel";
 import { FileMentionPicker } from "./FileMentionPicker";
+import { SlashSkillPicker } from "./SlashSkillPicker";
 import { ImageLightboxModal } from "./ImageLightboxModal";
 import { LabelColorPicker } from "./LabelColorPicker";
 import { MarkdownContent } from "./MarkdownContent";
@@ -170,8 +179,22 @@ import {
 } from "../lib/chatStream";
 import {
   WorkflowAttachBar,
-  WorkflowAttachTrigger,
 } from "./WorkflowAttachBar";
+import {
+  ArrowLeftIcon,
+  ArrowUpIcon,
+  CommandIcon,
+  FileTextIcon,
+  MicIcon,
+  MoreHorizontalIcon,
+  PaperclipIcon,
+  PlusIcon,
+  SettingsIcon,
+  StopSquareIcon,
+  VolumeIcon,
+  VolumeOffIcon,
+  WorkflowIcon,
+} from "./MobileIcons";
 import { WorkflowCheckpointCard } from "./WorkflowCheckpointCard";
 import { StatusSpinner } from "./StatusSpinner";
 import { VoiceStatusStrip } from "./VoiceStatusStrip";
@@ -709,6 +732,7 @@ export function SessionDetail({
     null
   );
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [composerMenuOpen, setComposerMenuOpen] = useState(false);
   const [attachEditorSeq, setAttachEditorSeq] = useState(0);
   const [composerAttItems, setComposerAttItems] = useState<
     ComposerAttachmentItem[]
@@ -758,6 +782,10 @@ export function SessionDetail({
   const [skillSearch, setSkillSearch] = useState("");
   const [skillModelHint, setSkillModelHint] = useState<SkillModelHint | null>(null);
   const [dismissedSubagentPrompt, setDismissedSubagentPrompt] = useState<string | null>(null);
+  const [slashQuery, setSlashQuery] = useState<ActiveFileMentionQuery | null>(null);
+  const [inlineSkillIndex, setInlineSkillIndex] = useState(0);
+  const [atSelectedIndex, setAtSelectedIndex] = useState(0);
+  const skillsLoadedWsRef = useRef<string | null>(null);
 
   const [actionsSheetOpen, setActionsSheetOpen] = useState(false);
   const [sheetFocusSection, setSheetFocusSection] =
@@ -925,6 +953,7 @@ export function SessionDetail({
     if (activeWorkflow) {
       setAttachDraft(null);
       setAttachMenuOpen(false);
+      setComposerMenuOpen(false);
     }
   }, [activeWorkflow]);
 
@@ -1605,11 +1634,150 @@ export function SessionDetail({
     };
   }, [tab, hasMore, nextBeforeStep, loadingMessages, handleLoadOlder]);
 
+  const ensureInlineSkillsLoaded = useCallback(async () => {
+    const ws = session.workspacePath;
+    if (skillsLoadedWsRef.current === ws) return;
+    const reqSeq = ++skillsReqSeqRef.current;
+    skillsLoadedWsRef.current = ws;
+    setLoadingSkills(true);
+    setSkillsError(null);
+    try {
+      const res = await getSkills(ws);
+      if (skillsReqSeqRef.current !== reqSeq) return;
+      setSkills(res.skills);
+    } catch (err) {
+      if (skillsReqSeqRef.current !== reqSeq) return;
+      skillsLoadedWsRef.current = null;
+      setSkillsError(
+        err instanceof Error ? err.message : "Không thể tải danh sách skill."
+      );
+    } finally {
+      if (skillsReqSeqRef.current === reqSeq) {
+        setLoadingSkills(false);
+      }
+    }
+  }, [session.workspacePath]);
+
+  const inlineFilteredSkills = useMemo(() => {
+    if (!slashQuery) return [];
+    const q = slashQuery.query.trim().toLowerCase();
+    if (!q) return skills.slice(0, 20);
+    return skills
+      .filter(
+        (s) =>
+          s.name.toLowerCase().includes(q) ||
+          s.description.toLowerCase().includes(q)
+      )
+      .slice(0, 20);
+  }, [slashQuery, skills]);
+
+  const composerSubagentMatches = useMemo(() => {
+    const rawQuery = composerMention.query?.query ?? "";
+    if (!composerMention.isOpen || rawQuery.includes("/")) return [];
+    const scoped = getScopedSubagents(
+      extensionsSummary?.subagents ?? [],
+      session.workspacePath
+    );
+    const q = rawQuery.trim().toLowerCase();
+    if (!q) return scoped.slice(0, 8);
+    return scoped
+      .filter(
+        (sub) =>
+          sub.handle.toLowerCase().includes(q) ||
+          sub.name.toLowerCase().includes(q) ||
+          (sub.description ?? "").toLowerCase().includes(q)
+      )
+      .slice(0, 8);
+  }, [
+    composerMention.isOpen,
+    composerMention.query?.query,
+    extensionsSummary,
+    session.workspacePath,
+  ]);
+
+  useEffect(() => {
+    setInlineSkillIndex(0);
+  }, [slashQuery?.query]);
+
+  useEffect(() => {
+    setAtSelectedIndex(0);
+  }, [composerMention.query?.query, composerMention.isOpen]);
+
+  const syncComposerAutocomplete = useCallback(
+    (text: string, cursorPos: number) => {
+      const nextSlash = extractActiveSlashCommandQuery(text, cursorPos);
+      if (nextSlash && !skillSheetOpen) {
+        setSlashQuery(nextSlash);
+        composerMention.dismiss();
+        void ensureInlineSkillsLoaded();
+        return;
+      }
+      setSlashQuery(null);
+      composerMention.syncCursor(text, cursorPos);
+    },
+    [composerMention, ensureInlineSkillsLoaded, skillSheetOpen]
+  );
+
   const syncComposerMention = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
-    composerMention.syncCursor(draft, el.selectionStart ?? draft.length);
-  }, [composerMention, draft]);
+    syncComposerAutocomplete(draft, el.selectionStart ?? draft.length);
+  }, [syncComposerAutocomplete, draft]);
+
+  const applyInlineSkill = useCallback(
+    (skill: SkillInfo) => {
+      if (!slashQuery) return;
+      const selection = applySlashSkillSelection(draft, slashQuery, skill.name);
+      setSlashQuery(null);
+      setDraft(selection.text);
+      const hint = resolveSkillModelAutoApply({
+        skill,
+        overlays: extensionsSummary?.skillOverlays,
+        currentAgent: targetAgent,
+        currentModel: selectedModel,
+        existingHint: skillModelHint,
+      });
+      if (hint) {
+        setSelectedAgent(hint.appliedAgent);
+        setSelectedModel(hint.appliedModel);
+        setSkillModelHint(hint);
+      }
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(selection.cursor, selection.cursor);
+        }
+      });
+    },
+    [
+      draft,
+      extensionsSummary?.skillOverlays,
+      selectedModel,
+      skillModelHint,
+      slashQuery,
+      targetAgent,
+    ]
+  );
+
+  const applyInlineSubagent = useCallback(
+    (sub: CustomSubagent) => {
+      const q = composerMention.query;
+      if (!q) return;
+      const selection = applySubagentMentionSelection(draft, q, sub.handle);
+      composerMention.dismiss();
+      setDismissedSubagentPrompt(null);
+      setDraft(selection.text);
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(selection.cursor, selection.cursor);
+        }
+      });
+    },
+    [composerMention, draft]
+  );
 
   const syncBranchMention = useCallback(() => {
     const el = branchTextareaRef.current;
@@ -1711,27 +1879,81 @@ export function SessionDetail({
 
   const handleComposerKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      if (composerMention.handleKeyDown(e.key)) {
-        e.preventDefault();
-        if (e.key === "Enter" || e.key === "Tab") {
-          const selection = composerMention.confirmSelection(draft);
-          if (selection) {
-            composerMention.dismiss();
-            composerAtt.addWorkspaceFile(selection.entry);
-            setDraft(selection.text);
-            window.requestAnimationFrame(() => {
-              const el = textareaRef.current;
-              if (el) {
-                el.focus();
-                el.setSelectionRange(selection.cursor, selection.cursor);
-              }
-            });
-          }
+      if (slashQuery !== null) {
+        const count = inlineFilteredSkills.length;
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setSlashQuery(null);
+          return;
         }
-        return;
+        if (count > 0 && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+          e.preventDefault();
+          const delta = e.key === "ArrowDown" ? 1 : -1;
+          setInlineSkillIndex((prev) => (prev + delta + count) % count);
+          return;
+        }
+        if (count > 0 && (e.key === "Enter" || e.key === "Tab")) {
+          e.preventDefault();
+          const picked =
+            inlineFilteredSkills[Math.min(inlineSkillIndex, count - 1)];
+          if (picked) applyInlineSkill(picked);
+          return;
+        }
+      }
+
+      if (composerMention.isOpen) {
+        const subCount = composerSubagentMatches.length;
+        const fileCount = composerMention.files.length;
+        const total = subCount + fileCount;
+        if (e.key === "Escape") {
+          e.preventDefault();
+          composerMention.dismiss();
+          return;
+        }
+        if (total > 0 && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+          e.preventDefault();
+          const delta = e.key === "ArrowDown" ? 1 : -1;
+          setAtSelectedIndex((prev) => (prev + delta + total) % total);
+          return;
+        }
+        if (total > 0 && (e.key === "Enter" || e.key === "Tab")) {
+          e.preventDefault();
+          const clamped = Math.min(atSelectedIndex, total - 1);
+          if (clamped < subCount) {
+            applyInlineSubagent(composerSubagentMatches[clamped]);
+          } else {
+            const file = composerMention.files[clamped - subCount];
+            const q = composerMention.query;
+            if (file && q) {
+              const selection = applyFileMentionSelection(draft, q, file.relPath);
+              composerMention.dismiss();
+              composerAtt.addWorkspaceFile(file);
+              setDraft(selection.text);
+              window.requestAnimationFrame(() => {
+                const el = textareaRef.current;
+                if (el) {
+                  el.focus();
+                  el.setSelectionRange(selection.cursor, selection.cursor);
+                }
+              });
+            }
+          }
+          return;
+        }
       }
     },
-    [composerMention, draft, composerAtt]
+    [
+      applyInlineSkill,
+      applyInlineSubagent,
+      atSelectedIndex,
+      composerAtt,
+      composerMention,
+      composerSubagentMatches,
+      draft,
+      inlineFilteredSkills,
+      inlineSkillIndex,
+      slashQuery,
+    ]
   );
 
   const handleBranchKeyDown = useCallback(
@@ -2197,9 +2419,11 @@ export function SessionDetail({
 
   useEffect(() => {
     skillsReqSeqRef.current += 1;
+    skillsLoadedWsRef.current = null;
     setSkills([]);
     setSkillsError(null);
     setLoadingSkills(false);
+    setSlashQuery(null);
   }, [session.workspacePath]);
 
   const openSkillPicker = async () => {
@@ -2322,20 +2546,43 @@ export function SessionDetail({
         ? "running"
         : session.status;
 
+  useEffect(() => {
+    if (!composerMenuOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".composer-plus-wrap")) return;
+      setComposerMenuOpen(false);
+    };
+    const handleKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") setComposerMenuOpen(false);
+    };
+    document.addEventListener("mousedown", handleOutside);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [composerMenuOpen]);
+
   return (
     <>
-      <header className="detail-header">
+      <header className="detail-header detail-header--compact">
         <div className="detail-header-top">
           <button
             type="button"
-            className="icon-btn"
+            className="home-topbar-icon-btn"
             aria-label="Quay lại danh sách"
             onClick={onBack}
           >
-            ←
+            <ArrowLeftIcon size={18} />
           </button>
 
-          <div className="detail-title-group">
+          <button
+            type="button"
+            className="detail-title-group detail-title-btn"
+            onClick={() => openActionsSheet("overview")}
+            title="Chạm để xem thông tin & thao tác phiên"
+          >
             <span className="detail-title">{headerTitle}</span>
             <span className="detail-subtitle">
               {session.projectName && <span>{session.projectName}</span>}
@@ -2345,7 +2592,7 @@ export function SessionDetail({
                 size="sm"
               />
             </span>
-          </div>
+          </button>
 
           {contextUsage && (
             <span
@@ -2362,17 +2609,17 @@ export function SessionDetail({
 
           <button
             type="button"
-            className="icon-btn"
+            className="home-topbar-icon-btn"
             aria-label="Thao tác phiên"
             title="Thao tác phiên"
             onClick={() => openActionsSheet("overview")}
           >
-            ⋯
+            <MoreHorizontalIcon size={18} />
           </button>
         </div>
 
-        <div className="detail-header-tabs">
-          <div className="segmented segmented--full" role="tablist" aria-label="Chế độ xem phiên">
+        <div className="detail-header-tabs-row">
+          <div className="segmented detail-tabs-compact" role="tablist" aria-label="Chế độ xem phiên">
             <button
               type="button"
               className={`segmented-btn ${
@@ -2410,161 +2657,100 @@ export function SessionDetail({
               {filesBadge.hasDirtyOrComments ? " •" : ""}
             </button>
           </div>
-        </div>
 
-        <div className="detail-header-bar">
-          <button
-            type="button"
-            className={`auto-approve-pill ${
-              directSession
-                ? "auto-approve-pill--direct"
-                : inheritedSource
-                  ? "auto-approve-pill--inherited"
-                  : ""
-            }`}
-            aria-pressed={directSession}
-            disabled={togglingAutoApprove}
-            onClick={() => void handleToggleSessionAutoApprove()}
-          >
-            <span className="auto-approve-dot" aria-hidden="true" />
-            <span>{autoApproveLabel}</span>
-          </button>
-          {!directSession && inheritedSource && (
-            <span className="detail-header-hint">
-              Đang kế thừa · chạm để bật riêng cho phiên
-            </span>
-          )}
-          <button
-            type="button"
-            className={`voice-header-btn ${voice.voiceSettings.enabled ? "is-active" : ""}`}
-            aria-pressed={voice.voiceSettings.enabled}
-            onClick={() => {
-              const next = !voice.voiceSettings.enabled;
-              if (next) voice.unlockAudio();
-              voice.updateVoiceSettings({ enabled: next });
-            }}
-          >
-            <span>{voice.voiceSettings.enabled ? "🔊 Voice: Bật" : "🔈 Voice"}</span>
-          </button>
-          <button
-            type="button"
-            className="voice-header-btn"
-            aria-label="Cài đặt Voice"
-            onClick={() => voice.setVoiceSettingsModalOpen(true)}
-          >
-            <span>⚙ Voice</span>
-          </button>
-          {editors?.localSupported &&
-            editors.editors.length > 0 &&
-            session.workspacePath.trim().length > 0 && (
-              <div className="detail-editor-actions">
-                <button
-                  type="button"
-                  className="btn btn--sm"
-                  onClick={() => {
-                    void openInEditor({
-                      targetType: "project",
-                      sessionId: session.id,
-                    }).catch((err) =>
-                      setLocalError(
-                        formatApiError(err, "Không thể mở dự án trong editor.")
-                      )
-                    );
-                  }}
-                >
-                  Editor
-                </button>
-                <button
-                  type="button"
-                  className="btn btn--sm"
-                  onClick={() => {
-                    void openProjectFolder({ sessionId: session.id }).catch(
-                      (err) =>
+          <div className="detail-quick-toggles">
+            <button
+              type="button"
+              className={`detail-quick-auto ${
+                directSession
+                  ? "is-direct"
+                  : inheritedSource
+                    ? "is-inherited"
+                    : ""
+              }`}
+              aria-pressed={directSession}
+              disabled={togglingAutoApprove}
+              title={
+                !directSession && inheritedSource
+                  ? `${autoApproveLabel} (đang kế thừa — chạm để bật riêng)`
+                  : autoApproveLabel
+              }
+              onClick={() => void handleToggleSessionAutoApprove()}
+            >
+              <span className="auto-approve-dot" aria-hidden="true" />
+              <span>Auto</span>
+            </button>
+
+            <button
+              type="button"
+              className={`detail-quick-icon-btn${
+                voice.voiceSettings.enabled ? " is-active" : ""
+              }`}
+              aria-pressed={voice.voiceSettings.enabled}
+              aria-label={voice.voiceSettings.enabled ? "Tắt Voice" : "Bật Voice"}
+              title={voice.voiceSettings.enabled ? "Voice: Bật" : "Voice: Tắt"}
+              onClick={() => {
+                const next = !voice.voiceSettings.enabled;
+                if (next) voice.unlockAudio();
+                voice.updateVoiceSettings({ enabled: next });
+              }}
+            >
+              {voice.voiceSettings.enabled ? (
+                <VolumeIcon size={15} />
+              ) : (
+                <VolumeOffIcon size={15} />
+              )}
+            </button>
+
+            {voice.voiceSettings.enabled && (
+              <button
+                type="button"
+                className="detail-quick-icon-btn"
+                aria-label="Cài đặt Voice"
+                title="Cài đặt Voice"
+                onClick={() => voice.setVoiceSettingsModalOpen(true)}
+              >
+                <SettingsIcon size={14} />
+              </button>
+            )}
+
+            {editors?.localSupported &&
+              editors.editors.length > 0 &&
+              session.workspacePath.trim().length > 0 && (
+                <div className="detail-editor-actions">
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    onClick={() => {
+                      void openInEditor({
+                        targetType: "project",
+                        sessionId: session.id,
+                      }).catch((err) =>
                         setLocalError(
-                          formatApiError(err, "Không thể mở thư mục dự án.")
+                          formatApiError(err, "Không thể mở dự án trong editor.")
                         )
-                    );
-                  }}
-                >
-                  Finder
-                </button>
-              </div>
-            )}
-        </div>
-
-        <div className="detail-meta-strip">
-          <button
-            type="button"
-            className={`meta-pill ${pinned ? "meta-pill--pinned" : ""}`}
-            disabled={actionBusy}
-            aria-pressed={pinned}
-            onClick={() => void handleTogglePin(false)}
-          >
-            <span>{pinned ? "📌 Đã ghim" : "📌 Ghim"}</span>
-          </button>
-
-          <button
-            type="button"
-            className={`meta-pill meta-pill--lifecycle-${session.lifecycleState}`}
-            onClick={() => openActionsSheet("lifecycle")}
-          >
-            <span>{getLifecycleLabel(session.lifecycleState)}</span>
-          </button>
-
-          <button
-            type="button"
-            className="meta-pill meta-pill--labels"
-            onClick={() => openActionsSheet("labels")}
-            aria-label="Quản lý nhãn phiên"
-          >
-            {sessionLabels.length === 0 ? (
-              <span>+ Nhãn</span>
-            ) : (
-              <span className="detail-meta-label-list">
-                {sessionLabels.slice(0, 3).map((lbl) => (
-                  <span
-                    key={lbl.id}
-                    className={`label-chip label-chip--sm ${getLabelColorClass(lbl.color)}`}
+                      );
+                    }}
                   >
-                    <span className="label-dot" aria-hidden="true" />
-                    <span className="label-chip-text">{lbl.name}</span>
-                  </span>
-                ))}
-                {sessionLabels.length > 3 && (
-                  <span className="label-chip label-chip--sm label-chip--overflow">
-                    +{sessionLabels.length - 3}
-                  </span>
-                )}
-              </span>
-            )}
-          </button>
-
-          {session.parentSessionId.trim().length > 0 ? (
-            <button
-              type="button"
-              className="meta-pill meta-pill--hierarchy"
-              onClick={() => openActionsSheet("hierarchy")}
-              aria-label="Phiên cha và phiên con"
-            >
-              <span>
-                ↳{" "}
-                {parentSession
-                  ? sessionDisplayTitle(parentSession)
-                  : "Phiên con"}
-              </span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              className={`meta-pill ${effectiveGroup ? "meta-pill--group" : ""}`}
-              onClick={() => openActionsSheet("group")}
-              aria-label="Quản lý nhóm phiên"
-            >
-              <span>
-                {effectiveGroup ? `◈ ${effectiveGroup.name}` : "+ Nhóm"}
-              </span>
-            </button>
-          )}
+                    Editor
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    onClick={() => {
+                      void openProjectFolder({ sessionId: session.id }).catch(
+                        (err) =>
+                          setLocalError(
+                            formatApiError(err, "Không thể mở thư mục dự án.")
+                          )
+                      );
+                    }}
+                  >
+                    Finder
+                  </button>
+                </div>
+              )}
+          </div>
         </div>
       </header>
 
@@ -3121,99 +3307,18 @@ export function SessionDetail({
               </div>
             ) : (
               <>
-                <div className="composer-toolbar">
-                  <button
-                    type="button"
-                    className={`composer-pill ${
-                      isHandoffTarget ? "composer-pill--handoff" : ""
-                    }`}
-                    onClick={() => setAgentSheetOpen(true)}
-                  >
-                    <span>⚡ {targetAgentName}</span>
-                  </button>
-                  {isModelLocked ? (
-                    <span
-                      className="composer-pill"
-                      title={`Model hiện tại của phiên ${targetAgentName} (chỉ đọc)`}
-                    >
-                      <span>
-                        🤖{" "}
-                        {targetAgent === session.agentType && session.model.trim()
-                          ? session.model.trim()
-                          : `Mặc định ${targetAgentName}`}
-                      </span>
-                    </span>
-                  ) : (
-                    <button
-                      type="button"
-                      className="composer-pill"
-                      onClick={() => setModelSheetOpen(true)}
-                    >
-                      <span>🤖 {activeModelLabel}</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="composer-pill"
-                    onClick={() => void openSkillPicker()}
-                  >
-                    <span>/ Skill</span>
-                  </button>
-                  <WorkflowAttachTrigger
-                    attached={attachDraft !== null}
-                    stepCount={attachDraft?.steps.length ?? 0}
-                    open={attachMenuOpen}
-                    disabled={
-                      sending ||
-                      workflowLocked ||
-                      !canSendPrompt ||
-                      hasActiveWorkflow ||
-                      session.isMultiAgent ||
-                      targetAgent !== "antigravity"
-                    }
-                    onClick={() => {
-                      if (attachDraft !== null) {
-                        setAttachEditorSeq((seq) => seq + 1);
-                      } else {
-                        setAttachMenuOpen((prev) => !prev);
-                      }
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="composer-pill"
-                    disabled={sending}
-                    title={
-                      !targetSupportsImages
-                        ? "Đính kèm tệp văn bản (Cline không nhận ảnh)"
-                        : "Đính kèm ảnh hoặc tệp"
-                    }
-                    onClick={() => composerFileInputRef.current?.click()}
-                  >
-                    <span>{!targetSupportsImages ? "📎 Tệp" : "📎 Ảnh/Tệp"}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="composer-pill"
-                    disabled={sending}
-                    title="Chèn tham chiếu tệp workspace (@)"
-                    onClick={insertComposerAtTrigger}
-                  >
-                    <span>@ File</span>
-                  </button>
-                  <input
-                    ref={composerFileInputRef}
-                    type="file"
-                    accept={fileAcceptForAgent(targetAgent)}
-                    multiple
-                    hidden
-                    onChange={(e) => {
-                      const files = e.target.files;
-                      e.target.value = "";
-                      void handleComposerFilesPicked(files);
-                    }}
-                  />
-                </div>
+                <input
+                  ref={composerFileInputRef}
+                  type="file"
+                  accept={fileAcceptForAgent(targetAgent)}
+                  multiple
+                  hidden
+                  onChange={(e) => {
+                    const files = e.target.files;
+                    e.target.value = "";
+                    void handleComposerFilesPicked(files);
+                  }}
+                />
 
                 <WorkflowAttachBar
                   draft={attachDraft}
@@ -3262,28 +3367,41 @@ export function SessionDetail({
                   onPreviewImage={openPreviewForAttachment}
                 />
 
-                {composerMention.isOpen && (
+                {slashQuery !== null && (
+                  <SlashSkillPicker
+                    skills={inlineFilteredSkills}
+                    loading={loadingSkills}
+                    error={skillsError}
+                    selectedIndex={inlineSkillIndex}
+                    query={slashQuery.query}
+                    onSelect={applyInlineSkill}
+                  />
+                )}
+
+                {composerMention.isOpen && slashQuery === null && (
                   <FileMentionPicker
                     files={composerMention.files}
+                    subagents={composerSubagentMatches}
                     loading={composerMention.loading}
                     error={composerMention.error}
                     truncated={composerMention.truncated}
-                    selectedIndex={composerMention.selectedIndex}
+                    selectedIndex={atSelectedIndex}
                     query={composerMention.query?.query}
-                    onSelect={() => {
-                      const selection = composerMention.confirmSelection(draft);
+                    onSelectSubagent={applyInlineSubagent}
+                    onSelect={(file) => {
+                      const q = composerMention.query;
+                      if (!q) return;
+                      const selection = applyFileMentionSelection(draft, q, file.relPath);
                       composerMention.dismiss();
-                      if (selection) {
-                        composerAtt.addWorkspaceFile(selection.entry);
-                        setDraft(selection.text);
-                        window.requestAnimationFrame(() => {
-                          const el = textareaRef.current;
-                          if (el) {
-                            el.focus();
-                            el.setSelectionRange(selection.cursor, selection.cursor);
-                          }
-                        });
-                      }
+                      composerAtt.addWorkspaceFile(file);
+                      setDraft(selection.text);
+                      window.requestAnimationFrame(() => {
+                        const el = textareaRef.current;
+                        if (el) {
+                          el.focus();
+                          el.setSelectionRange(selection.cursor, selection.cursor);
+                        }
+                      });
                     }}
                   />
                 )}
@@ -3336,17 +3454,17 @@ export function SessionDetail({
                   </div>
                 )}
 
-                <div className="composer-row">
+                <div className="composer-card">
                   <textarea
                     ref={textareaRef}
                     rows={1}
-                    className="composer-textarea"
+                    className="composer-textarea composer-card-textarea"
                     placeholder="Nhập yêu cầu cho agent..."
                     value={draft}
                     onChange={(e) => {
                       const next = e.target.value;
                       setDraft(next);
-                      composerMention.syncCursor(next, e.target.selectionStart ?? next.length);
+                      syncComposerAutocomplete(next, e.target.selectionStart ?? next.length);
                     }}
                     onSelect={syncComposerMention}
                     onKeyUp={syncComposerMention}
@@ -3356,61 +3474,236 @@ export function SessionDetail({
                     disabled={sending}
                   />
 
-                  {voice.voiceSettings.enabled && voice.capabilities.sttSupported && (
-                    <button
-                      type="button"
-                      className={`voice-mic-btn ${voice.listening ? "is-listening" : ""}`}
-                      aria-label={voice.listening ? "Dừng nghe" : "Nói prompt"}
-                      aria-pressed={voice.listening}
-                      disabled={sending}
-                      onClick={() => {
-                        if (voice.listening) {
-                          voice.stopListening();
-                        } else {
-                          voice.startListening(dispatchVoiceTranscriptForSession);
-                        }
-                      }}
-                    >
-                      {voice.listening ? "⏹" : "🎤"}
-                    </button>
-                  )}
+                  <div className="composer-card-footer">
+                    <div className="composer-card-tools">
+                      <div className="composer-plus-wrap">
+                        <button
+                          type="button"
+                          className={`composer-plus-btn${
+                            composerMenuOpen || attachDraft !== null ? " is-active" : ""
+                          }`}
+                          disabled={sending}
+                          aria-label="Thêm vào tin nhắn"
+                          aria-expanded={composerMenuOpen}
+                          title="Đính kèm tệp, chèn skill (/), gắn workflow"
+                          onClick={() => setComposerMenuOpen((prev) => !prev)}
+                        >
+                          <PlusIcon size={17} />
+                        </button>
 
-                  {shouldShowComposerSendButton({
-                    isRunning,
-                    hasAttachDraft: attachDraft !== null,
-                    hasActiveWorkflow,
-                    canSendPrompt,
-                    workflowLocked,
-                  }) && (
-                    <button
-                      type="button"
-                      className="btn btn--primary"
-                      disabled={
-                        !canSubmitComposer({
-                          prompt: draft,
-                          attachDraft,
-                          sending,
-                          attachments: composerAttItems,
-                        })
-                      }
-                      onClick={() => void handleSend()}
-                      aria-label="Gửi prompt"
-                    >
-                      {sending ? "..." : "Gửi"}
-                    </button>
-                  )}
+                        {composerMenuOpen && (
+                          <div
+                            className="composer-plus-popover"
+                            role="menu"
+                            aria-label="Thao tác đính kèm"
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="composer-plus-item"
+                              disabled={sending}
+                              onClick={() => {
+                                setComposerMenuOpen(false);
+                                composerFileInputRef.current?.click();
+                              }}
+                            >
+                              <PaperclipIcon size={16} />
+                              <span className="composer-plus-item-text">
+                                <span className="composer-plus-item-title">
+                                  {!targetSupportsImages
+                                    ? "Đính kèm tệp văn bản"
+                                    : "Đính kèm ảnh / tệp"}
+                                </span>
+                                <span className="composer-plus-item-desc">
+                                  {!targetSupportsImages
+                                    ? "Cline chỉ hỗ trợ tệp văn bản"
+                                    : "Tải ảnh, mã nguồn hoặc log"}
+                                </span>
+                              </span>
+                            </button>
 
-                  {isRunning && (
-                    <button
-                      type="button"
-                      className="btn btn--danger"
-                      disabled={stopping}
-                      onClick={() => void handleStop()}
-                      aria-label="Dừng phiên"
-                    >
-                      {stopping ? "..." : "■ Dừng"}
-                    </button>
-                  )}
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="composer-plus-item"
+                              disabled={sending}
+                              onClick={() => {
+                                setComposerMenuOpen(false);
+                                insertComposerAtTrigger();
+                              }}
+                            >
+                              <FileTextIcon size={16} />
+                              <span className="composer-plus-item-text">
+                                <span className="composer-plus-item-title">
+                                  Tham chiếu tệp (@)
+                                </span>
+                                <span className="composer-plus-item-desc">
+                                  Tìm và gắn tệp trong workspace
+                                </span>
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="composer-plus-item"
+                              onClick={() => {
+                                setComposerMenuOpen(false);
+                                void openSkillPicker();
+                              }}
+                            >
+                              <CommandIcon size={16} />
+                              <span className="composer-plus-item-text">
+                                <span className="composer-plus-item-title">
+                                  Chèn Skill (/)
+                                </span>
+                                <span className="composer-plus-item-desc">
+                                  Gọi nhanh skill hoặc lệnh slash
+                                </span>
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="composer-plus-item"
+                              disabled={
+                                sending ||
+                                workflowLocked ||
+                                !canSendPrompt ||
+                                hasActiveWorkflow ||
+                                session.isMultiAgent ||
+                                targetAgent !== "antigravity"
+                              }
+                              onClick={() => {
+                                setComposerMenuOpen(false);
+                                if (attachDraft !== null) {
+                                  setAttachEditorSeq((seq) => seq + 1);
+                                } else {
+                                  setAttachMenuOpen((prev) => !prev);
+                                }
+                              }}
+                            >
+                              <WorkflowIcon size={16} />
+                              <span className="composer-plus-item-text">
+                                <span className="composer-plus-item-title">
+                                  {attachDraft !== null
+                                    ? `Sửa chuỗi Workflow (${attachDraft.steps.length})`
+                                    : "Gắn chuỗi Workflow"}
+                                </span>
+                                <span className="composer-plus-item-desc">
+                                  {hasActiveWorkflow
+                                    ? "Phiên đang có workflow chạy"
+                                    : "Nối nhiều bước hoặc chọn mẫu"}
+                                </span>
+                              </span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        className={`composer-pill composer-pill--compact composer-pill--agent ${
+                          isHandoffTarget ? "composer-pill--handoff" : ""
+                        }`}
+                        title={targetAgentName}
+                        onClick={() => setAgentSheetOpen(true)}
+                      >
+                        <CodingAgentIcon agentType={targetAgent} size={13} />
+                        <span className="composer-pill-agent-label">{targetAgentName}</span>
+                      </button>
+
+                      {isModelLocked ? (
+                        <span
+                          className="composer-pill composer-pill--compact composer-pill--model"
+                          title={`Model hiện tại của phiên ${targetAgentName} (chỉ đọc)`}
+                        >
+                          <span className="composer-pill-truncate">
+                            {targetAgent === session.agentType && session.model.trim()
+                              ? session.model.trim()
+                              : `Mặc định ${targetAgentName}`}
+                          </span>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="composer-pill composer-pill--compact composer-pill--model"
+                          onClick={() => setModelSheetOpen(true)}
+                        >
+                          <span className="composer-pill-truncate">
+                            {activeModelLabel}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="composer-card-actions">
+                      {voice.voiceSettings.enabled && voice.capabilities.sttSupported && (
+                        <button
+                          type="button"
+                          className={`composer-action-icon-btn voice-mic-btn ${
+                            voice.listening ? "is-listening" : ""
+                          }`}
+                          aria-label={voice.listening ? "Dừng nghe" : "Nói prompt"}
+                          aria-pressed={voice.listening}
+                          disabled={sending}
+                          onClick={() => {
+                            if (voice.listening) {
+                              voice.stopListening();
+                            } else {
+                              voice.startListening(dispatchVoiceTranscriptForSession);
+                            }
+                          }}
+                        >
+                          {voice.listening ? (
+                            <StopSquareIcon size={13} />
+                          ) : (
+                            <MicIcon size={16} />
+                          )}
+                        </button>
+                      )}
+
+                      {isRunning && (
+                        <button
+                          type="button"
+                          className="composer-action-icon-btn composer-stop-btn"
+                          disabled={stopping}
+                          onClick={() => void handleStop()}
+                          aria-label="Dừng phiên"
+                          title="Dừng phiên"
+                        >
+                          <StopSquareIcon size={12} />
+                        </button>
+                      )}
+
+                      {shouldShowComposerSendButton({
+                        isRunning,
+                        hasAttachDraft: attachDraft !== null,
+                        hasActiveWorkflow,
+                        canSendPrompt,
+                        workflowLocked,
+                      }) && (
+                        <button
+                          type="button"
+                          className="composer-send-btn"
+                          disabled={
+                            !canSubmitComposer({
+                              prompt: draft,
+                              attachDraft,
+                              sending,
+                              attachments: composerAttItems,
+                            })
+                          }
+                          onClick={() => void handleSend()}
+                          aria-label="Gửi prompt"
+                          title="Gửi prompt"
+                        >
+                          <ArrowUpIcon size={17} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </div>
               </>
             )}
