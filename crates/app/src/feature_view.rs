@@ -1212,6 +1212,7 @@ impl AgentDeskView {
         } else {
             self.ensure_active_session_messages();
             self.sync_chat_list_reset();
+            self.request_diff_summary_load(sid, false, cx);
         }
         self.sync_composer_state(cx);
         self.handle_voice_target_changed(cx);

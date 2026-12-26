@@ -856,6 +856,10 @@ fn should_reset_chat_after_reload(
     prev_selected_id != current_selected_id || prev_chat_rows != next_chat_rows
 }
 
+fn should_load_diff_summary_for_mode(chat_view_mode: &ChatViewMode, is_draft: bool) -> bool {
+    matches!(chat_view_mode, ChatViewMode::Diff | ChatViewMode::Chat) && !is_draft
+}
+
 fn should_refresh_diff_after_acp_event(
     chat_view_mode: &ChatViewMode,
     prev_selected_id: Option<&str>,
@@ -4161,11 +4165,16 @@ impl AgentDeskView {
             self.chat_list.splice(range, count);
         }
 
-        if self.state.chat_view_mode == ChatViewMode::Diff && refresh_skills_and_diff {
-            self.sync_diff_list(true);
-            if self.state.new_session_draft.is_none()
-                && let Some(active_id) = self.state.selected_session_id.clone()
-            {
+        if refresh_skills_and_diff
+            && should_load_diff_summary_for_mode(
+                &self.state.chat_view_mode,
+                self.state.new_session_draft.is_some(),
+            )
+        {
+            if self.state.chat_view_mode == ChatViewMode::Diff {
+                self.sync_diff_list(true);
+            }
+            if let Some(active_id) = self.state.selected_session_id.clone() {
                 self.request_diff_summary_load(active_id, true, cx);
             }
         }
@@ -7146,6 +7155,13 @@ impl AgentDeskView {
         match &self.state.chat_view_mode {
             ChatViewMode::Chat | ChatViewMode::Subagent { .. } => {
                 self.sync_chat_list_reset();
+                if should_load_diff_summary_for_mode(
+                    &self.state.chat_view_mode,
+                    self.state.new_session_draft.is_some(),
+                ) && let Some(active_id) = self.state.selected_session_id.clone()
+                {
+                    self.request_diff_summary_load(active_id, false, cx);
+                }
                 cx.notify();
             }
             ChatViewMode::Diff => {
@@ -12346,13 +12362,16 @@ impl AgentDeskView {
             }
             self.sync_chat_list_reset();
         }
-        if self.state.chat_view_mode == ChatViewMode::Diff {
+        if should_load_diff_summary_for_mode(
+            &self.state.chat_view_mode,
+            self.state.new_session_draft.is_some(),
+        ) {
             let selection_changed = self.state.selected_session_id != prev_session_id
                 || was_draft != self.state.new_session_draft.is_some();
-            self.sync_diff_list(selection_changed);
-            if self.state.new_session_draft.is_none()
-                && let Some(active_id) = self.state.selected_session_id.clone()
-            {
+            if self.state.chat_view_mode == ChatViewMode::Diff {
+                self.sync_diff_list(selection_changed);
+            }
+            if let Some(active_id) = self.state.selected_session_id.clone() {
                 self.request_diff_summary_load(active_id, false, cx);
             }
         }
@@ -22211,6 +22230,49 @@ mod tests {
             Some("s1"),
             None,
             None,
+        ));
+    }
+
+    #[test]
+    fn should_load_diff_summary_for_mode_covers_chat_and_diff_without_draft() {
+        assert!(should_load_diff_summary_for_mode(
+            &ChatViewMode::Chat,
+            false
+        ));
+        assert!(should_load_diff_summary_for_mode(
+            &ChatViewMode::Diff,
+            false
+        ));
+        assert!(!should_load_diff_summary_for_mode(
+            &ChatViewMode::Chat,
+            true
+        ));
+        assert!(!should_load_diff_summary_for_mode(
+            &ChatViewMode::Diff,
+            true
+        ));
+        assert!(!should_load_diff_summary_for_mode(
+            &ChatViewMode::Workflows,
+            false
+        ));
+        assert!(!should_load_diff_summary_for_mode(
+            &ChatViewMode::PullRequests,
+            false
+        ));
+        assert!(!should_load_diff_summary_for_mode(
+            &ChatViewMode::Extensions,
+            false
+        ));
+        assert!(!should_load_diff_summary_for_mode(
+            &ChatViewMode::Features,
+            false
+        ));
+        assert!(!should_load_diff_summary_for_mode(
+            &ChatViewMode::Subagent {
+                parent_session_id: "s1".to_string(),
+                subagent_id: "sub1".to_string(),
+            },
+            false
         ));
     }
 
