@@ -187,6 +187,9 @@ pub struct WorkflowStepDraft {
     pub model: String,
     pub hidden_context: String,
     pub target_status: String,
+    pub script_id: String,
+    pub script_command: String,
+    pub script_timeout_secs: Option<u64>,
 }
 
 impl Default for WorkflowStepDraft {
@@ -211,6 +214,9 @@ impl WorkflowStepDraft {
             model: String::new(),
             hidden_context: String::new(),
             target_status: String::new(),
+            script_id: String::new(),
+            script_command: String::new(),
+            script_timeout_secs: None,
         }
     }
 
@@ -229,6 +235,9 @@ impl WorkflowStepDraft {
             model: String::new(),
             hidden_context: String::new(),
             target_status: String::new(),
+            script_id: String::new(),
+            script_command: String::new(),
+            script_timeout_secs: None,
         }
     }
 
@@ -247,6 +256,9 @@ impl WorkflowStepDraft {
             model: spec.model.clone(),
             hidden_context: spec.hidden_context.clone(),
             target_status: spec.target_status.clone(),
+            script_id: spec.script_id.clone(),
+            script_command: spec.script_command.clone(),
+            script_timeout_secs: spec.script_timeout_secs,
         }
     }
 
@@ -300,6 +312,15 @@ impl WorkflowStepDraft {
                 id: self.id.trim().to_string(),
                 title: self.title.trim().to_string(),
                 kind: WorkflowStepKind::EvaluateResult,
+                ..Default::default()
+            },
+            WorkflowStepKind::RunScript => WorkflowStepSpec {
+                id: self.id.trim().to_string(),
+                title: self.title.trim().to_string(),
+                kind: WorkflowStepKind::RunScript,
+                script_id: self.script_id.trim().to_string(),
+                script_command: self.script_command.trim().to_string(),
+                script_timeout_secs: self.script_timeout_secs,
                 ..Default::default()
             },
         }
@@ -2087,6 +2108,7 @@ pub fn step_display_title(spec: &WorkflowStepSpec, index: usize) -> String {
             WorkflowStepKind::Checkpoint => "Chờ duyệt".to_string(),
             WorkflowStepKind::UpdateTaskStatus => "Cập nhật Task".to_string(),
             WorkflowStepKind::EvaluateResult => "Đánh giá kết quả".to_string(),
+            WorkflowStepKind::RunScript => "Chạy script".to_string(),
             WorkflowStepKind::AgentPrompt => workflow_session_mode_label(
                 spec.session_mode.unwrap_or(WorkflowSessionMode::Continue),
             )
@@ -2284,6 +2306,7 @@ pub fn format_single_workflow_step(step: &WorkflowStepSpec) -> String {
     match step.kind {
         WorkflowStepKind::Checkpoint => "Cần duyệt".to_string(),
         WorkflowStepKind::EvaluateResult => "Đánh giá kết quả".to_string(),
+        WorkflowStepKind::RunScript => "Chạy script".to_string(),
         WorkflowStepKind::UpdateTaskStatus => {
             let st = step.target_status.trim();
             if st.is_empty() {
@@ -2370,6 +2393,24 @@ pub fn step_card_preview_texts(step: &WorkflowStepDraft) -> (String, Option<Stri
             };
             (primary, None, false)
         }
+        WorkflowStepKind::RunScript => {
+            let cmd = step.script_command.trim();
+            let id = step.script_id.trim();
+            let missing = cmd.is_empty() && id.is_empty();
+            let detail = if !cmd.is_empty() {
+                Some(truncate_chars(cmd, 72))
+            } else if !id.is_empty() {
+                Some(format!("script: {id}"))
+            } else {
+                None
+            };
+            let primary = if !title.is_empty() {
+                title.to_string()
+            } else {
+                "Chạy script".to_string()
+            };
+            (primary, detail, missing)
+        }
         WorkflowStepKind::AgentPrompt => {
             let first_line = step
                 .prompt
@@ -2415,6 +2456,10 @@ fn add_step_to_list_with_mode(
         },
         WorkflowStepKind::EvaluateResult => WorkflowStepDraft {
             kind: WorkflowStepKind::EvaluateResult,
+            ..WorkflowStepDraft::default()
+        },
+        WorkflowStepKind::RunScript => WorkflowStepDraft {
+            kind: WorkflowStepKind::RunScript,
             ..WorkflowStepDraft::default()
         },
     };

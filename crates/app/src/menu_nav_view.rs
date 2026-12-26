@@ -1113,6 +1113,7 @@ impl AgentDeskView {
                             v.push(self.aut_input_title_input.clone());
                             v.push(self.aut_input_desc_input.clone());
                         }
+                        AutomationActionKind::Script => {}
                     }
                 }
                 v

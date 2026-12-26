@@ -626,6 +626,7 @@ impl AutomationJobEditorState {
                 AutomationSessionMode::Existing => "Phiên có sẵn".to_string(),
                 AutomationSessionMode::New => "Phiên mới".to_string(),
             },
+            AutomationActionKind::Script => "Script".to_string(),
         };
         let mut parts = vec![primary];
         for i in 0..self.follow_up_template_ids.len() {
@@ -743,6 +744,9 @@ impl AutomationJobEditorState {
             group_name: self.group_name.trim().to_string(),
             follow_up_template_ids: self.follow_up_template_ids.clone(),
             follow_up_template_names,
+            script_id: String::new(),
+            script_command: String::new(),
+            script_timeout_secs: None,
             follow_up_steps,
         };
         normalize_automation_action(act, true).map_err(|err| err.to_string())
@@ -1023,6 +1027,17 @@ pub fn automation_action_summary(job: &AutomationJob) -> String {
             match act.session_mode.unwrap_or(AutomationSessionMode::New) {
                 AutomationSessionMode::Existing => "Phiên có sẵn".to_string(),
                 AutomationSessionMode::New => "Phiên mới".to_string(),
+            }
+        }
+        AutomationActionKind::Script => {
+            let cmd = act.script_command.trim();
+            let id = act.script_id.trim();
+            if !cmd.is_empty() {
+                format!("Script: {cmd}")
+            } else if !id.is_empty() {
+                format!("Script: {id}")
+            } else {
+                "Script".to_string()
             }
         }
     }

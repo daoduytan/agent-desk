@@ -40,7 +40,10 @@ fn read_stream_tail<R: Read>(mut reader: R, max_bytes: usize) -> TailCapture {
                     buf.clear();
                     buf.extend_from_slice(&incoming[incoming.len() - max_bytes..]);
                 } else {
-                    let overflow = buf.len().saturating_add(incoming.len()).saturating_sub(max_bytes);
+                    let overflow = buf
+                        .len()
+                        .saturating_add(incoming.len())
+                        .saturating_sub(max_bytes);
                     if overflow > 0 {
                         truncated = true;
                         buf.drain(..overflow);

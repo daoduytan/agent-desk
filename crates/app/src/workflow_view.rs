@@ -316,6 +316,7 @@ pub(crate) fn workflow_checkpoint_step_title(spec: &WorkflowStepSpec, index: usi
             WorkflowStepKind::Checkpoint => "Checkpoint".to_string(),
             WorkflowStepKind::UpdateTaskStatus => "Update Task".to_string(),
             WorkflowStepKind::EvaluateResult => "Evaluate Result".to_string(),
+            WorkflowStepKind::RunScript => "Run Script".to_string(),
             WorkflowStepKind::AgentPrompt => {
                 match spec.session_mode.unwrap_or(WorkflowSessionMode::Continue) {
                     WorkflowSessionMode::Continue => "Continue Session".to_string(),
@@ -4577,6 +4578,7 @@ impl AgentDeskView {
                 .to_string(),
                 WorkflowStepKind::Checkpoint => "Checkpoint".to_string(),
                 WorkflowStepKind::EvaluateResult => "Evaluate".to_string(),
+                WorkflowStepKind::RunScript => "Script".to_string(),
                 WorkflowStepKind::UpdateTaskStatus => {
                     if step.spec.target_status.trim().is_empty() {
                         "Cập nhật Task".to_string()
@@ -7184,6 +7186,7 @@ impl AgentDeskView {
                 WorkflowStepKind::Checkpoint => ("Checkpoint", 0xf59e0b),
                 WorkflowStepKind::UpdateTaskStatus => ("Task", 0x64748b),
                 WorkflowStepKind::EvaluateResult => ("Evaluate", 0x10b981),
+                WorkflowStepKind::RunScript => ("Script", 0x0ea5e9),
             };
             let model_badge = if step.kind == WorkflowStepKind::AgentPrompt
                 && step.session_mode != WorkflowSessionMode::Existing

@@ -5961,7 +5961,13 @@ impl WorkflowEngine {
         }
     }
 
-    fn spawn_run_script_worker(&self, run_id: String, step_index: usize, is_dag: bool, now_ms: i64) {
+    fn spawn_run_script_worker(
+        &self,
+        run_id: String,
+        step_index: usize,
+        is_dag: bool,
+        now_ms: i64,
+    ) {
         let engine = self.clone();
         let run_id_for_thread = run_id.clone();
         let mut guard = self.lock_mu();
