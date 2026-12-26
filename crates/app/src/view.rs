@@ -3913,6 +3913,7 @@ impl AgentDeskView {
         view.refresh_workflows_from_engine(cx);
         view.refresh_automations_from_engine(cx);
         view.refresh_features_from_manager(cx);
+        view.reload_scripts_from_store();
         view
     }
 
@@ -10507,6 +10508,20 @@ impl AgentDeskView {
                     ));
                 }
             }
+            crate::prompt_mention_picker::PromptMentionSelectionEffect::RunScript(script_id) => {
+                self.reload_scripts_from_store();
+                if let Some(def) = self
+                    .state
+                    .scripts
+                    .scripts
+                    .iter()
+                    .find(|s| s.id == script_id)
+                    .cloned()
+                {
+                    self.open_scripts_modal(window, cx);
+                    self.handle_scripts_run(def, cx);
+                }
+            }
             crate::prompt_mention_picker::PromptMentionSelectionEffect::AttachWorkspaceFile(
                 entry,
             ) => {
@@ -16743,6 +16758,57 @@ impl AgentDeskView {
                                         .child(wf.step_summary),
                                 );
                             }
+                        }
+                        PromptMentionItem::Script(script) => {
+                            let scope_label = if script.is_global {
+                                "Global"
+                            } else {
+                                "Project"
+                            };
+                            let top = div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(crate::icons::icon(
+                                            crate::icons::IconName::Terminal,
+                                            p.accent_primary,
+                                            px(13.0),
+                                        ))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.text_primary)
+                                                .child(script.name),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.5))
+                                        .text_color(p.text_muted)
+                                        .child(format!("{scope_label} · 0-token")),
+                                );
+                            row = row.child(top).child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child(script.command),
+                            );
                         }
                         PromptMentionItem::Skill(skill) => {
                             let amber_ink = crate::theme::status_ink_for_hex(0xfcd34d, p);

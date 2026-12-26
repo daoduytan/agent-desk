@@ -12,6 +12,7 @@ use std::collections::HashSet;
 
 use agent_desk_core::extensions::{CustomSubagent, ExtensionModelMode};
 use agent_desk_core::models::AgentType;
+use agent_desk_core::scripts::ScriptDefinition;
 use agent_desk_core::skills::SkillInfo;
 use agent_desk_core::workflow::WorkflowTemplate;
 use agent_desk_core::workspace_files::WorkspaceFileEntry;
@@ -58,6 +59,7 @@ pub enum PromptMentionCategory {
     Workflow,
     Skill,
     File,
+    Script,
 }
 
 impl PromptMentionCategory {
@@ -67,6 +69,7 @@ impl PromptMentionCategory {
             Self::Workflow => "Workflows",
             Self::Skill => "Skills",
             Self::File => "Files",
+            Self::Script => "Scripts",
         }
     }
 
@@ -76,6 +79,7 @@ impl PromptMentionCategory {
             Self::Workflow => "workflows",
             Self::Skill => "skills",
             Self::File => "files",
+            Self::Script => "scripts",
         }
     }
 
@@ -85,6 +89,7 @@ impl PromptMentionCategory {
             Self::Workflow => 1,
             Self::Skill => 2,
             Self::File => 3,
+            Self::Script => 4,
         }
     }
 }
@@ -146,11 +151,20 @@ pub struct MentionSkillItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionScriptItem {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    pub is_global: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptMentionItem {
     Agent(MentionAgentItem),
     Workflow(MentionWorkflowItem),
     Skill(MentionSkillItem),
     File(WorkspaceFileEntry),
+    Script(MentionScriptItem),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +180,7 @@ pub struct MentionCategoryCounts {
     pub workflow: usize,
     pub skill: usize,
     pub file: usize,
+    pub script: usize,
 }
 
 impl MentionCategoryCounts {
@@ -174,6 +189,7 @@ impl MentionCategoryCounts {
             .saturating_add(self.workflow)
             .saturating_add(self.skill)
             .saturating_add(self.file)
+            .saturating_add(self.script)
     }
 
     pub fn for_category(&self, cat: PromptMentionCategory) -> usize {
@@ -182,6 +198,7 @@ impl MentionCategoryCounts {
             PromptMentionCategory::Workflow => self.workflow,
             PromptMentionCategory::Skill => self.skill,
             PromptMentionCategory::File => self.file,
+            PromptMentionCategory::Script => self.script,
         }
     }
 }
@@ -553,6 +570,7 @@ pub struct BuildPromptMentionSectionsParams<'a> {
     pub project_name: &'a str,
     pub available_skills: &'a [&'a SkillInfo],
     pub workspace_files: &'a [WorkspaceFileEntry],
+    pub scripts: &'a [&'a ScriptDefinition],
     pub allow_workflows: bool,
     pub allow_files: bool,
 }
@@ -598,6 +616,9 @@ pub fn build_prompt_mention_sections(
             }
             if skill_eligible {
                 available_categories.push(PromptMentionCategory::Skill);
+            }
+            if !params.scripts.is_empty() {
+                available_categories.push(PromptMentionCategory::Script);
             }
         }
     }
@@ -933,6 +954,61 @@ pub fn build_prompt_mention_sections(
         }
     }
 
+    // 5. Scripts (0-token shell scripts triggered via `/`)
+    if available_categories.contains(&PromptMentionCategory::Script) {
+        let mut ranked: Vec<(u32, usize, MentionScriptItem)> = Vec::new();
+        for (idx, script) in params.scripts.iter().copied().enumerate() {
+            let norm_name = script.name.to_lowercase();
+            let norm_cmd = script.command.to_lowercase();
+            let norm_desc = script.description.to_lowercase();
+            let score = if norm_query.is_empty() {
+                Some(20)
+            } else if norm_name == norm_query {
+                Some(0)
+            } else if norm_name.starts_with(&norm_query) {
+                Some(5)
+            } else if norm_name.contains(&norm_query) {
+                Some(12)
+            } else if norm_cmd.contains(&norm_query) || norm_desc.contains(&norm_query) {
+                Some(24)
+            } else if query_tokens.len() > 1
+                && query_tokens
+                    .iter()
+                    .all(|t| norm_name.contains(t) || norm_cmd.contains(t) || norm_desc.contains(t))
+            {
+                Some(30)
+            } else {
+                None
+            };
+            if let Some(sc) = score {
+                ranked.push((
+                    sc,
+                    idx,
+                    MentionScriptItem {
+                        id: script.id.clone(),
+                        name: script.name.clone(),
+                        command: script.command.clone(),
+                        is_global: script.is_global(),
+                    },
+                ));
+            }
+        }
+        if !norm_query.is_empty() {
+            ranked.sort_by_key(|(sc, idx, _)| (*sc, *idx));
+        }
+        counts.script = ranked.len();
+        if let Some((best_score, _, _)) = ranked.first().cloned() {
+            scored_sections.push((
+                PromptMentionCategory::Script,
+                best_score,
+                ranked
+                    .into_iter()
+                    .map(|(_, _, item)| PromptMentionItem::Script(item))
+                    .collect(),
+            ));
+        }
+    }
+
     // Dynamic section ordering when querying under `/` or `@` with `All` tab.
     if matches!(
         params.trigger,
@@ -987,6 +1063,7 @@ pub enum PromptMentionSelectionEffect {
     ApplySkillBinding(String),
     AttachWorkflowTemplate(String),
     AttachWorkspaceFile(WorkspaceFileEntry),
+    RunScript(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1078,6 +1155,20 @@ pub fn apply_prompt_mention_selection(
                 effect: PromptMentionSelectionEffect::AttachWorkflowTemplate(
                     wf.template_id.clone(),
                 ),
+            }
+        }
+        PromptMentionItem::Script(script) => {
+            let before_ends_hspace = before.ends_with(' ') || before.ends_with('\t');
+            let before_is_line_start = before.is_empty() || before.ends_with('\n');
+            let cleaned_after = if before_ends_hspace || before_is_line_start {
+                after.trim_start_matches([' ', '\t'])
+            } else {
+                after
+            };
+            AppliedPromptMention {
+                new_text: format!("{before}{cleaned_after}"),
+                new_cursor_byte: before.len(),
+                effect: PromptMentionSelectionEffect::RunScript(script.id.clone()),
             }
         }
     }
@@ -1217,6 +1308,7 @@ mod tests {
             project_name: "my-app",
             available_skills: &skills,
             workspace_files: &files,
+            scripts: &[],
             allow_workflows: true,
             allow_files: true,
         });
@@ -1249,6 +1341,7 @@ mod tests {
             project_name: "my-app",
             available_skills: &skills,
             workspace_files: &files,
+            scripts: &[],
             allow_workflows: true,
             allow_files: true,
         });
@@ -1272,6 +1365,7 @@ mod tests {
             project_name: "my-app",
             available_skills: &skills,
             workspace_files: &files,
+            scripts: &[],
             allow_workflows: true,
             allow_files: true,
         });
@@ -1281,6 +1375,39 @@ mod tests {
         assert_eq!(
             applied_wf.effect,
             PromptMentionSelectionEffect::AttachWorkflowTemplate("tpl-1".to_string())
+        );
+
+        // `/push` finds a saved script and returns RunScript without keeping the token in composer
+        let push_script = ScriptDefinition {
+            id: "scr-push".to_string(),
+            name: "Check & Push".to_string(),
+            command: "git status && git push".to_string(),
+            ..Default::default()
+        };
+        let script_refs = [&push_script];
+        let scr_q = extract_active_prompt_mention_query("/push", 5).unwrap();
+        let scr_res = build_prompt_mention_sections(&BuildPromptMentionSectionsParams {
+            trigger: PromptMentionTrigger::Slash,
+            query: "push",
+            filter_tab: PromptMentionFilterTab::All,
+            enabled_agents: &enabled,
+            active_agent: &AgentType::Antigravity,
+            skill_target_agent: &AgentType::Antigravity,
+            custom_subagents: &subs,
+            workflow_templates: &tpls,
+            project_name: "my-app",
+            available_skills: &skills,
+            workspace_files: &files,
+            scripts: &script_refs,
+            allow_workflows: true,
+            allow_files: true,
+        });
+        assert_eq!(scr_res.counts.script, 1);
+        let applied_scr = apply_prompt_mention_selection("/push", &scr_q, &scr_res.flat_items[0]);
+        assert_eq!(applied_scr.new_text, "");
+        assert_eq!(
+            applied_scr.effect,
+            PromptMentionSelectionEffect::RunScript("scr-push".to_string())
         );
     }
 }

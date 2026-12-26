@@ -5751,6 +5751,7 @@ impl WorkspaceState {
             } else {
                 &[]
             };
+        let visible_scripts = self.scripts.visible_scripts(ws_path);
         let allow_workflows = self.composer_eligibility().is_editable();
         let allow_files = !ws_path.trim().is_empty();
 
@@ -5767,6 +5768,7 @@ impl WorkspaceState {
                 project_name: proj_name,
                 available_skills: &available_skills,
                 workspace_files,
+                scripts: &visible_scripts,
                 allow_workflows,
                 allow_files,
             },
