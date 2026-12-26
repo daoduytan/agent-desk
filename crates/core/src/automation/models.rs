@@ -75,6 +75,7 @@ pub enum AutomationActionKind {
     #[default]
     Session,
     Workflow,
+    Script,
 }
 
 impl AutomationActionKind {
@@ -82,6 +83,7 @@ impl AutomationActionKind {
         match self {
             Self::Session => "session",
             Self::Workflow => "workflow",
+            Self::Script => "script",
         }
     }
 }
@@ -312,6 +314,20 @@ pub struct AutomationAction {
         deserialize_with = "deserialize_null_default"
     )]
     pub follow_up_steps: Vec<WorkflowStepSpec>,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub script_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub script_command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_timeout_secs: Option<u64>,
 }
 
 /// Persisted scheduled automation job and its latest run status.
@@ -983,6 +999,19 @@ pub fn normalize_automation_action(
                 out.group_name = act.group_name.trim().to_string();
             }
         }
+        AutomationActionKind::Script => {
+            out.script_id = act.script_id.trim().to_string();
+            out.script_command = act.script_command.trim().to_string();
+            out.script_timeout_secs = act
+                .script_timeout_secs
+                .map(crate::scripts::models::normalize_timeout_secs);
+            if out.script_id.is_empty() && out.script_command.is_empty() {
+                return Err(invalid_input(
+                    "invalid_action",
+                    "script action requires scriptId or scriptCommand",
+                ));
+            }
+        }
     }
 
     if !act.follow_up_template_ids.is_empty() {
@@ -1089,6 +1118,21 @@ pub fn normalize_automation_action(
                             "followUpSteps[{i}]: evaluate_result is not supported on automation jobs"
                         ),
                     ));
+                }
+                WorkflowStepKind::RunScript => {
+                    step.script_id = raw.script_id.trim().to_string();
+                    step.script_command = raw.script_command.trim().to_string();
+                    step.script_timeout_secs = raw
+                        .script_timeout_secs
+                        .map(crate::scripts::models::normalize_timeout_secs);
+                    if step.script_id.is_empty() && step.script_command.is_empty() {
+                        return Err(invalid_input(
+                            "invalid_action",
+                            format!(
+                                "followUpSteps[{i}]: run_script requires scriptId or scriptCommand"
+                            ),
+                        ));
+                    }
                 }
             }
             steps.push(step);
@@ -1997,5 +2041,38 @@ mod tests {
         assert_eq!(conflict.code(), Some("in_flight"));
         let unavailable = AutomationError::RunnerUnavailable("offline".to_string());
         assert_eq!(unavailable.code(), None);
+    }
+
+    #[test]
+    fn script_action_wire_format_legacy_compat_and_validation() {
+        assert_eq!(AutomationActionKind::Script.as_str(), "script");
+        let serialized = serde_json::to_string(&AutomationActionKind::Script).unwrap();
+        assert_eq!(serialized, "\"script\"");
+        let deserialized: AutomationActionKind = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(deserialized, AutomationActionKind::Script);
+
+        let legacy: AutomationAction =
+            serde_json::from_str(r#"{"kind":"session","prompt":"hello"}"#).unwrap();
+        assert!(legacy.script_id.is_empty());
+        assert!(legacy.script_command.is_empty());
+        assert!(legacy.script_timeout_secs.is_none());
+
+        let missing_cmd = AutomationAction {
+            kind: AutomationActionKind::Script,
+            workspace_path: "/repo/demo".to_string(),
+            ..Default::default()
+        };
+        assert!(normalize_automation_action(missing_cmd, false).is_err());
+
+        let valid = AutomationAction {
+            kind: AutomationActionKind::Script,
+            workspace_path: "/repo/demo".to_string(),
+            script_command: "  echo ok  ".to_string(),
+            script_timeout_secs: Some(0),
+            ..Default::default()
+        };
+        let normalized = normalize_automation_action(valid, false).unwrap();
+        assert_eq!(normalized.script_command, "echo ok");
+        assert_eq!(normalized.script_timeout_secs, Some(60));
     }
 }

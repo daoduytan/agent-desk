@@ -503,6 +503,8 @@ pub(crate) struct DagAdvanceEffects {
     pub(crate) dag_schedule: Option<(String, i64)>,
     /// Standalone `EvaluateResult` job spawned for a legacy sequential run after `mu` is released.
     pub(crate) eval_job: Option<(String, usize, i64)>,
+    /// Standalone `RunScript` job spawned for a legacy sequential run after `mu` is released.
+    pub(crate) script_job: Option<(String, usize, i64)>,
 }
 
 #[derive(Debug, Default)]
@@ -712,6 +714,9 @@ pub(crate) fn append_effects(dst: &mut AdvanceEffects, src: AdvanceEffects) {
         }
         if let Some(eval) = src_dag.eval_job {
             dst_dag.eval_job = Some(eval);
+        }
+        if let Some(script) = src_dag.script_job {
+            dst_dag.script_job = Some(script);
         }
     }
 }
@@ -2781,6 +2786,7 @@ impl WorkflowEngine {
                 eff.dag = Some(Box::new(DagAdvanceEffects {
                     dag_schedule: Some((run.id.clone(), now_ms)),
                     eval_job: None,
+                    script_job: None,
                 }));
             }
             return Ok(AdvanceOutcome::Ready(eff));
@@ -2900,6 +2906,23 @@ impl WorkflowEngine {
                     eff.dag = Some(Box::new(DagAdvanceEffects {
                         dag_schedule: None,
                         eval_job: Some((run.id.clone(), idx, now_ms)),
+                        script_job: None,
+                    }));
+                    return Ok(AdvanceOutcome::Ready(eff));
+                }
+                WorkflowStepKind::RunScript => {
+                    let step = &mut run.steps[idx];
+                    step.status = WorkflowStepStatus::Running;
+                    step.attempts = step.attempts.saturating_add(1);
+                    step.started_at_ms = Some(now_ms);
+                    step.finished_at_ms = None;
+                    step.error_message.clear();
+                    run.updated_at_ms = now_ms;
+                    upsert_workflow_run(store, run)?;
+                    eff.dag = Some(Box::new(DagAdvanceEffects {
+                        dag_schedule: None,
+                        eval_job: None,
+                        script_job: Some((run.id.clone(), idx, now_ms)),
                     }));
                     return Ok(AdvanceOutcome::Ready(eff));
                 }
@@ -3247,6 +3270,9 @@ impl WorkflowEngine {
         if let Some(dag) = eff.dag {
             if let Some((run_id, step_index, now_ms)) = dag.eval_job {
                 self.spawn_evaluate_worker(run_id, step_index, false, now_ms);
+            }
+            if let Some((run_id, step_index, now_ms)) = dag.script_job {
+                self.spawn_run_script_worker(run_id, step_index, false, now_ms);
             }
             if let Some((run_id, now_ms)) = dag.dag_schedule {
                 self.schedule_dag_after_effects(&run_id, now_ms);
@@ -4605,6 +4631,7 @@ impl WorkflowEngine {
                                     s.spec.kind,
                                     WorkflowStepKind::AgentPrompt
                                         | WorkflowStepKind::EvaluateResult
+                                        | WorkflowStepKind::RunScript
                                 )
                         })
                         .count();
@@ -4717,6 +4744,23 @@ impl WorkflowEngine {
                                 run.current_step_index = isize::try_from(idx).unwrap_or(0);
                                 run.updated_at_ms = now_ms;
                                 launches.push(DagStepLaunch::Evaluate {
+                                    run_id: run.id.clone(),
+                                    step_index: idx,
+                                    now_ms,
+                                });
+                                running_slots = running_slots.saturating_add(1);
+                                changed = true;
+                            }
+                            WorkflowStepKind::RunScript => {
+                                let step = &mut run.steps[idx];
+                                step.status = WorkflowStepStatus::Running;
+                                step.attempts = step.attempts.saturating_add(1);
+                                step.started_at_ms = Some(now_ms);
+                                step.finished_at_ms = None;
+                                step.error_message.clear();
+                                run.current_step_index = isize::try_from(idx).unwrap_or(0);
+                                run.updated_at_ms = now_ms;
+                                launches.push(DagStepLaunch::RunScript {
                                     run_id: run.id.clone(),
                                     step_index: idx,
                                     now_ms,
@@ -4885,6 +4929,11 @@ impl WorkflowEngine {
                                 step_index,
                                 now_ms,
                             } => self.spawn_evaluate_worker(run_id, step_index, true, now_ms),
+                            DagStepLaunch::RunScript {
+                                run_id,
+                                step_index,
+                                now_ms,
+                            } => self.spawn_run_script_worker(run_id, step_index, true, now_ms),
                         }
                     }
                     return;
@@ -5912,6 +5961,152 @@ impl WorkflowEngine {
         }
     }
 
+    fn spawn_run_script_worker(&self, run_id: String, step_index: usize, is_dag: bool, now_ms: i64) {
+        let engine = self.clone();
+        let run_id_for_thread = run_id.clone();
+        let mut guard = self.lock_mu();
+        if guard.closed {
+            return;
+        }
+        guard.workers.retain(|h| !h.is_finished());
+        match std::thread::Builder::new()
+            .name("workflow-run-script".to_string())
+            .spawn(move || {
+                engine.execute_run_script_step(&run_id_for_thread, step_index, is_dag, now_ms);
+            }) {
+            Ok(handle) => guard.workers.push(handle),
+            Err(err) => {
+                let msg = format!("Failed to spawn run_script worker: {err}");
+                drop(guard);
+                self.fail_run_script_step(&run_id, step_index, is_dag, &msg, now_ms);
+            }
+        }
+    }
+
+    fn execute_run_script_step(&self, run_id: &str, step_index: usize, is_dag: bool, now_ms: i64) {
+        let Some(ref store) = self.inner.settings_store else {
+            return;
+        };
+        let (workspace_path, script_id, script_command, script_timeout_secs) = {
+            let _guard = self.lock_mu();
+            let Ok(Some(run)) = get_workflow_run(&self.inner.paths, store, run_id) else {
+                return;
+            };
+            if run.status == WorkflowRunStatus::Cancelled || step_index >= run.steps.len() {
+                return;
+            }
+            let spec = &run.steps[step_index].spec;
+            (
+                run.workspace_path.clone(),
+                spec.script_id.clone(),
+                spec.script_command.clone(),
+                spec.script_timeout_secs,
+            )
+        };
+
+        let cwd = integration_worktree_path(&workspace_path, run_id)
+            .ok()
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from(&workspace_path));
+
+        let result = match crate::scripts::resolve_script_request(
+            store,
+            &script_id,
+            &script_command,
+            &cwd,
+            script_timeout_secs,
+        ) {
+            Ok((req, _name)) => crate::scripts::run_script(&req),
+            Err(err) => {
+                let detail = err.to_string();
+                self.fail_run_script_step(run_id, step_index, is_dag, &detail, now_ms);
+                return;
+            }
+        };
+
+        let summary = result.format_summary();
+        if !result.is_success() {
+            self.fail_run_script_step(run_id, step_index, is_dag, &summary, now_ms);
+            return;
+        }
+
+        let completed_ev = {
+            let _guard = self.lock_mu();
+            let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, run_id) else {
+                return;
+            };
+            let ev = if is_dag {
+                complete_dag_step_locked(
+                    &mut run,
+                    step_index,
+                    summary.clone(),
+                    summary,
+                    false,
+                    now_ms,
+                )
+            } else {
+                complete_step_with_hook_output_locked(
+                    &mut run,
+                    step_index,
+                    summary.clone(),
+                    summary,
+                    now_ms,
+                )
+            };
+            let _ = upsert_workflow_run(store, &run);
+            ev
+        };
+
+        self.notify_state_changed();
+        self.emit_hook_events(vec![completed_ev]);
+        if is_dag {
+            self.advance_dag_run_loop(run_id, now_ms);
+        } else {
+            let mut cache = self.new_session_cache();
+            let mut task_cache = TaskStatusCache::default();
+            if let Some((_, eff)) =
+                self.advance_persisted_run_loop(run_id, now_ms, &mut cache, &mut task_cache)
+            {
+                self.execute_effects(eff);
+            }
+        }
+    }
+
+    fn fail_run_script_step(
+        &self,
+        run_id: &str,
+        step_index: usize,
+        is_dag: bool,
+        detail: &str,
+        now_ms: i64,
+    ) {
+        if is_dag {
+            self.handle_dag_step_failure(
+                run_id,
+                step_index,
+                FailureReason::VerificationFailed,
+                detail,
+                now_ms,
+            );
+            return;
+        }
+        let Some(ref store) = self.inner.settings_store else {
+            return;
+        };
+        let (alert, events) = {
+            let _guard = self.lock_mu();
+            let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, run_id) else {
+                return;
+            };
+            let res = fail_step_and_run_locked(&mut run, step_index, detail, now_ms);
+            let _ = upsert_workflow_run(store, &run);
+            res
+        };
+        self.notify_state_changed();
+        self.emit_hook_events(events.to_vec());
+        self.send_push(alert);
+    }
+
     fn execute_evaluate_result_step(
         &self,
         run_id: &str,
@@ -6325,6 +6520,11 @@ enum DagStepLaunch {
         step_index: usize,
         now_ms: i64,
     },
+    RunScript {
+        run_id: String,
+        step_index: usize,
+        now_ms: i64,
+    },
 }
 
 struct DagAgentJob {
@@ -6463,7 +6663,9 @@ fn has_pending_checkpoint_gate(steps: &[WorkflowStepRun], prompt_idx: usize) -> 
                     }
                 }
                 WorkflowStepKind::UpdateTaskStatus => queue.push_back(step.spec.id.trim()),
-                WorkflowStepKind::AgentPrompt | WorkflowStepKind::EvaluateResult => {}
+                WorkflowStepKind::AgentPrompt
+                | WorkflowStepKind::EvaluateResult
+                | WorkflowStepKind::RunScript => {}
             }
         }
     }
@@ -6497,7 +6699,9 @@ fn checkpoint_gate_approved(steps: &[WorkflowStepRun], prompt_idx: usize) -> boo
                     }
                 }
                 WorkflowStepKind::UpdateTaskStatus => queue.push_back(step.spec.id.trim()),
-                WorkflowStepKind::AgentPrompt | WorkflowStepKind::EvaluateResult => {}
+                WorkflowStepKind::AgentPrompt
+                | WorkflowStepKind::EvaluateResult
+                | WorkflowStepKind::RunScript => {}
             }
         }
     }

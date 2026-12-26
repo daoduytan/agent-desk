@@ -48,6 +48,7 @@ pub enum WorkflowStepKind {
     Checkpoint,
     UpdateTaskStatus,
     EvaluateResult,
+    RunScript,
 }
 
 impl WorkflowStepKind {
@@ -58,6 +59,7 @@ impl WorkflowStepKind {
             Self::Checkpoint => "checkpoint",
             Self::UpdateTaskStatus => "update_task_status",
             Self::EvaluateResult => "evaluate_result",
+            Self::RunScript => "run_script",
         }
     }
 }
@@ -450,6 +452,20 @@ pub struct WorkflowStepSpec {
         deserialize_with = "deserialize_null_default"
     )]
     pub injected_by_supervisor: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub script_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub script_command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_timeout_secs: Option<u64>,
 }
 
 /// Reusable multi-step workflow definition persisted in `state.db` or read from `hub.db`.
@@ -1103,6 +1119,31 @@ pub fn validate_workflow_step_specs(
                     });
                 }
                 out.model = sp.model.trim().to_string();
+            }
+            WorkflowStepKind::RunScript => {
+                if !attachments.is_empty() {
+                    return Err(WorkflowError::InvalidInput {
+                        code: "invalid_step",
+                        message: format!(
+                            "Step {} attachments are only supported for agent_prompt steps",
+                            idx.saturating_add(1)
+                        ),
+                    });
+                }
+                out.script_id = sp.script_id.trim().to_string();
+                out.script_command = sp.script_command.trim().to_string();
+                out.script_timeout_secs = sp
+                    .script_timeout_secs
+                    .map(crate::scripts::models::normalize_timeout_secs);
+                if out.script_id.is_empty() && out.script_command.is_empty() {
+                    return Err(WorkflowError::InvalidInput {
+                        code: "invalid_step",
+                        message: format!(
+                            "Step {} (run_script) requires either scriptId or scriptCommand",
+                            idx.saturating_add(1)
+                        ),
+                    });
+                }
             }
         }
 
@@ -1838,5 +1879,40 @@ mod tests {
         }];
         let normalized = validate_workflow_step_specs(&specs, false, false, false).unwrap();
         assert_eq!(normalized[0].model, "gpt-5-mini");
+    }
+
+    #[test]
+    fn test_run_script_step_kind_wire_format_and_validation() {
+        assert_eq!(WorkflowStepKind::RunScript.as_str(), "run_script");
+        let serialized = serde_json::to_string(&WorkflowStepKind::RunScript).unwrap();
+        assert_eq!(serialized, "\"run_script\"");
+        let deserialized: WorkflowStepKind = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(deserialized, WorkflowStepKind::RunScript);
+
+        let legacy: WorkflowStepSpec =
+            serde_json::from_str(r#"{"id":"s1","kind":"agent_prompt","prompt":"hi"}"#).unwrap();
+        assert!(legacy.script_id.is_empty());
+        assert!(legacy.script_command.is_empty());
+        assert!(legacy.script_timeout_secs.is_none());
+
+        let empty_script = vec![WorkflowStepSpec {
+            id: "scr".into(),
+            title: "Push".into(),
+            kind: WorkflowStepKind::RunScript,
+            ..Default::default()
+        }];
+        assert!(validate_workflow_step_specs(&empty_script, false, false, false).is_err());
+
+        let valid_script = vec![WorkflowStepSpec {
+            id: "scr".into(),
+            title: "Push".into(),
+            kind: WorkflowStepKind::RunScript,
+            script_command: "  git status  ".into(),
+            script_timeout_secs: Some(99_999),
+            ..Default::default()
+        }];
+        let normalized = validate_workflow_step_specs(&valid_script, false, false, false).unwrap();
+        assert_eq!(normalized[0].script_command, "git status");
+        assert_eq!(normalized[0].script_timeout_secs, Some(3600));
     }
 }

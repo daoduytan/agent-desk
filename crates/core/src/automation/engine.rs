@@ -224,6 +224,7 @@ struct AutomationDispatch {
 struct DispatchOutcome {
     session_id: String,
     workflow_run_id: String,
+    message: Option<String>,
     error: Option<String>,
 }
 
@@ -1148,6 +1149,17 @@ impl EngineShared {
                     action.node_id = self.current_node_id();
                 }
             }
+            AutomationActionKind::Script => {
+                if action.workspace_path.is_empty() {
+                    return Err(invalid_input("invalid_action", "workspacePath is required"));
+                }
+                if action.project_name.is_empty() {
+                    action.project_name = derive_project_name(&action.workspace_path);
+                }
+                if action.node_id.is_empty() {
+                    action.node_id = self.current_node_id();
+                }
+            }
         }
 
         if !action.group_id.is_empty() {
@@ -1537,6 +1549,7 @@ impl EngineShared {
         let action = &job.action;
         match action.kind {
             AutomationActionKind::Workflow => self.dispatch_workflow(job, started_at_ms),
+            AutomationActionKind::Script => self.dispatch_script(job),
             AutomationActionKind::Session => {
                 if has_follow_ups(action) {
                     self.dispatch_session_followups(job, started_at_ms)
@@ -1545,6 +1558,41 @@ impl EngineShared {
                 } else {
                     self.dispatch_session_new(job, started_at_ms)
                 }
+            }
+        }
+    }
+
+    fn dispatch_script(&self, job: &AutomationJob) -> DispatchOutcome {
+        let Some(ref store) = self.store else {
+            return DispatchOutcome::failure("Automation settings store unavailable");
+        };
+        let action = &job.action;
+        let cwd = std::path::PathBuf::from(action.workspace_path.trim());
+        let (req, _name) = match crate::scripts::resolve_script_request(
+            store,
+            &action.script_id,
+            &action.script_command,
+            &cwd,
+            action.script_timeout_secs,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => return DispatchOutcome::failure(err.to_string()),
+        };
+        let result = crate::scripts::run_script(&req);
+        let summary = result.format_summary();
+        if result.is_success() {
+            DispatchOutcome {
+                session_id: String::new(),
+                workflow_run_id: String::new(),
+                message: Some(summary),
+                error: None,
+            }
+        } else {
+            DispatchOutcome {
+                session_id: String::new(),
+                workflow_run_id: String::new(),
+                message: Some(summary.clone()),
+                error: Some(summary),
             }
         }
     }
@@ -1640,12 +1688,14 @@ impl EngineShared {
                     DispatchOutcome {
                         session_id: run.current_session_id.clone(),
                         workflow_run_id: run.id.clone(),
+                        message: None,
                         error: Some(message),
                     }
                 } else {
                     DispatchOutcome {
                         session_id: run.current_session_id.clone(),
                         workflow_run_id: run.id.clone(),
+                        message: None,
                         error: None,
                     }
                 }
@@ -2001,10 +2051,11 @@ impl EngineShared {
             });
         } else {
             run.status = AutomationRunStatus::Triggered;
-            run.message.clear();
+            let msg = outcome.message.unwrap_or_default();
+            run.message = msg.clone();
             if fresh_job.last_run_id == dispatch.run.id {
                 fresh_job.last_run_status = Some(AutomationRunStatus::Triggered);
-                fresh_job.last_run_message.clear();
+                fresh_job.last_run_message = msg;
             }
             if dispatch.job.action.kind == AutomationActionKind::Workflow
                 || !outcome.workflow_run_id.is_empty()
