@@ -2981,6 +2981,9 @@ impl AgentDeskView {
             make_wf_modal_input("Tên repository mới (VD: my-service)...", true, cx);
         let gf_create_repo_desc_input = make_wf_modal_input("Mô tả ngắn (tuỳ chọn)...", true, cx);
         let ext_search_input = make_wf_modal_input("Search Extensions...", true, cx);
+        ext_search_input.update(cx, |input, _| {
+            input.set_borderless(true);
+        });
         let ext_name_input = make_wf_modal_input("Handle / Slug / Tên...", true, cx);
         let ext_title_input = make_wf_modal_input("Tên hiển thị / Command / URL...", true, cx);
         let ext_desc_input = make_wf_modal_input("Mô tả / Args / JSON...", false, cx);
@@ -21577,7 +21580,8 @@ impl Render for AgentDeskView {
         let col3: AnyElement = if self.state.chat_view_mode == ChatViewMode::Workflows {
             self.render_workflows_view(now_ms, cx).into_any_element()
         } else if self.state.chat_view_mode == ChatViewMode::PullRequests {
-            self.render_pull_requests_view(cx).into_any_element()
+            self.render_pull_requests_view(sidebar_w, inbox_w, &surfaces, cx)
+                .into_any_element()
         } else if self.state.chat_view_mode == ChatViewMode::Extensions {
             self.render_extensions_view(cx).into_any_element()
         } else if self.state.chat_view_mode == ChatViewMode::Features {

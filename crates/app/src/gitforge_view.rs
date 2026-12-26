@@ -6,7 +6,10 @@ use agent_desk_core::gitforge::{
     CreateRemoteRepoInput, GitAccountPublic, GitProvider, PRCherryPickInput, PRMergeInput,
     PRReviewInput, PullRequestDetail, PullRequestSummary, redact_token,
 };
-use gpui::{Context, Div, FontWeight, SharedString, Stateful, Window, div, prelude::*, px, rgb};
+use gpui::{
+    Context, Div, FontWeight, MouseButton, MouseDownEvent, SharedString, Stateful, Window, div,
+    prelude::*, px, rgb,
+};
 
 use crate::gitforge_state::{
     GitForgeAccountsTab, GitForgeDetailTab, GitForgePrStateFilter, GitForgeReviewMode,
@@ -15,7 +18,9 @@ use crate::gitforge_state::{
 };
 use crate::icons::{IconName, icon};
 use crate::markdown::{MarkdownRenderCtx, render_markdown_with_ctx};
+use crate::shell_layout::ResizeColumn;
 use crate::state::{ActiveModal, ChatViewMode, format_relative_time};
+use crate::theme::ContentSurfaces;
 use crate::ui_kit;
 use crate::view::{AgentDeskView, rgb_alpha};
 
@@ -1107,160 +1112,70 @@ impl AgentDeskView {
         .detach();
     }
 
-    /// Renders Column 3 when [`ChatViewMode::PullRequests`] is active.
-    pub(crate) fn render_pull_requests_view(&self, cx: &mut Context<Self>) -> Div {
+    /// Renders the 3-column PR / MR workspace matching the Conversation shell
+    /// (no top sub-header bar; resizable Columns 1 & 2 with Conversation headers).
+    pub(crate) fn render_pull_requests_view(
+        &self,
+        sidebar_w: f32,
+        inbox_w: f32,
+        surfaces: &ContentSurfaces,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let gf = &self.state.gitforge;
 
-        let header = div()
-            .px(px(18.0))
-            .h(px(48.0))
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(p.border_hairline)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(icon(IconName::GitPullRequest, p.text_secondary, px(16.0)))
-                    .child(
-                        div()
-                            .text_size(px(14.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("GitHub & GitLab PR / MR"),
-                    )
-                    .child(
-                        div()
-                            .px(px(7.0))
-                            .py(px(1.5))
-                            .rounded(px(999.0))
-                            .bg(p.bg_raised)
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_muted)
-                            .child(format!("{} open", gf.open_pr_count)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .id("gf-refresh-btn")
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(p.bg_hover))
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(12.0))
-                            .text_color(p.text_secondary)
-                            .cursor_pointer()
-                            .child(icon(IconName::RefreshCw, p.text_muted, px(13.0)))
-                            .child(if gf.list_loading {
-                                "Loading..."
-                            } else {
-                                "Refresh"
-                            })
-                            .on_click(cx.listener(|this, _e, _w, cx| {
-                                this.load_gitforge_prs(true, cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("gf-accounts-btn")
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(p.border_strong)
-                            .bg(p.bg_raised)
-                            .hover(|s| s.bg(p.bg_hover))
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_primary)
-                            .cursor_pointer()
-                            .child(icon(IconName::Settings, p.text_secondary, px(13.0)))
-                            .child("Accounts & Repos")
-                            .on_click(cx.listener(|this, _e, window, cx| {
-                                this.open_gitforge_accounts_modal(
-                                    GitForgeAccountsTab::Accounts,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    ),
-            );
-
-        let mut root = div()
+        let root = div()
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .bg(p.bg_session_detail)
+            .bg(surfaces.col3_bg)
             .flex()
-            .flex_col()
-            .child(header);
-
-        if let Some(notice) = &gf.notice {
-            root = root.child(
-                div()
-                    .mx(px(16.0))
-                    .mt(px(8.0))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(crate::theme::status_tint_for_hex(0x22c55e, 0.133, p))
-                    .border_1()
-                    .border_color(p.status_positive_border)
-                    .text_size(px(12.0))
-                    .text_color(crate::theme::status_ink_for_hex(0x86efac, p))
-                    .child(notice.clone()),
-            );
-        }
-        if let Some(err) = &gf.list_error {
-            root = root.child(
-                div()
-                    .mx(px(16.0))
-                    .mt(px(8.0))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(crate::theme::status_tint_for_hex(0xef4444, 0.133, p))
-                    .border_1()
-                    .border_color(p.status_negative_border)
-                    .text_size(px(12.0))
-                    .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
-                    .child(err.clone()),
-            );
-        }
+            .flex_col();
 
         if gf.accounts.is_empty() || gf.watched_repos.is_empty() {
             let msg = if gf.accounts.is_empty() {
-                "No GitHub or GitLab accounts connected yet. Click 'Accounts & Repos' to add a PAT."
+                "No GitHub or GitLab accounts connected yet. Configure an account to get started."
             } else {
-                "No repositories watched yet. Click 'Accounts & Repos' -> Watched repos to add one."
+                "No repositories watched yet. Add a repository to view its PR / MR list."
             };
+            let mut empty = div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(12.0))
+                .p(px(24.0));
+            if let Some(notice) = &gf.notice {
+                empty = empty.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(crate::theme::status_tint_for_hex(0x22c55e, 0.133, p))
+                        .border_1()
+                        .border_color(p.status_positive_border)
+                        .text_size(px(12.0))
+                        .text_color(crate::theme::status_ink_for_hex(0x86efac, p))
+                        .child(notice.clone()),
+                );
+            }
+            if let Some(err) = &gf.list_error {
+                empty = empty.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(crate::theme::status_tint_for_hex(0xef4444, 0.133, p))
+                        .border_1()
+                        .border_color(p.status_negative_border)
+                        .text_size(px(12.0))
+                        .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
+                        .child(err.clone()),
+                );
+            }
             return root.child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(12.0))
-                    .p(px(24.0))
+                empty
                     .child(icon(IconName::GitPullRequest, p.text_muted, px(28.0)))
                     .child(
                         div()
@@ -1275,6 +1190,7 @@ impl AgentDeskView {
                             .py(px(7.0))
                             .rounded(px(6.0))
                             .bg(p.btn_primary_bg)
+                            .hover(|s| s.bg(p.btn_primary_hover))
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.btn_primary_ink)
@@ -1292,47 +1208,78 @@ impl AgentDeskView {
             );
         }
 
-        // 3-column layout: Column 1 (Repos sidebar) · Column 2 (PR/MR list) · Column 3 (Detail).
-        let mut columns = div().flex_1().min_h(px(0.0)).flex().flex_row();
+        // 3-column layout matching Conversation:
+        // Column 1 (Repos sidebar) · resize gutter · Column 2 (PR/MR list) · resize gutter · Column 3 (Detail).
+        let mut columns = div().flex_1().min_h(px(0.0)).w_full().flex().flex_row();
 
         if !gf.sidebar_collapsed {
-            columns = columns.child(self.render_gitforge_sidebar_pane(cx));
+            columns = columns
+                .child(self.render_gitforge_sidebar_pane(sidebar_w, cx))
+                .child(
+                    ui_kit::column_resize_handle(
+                        "column-resize-sidebar",
+                        self.column_drag
+                            .is_some_and(|drag| drag.column == ResizeColumn::Sidebar),
+                        p,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                            this.on_column_resize_down(ResizeColumn::Sidebar, event, cx);
+                        }),
+                    ),
+                );
         }
 
         columns = columns
-            .child(self.render_gitforge_list_pane(cx))
-            .child(self.render_gitforge_detail_pane(cx));
+            .child(self.render_gitforge_list_pane(inbox_w, surfaces, cx))
+            .child(
+                ui_kit::column_resize_handle(
+                    "column-resize-inbox",
+                    self.column_drag
+                        .is_some_and(|drag| drag.column == ResizeColumn::Inbox),
+                    p,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                        this.on_column_resize_down(ResizeColumn::Inbox, event, cx);
+                    }),
+                ),
+            )
+            .child(self.render_gitforge_detail_pane(surfaces, cx));
 
         root.child(columns)
     }
 
-    fn render_gitforge_sidebar_pane(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_gitforge_sidebar_pane(&self, sidebar_w: f32, cx: &mut Context<Self>) -> Div {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let gf = &self.state.gitforge;
         let all_selected = gf.repo_filter_id.is_none();
 
+        let add_repo_btn = ui_kit::with_tooltip(
+            ui_kit::icon_button(
+                "gf-sidebar-repos-add",
+                IconName::Plus,
+                px(22.0),
+                px(13.0),
+                false,
+                p,
+            ),
+            "Add or manage watched repos",
+            p,
+        )
+        .on_click(cx.listener(|this, _event, window, cx| {
+            cx.stop_propagation();
+            this.open_gitforge_accounts_modal(GitForgeAccountsTab::Repos, window, cx);
+        }));
+
         let repo_count_meta = Some(SharedString::from(gf.watched_repos.len().to_string()));
-        let mut col = div()
-            .id("gf-repo-sidebar-scroll")
-            .w(px(240.0))
-            .flex_shrink_0()
-            .h_full()
-            .bg(p.bg_deep)
-            .border_r_1()
-            .border_color(p.border_hairline)
-            .overflow_y_scroll()
-            .px(px(6.0))
-            .py(px(8.0))
+        let mut content = div()
             .flex()
             .flex_col()
-            .child(ui_kit::section_header(
-                "gf-sidebar-section-repos",
-                "Repositories",
-                false,
-                repo_count_meta,
-                None,
-                p,
-            ))
+            .w_full()
+            .gap(px(2.0))
             .child(
                 ui_kit::sidebar_row(
                     "gf-sidebar-repo-all",
@@ -1350,7 +1297,15 @@ impl AgentDeskView {
                     this.state.gitforge.repo_filter_id = None;
                     this.load_gitforge_prs(false, cx);
                 })),
-            );
+            )
+            .child(ui_kit::section_header(
+                "gf-sidebar-section-repos",
+                "Repositories",
+                false,
+                repo_count_meta,
+                Some(add_repo_btn.into_any_element()),
+                p,
+            ));
 
         for repo in &gf.watched_repos {
             let rid = repo.id.clone();
@@ -1403,18 +1358,127 @@ impl AgentDeskView {
                 this.load_gitforge_prs(false, cx);
             }));
 
-            col = col.child(row);
+            content = content.child(row);
         }
 
-        col
+        div()
+            .w(px(sidebar_w))
+            .h_full()
+            .flex_shrink_0()
+            .bg(p.bg_deep)
+            .flex()
+            .flex_col()
+            .text_color(p.text_primary)
+            .child(
+                div()
+                    .id("gf-repo-sidebar-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .px(px(10.0))
+                    .pt(px(8.0))
+                    .pb(px(6.0))
+                    .child(content),
+            )
     }
 
-    fn render_gitforge_list_pane(&self, cx: &mut Context<Self>) -> Div {
+    fn render_gitforge_list_pane(
+        &self,
+        inbox_w: f32,
+        surfaces: &ContentSurfaces,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let gf = &self.state.gitforge;
 
+        let active_repo = gf
+            .repo_filter_id
+            .as_deref()
+            .and_then(|rid| gf.watched_repos.iter().find(|r| r.id == rid));
+        let header_title = active_repo
+            .map(|r| short_repo_name(&r.full_name).to_string())
+            .unwrap_or_else(|| "All repos".to_string());
+
+        let refresh_btn = ui_kit::with_tooltip(
+            ui_kit::icon_button(
+                "gf-refresh-btn",
+                IconName::RefreshCw,
+                px(28.0),
+                px(14.5),
+                gf.list_loading,
+                p,
+            ),
+            if gf.list_loading {
+                "Loading PR / MR..."
+            } else {
+                "Refresh PR / MR"
+            },
+            p,
+        )
+        .on_click(cx.listener(|this, _e, _w, cx| {
+            this.load_gitforge_prs(true, cx);
+        }));
+
+        let accounts_btn = ui_kit::with_tooltip(
+            ui_kit::icon_button(
+                "gf-accounts-btn",
+                IconName::Settings,
+                px(28.0),
+                px(14.5),
+                false,
+                p,
+            ),
+            "Accounts & Repos",
+            p,
+        )
+        .on_click(cx.listener(|this, _e, window, cx| {
+            this.open_gitforge_accounts_modal(GitForgeAccountsTab::Accounts, window, cx);
+        }));
+
+        let column_header = div()
+            .h(px(50.0))
+            .px(px(12.0))
+            .border_b_1()
+            .border_color(surfaces.col2_border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon(IconName::GitPullRequest, p.text_muted, px(14.0)).flex_shrink_0())
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(header_title),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .flex_shrink_0()
+                    .child(refresh_btn)
+                    .child(accounts_btn),
+            );
+
         let mut state_segmented = div()
             .flex()
+            .flex_row()
             .items_center()
             .w_full()
             .p(px(2.0))
@@ -1432,6 +1496,7 @@ impl AgentDeskView {
                 div()
                     .id(SharedString::from(format!("gf-tab-{}", tab.as_api_str())))
                     .flex_1()
+                    .min_w(px(0.0))
                     .py(px(4.0))
                     .rounded(px(5.0))
                     .bg(if active {
@@ -1461,12 +1526,15 @@ impl AgentDeskView {
             );
         }
 
-        let list_header = div()
+        let filter_bar = div()
+            .w_full()
             .px(px(12.0))
-            .py(px(10.0))
+            .py(px(8.0))
             .flex_shrink_0()
+            .flex()
+            .flex_col()
             .border_b_1()
-            .border_color(p.border_hairline)
+            .border_color(surfaces.col2_border)
             .child(state_segmented);
 
         let mut list_scroll = div()
@@ -1501,15 +1569,15 @@ impl AgentDeskView {
         }
 
         div()
-            .w(px(320.0))
+            .w(px(inbox_w))
             .flex_shrink_0()
             .h_full()
-            .bg(p.bg_session_list)
-            .border_r_1()
-            .border_color(p.border_hairline)
+            .bg(surfaces.col2_bg)
+            .text_color(p.text_primary)
             .flex()
             .flex_col()
-            .child(list_header)
+            .child(column_header)
+            .child(filter_bar)
             .child(list_scroll)
     }
 
@@ -1559,7 +1627,9 @@ impl AgentDeskView {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .truncate()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_size(px(13.0))
                     .line_height(px(18.0))
                     .font_weight(if selected {
@@ -1586,13 +1656,19 @@ impl AgentDeskView {
         }
 
         // Line 2: branch summary line (matching session summary line).
-        let branch_line = div()
-            .w_full()
-            .min_w(px(0.0))
-            .truncate()
-            .text_size(px(11.5))
-            .text_color(p.text_muted)
-            .child(format!("{} → {}", pr.source_branch, pr.target_branch));
+        let has_branches =
+            !pr.source_branch.trim().is_empty() || !pr.target_branch.trim().is_empty();
+        let branch_line = has_branches.then(|| {
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(11.5))
+                .text_color(p.text_muted)
+                .child(format!("{} → {}", pr.source_branch, pr.target_branch))
+        });
 
         // Line 3: meta row (repo chip + author on left, status/CI indicator on right).
         let prov_tint = if pr.provider == GitProvider::Gitlab {
@@ -1698,7 +1774,7 @@ impl AgentDeskView {
                 this.select_gitforge_pr(rid.clone(), num, cx);
             }))
             .child(top_row)
-            .child(branch_line)
+            .when_some(branch_line, |el, line| el.child(line))
             .child(meta_row);
 
         if let Some(bar_color) = accent_bar_color {
@@ -1771,7 +1847,11 @@ impl AgentDeskView {
         wrapper
     }
 
-    fn render_gitforge_detail_pane(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_gitforge_detail_pane(
+        &self,
+        surfaces: &ContentSurfaces,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let gf = &self.state.gitforge;
         let mut pane = div()
@@ -1779,9 +1859,43 @@ impl AgentDeskView {
             .flex_1()
             .min_w(px(0.0))
             .h_full()
+            .bg(surfaces.col3_bg)
             .overflow_y_scroll()
             .flex()
             .flex_col();
+
+        if let Some(notice) = &gf.notice {
+            pane = pane.child(
+                div()
+                    .mx(px(24.0))
+                    .mt(px(12.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(crate::theme::status_tint_for_hex(0x22c55e, 0.133, p))
+                    .border_1()
+                    .border_color(p.status_positive_border)
+                    .text_size(px(12.0))
+                    .text_color(crate::theme::status_ink_for_hex(0x86efac, p))
+                    .child(notice.clone()),
+            );
+        }
+        if let Some(err) = &gf.list_error {
+            pane = pane.child(
+                div()
+                    .mx(px(24.0))
+                    .mt(px(12.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(crate::theme::status_tint_for_hex(0xef4444, 0.133, p))
+                    .border_1()
+                    .border_color(p.status_negative_border)
+                    .text_size(px(12.0))
+                    .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
+                    .child(err.clone()),
+            );
+        }
 
         if let Some(err) = &gf.detail_error {
             pane = pane.child(

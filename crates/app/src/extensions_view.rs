@@ -695,87 +695,7 @@ impl AgentDeskView {
             .map(|s| s.mcp_servers.len())
             .unwrap_or(ext.summary.mcp_count);
         let scripts_count = self.state.scripts.scripts.len();
-
-        let header =
-            div()
-                .w_full()
-                .px(px(20.0))
-                .py(px(12.0))
-                .flex_shrink_0()
-                .border_b_1()
-                .border_color(p.border_hairline)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(icon(IconName::Blocks, p.text_secondary, px(17.0)))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.0))
-                                .child(
-                                    div()
-                                        .text_size(px(14.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text_primary)
-                                        .child("Extensions"),
-                                )
-                                .child(div().text_size(px(11.5)).text_color(p.text_muted).child(
-                                    "Custom Subagents, Skills, Model Bindings & MCP Servers",
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .id("ext-rescan-btn")
-                                .px(px(9.0))
-                                .py(px(5.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(p.bg_hover))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(p.text_secondary)
-                                .on_click(cx.listener(|this, _e, _w, cx| {
-                                    this.load_extensions_snapshot(true, cx);
-                                }))
-                                .child(icon(IconName::RefreshCw, p.text_muted, px(13.0)))
-                                .child(if ext.loading { "Scanning..." } else { "Rescan" }),
-                        )
-                        .child(
-                            div()
-                                .id("ext-back-btn")
-                                .px(px(9.0))
-                                .py(px(5.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(p.bg_hover))
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .on_click(cx.listener(|this, _e, _w, cx| {
-                                    this.state.set_chat_view_mode(ChatViewMode::Chat);
-                                    cx.notify();
-                                }))
-                                .child(icon(IconName::X, p.text_muted, px(13.0)))
-                                .child("Close"),
-                        ),
-                );
+        let has_search_query = !ext.search_query.is_empty();
 
         let mut tabs_row = div()
             .w_full()
@@ -827,7 +747,25 @@ impl AgentDeskView {
             );
         }
 
-        let mut actions = div().flex().items_center().py(px(6.0)).gap(px(6.0));
+        let mut actions = div().flex().items_center().py(px(6.0)).gap(px(6.0)).child(
+            div()
+                .id("ext-rescan-btn")
+                .px(px(9.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .hover(|s| s.bg(p.bg_hover))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(p.text_secondary)
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.load_extensions_snapshot(true, cx);
+                }))
+                .child(icon(IconName::RefreshCw, p.text_muted, px(13.0)))
+                .child(if ext.loading { "Scanning..." } else { "Rescan" }),
+        );
         match ext.active_tab {
             ExtensionsTab::Scripts => {
                 actions = actions.child(
@@ -944,26 +882,54 @@ impl AgentDeskView {
         }
         tabs_row = tabs_row.child(tab_btns).child(actions);
 
-        // Full-width search bar inside the main pane (scope/projects moved to vertical Column 1 sidebar).
+        // Clean single-border search bar inside the main pane (scope/projects live in Column 1 sidebar).
         let search_box = div()
             .w_full()
             .max_w(px(420.0))
-            .pl(px(9.0))
-            .pr(px(4.0))
+            .h(px(32.0))
+            .px(px(10.0))
             .rounded(px(7.0))
             .border_1()
-            .border_color(p.border_hairline)
+            .border_color(p.border_strong)
             .bg(p.bg_raised)
             .flex()
             .items_center()
-            .gap(px(6.0))
-            .child(icon(IconName::Search, p.text_muted, px(13.0)))
+            .gap(px(7.0))
+            .child(icon(IconName::Search, p.text_muted, px(13.0)).flex_shrink_0())
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
+                    .overflow_hidden()
                     .child(self.ext_search_input.clone()),
-            );
+            )
+            .when(has_search_query, |el| {
+                el.child(
+                    div()
+                        .id("ext-search-clear-btn")
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .rounded(px(4.0))
+                        .hover(|s| s.bg(p.bg_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|this, _e, window, cx| {
+                            this.state.extensions.search_query.clear();
+                            this.ext_search_input.update(cx, |input, cx| {
+                                if !input.content().is_empty() {
+                                    input.restore_text(String::new(), cx);
+                                }
+                            });
+                            let handle = this.ext_search_input.read(cx).focus_handle().clone();
+                            window.focus(&handle);
+                            cx.notify();
+                        }))
+                        .child(icon(IconName::X, p.text_muted, px(11.0))),
+                )
+            });
 
         let toolbar = div()
             .w_full()
@@ -1046,7 +1012,6 @@ impl AgentDeskView {
             .bg(p.bg_session_detail)
             .flex()
             .flex_col()
-            .child(header)
             .child(body)
     }
 

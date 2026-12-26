@@ -379,7 +379,7 @@ impl AgentDeskView {
             left = left.child(sep()).child(git_btn);
         }
 
-        // ----- Center group: need you | Auto approve -----
+        // ----- Center group: need you -----
         let mut center = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
         if let Some(need_label) = model.need_you_label {
             center = center.child(
@@ -408,6 +408,9 @@ impl AgentDeskView {
                     ),
             );
         }
+
+        // ----- Right group: Auto approve | context usage | theme | version | right pane toggle -----
+        let mut right = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
         if let Some(aa) = model.auto_approve
             && let Some((sid, direct_on)) = aa_target
         {
@@ -423,7 +426,7 @@ impl AgentDeskView {
             } else {
                 p.text_muted
             };
-            center = center.child(
+            right = right.child(
                 div()
                     .id("bottom-bar-auto-approve-btn")
                     .h(px(22.0))
@@ -457,9 +460,6 @@ impl AgentDeskView {
                     ),
             );
         }
-
-        // ----- Right group: context usage | theme | version | right pane toggle -----
-        let mut right = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
         if let Some(usage) = model.context_usage {
             let label = format_context_usage_badge(&usage);
             let is_exact = usage.source == ContextUsageSource::Exact;
