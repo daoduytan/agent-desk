@@ -40,8 +40,6 @@ use crate::theme::{ThemeMode, ThemeTokens, label_color_tokens};
 use crate::ui_kit;
 use crate::view::{AgentDeskView, now_epoch_ms};
 
-const FEATURE_LIST_WIDTH_PX: f32 = 280.0;
-
 #[derive(Clone, Copy)]
 enum FeatureTone {
     Neutral,
@@ -2917,7 +2915,7 @@ impl AgentDeskView {
                     .child("No features match the current filters."),
             );
             return div()
-                .w(px(FEATURE_LIST_WIDTH_PX))
+                .w(px(self.state.shell_layout.inbox_width))
                 .flex_shrink_0()
                 .h_full()
                 .border_r_1()
@@ -3158,7 +3156,7 @@ impl AgentDeskView {
         }
 
         div()
-            .w(px(FEATURE_LIST_WIDTH_PX))
+            .w(px(self.state.shell_layout.inbox_width))
             .flex_shrink_0()
             .h_full()
             .border_r_1()
