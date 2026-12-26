@@ -1697,16 +1697,15 @@ impl AgentDeskView {
         let master_list = self.render_feature_master_list(&filtered, p, cx);
         let detail_pane = self.render_feature_detail_pane(p, cx);
 
-        let mut root = root.child(
-            div()
-                .flex_1()
-                .min_h(px(0.0))
-                .w_full()
-                .flex()
-                .flex_row()
-                .child(master_list)
-                .child(detail_pane),
-        );
+        let mut columns = div().flex_1().min_h(px(0.0)).w_full().flex().flex_row();
+
+        if !ui.sidebar_collapsed {
+            columns = columns.child(self.render_feature_sidebar_pane(p, cx));
+        }
+
+        columns = columns.child(master_list).child(detail_pane);
+
+        let mut root = root.child(columns);
 
         if ui.new_modal_open {
             root = root.child(
@@ -2048,52 +2047,108 @@ impl AgentDeskView {
         strip
     }
 
+    fn render_feature_sidebar_pane(
+        &self,
+        p: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let ui = &self.state.features;
+        let all_selected = ui.selected_project_name.is_none();
+
+        let projects: Vec<_> = self
+            .state
+            .snapshot
+            .projects
+            .iter()
+            .filter(|proj| !proj.name.trim().is_empty())
+            .collect();
+
+        let mut col = div()
+            .id("feat-sidebar-scroll")
+            .w(px(240.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(p.bg_deep)
+            .border_r_1()
+            .border_color(p.border_hairline)
+            .overflow_y_scroll()
+            .px(px(6.0))
+            .py(px(8.0))
+            .flex()
+            .flex_col()
+            .child(ui_kit::section_header(
+                "feat-sidebar-section-projects",
+                "Projects",
+                false,
+                Some(SharedString::from(projects.len().to_string())),
+                None,
+                p,
+            ))
+            .child(
+                ui_kit::sidebar_row(
+                    "feat-sidebar-proj-all",
+                    Some(ui_kit::SidebarRowLeading::Icon {
+                        name: IconName::Layers,
+                        accent: None,
+                    }),
+                    "All projects",
+                    Some(ui.features.len()),
+                    all_selected,
+                    None,
+                    p,
+                )
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.state.features.selected_project_name = None;
+                    this.state.features.project_filter = FeatureProjectFilter::AllProjects;
+                    cx.notify();
+                })),
+            );
+
+        for (idx, proj) in projects.into_iter().enumerate() {
+            let active = ui
+                .selected_project_name
+                .as_deref()
+                .is_some_and(|sel| sel.trim().eq_ignore_ascii_case(proj.name.trim()));
+            let count = ui.count_features_for_project(&proj.path, &proj.name);
+            let icon_name =
+                crate::sidebar_view::project_icon_name(&self.state.project_appearance, &proj.name);
+            let accent =
+                crate::sidebar_view::project_color_name(&self.state.project_appearance, &proj.name)
+                    .map(|c| crate::theme::label_color_tokens(c, self.state.theme.mode).dot);
+            let proj_name = proj.name.clone();
+
+            col = col.child(
+                ui_kit::sidebar_row(
+                    ("feat-sidebar-proj", idx),
+                    Some(ui_kit::SidebarRowLeading::Icon {
+                        name: icon_name,
+                        accent,
+                    }),
+                    proj.name.clone(),
+                    (count > 0).then_some(count),
+                    active,
+                    None,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    this.state.features.selected_project_name = Some(proj_name.clone());
+                    this.state.features.project_filter = FeatureProjectFilter::AllProjects;
+                    cx.notify();
+                })),
+            );
+        }
+
+        col
+    }
+
     fn render_features_toolbar(
         &self,
         visible_count: usize,
-        active_project_name: Option<&str>,
+        _active_project_name: Option<&str>,
         p: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Div {
         let ui = &self.state.features;
-        let current_label = match active_project_name {
-            Some(name) if !name.trim().is_empty() => format!("Current ({name})"),
-            _ => FeatureProjectFilter::CurrentProject.label().to_string(),
-        };
-
-        let project_group = div()
-            .flex()
-            .items_center()
-            .gap(px(2.0))
-            .p(px(2.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(p.border_hairline)
-            .bg(p.bg_raised)
-            .child(
-                segment_chip(
-                    "feat-filter-proj-all",
-                    FeatureProjectFilter::AllProjects.label(),
-                    ui.project_filter == FeatureProjectFilter::AllProjects,
-                    p,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.features.project_filter = FeatureProjectFilter::AllProjects;
-                    cx.notify();
-                })),
-            )
-            .child(
-                segment_chip(
-                    "feat-filter-proj-current",
-                    current_label,
-                    ui.project_filter == FeatureProjectFilter::CurrentProject,
-                    p,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.features.project_filter = FeatureProjectFilter::CurrentProject;
-                    cx.notify();
-                })),
-            );
 
         let mut status_group = div()
             .flex()
@@ -2130,15 +2185,7 @@ impl AgentDeskView {
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(project_group)
-                    .child(status_group),
-            )
+            .child(status_group)
             .child(
                 div()
                     .text_size(px(11.5))

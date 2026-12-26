@@ -917,10 +917,10 @@ impl AgentDeskView {
         }
         tabs_row = tabs_row.child(tab_btns).child(actions);
 
-        // Fixed search box (flex_shrink_0 so it never collapses) + single-line scrollable scope strip.
+        // Full-width search bar inside the main pane (scope/projects moved to vertical Column 1 sidebar).
         let search_box = div()
-            .flex_shrink_0()
-            .w(px(230.0))
+            .w_full()
+            .max_w(px(420.0))
             .pl(px(9.0))
             .pr(px(4.0))
             .rounded(px(7.0))
@@ -938,59 +938,6 @@ impl AgentDeskView {
                     .child(self.ext_search_input.clone()),
             );
 
-        let mut scope_strip = div()
-            .id("ext-scope-strip-scroll")
-            .flex_1()
-            .min_w(px(0.0))
-            .overflow_x_scroll()
-            .flex()
-            .items_center()
-            .gap(px(4.0));
-
-        let mut scope_filters = vec![
-            ("All".to_string(), ExtensionsScopeFilter::All),
-            ("Global".to_string(), ExtensionsScopeFilter::Global),
-        ];
-        for proj in &self.state.snapshot.projects {
-            let p_path = proj.path.trim();
-            if !p_path.is_empty() {
-                scope_filters.push((
-                    proj.name.clone(),
-                    ExtensionsScopeFilter::Project(p_path.to_string()),
-                ));
-            }
-        }
-        for (idx, (label, filter)) in scope_filters.into_iter().enumerate() {
-            let active = ext.scope_filter == filter;
-            scope_strip = scope_strip.child(
-                div()
-                    .id(("ext-scope", idx))
-                    .flex_shrink_0()
-                    .px(px(9.0))
-                    .py(px(4.0))
-                    .rounded(px(6.0))
-                    .bg(if active {
-                        crate::theme::status_tint_for_hex(0x3b82f6, 0.16, p)
-                    } else {
-                        rgb_alpha(0, 0)
-                    })
-                    .hover(|s| if active { s } else { s.bg(p.bg_hover) })
-                    .cursor_pointer()
-                    .text_size(px(11.5))
-                    .font_weight(if active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if active { p.text_primary } else { p.text_muted })
-                    .on_click(cx.listener(move |this, _e, _w, cx| {
-                        this.state.extensions.scope_filter = filter.clone();
-                        cx.notify();
-                    }))
-                    .child(label),
-            );
-        }
-
         let toolbar = div()
             .w_full()
             .px(px(20.0))
@@ -1000,16 +947,7 @@ impl AgentDeskView {
             .border_color(p.border_hairline)
             .flex()
             .items_center()
-            .gap(px(10.0))
-            .child(search_box)
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h(px(18.0))
-                    .flex_shrink_0()
-                    .bg(p.border_hairline),
-            )
-            .child(scope_strip);
+            .child(search_box);
 
         let mut content = div()
             .id("ext-body-scroll")
@@ -1056,6 +994,22 @@ impl AgentDeskView {
             ExtensionsTab::Mcp => content = self.render_ext_mcp(content, cx),
         }
 
+        let main_pane = div()
+            .flex_1()
+            .h_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .child(tabs_row)
+            .child(toolbar)
+            .child(content);
+
+        let mut body = div().flex_1().min_h(px(0.0)).w_full().flex().flex_row();
+        if !ext.sidebar_collapsed {
+            body = body.child(self.render_extensions_sidebar_pane(p, cx));
+        }
+        body = body.child(main_pane);
+
         div()
             .relative()
             .flex_1()
@@ -1065,9 +1019,129 @@ impl AgentDeskView {
             .flex()
             .flex_col()
             .child(header)
-            .child(tabs_row)
-            .child(toolbar)
-            .child(content)
+            .child(body)
+    }
+
+    fn render_extensions_sidebar_pane(
+        &self,
+        p: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let ext = &self.state.extensions;
+        let is_all = ext.scope_filter == ExtensionsScopeFilter::All;
+        let is_global = ext.scope_filter == ExtensionsScopeFilter::Global;
+
+        let mut col = div()
+            .id("ext-sidebar-scroll")
+            .w(px(240.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(p.bg_deep)
+            .border_r_1()
+            .border_color(p.border_hairline)
+            .overflow_y_scroll()
+            .px(px(6.0))
+            .py(px(8.0))
+            .flex()
+            .flex_col()
+            .child(crate::ui_kit::section_header(
+                "ext-sidebar-section-scope",
+                "Scope",
+                false,
+                None,
+                None,
+                p,
+            ))
+            .child(
+                crate::ui_kit::sidebar_row(
+                    "ext-sidebar-scope-all",
+                    Some(crate::ui_kit::SidebarRowLeading::Icon {
+                        name: IconName::Layers,
+                        accent: None,
+                    }),
+                    "All",
+                    None,
+                    is_all,
+                    None,
+                    p,
+                )
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.state.extensions.scope_filter = ExtensionsScopeFilter::All;
+                    cx.notify();
+                })),
+            )
+            .child(
+                crate::ui_kit::sidebar_row(
+                    "ext-sidebar-scope-global",
+                    Some(crate::ui_kit::SidebarRowLeading::Icon {
+                        name: IconName::Globe,
+                        accent: None,
+                    }),
+                    "Global",
+                    None,
+                    is_global,
+                    None,
+                    p,
+                )
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.state.extensions.scope_filter = ExtensionsScopeFilter::Global;
+                    cx.notify();
+                })),
+            );
+
+        let projects: Vec<_> = self
+            .state
+            .snapshot
+            .projects
+            .iter()
+            .filter(|proj| !proj.path.trim().is_empty())
+            .collect();
+
+        if !projects.is_empty() {
+            col = col.child(div().mt(px(8.0)).child(crate::ui_kit::section_header(
+                "ext-sidebar-section-projects",
+                "Projects",
+                false,
+                Some(SharedString::from(projects.len().to_string())),
+                None,
+                p,
+            )));
+            for (idx, proj) in projects.into_iter().enumerate() {
+                let p_path = proj.path.trim().to_string();
+                let filter = ExtensionsScopeFilter::Project(p_path);
+                let active = ext.scope_filter == filter;
+                let icon_name = crate::sidebar_view::project_icon_name(
+                    &self.state.project_appearance,
+                    &proj.name,
+                );
+                let accent = crate::sidebar_view::project_color_name(
+                    &self.state.project_appearance,
+                    &proj.name,
+                )
+                .map(|c| crate::theme::label_color_tokens(c, self.state.theme.mode).dot);
+
+                col = col.child(
+                    crate::ui_kit::sidebar_row(
+                        ("ext-sidebar-proj", idx),
+                        Some(crate::ui_kit::SidebarRowLeading::Icon {
+                            name: icon_name,
+                            accent,
+                        }),
+                        proj.name.clone(),
+                        None,
+                        active,
+                        None,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.state.extensions.scope_filter = filter.clone();
+                        cx.notify();
+                    })),
+                );
+            }
+        }
+
+        col
     }
 
     fn render_sync_badge(

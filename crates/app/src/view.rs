@@ -4644,10 +4644,23 @@ impl AgentDeskView {
     /// generation-guarded slide animation.
     /// When on the PR / MR screen, toggles the dedicated PR / MR repo sidebar independently.
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        if self.state.chat_view_mode == ChatViewMode::PullRequests {
-            self.state.gitforge.toggle_sidebar();
-            cx.notify();
-            return;
+        match self.state.chat_view_mode {
+            ChatViewMode::PullRequests => {
+                self.state.gitforge.toggle_sidebar();
+                cx.notify();
+                return;
+            }
+            ChatViewMode::Extensions => {
+                self.state.extensions.toggle_sidebar();
+                cx.notify();
+                return;
+            }
+            ChatViewMode::Features => {
+                self.state.features.toggle_sidebar();
+                cx.notify();
+                return;
+            }
+            _ => {}
         }
         self.state.toggle_sidebar();
         self.state.shell_layout.sidebar_collapsed = self.state.sidebar_collapsed;

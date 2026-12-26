@@ -31,6 +31,7 @@ pub const EVALUATE_COMMAND_PRESETS: [&str; 6] = [
 ];
 
 /// Project scope filter for the Features master list.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FeatureProjectFilter {
     #[default]
@@ -38,6 +39,7 @@ pub enum FeatureProjectFilter {
     CurrentProject,
 }
 
+#[allow(dead_code)]
 impl FeatureProjectFilter {
     pub fn label(self) -> &'static str {
         match self {
@@ -458,6 +460,8 @@ pub struct FeatureUiState {
     pub action_notice: Option<String>,
     pub selected_feature_id: Option<String>,
     pub project_filter: FeatureProjectFilter,
+    pub selected_project_name: Option<String>,
+    pub sidebar_collapsed: bool,
     pub status_filter: FeatureStatusFilter,
     pub requirement_expanded: bool,
     pub policy_panel_expanded: bool,
@@ -492,6 +496,8 @@ impl Default for FeatureUiState {
             action_notice: None,
             selected_feature_id: None,
             project_filter: FeatureProjectFilter::AllProjects,
+            selected_project_name: None,
+            sidebar_collapsed: false,
             status_filter: FeatureStatusFilter::All,
             requirement_expanded: true,
             policy_panel_expanded: true,
@@ -655,11 +661,45 @@ impl FeatureUiState {
         self.features.iter().find(|v| v.feature.id == id)
     }
 
+    /// Toggles the Features vertical project sidebar independently.
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+    }
+
+    /// Counts features belonging to a given project workspace/name.
+    pub fn count_features_for_project(&self, project_path: &str, project_name: &str) -> usize {
+        let norm_path = {
+            let p = normalize_path(project_path);
+            (!p.is_empty()).then_some(p)
+        };
+        let norm_name = {
+            let n = project_name.trim().to_ascii_lowercase();
+            (!n.is_empty()).then_some(n)
+        };
+        self.features
+            .iter()
+            .filter(|view| {
+                matches_active_project(
+                    &view.feature.workspace_path,
+                    &view.feature.project_name,
+                    norm_path.as_deref(),
+                    norm_name.as_deref(),
+                )
+            })
+            .count()
+    }
+
     pub fn filtered_features(
         &self,
         active_project_path: Option<&str>,
         active_project_name: Option<&str>,
     ) -> Vec<&FeatureView> {
+        let norm_selected_name = self
+            .selected_project_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
         let norm_active_path = active_project_path
             .map(normalize_path)
             .filter(|s| !s.is_empty());
@@ -671,14 +711,25 @@ impl FeatureUiState {
         self.features
             .iter()
             .filter(|view| self.status_filter.matches(view.progress.status))
-            .filter(|view| match self.project_filter {
-                FeatureProjectFilter::AllProjects => true,
-                FeatureProjectFilter::CurrentProject => matches_active_project(
-                    &view.feature.workspace_path,
-                    &view.feature.project_name,
-                    norm_active_path.as_deref(),
-                    norm_active_name.as_deref(),
-                ),
+            .filter(|view| {
+                if let Some(ref sel_name) = norm_selected_name {
+                    matches_active_project(
+                        &view.feature.workspace_path,
+                        &view.feature.project_name,
+                        None,
+                        Some(sel_name.as_str()),
+                    )
+                } else {
+                    match self.project_filter {
+                        FeatureProjectFilter::AllProjects => true,
+                        FeatureProjectFilter::CurrentProject => matches_active_project(
+                            &view.feature.workspace_path,
+                            &view.feature.project_name,
+                            norm_active_path.as_deref(),
+                            norm_active_name.as_deref(),
+                        ),
+                    }
+                }
             })
             .collect()
     }

@@ -174,6 +174,7 @@ pub struct ExtensionsUiState {
     pub snapshot: Option<ExtensionsSnapshot>,
     pub active_tab: ExtensionsTab,
     pub scope_filter: ExtensionsScopeFilter,
+    pub sidebar_collapsed: bool,
     pub search_query: String,
     pub loading: bool,
     pub busy: bool,
@@ -197,6 +198,11 @@ pub struct ExtensionsUiState {
 }
 
 impl ExtensionsUiState {
+    /// Toggles the Extensions vertical scope/project sidebar independently.
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+    }
+
     pub fn apply_snapshot(&mut self, snap: ExtensionsSnapshot) {
         self.summary.subagents = snap.subagents.clone();
         self.summary.mcp_count = snap.mcp_servers.len();
