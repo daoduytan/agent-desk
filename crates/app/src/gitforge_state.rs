@@ -94,6 +94,7 @@ pub struct GitForgeUiState {
 
     pub state_filter: GitForgePrStateFilter,
     pub repo_filter_id: Option<String>,
+    pub sidebar_collapsed: bool,
     pub prs: Vec<PullRequestSummary>,
     pub list_loading: bool,
     pub list_error: Option<String>,
@@ -145,6 +146,11 @@ pub struct GitForgeUiState {
 }
 
 impl GitForgeUiState {
+    /// Toggles the PR/MR page's repo sidebar independently of the Conversation sidebar.
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+    }
+
     /// Applies a backend [`GitForgeStateSnapshot`] and reconciles selected filters/pickers.
     pub fn apply_snapshot(&mut self, snapshot: GitForgeStateSnapshot) {
         self.open_pr_count = snapshot.open_pr_count;
@@ -560,6 +566,16 @@ mod tests {
         assert_eq!(author_initial("@jamesduy"), "J");
         assert_eq!(author_initial("hungp"), "H");
         assert_eq!(author_initial("  "), "?");
+    }
+
+    #[test]
+    fn toggle_sidebar_flips_independent_pr_sidebar_state() {
+        let mut ui = GitForgeUiState::default();
+        assert!(!ui.sidebar_collapsed);
+        ui.toggle_sidebar();
+        assert!(ui.sidebar_collapsed);
+        ui.toggle_sidebar();
+        assert!(!ui.sidebar_collapsed);
     }
 
     #[test]

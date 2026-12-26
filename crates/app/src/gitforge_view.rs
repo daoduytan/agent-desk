@@ -1204,163 +1204,6 @@ impl AgentDeskView {
                     ),
             );
 
-        // Single-line non-wrapping filter bar: segmented state tabs + scrollable short-name repo strip.
-        let mut state_segmented = div()
-            .flex()
-            .items_center()
-            .flex_shrink_0()
-            .p(px(2.0))
-            .rounded(px(7.0))
-            .bg(p.bg_raised)
-            .gap(px(2.0));
-
-        for tab in [
-            GitForgePrStateFilter::Open,
-            GitForgePrStateFilter::Merged,
-            GitForgePrStateFilter::All,
-        ] {
-            let active = gf.state_filter == tab;
-            state_segmented = state_segmented.child(
-                div()
-                    .id(SharedString::from(format!("gf-tab-{}", tab.as_api_str())))
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(5.0))
-                    .bg(if active {
-                        p.bg_session_detail
-                    } else {
-                        rgb_alpha(0, 0)
-                    })
-                    .hover(|s| if active { s } else { s.bg(p.bg_hover) })
-                    .text_size(px(11.5))
-                    .font_weight(if active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if active { p.text_primary } else { p.text_muted })
-                    .cursor_pointer()
-                    .child(tab.label())
-                    .on_click(cx.listener(move |this, _e, _w, cx| {
-                        if this.state.gitforge.state_filter != tab {
-                            this.state.gitforge.state_filter = tab;
-                            this.load_gitforge_prs(true, cx);
-                        }
-                    })),
-            );
-        }
-
-        let mut filter_bar = div()
-            .px(px(14.0))
-            .h(px(42.0))
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(p.border_hairline)
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .child(state_segmented);
-
-        if !gf.watched_repos.is_empty() {
-            let all_selected = gf.repo_filter_id.is_none();
-            let mut repo_strip = div()
-                .id("gf-repo-strip-scroll")
-                .flex_1()
-                .min_w(px(0.0))
-                .overflow_x_scroll()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .id("gf-repo-filter-all")
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .py(px(3.5))
-                        .rounded(px(6.0))
-                        .bg(if all_selected {
-                            p.bg_hover
-                        } else {
-                            rgb_alpha(0, 0)
-                        })
-                        .hover(|s| s.bg(p.bg_hover))
-                        .text_size(px(11.5))
-                        .font_weight(if all_selected {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if all_selected {
-                            p.text_primary
-                        } else {
-                            p.text_muted
-                        })
-                        .cursor_pointer()
-                        .child("All repos")
-                        .on_click(cx.listener(|this, _e, _w, cx| {
-                            this.state.gitforge.repo_filter_id = None;
-                            this.load_gitforge_prs(false, cx);
-                        })),
-                );
-
-            for repo in &gf.watched_repos {
-                let rid = repo.id.clone();
-                let active = gf.repo_filter_id.as_deref() == Some(repo.id.as_str());
-                let short_name = short_repo_name(&repo.full_name).to_string();
-                let prov_dot = if repo.provider == GitProvider::Gitlab {
-                    0xf97316
-                } else {
-                    0x60a5fa
-                };
-                repo_strip = repo_strip.child(
-                    div()
-                        .id(SharedString::from(format!("gf-repo-filter-{}", repo.id)))
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .py(px(3.5))
-                        .rounded(px(6.0))
-                        .bg(if active {
-                            crate::theme::status_tint_for_hex(0x3b82f6, 0.16, p)
-                        } else {
-                            rgb_alpha(0, 0)
-                        })
-                        .hover(|s| if active { s } else { s.bg(p.bg_hover) })
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_size(px(11.5))
-                        .font_weight(if active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if active {
-                            p.text_primary
-                        } else {
-                            p.text_secondary
-                        })
-                        .cursor_pointer()
-                        .child(
-                            div()
-                                .w(px(5.0))
-                                .h(px(5.0))
-                                .rounded_full()
-                                .flex_shrink_0()
-                                .bg(rgb_alpha(prov_dot, if active { 0xff } else { 0x99 })),
-                        )
-                        .child(short_name)
-                        .on_click(cx.listener(move |this, _e, _w, cx| {
-                            this.state.gitforge.repo_filter_id = Some(rid.clone());
-                            this.load_gitforge_prs(false, cx);
-                        })),
-                );
-            }
-
-            filter_bar = filter_bar
-                .child(div().w(px(1.0)).h(px(18.0)).bg(p.border_hairline))
-                .child(repo_strip);
-        }
-
         let mut root = div()
             .flex_1()
             .min_w(px(0.0))
@@ -1368,8 +1211,7 @@ impl AgentDeskView {
             .bg(p.bg_session_detail)
             .flex()
             .flex_col()
-            .child(header)
-            .child(filter_bar);
+            .child(header);
 
         if let Some(notice) = &gf.notice {
             root = root.child(
@@ -1450,38 +1292,258 @@ impl AgentDeskView {
             );
         }
 
-        // Main 2-pane split: clean inbox PR/MR list on the left, airy detail pane on the right.
-        let list_pane = self.render_gitforge_list_pane(cx);
-        let detail_pane = self.render_gitforge_detail_pane(cx);
+        // 3-column layout: Column 1 (Repos sidebar) · Column 2 (PR/MR list) · Column 3 (Detail).
+        let mut columns = div().flex_1().min_h(px(0.0)).flex().flex_row();
 
-        root.child(
-            div()
-                .flex_1()
-                .min_h(px(0.0))
-                .flex()
-                .flex_row()
-                .child(list_pane)
-                .child(detail_pane),
-        )
+        if !gf.sidebar_collapsed {
+            columns = columns.child(self.render_gitforge_sidebar_pane(cx));
+        }
+
+        columns = columns
+            .child(self.render_gitforge_list_pane(cx))
+            .child(self.render_gitforge_detail_pane(cx));
+
+        root.child(columns)
     }
 
-    fn render_gitforge_list_pane(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_gitforge_sidebar_pane(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let gf = &self.state.gitforge;
+        let all_selected = gf.repo_filter_id.is_none();
+
         let mut col = div()
-            .id("gf-pr-list-scroll")
-            .w(px(320.0))
+            .id("gf-repo-sidebar-scroll")
+            .w(px(240.0))
             .flex_shrink_0()
             .h_full()
-            .bg(p.bg_session_list)
+            .bg(p.bg_deep)
             .border_r_1()
             .border_color(p.border_hairline)
+            .overflow_y_scroll()
+            .px(px(8.0))
+            .py(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .px(px(10.0))
+                    .pb(px(6.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_muted)
+                    .child("Repositories"),
+            )
+            .child(
+                div()
+                    .id("gf-sidebar-repo-all")
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(ui_kit::sidebar_row_bg(all_selected, false, p))
+                    .hover(|s| s.bg(ui_kit::sidebar_row_bg(all_selected, true, p)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        this.state.gitforge.repo_filter_id = None;
+                        this.load_gitforge_prs(false, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w(px(0.0))
+                            .child(icon(
+                                IconName::GitPullRequest,
+                                if all_selected {
+                                    p.text_primary
+                                } else {
+                                    p.text_muted
+                                },
+                                px(14.0),
+                            ))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(if all_selected {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if all_selected {
+                                        p.text_primary
+                                    } else {
+                                        p.text_secondary
+                                    })
+                                    .child("All repos"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .text_color(if all_selected {
+                                p.text_secondary
+                            } else {
+                                p.text_muted
+                            })
+                            .child(gf.open_pr_count.to_string()),
+                    ),
+            );
+
+        for repo in &gf.watched_repos {
+            let rid = repo.id.clone();
+            let active = gf.repo_filter_id.as_deref() == Some(repo.id.as_str());
+            let short_name = short_repo_name(&repo.full_name).to_string();
+            let prov_tint = if repo.provider == GitProvider::Gitlab {
+                rgb(0xf97316)
+            } else {
+                rgb(0x60a5fa)
+            };
+
+            let mut row = div()
+                .id(SharedString::from(format!("gf-sidebar-repo-{}", repo.id)))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .bg(ui_kit::sidebar_row_bg(active, false, p))
+                .hover(|s| s.bg(ui_kit::sidebar_row_bg(active, true, p)))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    this.state.gitforge.repo_filter_id = Some(rid.clone());
+                    this.load_gitforge_prs(false, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(prov_tint),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_weight(if active {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if active {
+                                    p.text_primary
+                                } else {
+                                    p.text_secondary
+                                })
+                                .child(short_name),
+                        ),
+                );
+
+            if repo.open_pr_count > 0 {
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .text_color(if active {
+                            p.text_secondary
+                        } else {
+                            p.text_muted
+                        })
+                        .child(repo.open_pr_count.to_string()),
+                );
+            }
+
+            col = col.child(row);
+        }
+
+        col
+    }
+
+    fn render_gitforge_list_pane(&self, cx: &mut Context<Self>) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let gf = &self.state.gitforge;
+
+        let mut state_segmented = div()
+            .flex()
+            .items_center()
+            .w_full()
+            .p(px(2.0))
+            .rounded(px(7.0))
+            .bg(p.bg_raised)
+            .gap(px(2.0));
+
+        for tab in [
+            GitForgePrStateFilter::Open,
+            GitForgePrStateFilter::Merged,
+            GitForgePrStateFilter::All,
+        ] {
+            let active = gf.state_filter == tab;
+            state_segmented = state_segmented.child(
+                div()
+                    .id(SharedString::from(format!("gf-tab-{}", tab.as_api_str())))
+                    .flex_1()
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .bg(if active {
+                        p.bg_session_detail
+                    } else {
+                        rgb_alpha(0, 0)
+                    })
+                    .hover(|s| if active { s } else { s.bg(p.bg_hover) })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.5))
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active { p.text_primary } else { p.text_muted })
+                    .cursor_pointer()
+                    .child(tab.label())
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        if this.state.gitforge.state_filter != tab {
+                            this.state.gitforge.state_filter = tab;
+                            this.load_gitforge_prs(true, cx);
+                        }
+                    })),
+            );
+        }
+
+        let list_header = div()
+            .px(px(12.0))
+            .py(px(10.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(p.border_hairline)
+            .child(state_segmented);
+
+        let mut list_scroll = div()
+            .id("gf-pr-list-scroll")
+            .flex_1()
+            .min_h(px(0.0))
             .overflow_y_scroll()
             .flex()
             .flex_col();
 
         if gf.prs.is_empty() {
-            col = col.child(
+            list_scroll = list_scroll.child(
                 div()
                     .m(px(12.0))
                     .p(px(16.0))
@@ -1497,13 +1559,23 @@ impl AgentDeskView {
                         "No PR / MR matches the current filter."
                     }),
             );
-            return col;
+        } else {
+            for pr in &gf.prs {
+                list_scroll = list_scroll.child(self.render_gitforge_pr_card(pr, cx));
+            }
         }
 
-        for pr in &gf.prs {
-            col = col.child(self.render_gitforge_pr_card(pr, cx));
-        }
-        col
+        div()
+            .w(px(320.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(p.bg_session_list)
+            .border_r_1()
+            .border_color(p.border_hairline)
+            .flex()
+            .flex_col()
+            .child(list_header)
+            .child(list_scroll)
     }
 
     /// Renders a single PR / MR item matching Column 2 session cards (`render_session_card_v2`).

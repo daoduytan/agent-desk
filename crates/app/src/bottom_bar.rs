@@ -233,8 +233,14 @@ impl AgentDeskView {
             };
 
         let need_you_count = collect_needs_approval_items(&self.state).len();
+        let sidebar_collapsed =
+            if self.state.chat_view_mode == crate::state::ChatViewMode::PullRequests {
+                self.state.gitforge.sidebar_collapsed
+            } else {
+                self.state.sidebar_collapsed
+            };
         let input = BottomBarInput {
-            sidebar_collapsed: self.state.sidebar_collapsed,
+            sidebar_collapsed,
             show_session_controls,
             project_label,
             branch_label,

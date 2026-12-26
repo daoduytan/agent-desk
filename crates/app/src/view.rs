@@ -4642,7 +4642,13 @@ impl AgentDeskView {
 
     /// Toggles sidebar visibility, persists it in `ShellLayout`, and schedules a
     /// generation-guarded slide animation.
+    /// When on the PR / MR screen, toggles the dedicated PR / MR repo sidebar independently.
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        if self.state.chat_view_mode == ChatViewMode::PullRequests {
+            self.state.gitforge.toggle_sidebar();
+            cx.notify();
+            return;
+        }
         self.state.toggle_sidebar();
         self.state.shell_layout.sidebar_collapsed = self.state.sidebar_collapsed;
         self.persist_shell_layout();
