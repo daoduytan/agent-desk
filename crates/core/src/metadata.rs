@@ -12,7 +12,7 @@ pub use crate::hub_reader::SessionProjectOverride;
 use crate::hub_reader::{clean_unix_path, dedupe_trimmed_non_empty, path_basename, read_hub_data};
 use crate::models::{
     ChatMessage, CoreError, Project, Session, SessionBranchOrigin, SessionGroup, SessionLabel,
-    SessionLifecycleState, SessionStatus, WorkspaceSnapshot,
+    SessionLifecycleState, SessionStatus, SessionWorktreeInfo, WorkspaceSnapshot,
 };
 use crate::settings_store::{SettingsStore, SettingsTx};
 use crate::workspace::{WorkspacePaths, compare_name_then_id, workspace_basename};
@@ -54,6 +54,7 @@ pub(crate) const BUCKET_DELETED_GROUP: &str = "deleted_group";
 pub(crate) const BUCKET_SESSION_GROUP: &str = "session_group";
 const BUCKET_SESSION_PARENT: &str = "session_parent";
 const BUCKET_SESSION_BRANCH: &str = "session_branch";
+const BUCKET_SESSION_WORKTREE: &str = "session_worktree";
 
 const DEFAULT_SEED_LABELS: [(&str, &str); 4] = [
     ("Work", "blue"),
@@ -146,6 +147,7 @@ pub struct StateOverrides {
     pub session_groups: HashMap<String, Option<String>>,
     pub session_parents: HashMap<String, Option<String>>,
     pub session_branch_origins: HashMap<String, SessionBranchOrigin>,
+    pub session_worktrees: HashMap<String, SessionWorktreeInfo>,
 }
 
 pub(crate) struct ParsedStateOverrides {
@@ -244,6 +246,10 @@ pub fn apply_state_overrides_to_session(
 
     if let Some(origin) = overrides.session_branch_origins.get(&sess.id) {
         sess.branch_origin = Some(origin.clone());
+    }
+
+    if let Some(wt) = overrides.session_worktrees.get(&sess.id) {
+        sess.worktree = Some(wt.clone());
     }
 
     if let Some(&completed_override) = overrides.session_completed_at.get(&sess.id) {
@@ -801,6 +807,7 @@ pub(crate) fn tombstone_sessions_tx(
             BUCKET_SESSION_GROUP,
             BUCKET_SESSION_PARENT,
             BUCKET_SESSION_BRANCH,
+            BUCKET_SESSION_WORKTREE,
             crate::attachments::BUCKET_SESSION_MSG_ATTACHMENTS,
         ] {
             tx.delete_kv(bucket, sid)?;
@@ -1651,6 +1658,59 @@ pub fn load_state_branch_snapshots(
     Ok(Some(branch.snapshot_messages))
 }
 
+/// Persists git worktree metadata for an isolated regular session in `state.db`.
+pub fn set_session_worktree(
+    store: &SettingsStore,
+    session_id: &str,
+    info: &SessionWorktreeInfo,
+) -> Result<(), MetadataError> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return Err(MetadataError::InvalidInput {
+            code: "invalid_session_id",
+            message: "session id must not be empty".to_string(),
+        });
+    }
+    let payload = serde_json::to_string(info).map_err(|err| {
+        MetadataError::Core(CoreError::Parse(format!(
+            "serialize session worktree metadata: {err}"
+        )))
+    })?;
+    store
+        .set_kv(BUCKET_SESSION_WORKTREE, sid, &payload)
+        .map_err(MetadataError::Core)
+}
+
+/// Reads stored git worktree metadata for `session_id` from `state.db`, if any.
+pub fn get_session_worktree(
+    store: &SettingsStore,
+    session_id: &str,
+) -> Result<Option<SessionWorktreeInfo>, MetadataError> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return Ok(None);
+    }
+    let Some(raw) = store
+        .get_kv(BUCKET_SESSION_WORKTREE, sid)
+        .map_err(MetadataError::Core)?
+    else {
+        return Ok(None);
+    };
+    let parsed = serde_json::from_str::<SessionWorktreeInfo>(&raw).ok();
+    Ok(parsed)
+}
+
+/// Removes stored git worktree metadata for `session_id` from `state.db`.
+pub fn clear_session_worktree(store: &SettingsStore, session_id: &str) -> Result<(), MetadataError> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return Ok(());
+    }
+    store
+        .delete_kv(BUCKET_SESSION_WORKTREE, sid)
+        .map_err(MetadataError::Core)
+}
+
 pub(crate) fn merge_effective_groups(
     mut hub_groups: HashMap<String, SessionGroup>,
     overrides: &StateOverrides,
@@ -2015,6 +2075,7 @@ pub(crate) fn read_state_overrides_tx(
     read_session_groups_bucket(tx, &mut overrides.session_groups, &mut warnings)?;
     read_session_parents_bucket(tx, &mut overrides.session_parents, &mut warnings)?;
     read_session_branch_origins_bucket(tx, &mut overrides.session_branch_origins, &mut warnings)?;
+    read_session_worktrees_bucket(tx, &mut overrides.session_worktrees, &mut warnings)?;
     read_deleted_tombstone_bucket(
         tx,
         BUCKET_DELETED_SESSION,
@@ -2473,6 +2534,36 @@ fn read_session_branch_origins_bucket(
             continue;
         }
         target.insert(trimmed_id.to_string(), origin);
+    }
+    Ok(())
+}
+
+fn read_session_worktrees_bucket(
+    tx: &SettingsTx<'_>,
+    target: &mut HashMap<String, SessionWorktreeInfo>,
+    warnings: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    for (raw_id, payload) in tx.list_bucket(BUCKET_SESSION_WORKTREE)? {
+        let trimmed_id = raw_id.trim();
+        if trimmed_id.is_empty() {
+            continue;
+        }
+        let Some(mut wt) = parse_state_row::<SessionWorktreeInfo>(
+            warnings,
+            BUCKET_SESSION_WORKTREE,
+            &raw_id,
+            &payload,
+        ) else {
+            continue;
+        };
+        wt.repo_root = wt.repo_root.trim().to_string();
+        wt.worktree_path = wt.worktree_path.trim().to_string();
+        wt.worktree_branch = wt.worktree_branch.trim().to_string();
+        wt.base_branch = wt.base_branch.trim().to_string();
+        if wt.worktree_path.is_empty() || wt.worktree_branch.is_empty() {
+            continue;
+        }
+        target.insert(trimmed_id.to_string(), wt);
     }
     Ok(())
 }
@@ -4788,5 +4879,61 @@ mod tests {
                 .unwrap();
         assert_eq!(hub_bindings.len(), 1);
         assert_eq!(hub_bindings[0].id, "mb-hub");
+    }
+
+    #[test]
+    fn session_worktree_roundtrip_and_clear() {
+        let env = TempEnv::new("wt-roundtrip");
+        let store = env.open_store();
+        assert_eq!(get_session_worktree(&store, "s-wt-1").unwrap(), None);
+
+        let info = SessionWorktreeInfo {
+            repo_root: "/tmp/repo".into(),
+            worktree_path: "/tmp/repo/.worktrees/ad-session-abcd1234".into(),
+            worktree_branch: "ad/session-abcd1234".into(),
+            base_branch: "main".into(),
+        };
+        set_session_worktree(&store, "s-wt-1", &info).unwrap();
+        assert_eq!(get_session_worktree(&store, "s-wt-1").unwrap(), Some(info));
+
+        clear_session_worktree(&store, "s-wt-1").unwrap();
+        assert_eq!(get_session_worktree(&store, "s-wt-1").unwrap(), None);
+    }
+
+    #[test]
+    fn session_worktree_rejects_empty_session_id() {
+        let env = TempEnv::new("wt-empty-id");
+        let store = env.open_store();
+        let info = SessionWorktreeInfo {
+            repo_root: "/tmp/repo".into(),
+            worktree_path: "/tmp/repo/.worktrees/ad-session-abcd1234".into(),
+            worktree_branch: "ad/session-abcd1234".into(),
+            base_branch: "main".into(),
+        };
+        assert!(matches!(
+            set_session_worktree(&store, "   ", &info),
+            Err(MetadataError::InvalidInput { .. })
+        ));
+    }
+
+    #[test]
+    fn session_worktree_merged_into_snapshot_session() {
+        let env = TempEnv::new("wt-merge");
+        let store = env.open_store();
+        let info = SessionWorktreeInfo {
+            repo_root: "/tmp/repo".into(),
+            worktree_path: "/tmp/repo/.worktrees/ad-session-efgh5678".into(),
+            worktree_branch: "ad/session-efgh5678".into(),
+            base_branch: "main".into(),
+        };
+        set_session_worktree(&store, "s-wt-merge", &info).unwrap();
+        let (overrides, _warnings) = read_state_overrides(&store).unwrap();
+        assert_eq!(overrides.session_worktrees.get("s-wt-merge"), Some(&info));
+        let mut sess = Session {
+            id: "s-wt-merge".into(),
+            ..Session::default()
+        };
+        apply_state_overrides_to_session(&mut sess, "", &overrides, &HashSet::new());
+        assert_eq!(sess.worktree, Some(info));
     }
 }
