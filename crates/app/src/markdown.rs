@@ -1237,6 +1237,13 @@ pub fn flatten_inlines(
     (text, highlights)
 }
 
+/// Plain text, highlight ranges, and clickable link spans produced by flattening inline nodes.
+pub type FlattenedInlines = (
+    String,
+    Vec<(Range<usize>, HighlightStyle)>,
+    Vec<InlineLinkSpan>,
+);
+
 /// Flattens inline AST nodes into plain text, highlight ranges, and clickable
 /// UTF-8 byte-range link spans (safe HTTP/HTTPS and, when enabled, session files).
 pub fn flatten_inlines_with_links(
@@ -1244,11 +1251,7 @@ pub fn flatten_inlines_with_links(
     p: &ThemeTokens,
     base_color: Rgba,
     allow_file_links: bool,
-) -> (
-    String,
-    Vec<(Range<usize>, HighlightStyle)>,
-    Vec<InlineLinkSpan>,
-) {
+) -> FlattenedInlines {
     let mut text = String::new();
     let mut highlights = Vec::new();
     let mut links = Vec::new();
