@@ -22880,6 +22880,7 @@ mod tests {
                 total_additions: 0,
                 total_deletions: 0,
                 files: Vec::new(),
+                ..agent_desk_core::gitdiff::SessionDiffSummary::default()
             }),
         ));
         assert!(

@@ -78,6 +78,16 @@ pub struct DiffHunk {
     pub lines: Vec<DiffLine>,
 }
 
+/// Working-tree section group for a file in a diff summary or file diff request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffFileGroup {
+    #[default]
+    Unstaged,
+    Staged,
+    Untracked,
+}
+
 /// Per-file summary entry shown in the diff file list.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,6 +95,8 @@ pub struct DiffFileSummary {
     pub path: String,
     pub old_path: String,
     pub status: DiffFileStatus,
+    #[serde(default)]
+    pub group: DiffFileGroup,
     pub additions: usize,
     pub deletions: usize,
     pub is_binary: bool,
@@ -117,6 +129,10 @@ pub struct SessionDiffSummary {
     pub workspace_path: String,
     pub repo_root: String,
     pub branch: String,
+    #[serde(default)]
+    pub ahead: u32,
+    #[serde(default)]
+    pub behind: u32,
     pub source: DiffSource,
     pub committed_range: Option<DiffCommitRange>,
     pub is_git_repo: bool,
@@ -179,6 +195,15 @@ pub struct GitStatusEntry {
     pub path: String,
     pub old_path: String,
     pub status: DiffFileStatus,
+    pub staged: bool,
+    pub unstaged: bool,
+}
+
+impl GitStatusEntry {
+    /// Returns `true` when this entry represents an untracked working-tree file.
+    pub fn is_untracked(&self) -> bool {
+        self.status == DiffFileStatus::Untracked && !self.staged && !self.unstaged
+    }
 }
 
 /// Parsed line counts and binary flag from `git diff --numstat -z`.
@@ -326,6 +351,11 @@ pub fn parse_git_status_z(raw: &[u8]) -> Vec<GitStatusEntry> {
         }
 
         let mut old_path = String::new();
+        let (staged, unstaged) = if x == b'?' && y == b'?' {
+            (false, false)
+        } else {
+            (x != b' ', y != b' ')
+        };
         let status = if x == b'?' && y == b'?' {
             DiffFileStatus::Untracked
         } else if x == b'R' || y == b'R' {
@@ -351,6 +381,8 @@ pub fn parse_git_status_z(raw: &[u8]) -> Vec<GitStatusEntry> {
         if let Some(&idx) = seen.get(&path) {
             // E.g. staged deletion followed by recreated untracked file with same path.
             entries[idx].status = DiffFileStatus::Modified;
+            entries[idx].staged |= staged;
+            entries[idx].unstaged = true;
             continue;
         }
         seen.insert(path.clone(), entries.len());
@@ -358,6 +390,8 @@ pub fn parse_git_status_z(raw: &[u8]) -> Vec<GitStatusEntry> {
             path,
             old_path,
             status,
+            staged,
+            unstaged,
         });
     }
 
@@ -463,6 +497,8 @@ pub fn parse_name_status_z(raw: &[u8]) -> Vec<GitStatusEntry> {
                 path: new_path,
                 old_path,
                 status: DiffFileStatus::Renamed,
+                staged: false,
+                unstaged: false,
             });
             continue;
         }
@@ -485,6 +521,8 @@ pub fn parse_name_status_z(raw: &[u8]) -> Vec<GitStatusEntry> {
             path,
             old_path: String::new(),
             status,
+            staged: false,
+            unstaged: false,
         });
     }
 
@@ -1214,6 +1252,7 @@ mod tests {
         raw.extend_from_slice(b"A  staged_add.rs\0");
         raw.extend_from_slice(b" D deleted.rs\0");
         raw.extend_from_slice(b" M modified.rs\0");
+        raw.extend_from_slice(b"MM both.rs\0");
         // Staged deletion followed by recreated untracked file with the same path -> Modified.
         raw.extend_from_slice(b"D  recreated.rs\0?? recreated.rs\0");
         // Unicode path.
@@ -1229,41 +1268,64 @@ mod tests {
                     path: "untracked.txt".into(),
                     old_path: String::new(),
                     status: DiffFileStatus::Untracked,
+                    staged: false,
+                    unstaged: false,
                 },
                 GitStatusEntry {
                     path: "new/name.rs".into(),
                     old_path: "old/name.rs".into(),
                     status: DiffFileStatus::Renamed,
+                    staged: true,
+                    unstaged: false,
                 },
                 GitStatusEntry {
                     path: "copied.rs".into(),
                     old_path: "source.rs".into(),
                     status: DiffFileStatus::Added,
+                    staged: true,
+                    unstaged: false,
                 },
                 GitStatusEntry {
                     path: "staged_add.rs".into(),
                     old_path: String::new(),
                     status: DiffFileStatus::Added,
+                    staged: true,
+                    unstaged: false,
                 },
                 GitStatusEntry {
                     path: "deleted.rs".into(),
                     old_path: String::new(),
                     status: DiffFileStatus::Deleted,
+                    staged: false,
+                    unstaged: true,
                 },
                 GitStatusEntry {
                     path: "modified.rs".into(),
                     old_path: String::new(),
                     status: DiffFileStatus::Modified,
+                    staged: false,
+                    unstaged: true,
+                },
+                GitStatusEntry {
+                    path: "both.rs".into(),
+                    old_path: String::new(),
+                    status: DiffFileStatus::Modified,
+                    staged: true,
+                    unstaged: true,
                 },
                 GitStatusEntry {
                     path: "recreated.rs".into(),
                     old_path: String::new(),
                     status: DiffFileStatus::Modified,
+                    staged: true,
+                    unstaged: true,
                 },
                 GitStatusEntry {
                     path: "docs/tiếng-việt.md".into(),
                     old_path: String::new(),
                     status: DiffFileStatus::Modified,
+                    staged: false,
+                    unstaged: true,
                 },
             ]
         );
@@ -1333,26 +1395,36 @@ mod tests {
                     path: "added.rs".into(),
                     old_path: String::new(),
                     status: DiffFileStatus::Added,
+                    staged: false,
+                    unstaged: false,
                 },
                 GitStatusEntry {
                     path: "modified.rs".into(),
                     old_path: String::new(),
                     status: DiffFileStatus::Modified,
+                    staged: false,
+                    unstaged: false,
                 },
                 GitStatusEntry {
                     path: "deleted.rs".into(),
                     old_path: String::new(),
                     status: DiffFileStatus::Deleted,
+                    staged: false,
+                    unstaged: false,
                 },
                 GitStatusEntry {
                     path: "new/path.rs".into(),
                     old_path: "old/path.rs".into(),
                     status: DiffFileStatus::Renamed,
+                    staged: false,
+                    unstaged: false,
                 },
                 GitStatusEntry {
                     path: "src/copy.rs".into(),
                     old_path: "src/orig.rs".into(),
                     status: DiffFileStatus::Renamed,
+                    staged: false,
+                    unstaged: false,
                 },
             ]
         );
