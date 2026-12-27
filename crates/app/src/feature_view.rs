@@ -16,7 +16,7 @@ use agent_desk_core::workflow::{
 };
 use gpui::{
     Context, Div, ElementId, FontWeight, MouseButton, MouseDownEvent, Rgba, SharedString, Stateful,
-    Window, div, prelude::*, px,
+    Window, deferred, div, prelude::*, px,
 };
 
 use crate::feature_state::{
@@ -4567,18 +4567,19 @@ impl AgentDeskView {
                     .border_1()
                     .border_color(p.border_hairline)
                     .bg(p.bg_raised)
-                    .font_family("Menlo")
-                    .text_size(px(11.0))
-                    .line_height(px(16.0))
-                    .text_color(if summary.report.is_empty() {
-                        p.text_muted
-                    } else {
-                        p.text_secondary
+                    .when(summary.report.is_empty(), |el| {
+                        el.text_size(px(11.0))
+                            .line_height(px(16.0))
+                            .text_color(p.text_muted)
+                            .child("No evaluation report recorded yet.")
                     })
-                    .child(if summary.report.is_empty() {
-                        "No evaluation report recorded yet.".to_string()
-                    } else {
-                        summary.report.clone()
+                    .when(!summary.report.is_empty(), |el| {
+                        el.child(render_markdown_compact(
+                            &summary.report,
+                            &format!("feat-eval-report-{}", view.feature.id),
+                            p,
+                            p.text_secondary,
+                        ))
                     }),
             )
             .child(
@@ -5763,9 +5764,9 @@ impl AgentDeskView {
             }
         }
 
-        // Single overflow `⋯` button per task row.
+        // Single overflow `⋯` button per task row with anchored popover menu.
         let menu_tid = tid.clone();
-        actions = actions.child(
+        let mut more_anchor = div().relative().child(
             ui_kit::with_tooltip(
                 ui_kit::icon_button(
                     gpui::ElementId::Name(format!("feat-task-more-{tid}").into()),
@@ -5786,6 +5787,205 @@ impl AgentDeskView {
                 cx.notify();
             })),
         );
+
+        if menu_open {
+            let mut menu = div()
+                .id(gpui::ElementId::Name(
+                    format!("feat-task-menu-popover-{tid}").into(),
+                ))
+                .occlude()
+                .absolute()
+                .top(px(30.0))
+                .right(px(0.0))
+                .w(px(216.0))
+                .p(px(4.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(p.border_strong)
+                .bg(ui_kit::popover_menu_bg(p))
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation());
+
+            let edit_fid = fid.clone();
+            let edit_task = task.clone();
+            menu = menu.child(
+                task_menu_item(
+                    gpui::ElementId::Name(format!("feat-task-menu-edit-{tid}").into()),
+                    "Edit task",
+                    IconName::Pencil,
+                    false,
+                    locked,
+                    p,
+                )
+                .when(!locked, |el| {
+                    el.on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_task_editor_for_edit(edit_fid.clone(), &edit_task, cx);
+                    }))
+                }),
+            );
+
+            if feature.tasks.len() > 1 {
+                let deps_tid = tid.clone();
+                menu = menu.child(
+                    task_menu_item(
+                        gpui::ElementId::Name(format!("feat-task-menu-deps-{tid}").into()),
+                        "Edit dependencies (DAG)",
+                        IconName::GitBranch,
+                        false,
+                        locked,
+                        p,
+                    )
+                    .when(!locked, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.state
+                                .features
+                                .toggle_menu(FeatureMenuState::TaskDepsPicker(deps_tid.clone()));
+                            cx.notify();
+                        }))
+                    }),
+                );
+            }
+
+            if feature.confirmed {
+                let run_disabled = !can_run_task_row(locked, is_run_busy, task.status);
+                let run_fid = fid.clone();
+                let run_tid = tid.clone();
+                let run_label = if has_session {
+                    "Retry in same session"
+                } else {
+                    "Run task"
+                };
+                menu = menu.child(
+                    task_menu_item(
+                        gpui::ElementId::Name(format!("feat-task-menu-run-{tid}").into()),
+                        run_label,
+                        IconName::RotateCcw,
+                        false,
+                        run_disabled,
+                        p,
+                    )
+                    .when(!run_disabled, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.features.close_menu();
+                            let id = run_fid.clone();
+                            let t = run_tid.clone();
+                            this.run_feature_manager_action(
+                                move |fm, now_ms| {
+                                    fm.run_task(&id, &t, None, now_ms)
+                                        .map(|v| Some(v.feature.id))
+                                },
+                                |_, _, _| {},
+                                cx,
+                            );
+                        }))
+                    }),
+                );
+
+                if has_session {
+                    let sid_diff = task.latest_session_id.clone();
+                    menu = menu.child(
+                        task_menu_item(
+                            gpui::ElementId::Name(format!("feat-task-menu-diff-{tid}").into()),
+                            "View diff",
+                            IconName::FileDiff,
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.state.features.close_menu();
+                                this.handle_open_feature_session(&sid_diff, true, window, cx);
+                            },
+                        )),
+                    );
+                }
+
+                let status_disabled = !can_edit_task_status_row(locked, is_checkpoint_task);
+                menu = menu.child(ui_kit::menu_divider(p));
+                for (label, target, ic) in [
+                    ("Mark done", FeatureTaskStatus::Done, IconName::CheckCircle),
+                    ("Reopen", FeatureTaskStatus::Reopen, IconName::RotateCcw),
+                    ("Move to todo", FeatureTaskStatus::Todo, IconName::CircleDot),
+                ] {
+                    if task.status == target {
+                        continue;
+                    }
+                    let st_fid = fid.clone();
+                    let st_tid = tid.clone();
+                    menu = menu.child(
+                        task_menu_item(
+                            gpui::ElementId::Name(
+                                format!("feat-task-menu-status-{label}-{tid}").into(),
+                            ),
+                            label,
+                            ic,
+                            false,
+                            status_disabled,
+                            p,
+                        )
+                        .when(!status_disabled, |el| {
+                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.features.close_menu();
+                                let id = st_fid.clone();
+                                let t = st_tid.clone();
+                                this.run_feature_manager_action(
+                                    move |fm, now_ms| {
+                                        fm.update_task(
+                                            &id,
+                                            &t,
+                                            UpdateTaskInput {
+                                                status: Some(target),
+                                                ..Default::default()
+                                            },
+                                            now_ms,
+                                        )
+                                        .map(|v| Some(v.feature.id))
+                                    },
+                                    |_, _, _| {},
+                                    cx,
+                                );
+                            }))
+                        }),
+                    );
+                }
+            }
+
+            let del_fid = fid.clone();
+            let del_tid = tid.clone();
+            menu = menu.child(ui_kit::menu_divider(p)).child(
+                task_menu_item(
+                    gpui::ElementId::Name(format!("feat-task-menu-del-{tid}").into()),
+                    "Delete task",
+                    IconName::Trash,
+                    true,
+                    locked,
+                    p,
+                )
+                .when(!locked, |el| {
+                    el.on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.features.close_menu();
+                        let id = del_fid.clone();
+                        let t = del_tid.clone();
+                        this.run_feature_manager_action(
+                            move |fm, now_ms| {
+                                fm.delete_task(&id, &t, now_ms).map(|v| Some(v.feature.id))
+                            },
+                            |_, _, _| {},
+                            cx,
+                        );
+                    }))
+                }),
+            );
+
+            more_anchor = more_anchor.child(deferred(menu));
+        }
+
+        actions = actions.child(more_anchor);
 
         let mut card = div()
             .px(px(12.0))
@@ -5962,194 +6162,6 @@ impl AgentDeskView {
                     )
                     .child(actions),
             );
-
-        if menu_open {
-            let mut menu = div()
-                .w_full()
-                .p(px(4.0))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(p.border_strong)
-                .bg(ui_kit::popover_menu_bg(p))
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-
-            let edit_fid = fid.clone();
-            let edit_task = task.clone();
-            menu = menu.child(
-                task_menu_item(
-                    gpui::ElementId::Name(format!("feat-task-menu-edit-{tid}").into()),
-                    "Edit task",
-                    IconName::Pencil,
-                    false,
-                    locked,
-                    p,
-                )
-                .when(!locked, |el| {
-                    el.on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_task_editor_for_edit(edit_fid.clone(), &edit_task, cx);
-                    }))
-                }),
-            );
-
-            if feature.tasks.len() > 1 {
-                let deps_tid = tid.clone();
-                menu = menu.child(
-                    task_menu_item(
-                        gpui::ElementId::Name(format!("feat-task-menu-deps-{tid}").into()),
-                        "Edit dependencies (DAG)",
-                        IconName::GitBranch,
-                        false,
-                        locked,
-                        p,
-                    )
-                    .when(!locked, |el| {
-                        el.on_click(cx.listener(move |this, _, _, cx| {
-                            this.state
-                                .features
-                                .toggle_menu(FeatureMenuState::TaskDepsPicker(deps_tid.clone()));
-                            cx.notify();
-                        }))
-                    }),
-                );
-            }
-
-            if feature.confirmed {
-                let run_disabled = !can_run_task_row(locked, is_run_busy, task.status);
-                let run_fid = fid.clone();
-                let run_tid = tid.clone();
-                let run_label = if has_session {
-                    "Retry in same session"
-                } else {
-                    "Run task"
-                };
-                menu = menu.child(
-                    task_menu_item(
-                        gpui::ElementId::Name(format!("feat-task-menu-run-{tid}").into()),
-                        run_label,
-                        IconName::RotateCcw,
-                        false,
-                        run_disabled,
-                        p,
-                    )
-                    .when(!run_disabled, |el| {
-                        el.on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.features.close_menu();
-                            let id = run_fid.clone();
-                            let t = run_tid.clone();
-                            this.run_feature_manager_action(
-                                move |fm, now_ms| {
-                                    fm.run_task(&id, &t, None, now_ms)
-                                        .map(|v| Some(v.feature.id))
-                                },
-                                |_, _, _| {},
-                                cx,
-                            );
-                        }))
-                    }),
-                );
-
-                if has_session {
-                    let sid_diff = task.latest_session_id.clone();
-                    menu = menu.child(
-                        task_menu_item(
-                            gpui::ElementId::Name(format!("feat-task-menu-diff-{tid}").into()),
-                            "View diff",
-                            IconName::FileDiff,
-                            false,
-                            false,
-                            p,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.state.features.close_menu();
-                                this.handle_open_feature_session(&sid_diff, true, window, cx);
-                            },
-                        )),
-                    );
-                }
-
-                let status_disabled = !can_edit_task_status_row(locked, is_checkpoint_task);
-                menu = menu.child(ui_kit::menu_divider(p));
-                for (label, target, ic) in [
-                    ("Mark done", FeatureTaskStatus::Done, IconName::CheckCircle),
-                    ("Reopen", FeatureTaskStatus::Reopen, IconName::RotateCcw),
-                    ("Move to todo", FeatureTaskStatus::Todo, IconName::CircleDot),
-                ] {
-                    if task.status == target {
-                        continue;
-                    }
-                    let st_fid = fid.clone();
-                    let st_tid = tid.clone();
-                    menu = menu.child(
-                        task_menu_item(
-                            gpui::ElementId::Name(
-                                format!("feat-task-menu-status-{label}-{tid}").into(),
-                            ),
-                            label,
-                            ic,
-                            false,
-                            status_disabled,
-                            p,
-                        )
-                        .when(!status_disabled, |el| {
-                            el.on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.features.close_menu();
-                                let id = st_fid.clone();
-                                let t = st_tid.clone();
-                                this.run_feature_manager_action(
-                                    move |fm, now_ms| {
-                                        fm.update_task(
-                                            &id,
-                                            &t,
-                                            UpdateTaskInput {
-                                                status: Some(target),
-                                                ..Default::default()
-                                            },
-                                            now_ms,
-                                        )
-                                        .map(|v| Some(v.feature.id))
-                                    },
-                                    |_, _, _| {},
-                                    cx,
-                                );
-                            }))
-                        }),
-                    );
-                }
-            }
-
-            let del_fid = fid.clone();
-            let del_tid = tid.clone();
-            menu = menu.child(ui_kit::menu_divider(p)).child(
-                task_menu_item(
-                    gpui::ElementId::Name(format!("feat-task-menu-del-{tid}").into()),
-                    "Delete task",
-                    IconName::Trash,
-                    true,
-                    locked,
-                    p,
-                )
-                .when(!locked, |el| {
-                    el.on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.features.close_menu();
-                        let id = del_fid.clone();
-                        let t = del_tid.clone();
-                        this.run_feature_manager_action(
-                            move |fm, now_ms| {
-                                fm.delete_task(&id, &t, now_ms).map(|v| Some(v.feature.id))
-                            },
-                            |_, _, _| {},
-                            cx,
-                        );
-                    }))
-                }),
-            );
-
-            card = card.child(menu);
-        }
 
         if deps_menu_open {
             let mut deps_panel = div()
