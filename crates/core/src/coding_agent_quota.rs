@@ -189,6 +189,20 @@ pub fn quota_severity(remaining_fraction: f64) -> QuotaSeverity {
     }
 }
 
+/// Returns the lowest remaining quota fraction across all buckets in `quota`, or `None` when
+/// no quota bucket data is present.
+pub fn quota_min_remaining_fraction(quota: &CodingAgentQuota) -> Option<f64> {
+    quota
+        .groups
+        .iter()
+        .flat_map(|group| group.buckets.iter())
+        .map(|bucket| clamp_fraction(bucket.remaining_fraction))
+        .fold(None, |min_opt, frac| match min_opt {
+            None => Some(frac),
+            Some(curr) => Some(curr.min(frac)),
+        })
+}
+
 /// Formats a remaining fraction as a rounded percentage string (e.g. `"84%"`).
 pub fn format_quota_percent(remaining_fraction: f64) -> String {
     let pct = (clamp_fraction(remaining_fraction) * 100.0).round() as i64;

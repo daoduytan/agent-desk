@@ -16,9 +16,11 @@ pub use manager::{
 };
 pub use models::*;
 pub use planner::{
-    MAX_PLANNED_TASKS, PlannedFeatureDraft, PlannedTaskDraft, build_brainstorm_kickoff_prompt,
-    build_planning_prompt, build_planning_prompt_from_spec, build_spec_draft_prompt,
-    extract_spec_markdown, parse_planned_tasks,
+    AgentAvailability, MAX_PLANNED_TASKS, PlannedFeatureDraft, PlannedTaskDraft,
+    QUOTA_EXHAUSTED_THRESHOLD, allocate_agents_for_tasks, build_brainstorm_kickoff_prompt,
+    build_planning_prompt, build_planning_prompt_from_spec,
+    build_planning_prompt_from_spec_with_context, build_planning_prompt_with_context,
+    build_spec_draft_prompt, extract_spec_markdown, parse_planned_tasks,
 };
 pub use store::*;
 
