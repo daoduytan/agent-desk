@@ -2,7 +2,9 @@
 //! DAG Node Graph Canvas. Separated from GPUI rendering so all math can be unit-tested fast
 //! without a GPU context.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 
 use agent_desk_core::feature::{Feature, FeatureTask, FeatureTaskStatus};
 use agent_desk_core::workflow::{
@@ -10,20 +12,21 @@ use agent_desk_core::workflow::{
 };
 
 /// Fixed visual width of a DAG node card in canvas units.
-pub const NODE_WIDTH: f32 = 220.0;
+pub const NODE_WIDTH: f32 = 228.0;
 /// Fixed visual height of a DAG node card in canvas units.
-pub const NODE_HEIGHT: f32 = 88.0;
+pub const NODE_HEIGHT: f32 = 90.0;
 /// Horizontal spacing between consecutive wave columns in auto-layout.
-pub const WAVE_GAP_X: f32 = 280.0;
+pub const WAVE_GAP_X: f32 = 288.0;
 /// Vertical spacing between nodes within the same wave column in auto-layout.
-pub const NODE_GAP_Y: f32 = 124.0;
+pub const NODE_GAP_Y: f32 = 122.0;
 /// Minimum allowed canvas zoom factor.
-pub const MIN_ZOOM: f32 = 0.5;
+pub const MIN_ZOOM: f32 = 0.35;
 /// Maximum allowed canvas zoom factor.
 pub const MAX_ZOOM: f32 = 2.0;
 
 const AUTO_LAYOUT_MARGIN_X: f32 = 40.0;
 const AUTO_LAYOUT_MARGIN_Y: f32 = 40.0;
+const DRAG_THRESHOLD_PX: f32 = 3.0;
 
 /// Visual representation of a single [`FeatureTask`] node on the DAG canvas.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +60,17 @@ pub struct DragNodeState {
     pub start_cursor_y: f32,
     pub start_node_x: f32,
     pub start_node_y: f32,
+    pub was_selected: bool,
+    pub moved: bool,
+}
+
+/// Active pointer drag state for panning the canvas background.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanDragState {
+    pub start_cursor_x: f32,
+    pub start_cursor_y: f32,
+    pub start_pan_x: f32,
+    pub start_pan_y: f32,
     pub moved: bool,
 }
 
@@ -81,9 +95,12 @@ pub struct DagCanvasState {
     pub zoom: f32,
     pub selected_task_id: Option<String>,
     pub dragging_node: Option<DragNodeState>,
+    pub panning: Option<PanDragState>,
     pub connecting_wire: Option<WireDragState>,
     pub selected_edge: Option<(String, String)>,
     pub error_banner: Option<String>,
+    /// Last painted stage bounds `(origin_x, origin_y, width, height)` in window coordinates.
+    pub stage_bounds: Rc<Cell<(f32, f32, f32, f32)>>,
 }
 
 impl Default for DagCanvasState {
@@ -96,9 +113,11 @@ impl Default for DagCanvasState {
             zoom: 1.0,
             selected_task_id: None,
             dragging_node: None,
+            panning: None,
             connecting_wire: None,
             selected_edge: None,
             error_banner: None,
+            stage_bounds: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
         }
     }
 }
@@ -266,6 +285,90 @@ impl DagCanvasState {
         self.pan_y = anchor_sy - cy * self.zoom;
     }
 
+    /// Converts window-space coordinates to coordinates local to the canvas stage viewport.
+    pub fn window_to_stage(&self, wx: f32, wy: f32) -> (f32, f32) {
+        let (ox, oy, _, _) = self.stage_bounds.get();
+        (wx - ox, wy - oy)
+    }
+
+    /// Returns the last painted stage viewport size `(width, height)`.
+    pub fn stage_size(&self) -> (f32, f32) {
+        let (_, _, w, h) = self.stage_bounds.get();
+        (w, h)
+    }
+
+    /// Shifts the viewport pan by `(dx, dy)` screen pixels.
+    pub fn pan_by(&mut self, dx: f32, dy: f32) {
+        self.pan_x += dx;
+        self.pan_y += dy;
+    }
+
+    /// Fits all nodes cleanly inside the given viewport dimensions with balanced padding.
+    pub fn fit_to_view(&mut self, viewport_w: f32, viewport_h: f32) {
+        if self.nodes.is_empty() || viewport_w <= 1.0 || viewport_h <= 1.0 {
+            self.reset_view();
+            return;
+        }
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        for node in &self.nodes {
+            min_x = min_x.min(node.x);
+            min_y = min_y.min(node.y);
+            max_x = max_x.max(node.x + NODE_WIDTH);
+            max_y = max_y.max(node.y + NODE_HEIGHT);
+        }
+        let content_w = (max_x - min_x).max(1.0);
+        let content_h = (max_y - min_y).max(1.0);
+        let pad = 36.0;
+        let avail_w = (viewport_w - pad * 2.0).max(80.0);
+        let avail_h = (viewport_h - pad * 2.0).max(80.0);
+        let zoom = (avail_w / content_w)
+            .min(avail_h / content_h)
+            .clamp(MIN_ZOOM, 1.0);
+        self.zoom = zoom;
+        self.pan_x = (viewport_w - content_w * zoom) * 0.5 - min_x * zoom;
+        self.pan_y = (viewport_h - content_h * zoom) * 0.5 - min_y * zoom;
+    }
+
+    /// Closes the node inspector by clearing the selected task.
+    pub fn clear_selection(&mut self) {
+        self.selected_task_id = None;
+        self.selected_edge = None;
+    }
+
+    /// Starts panning the canvas background from screen cursor `(cursor_sx, cursor_sy)`.
+    pub fn begin_pan(&mut self, cursor_sx: f32, cursor_sy: f32) {
+        self.panning = Some(PanDragState {
+            start_cursor_x: cursor_sx,
+            start_cursor_y: cursor_sy,
+            start_pan_x: self.pan_x,
+            start_pan_y: self.pan_y,
+            moved: false,
+        });
+    }
+
+    /// Updates canvas pan offset from screen cursor `(cursor_sx, cursor_sy)`.
+    pub fn update_pan(&mut self, cursor_sx: f32, cursor_sy: f32) -> bool {
+        let Some(ref mut pan) = self.panning else {
+            return false;
+        };
+        let dx = cursor_sx - pan.start_cursor_x;
+        let dy = cursor_sy - pan.start_cursor_y;
+        if dx.abs() > DRAG_THRESHOLD_PX || dy.abs() > DRAG_THRESHOLD_PX {
+            pan.moved = true;
+        }
+        self.pan_x = pan.start_pan_x + dx;
+        self.pan_y = pan.start_pan_y + dy;
+        true
+    }
+
+    /// Finishes the active canvas pan, returning `true` if the user actually dragged the canvas.
+    pub fn finish_pan(&mut self) -> bool {
+        self.panning.take().is_some_and(|pan| pan.moved)
+    }
+
     /// Resets pan and zoom back to the default origin.
     pub fn reset_view(&mut self) {
         self.pan_x = 0.0;
@@ -276,14 +379,17 @@ impl DagCanvasState {
     /// Starts dragging the node identified by `task_id` from screen cursor `(cursor_sx, cursor_sy)`.
     pub fn begin_node_drag(&mut self, task_id: &str, cursor_sx: f32, cursor_sy: f32) {
         if let Some(node) = self.nodes.iter().find(|n| n.task_id == task_id) {
+            let was_selected = self.selected_task_id.as_deref() == Some(task_id);
             self.selected_task_id = Some(task_id.to_string());
             self.selected_edge = None;
+            self.panning = None;
             self.dragging_node = Some(DragNodeState {
                 task_id: task_id.to_string(),
                 start_cursor_x: cursor_sx,
                 start_cursor_y: cursor_sy,
                 start_node_x: node.x,
                 start_node_y: node.y,
+                was_selected,
                 moved: false,
             });
         }
@@ -295,11 +401,13 @@ impl DagCanvasState {
             return false;
         };
         let z = self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
-        let dx = (cursor_sx - drag.start_cursor_x) / z;
-        let dy = (cursor_sy - drag.start_cursor_y) / z;
-        if dx.abs() > 1.5 || dy.abs() > 1.5 {
+        let raw_dx = cursor_sx - drag.start_cursor_x;
+        let raw_dy = cursor_sy - drag.start_cursor_y;
+        if raw_dx.abs() > DRAG_THRESHOLD_PX || raw_dy.abs() > DRAG_THRESHOLD_PX {
             drag.moved = true;
         }
+        let dx = raw_dx / z;
+        let dy = raw_dy / z;
         let target_id = drag.task_id.clone();
         let next_x = (drag.start_node_x + dx).max(0.0);
         let next_y = (drag.start_node_y + dy).max(0.0);
@@ -312,10 +420,14 @@ impl DagCanvasState {
         false
     }
 
-    /// Finishes the active node drag, returning `(task_id, layout)` when the node actually moved.
+    /// Finishes the active node drag, toggling off selection if an already-selected node was
+    /// clicked without dragging, or returning `(task_id, layout)` when the node actually moved.
     pub fn finish_node_drag(&mut self) -> Option<(String, WorkflowNodeLayout)> {
         let drag = self.dragging_node.take()?;
         if !drag.moved {
+            if drag.was_selected {
+                self.selected_task_id = None;
+            }
             return None;
         }
         let node = self.nodes.iter().find(|n| n.task_id == drag.task_id)?;
@@ -653,5 +765,57 @@ mod tests {
             emitted,
             Some(("a".to_string(), WorkflowNodeLayout { x: 160, y: 150 }))
         );
+    }
+
+    #[test]
+    fn test_clicking_selected_node_without_moving_toggles_inspector_off() {
+        let feature = make_feature(vec![make_task(
+            "a",
+            &[],
+            Some(WorkflowNodeLayout { x: 100, y: 100 }),
+        )]);
+        let mut state = DagCanvasState::from_feature(&feature);
+        // First click selects the node.
+        state.begin_node_drag("a", 150.0, 140.0);
+        assert_eq!(state.finish_node_drag(), None);
+        assert_eq!(state.selected_task_id.as_deref(), Some("a"));
+
+        // Second click without drag deselects (hides inspector).
+        state.begin_node_drag("a", 150.0, 140.0);
+        assert_eq!(state.finish_node_drag(), None);
+        assert_eq!(state.selected_task_id, None);
+    }
+
+    #[test]
+    fn test_canvas_pan_drag_updates_offsets_and_reports_moved() {
+        let mut state = DagCanvasState {
+            pan_x: 10.0,
+            pan_y: 20.0,
+            ..Default::default()
+        };
+        state.begin_pan(100.0, 100.0);
+        assert!(state.update_pan(145.0, 130.0));
+        assert_eq!(state.pan_x, 55.0);
+        assert_eq!(state.pan_y, 50.0);
+        assert!(state.finish_pan());
+    }
+
+    #[test]
+    fn test_fit_to_view_centers_and_scales_nodes_inside_viewport() {
+        let feature = make_feature(vec![
+            make_task("a", &[], None),
+            make_task("b", &["a"], None),
+            make_task("c", &["b"], None),
+            make_task("d", &["c"], None),
+        ]);
+        let mut state = DagCanvasState::from_feature(&feature);
+        state.fit_to_view(800.0, 460.0);
+        assert!(state.zoom >= MIN_ZOOM && state.zoom <= 1.0);
+        for node in &state.nodes {
+            let (sx, sy) = state.canvas_to_screen(node.x, node.y);
+            let (ex, ey) = state.canvas_to_screen(node.x + NODE_WIDTH, node.y + NODE_HEIGHT);
+            assert!(sx >= 0.0 && sy >= 0.0);
+            assert!(ex <= 800.0 && ey <= 460.0);
+        }
     }
 }

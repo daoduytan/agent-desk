@@ -2,24 +2,25 @@
 //!
 //! All geometry, auto-layout, drag, pan/zoom, hit-testing, and cycle checks live in
 //! [`crate::dag_canvas_state::DagCanvasState`]. This module only builds layout elements, draws
-//! Bezier dependency wires via `gpui::canvas`, and attaches `cx.listener(...)` callbacks.
+//! the dot grid and Bezier dependency wires via `gpui::canvas`, and attaches `cx.listener(...)`
+//! callbacks.
 
 use agent_desk_core::feature::{Feature, FeatureTask, FeatureTaskStatus};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Context, Div, FontWeight, MouseButton, PathBuilder, Pixels, Point, Rgba,
-    SharedString, canvas, div, point, prelude::*, px,
+    AnyElement, Bounds, Context, CursorStyle, Div, FontWeight, MouseButton, PathBuilder, Pixels,
+    Point, Rgba, ScrollDelta, SharedString, canvas, div, fill, point, prelude::*, px, size,
 };
 
 use crate::dag_canvas_state::{
     DagCanvasEdge, DagCanvasNode, DagCanvasState, MAX_ZOOM, MIN_ZOOM, NODE_HEIGHT, NODE_WIDTH,
     bezier_points,
 };
+use crate::markdown::render_markdown_compact;
 use crate::theme::ThemeTokens;
 use crate::view::AgentDeskView;
 
-const CANVAS_HEIGHT_PX: f32 = 460.0;
-const PORT_SIZE_PX: f32 = 12.0;
+const CANVAS_HEIGHT_PX: f32 = 480.0;
 
 fn status_dot_color(status: FeatureTaskStatus, p: &ThemeTokens) -> Rgba {
     match status {
@@ -66,8 +67,8 @@ fn toolbar_btn(
     };
     div()
         .id(SharedString::from(id.into()))
-        .px(px(8.0))
-        .py(px(4.0))
+        .px(px(9.0))
+        .py(px(4.5))
         .rounded(px(6.0))
         .bg(bg)
         .border_1()
@@ -75,22 +76,36 @@ fn toolbar_btn(
         .text_size(px(11.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
+        .flex_shrink_0()
         .when(!disabled, |el| {
             el.cursor_pointer().hover(|h| h.bg(p.bg_hover))
         })
         .child(label.into())
 }
 
+struct NodeCardState<'a> {
+    selected: bool,
+    dragging: bool,
+    wire_hover: Option<bool>,
+    locked: bool,
+    feature_id: &'a str,
+}
+
 fn render_edge_canvas(
-    edges: Vec<DagCanvasEdge>,
-    selected_edge: Option<(String, String)>,
+    canvas_state: &DagCanvasState,
     connecting_wire: Option<(f32, f32, f32, f32, bool)>,
-    pan_x: f32,
-    pan_y: f32,
-    zoom: f32,
     p: &ThemeTokens,
 ) -> AnyElement {
+    let edges = canvas_state.edges.clone();
+    let selected_edge = canvas_state.selected_edge.clone();
+    let selected_task_id = canvas_state.selected_task_id.clone();
+    let pan_x = canvas_state.pan_x;
+    let pan_y = canvas_state.pan_y;
+    let zoom = canvas_state.zoom;
+    let stage_bounds = canvas_state.stage_bounds.clone();
+    let grid_dot_color = p.border_hairline;
     let normal_color = p.border_strong;
+    let connected_color = p.accent_primary;
     let selected_color = p.accent_primary;
     let valid_wire_color = p.status_positive;
     let invalid_wire_color = p.status_negative;
@@ -100,6 +115,32 @@ fn render_edge_canvas(
         move |bounds, (), window, _cx| {
             let origin_x: f32 = bounds.origin.x.into();
             let origin_y: f32 = bounds.origin.y.into();
+            let width: f32 = bounds.size.width.into();
+            let height: f32 = bounds.size.height.into();
+            stage_bounds.set((origin_x, origin_y, width, height));
+
+            // Subtle dot grid synced with pan/zoom for spatial orientation.
+            let grid_step = (28.0 * zoom).clamp(14.0, 56.0);
+            if grid_step >= 12.0 && width > 0.0 && height > 0.0 {
+                let start_x = pan_x.rem_euclid(grid_step);
+                let start_y = pan_y.rem_euclid(grid_step);
+                let dot_size = (1.6 * zoom.clamp(0.75, 1.2)).max(1.2);
+                let mut gx = start_x;
+                while gx < width {
+                    let mut gy = start_y;
+                    while gy < height {
+                        window.paint_quad(fill(
+                            Bounds {
+                                origin: point(px(origin_x + gx), px(origin_y + gy)),
+                                size: size(px(dot_size), px(dot_size)),
+                            },
+                            grid_dot_color,
+                        ));
+                        gy += grid_step;
+                    }
+                    gx += grid_step;
+                }
+            }
 
             let to_window = |cx: f32, cy: f32| -> Point<Pixels> {
                 point(
@@ -109,16 +150,29 @@ fn render_edge_canvas(
             };
 
             for edge in &edges {
-                let pts = bezier_points(edge, 24);
+                let pts = bezier_points(edge, 28);
                 if pts.len() < 2 {
                     continue;
                 }
                 let is_selected = selected_edge
                     .as_ref()
                     .is_some_and(|(f, t)| f == &edge.from_id && t == &edge.to_id);
-                let stroke_width = if is_selected { 2.6 } else { 1.75 };
-                let color = if is_selected {
-                    selected_color
+                let is_connected_to_selected = selected_task_id
+                    .as_deref()
+                    .is_some_and(|sid| sid == edge.from_id || sid == edge.to_id);
+                let stroke_width = if is_selected {
+                    2.6
+                } else if is_connected_to_selected {
+                    2.1
+                } else {
+                    1.5
+                };
+                let color = if is_selected || is_connected_to_selected {
+                    if is_selected {
+                        selected_color
+                    } else {
+                        connected_color
+                    }
                 } else {
                     normal_color
                 };
@@ -132,13 +186,31 @@ fn render_edge_canvas(
                     window.paint_path(path, color);
                 }
 
-                // Small arrowhead at target input port.
-                let tip = to_window(edge.to_x, edge.to_y);
-                let arrow_len = 6.0 * zoom.clamp(0.7, 1.3);
+                // Tangent-aligned arrowhead at target input port.
+                let tip = to_window(pts[pts.len() - 1].0, pts[pts.len() - 1].1);
+                let prev = to_window(pts[pts.len() - 2].0, pts[pts.len() - 2].1);
+                let tx: f32 = (tip.x - prev.x).into();
+                let ty: f32 = (tip.y - prev.y).into();
+                let tlen = (tx * tx + ty * ty).sqrt();
+                let (ux, uy) = if tlen > 0.001 {
+                    (tx / tlen, ty / tlen)
+                } else {
+                    (1.0, 0.0)
+                };
+                let nx = -uy;
+                let ny = ux;
+                let arrow_len = (6.5 * zoom.clamp(0.65, 1.2)).max(4.5);
+                let wing = arrow_len * 0.58;
                 let mut arrow = PathBuilder::stroke(px(stroke_width));
-                arrow.move_to(point(tip.x - px(arrow_len), tip.y - px(arrow_len * 0.6)));
+                arrow.move_to(point(
+                    tip.x - px(ux * arrow_len - nx * wing),
+                    tip.y - px(uy * arrow_len - ny * wing),
+                ));
                 arrow.line_to(tip);
-                arrow.line_to(point(tip.x - px(arrow_len), tip.y + px(arrow_len * 0.6)));
+                arrow.line_to(point(
+                    tip.x - px(ux * arrow_len + nx * wing),
+                    tip.y - px(uy * arrow_len + ny * wing),
+                ));
                 if let Ok(arrow_path) = arrow.build() {
                     window.paint_path(arrow_path, color);
                 }
@@ -153,7 +225,7 @@ fn render_edge_canvas(
                     to_x: tx,
                     to_y: ty,
                 };
-                let pts = bezier_points(&preview, 20);
+                let pts = bezier_points(&preview, 24);
                 if pts.len() >= 2 {
                     let mut builder = PathBuilder::stroke(px(2.2));
                     builder.move_to(to_window(pts[0].0, pts[0].1));
@@ -180,29 +252,54 @@ fn render_edge_canvas(
 
 fn render_node_card(
     node: &DagCanvasNode,
-    selected: bool,
-    locked: bool,
+    card_state: NodeCardState<'_>,
     canvas_state: &DagCanvasState,
-    feature_id: &str,
     p: &ThemeTokens,
     cx: &mut Context<AgentDeskView>,
 ) -> AnyElement {
-    let zoom = canvas_state.zoom;
+    let NodeCardState {
+        selected,
+        dragging,
+        wire_hover,
+        locked,
+        feature_id,
+    } = card_state;
+    let zoom = canvas_state.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
     let (sx, sy) = canvas_state.canvas_to_screen(node.x, node.y);
     let card_w = NODE_WIDTH * zoom;
     let card_h = NODE_HEIGHT * zoom;
-    let port_offset = -PORT_SIZE_PX * 0.5;
 
-    let tid_select = node.task_id.clone();
+    // Scale internal metrics smoothly with zoom so nodes stay crisp down to MIN_ZOOM.
+    let s = zoom.clamp(0.48, 1.25);
+    let pad_x = (11.0 * s).max(5.0);
+    let pad_y = (9.0 * s).max(4.0);
+    let radius = (10.0 * s).max(5.0);
+    let title_size = (12.0 * s).max(8.5);
+    let meta_size = (10.0 * s).max(7.2);
+    let dot_size = (7.5 * s).max(4.5);
+    let chip_px = (5.0 * s).max(2.5);
+    let chip_py = (1.5 * s).max(0.5);
+    let row_gap = (5.0 * s).max(2.5);
+    let port_size = (11.0 * s).max(7.0);
+    let port_offset = -port_size * 0.5;
+    let show_agent_chip = zoom >= 0.56;
+
     let tid_drag = node.task_id.clone();
     let tid_wire = node.task_id.clone();
     let tid_drop = node.task_id.clone();
     let fid_drop = feature_id.to_string();
+    let fid_save = feature_id.to_string();
 
-    let border_color = if selected {
-        p.accent_primary
+    let border_color = match wire_hover {
+        Some(true) => p.status_positive,
+        Some(false) => p.status_negative,
+        None if selected || dragging => p.accent_primary,
+        None => p.border_strong,
+    };
+    let card_bg = if selected || dragging {
+        p.bg_raised
     } else {
-        p.border_hairline
+        p.bg_card
     };
     let dot_color = status_dot_color(node.status, p);
 
@@ -213,16 +310,15 @@ fn render_node_card(
         .top(px(sy))
         .w(px(card_w))
         .h(px(card_h))
-        .px(px(10.0))
-        .py(px(8.0))
-        .rounded(px(9.0))
-        .bg(p.bg_card)
+        .rounded(px(radius))
+        .bg(card_bg)
         .border_1()
         .border_color(border_color)
-        .flex()
-        .flex_col()
-        .justify_between()
-        .cursor_pointer()
+        .cursor(if dragging {
+            CursorStyle::ClosedHand
+        } else {
+            CursorStyle::OpenHand
+        })
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
@@ -236,18 +332,12 @@ fn render_node_card(
                 cx.notify();
             }),
         )
-        .on_click(cx.listener(move |this, _ev, _window, cx| {
-            this.state.features.dag_canvas.selected_task_id = Some(tid_select.clone());
-            this.state.features.dag_canvas.selected_edge = None;
-            cx.notify();
-        }))
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(move |this, _ev, _window, cx| {
-                if let Some(ref wire) = this.state.features.dag_canvas.connecting_wire {
-                    let from_id = wire.from_id.clone();
+                cx.stop_propagation();
+                if this.state.features.dag_canvas.connecting_wire.is_some() {
                     if let Some(res) = this.state.features.dag_canvas.finish_wire_drag() {
-                        cx.stop_propagation();
                         match res {
                             Ok((src, _dst)) => {
                                 this.handle_dag_canvas_connect_wire(
@@ -261,68 +351,110 @@ fn render_node_card(
                                 this.state.features.dag_canvas.error_banner = Some(msg);
                             }
                         }
-                        let _ = from_id;
-                        cx.notify();
                     }
+                    cx.notify();
+                    return;
                 }
+                if let Some((tid, layout)) = this.state.features.dag_canvas.finish_node_drag() {
+                    this.handle_dag_canvas_save_layout(fid_save.clone(), tid, layout, cx);
+                }
+                cx.notify();
             }),
         )
-        // Top row: status dot + title
+        // Clipped inner content container so text/chips never bleed outside node borders.
         .child(
             div()
+                .size_full()
+                .px(px(pad_x))
+                .py(px(pad_y))
+                .overflow_hidden()
                 .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .w(px(8.0))
-                        .h(px(8.0))
-                        .rounded_full()
-                        .bg(dot_color)
-                        .flex_shrink_0(),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_primary)
-                        .truncate()
-                        .child(node.title.clone()),
-                ),
-        )
-        // Bottom row: wave + agent + status chips
-        .child(
-            div()
-                .flex()
-                .items_center()
+                .flex_col()
                 .justify_between()
-                .gap(px(4.0))
+                .gap(px(row_gap))
+                // Top row: status dot + title
                 .child(
                     div()
-                        .px(px(5.0))
-                        .py(px(1.5))
-                        .rounded(px(4.0))
-                        .bg(p.bg_raised)
-                        .text_size(px(10.0))
-                        .text_color(p.text_secondary)
-                        .child(format!("W{}", node.wave_index.saturating_add(1))),
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .gap(px(row_gap))
+                        .child(
+                            div()
+                                .w(px(dot_size))
+                                .h(px(dot_size))
+                                .rounded_full()
+                                .bg(dot_color)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_size(px(title_size))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .truncate()
+                                .child(node.title.clone()),
+                        ),
                 )
+                // Bottom row: wave + agent + status chips
                 .child(
                     div()
-                        .px(px(5.0))
-                        .py(px(1.5))
-                        .rounded(px(4.0))
-                        .bg(p.bg_deep)
-                        .text_size(px(10.0))
-                        .text_color(p.accent_primary)
-                        .truncate()
-                        .child(node.agent_label.clone()),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(p.text_muted)
-                        .child(status_label(node.status)),
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(row_gap))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .gap(px(row_gap))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(chip_px))
+                                        .py(px(chip_py))
+                                        .rounded(px((4.0 * s).max(2.5)))
+                                        .bg(p.bg_deep)
+                                        .text_size(px(meta_size))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_secondary)
+                                        .child(format!("W{}", node.wave_index.saturating_add(1))),
+                                )
+                                .when(show_agent_chip, |el| {
+                                    el.child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .px(px(chip_px))
+                                            .py(px(chip_py))
+                                            .rounded(px((4.0 * s).max(2.5)))
+                                            .bg(p.bg_deep)
+                                            .text_size(px(meta_size))
+                                            .text_color(p.accent_primary)
+                                            .truncate()
+                                            .child(node.agent_label.clone()),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(meta_size))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(dot_color)
+                                .child(status_label(node.status)),
+                        ),
                 ),
         )
         // Left input port
@@ -332,12 +464,16 @@ fn render_node_card(
                 .absolute()
                 .left(px(port_offset))
                 .top(px(card_h * 0.5 + port_offset))
-                .w(px(PORT_SIZE_PX))
-                .h(px(PORT_SIZE_PX))
+                .w(px(port_size))
+                .h(px(port_size))
                 .rounded_full()
                 .bg(p.bg_card)
                 .border_2()
-                .border_color(p.border_strong),
+                .border_color(match wire_hover {
+                    Some(true) => p.status_positive,
+                    Some(false) => p.status_negative,
+                    None => p.border_strong,
+                }),
         )
         // Right output port (drag to connect)
         .child(
@@ -346,8 +482,8 @@ fn render_node_card(
                 .absolute()
                 .right(px(port_offset))
                 .top(px(card_h * 0.5 + port_offset))
-                .w(px(PORT_SIZE_PX))
-                .h(px(PORT_SIZE_PX))
+                .w(px(port_size))
+                .h(px(port_size))
                 .rounded_full()
                 .bg(if locked {
                     p.text_muted
@@ -357,7 +493,7 @@ fn render_node_card(
                 .border_2()
                 .border_color(p.bg_card)
                 .when(!locked, |el| {
-                    el.cursor_pointer().on_mouse_down(
+                    el.cursor(CursorStyle::PointingHand).on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _ev, _window, cx| {
                             cx.stop_propagation();
@@ -413,14 +549,14 @@ fn render_inspector_panel(
                     .items_center()
                     .gap(px(4.0))
                     .px(px(6.0))
-                    .py(px(2.0))
+                    .py(px(2.5))
                     .rounded(px(5.0))
                     .bg(p.bg_raised)
                     .border_1()
                     .border_color(p.border_hairline)
                     .text_size(px(10.5))
                     .text_color(p.text_primary)
-                    .child(div().truncate().max_w(px(130.0)).child(dep_title))
+                    .child(div().truncate().max_w(px(160.0)).child(dep_title))
                     .when(!locked, |el| {
                         el.child(
                             div()
@@ -456,128 +592,193 @@ fn render_inspector_panel(
             .join(", ")
     };
 
+    let dot_color = status_dot_color(task.status, p);
+
     div()
-        .w(px(250.0))
+        .w(px(292.0))
+        .h(px(CANVAS_HEIGHT_PX))
         .flex_shrink_0()
-        .p(px(12.0))
         .rounded(px(10.0))
         .bg(p.bg_card)
         .border_1()
-        .border_color(p.border_hairline)
+        .border_color(p.border_strong)
+        .overflow_hidden()
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        // Fixed Header with Status Pill & Close button
         .child(
             div()
+                .flex_shrink_0()
+                .px(px(12.0))
+                .py(px(10.0))
+                .border_b_1()
+                .border_color(p.border_hairline)
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(8.0))
                 .child(
                     div()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_secondary)
-                        .child("Node Inspector"),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_secondary)
+                                .child("Node Inspector"),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(p.bg_deep)
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(dot_color)
+                                .child(status_label(task.status)),
+                        ),
                 )
                 .child(
                     div()
-                        .text_size(px(10.5))
-                        .text_color(status_dot_color(task.status, p))
-                        .child(status_label(task.status)),
+                        .id("dag-inspector-close-btn")
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(14.0))
+                        .text_color(p.text_secondary)
+                        .cursor_pointer()
+                        .hover(|h| h.bg(p.bg_hover).text_color(p.text_primary))
+                        .child("×")
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.state.features.dag_canvas.clear_selection();
+                            cx.notify();
+                        })),
                 ),
         )
+        // Scrollable Body
         .child(
             div()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text_primary)
-                .child(task.title.clone()),
+                .id("dag-node-inspector-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .child(task.title.clone()),
+                )
+                .when(!task.description.trim().is_empty(), |el| {
+                    el.child(render_markdown_compact(
+                        &task.description,
+                        &format!("dag-task-desc-{}", task.id),
+                        p,
+                        p.text_secondary,
+                    ))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .pt(px(4.0))
+                        .border_t_1()
+                        .border_color(p.border_hairline)
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_muted)
+                                .child("Agent / Model"),
+                        )
+                        .child(div().text_size(px(11.5)).text_color(p.text_primary).child(
+                            if task.model.trim().is_empty() {
+                                agent_label
+                            } else {
+                                format!("{agent_label} · {}", task.model)
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_muted)
+                                .child("Fallback Agents"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(p.text_secondary)
+                                .child(fallbacks_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_muted)
+                                .child("Depends On"),
+                        )
+                        .child(deps_row),
+                ),
         )
-        .when(!task.description.trim().is_empty(), |el| {
+        // Fixed Footer Actions
+        .when(has_session || !locked, |el| {
             el.child(
                 div()
-                    .text_size(px(11.5))
-                    .text_color(p.text_secondary)
-                    .child(task.description.clone()),
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .border_t_1()
+                    .border_color(p.border_hairline)
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .when(has_session, |inner| {
+                        inner.child(
+                            toolbar_btn("dag-insp-open-session", "Open Session", false, false, p)
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    this.handle_open_feature_session(&sid_open, false, window, cx);
+                                })),
+                        )
+                    })
+                    .when(!locked, |inner| {
+                        inner.child(
+                            toolbar_btn("dag-insp-run-task", "Run Task", true, false, p).on_click(
+                                cx.listener(move |this, _ev, _window, cx| {
+                                    this.handle_dag_canvas_run_task(
+                                        fid_run.clone(),
+                                        tid_run.clone(),
+                                        cx,
+                                    );
+                                }),
+                            ),
+                        )
+                    }),
             )
         })
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(p.text_muted)
-                        .child("Agent / Model"),
-                )
-                .child(div().text_size(px(11.5)).text_color(p.text_primary).child(
-                    if task.model.trim().is_empty() {
-                        agent_label
-                    } else {
-                        format!("{agent_label} · {}", task.model)
-                    },
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(p.text_muted)
-                        .child("Fallback Agents"),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(p.text_secondary)
-                        .child(fallbacks_text),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(p.text_muted)
-                        .child("Depends On"),
-                )
-                .child(deps_row),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(6.0))
-                .when(has_session, |el| {
-                    el.child(
-                        toolbar_btn("dag-insp-open-session", "Open Session", false, false, p)
-                            .on_click(cx.listener(move |this, _ev, window, cx| {
-                                this.handle_open_feature_session(&sid_open, false, window, cx);
-                            })),
-                    )
-                })
-                .when(!locked, |el| {
-                    el.child(
-                        toolbar_btn("dag-insp-run-task", "Run Task", true, false, p).on_click(
-                            cx.listener(move |this, _ev, _window, cx| {
-                                this.handle_dag_canvas_run_task(
-                                    fid_run.clone(),
-                                    tid_run.clone(),
-                                    cx,
-                                );
-                            }),
-                        ),
-                    )
-                }),
-        )
 }
 
 /// Renders the interactive DAG Node Graph Canvas with toolbar and optional right-hand inspector.
@@ -594,6 +795,15 @@ pub fn render_dag_canvas_section(
     let can_zoom_out = canvas_state.zoom > MIN_ZOOM + 0.01;
     let can_zoom_in = canvas_state.zoom < MAX_ZOOM - 0.01;
     let selected_edge = canvas_state.selected_edge.clone();
+    let is_panning = canvas_state.panning.is_some();
+    let dragged_task_id = canvas_state
+        .dragging_node
+        .as_ref()
+        .map(|d| d.task_id.as_str());
+    let wire_hover_target = canvas_state
+        .connecting_wire
+        .as_ref()
+        .and_then(|w| w.hover_target_id.as_deref().map(|tid| (tid, w.valid)));
 
     let connecting_wire = canvas_state.connecting_wire.as_ref().and_then(|wire| {
         let (fx, fy) = canvas_state.output_port_pos(&wire.from_id)?;
@@ -627,19 +837,36 @@ pub fn render_dag_canvas_section(
                     toolbar_btn("dag-auto-layout-btn", "Auto Layout", false, false, p).on_click(
                         cx.listener(move |this, _ev, _window, cx| {
                             this.handle_dag_canvas_auto_layout(fid_auto.clone(), cx);
+                            let (vw, vh) = this.state.features.dag_canvas.stage_size();
+                            if vw > 1.0 && vh > 1.0 {
+                                this.state.features.dag_canvas.fit_to_view(vw, vh);
+                            }
+                            cx.notify();
                         }),
                     ),
+                )
+                .child(
+                    toolbar_btn("dag-fit-view-btn", "Fit", false, false, p).on_click(cx.listener(
+                        |this, _ev, _window, cx| {
+                            let (vw, vh) = this.state.features.dag_canvas.stage_size();
+                            this.state.features.dag_canvas.fit_to_view(vw, vh);
+                            cx.notify();
+                        },
+                    )),
                 )
                 .child(
                     toolbar_btn("dag-zoom-out-btn", "−", false, !can_zoom_out, p).when(
                         can_zoom_out,
                         |el| {
                             el.on_click(cx.listener(|this, _ev, _window, cx| {
+                                let (vw, vh) = this.state.features.dag_canvas.stage_size();
+                                let anchor_x = if vw > 1.0 { vw * 0.5 } else { 320.0 };
+                                let anchor_y = if vh > 1.0 { vh * 0.5 } else { 220.0 };
                                 let next = this.state.features.dag_canvas.zoom - 0.15;
                                 this.state
                                     .features
                                     .dag_canvas
-                                    .set_zoom_around(next, 320.0, 220.0);
+                                    .set_zoom_around(next, anchor_x, anchor_y);
                                 cx.notify();
                             }))
                         },
@@ -647,6 +874,7 @@ pub fn render_dag_canvas_section(
                 )
                 .child(
                     div()
+                        .min_w(px(38.0))
                         .text_size(px(11.0))
                         .text_color(p.text_secondary)
                         .child(format!("{zoom_pct}%")),
@@ -656,11 +884,14 @@ pub fn render_dag_canvas_section(
                         can_zoom_in,
                         |el| {
                             el.on_click(cx.listener(|this, _ev, _window, cx| {
+                                let (vw, vh) = this.state.features.dag_canvas.stage_size();
+                                let anchor_x = if vw > 1.0 { vw * 0.5 } else { 320.0 };
+                                let anchor_y = if vh > 1.0 { vh * 0.5 } else { 220.0 };
                                 let next = this.state.features.dag_canvas.zoom + 0.15;
                                 this.state
                                     .features
                                     .dag_canvas
-                                    .set_zoom_around(next, 320.0, 220.0);
+                                    .set_zoom_around(next, anchor_x, anchor_y);
                                 cx.notify();
                             }))
                         },
@@ -698,6 +929,12 @@ pub fn render_dag_canvas_section(
                 .when(locked, |el| {
                     el.child(
                         div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(p.bg_card)
+                            .border_1()
+                            .border_color(p.border_hairline)
                             .text_size(px(10.5))
                             .text_color(p.accent_amber)
                             .child("Đang chạy: khóa sửa dây nối"),
@@ -709,25 +946,73 @@ pub fn render_dag_canvas_section(
         .id("dag-canvas-stage")
         .relative()
         .flex_1()
+        .min_w_0()
         .h(px(CANVAS_HEIGHT_PX))
         .rounded(px(10.0))
         .bg(p.bg_page)
         .border_1()
         .border_color(p.border_hairline)
         .overflow_hidden()
+        .cursor(if is_panning || dragged_task_id.is_some() {
+            CursorStyle::ClosedHand
+        } else {
+            CursorStyle::OpenHand
+        })
+        .on_scroll_wheel(
+            cx.listener(|this, ev: &gpui::ScrollWheelEvent, _window, cx| {
+                let (dx, dy) = match ev.delta {
+                    ScrollDelta::Pixels(delta) => (f32::from(delta.x), f32::from(delta.y)),
+                    ScrollDelta::Lines(delta) => (delta.x * 24.0, delta.y * 24.0),
+                };
+                if ev.modifiers.control || ev.modifiers.platform {
+                    let wx: f32 = ev.position.x.into();
+                    let wy: f32 = ev.position.y.into();
+                    let (sx, sy) = this.state.features.dag_canvas.window_to_stage(wx, wy);
+                    let factor = 1.0 + (dy * 0.0025).clamp(-0.2, 0.2);
+                    let next_zoom = this.state.features.dag_canvas.zoom * factor;
+                    this.state
+                        .features
+                        .dag_canvas
+                        .set_zoom_around(next_zoom, sx, sy);
+                } else {
+                    this.state.features.dag_canvas.pan_by(dx, dy);
+                }
+                cx.notify();
+            }),
+        )
         .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _window, cx| {
-            let pos_x: f32 = ev.position.x.into();
-            let pos_y: f32 = ev.position.y.into();
-            let mut changed = this
-                .state
-                .features
-                .dag_canvas
-                .update_node_drag(pos_x, pos_y);
+            let wx: f32 = ev.position.x.into();
+            let wy: f32 = ev.position.y.into();
+
+            // Safety valve: if the user released the mouse button outside the stage, end any
+            // stuck drag/pan instead of leaving the node glued to the cursor.
+            if ev.pressed_button != Some(MouseButton::Left)
+                && (this.state.features.dag_canvas.dragging_node.is_some()
+                    || this.state.features.dag_canvas.panning.is_some()
+                    || this.state.features.dag_canvas.connecting_wire.is_some())
+            {
+                if let Some((tid, layout)) = this.state.features.dag_canvas.finish_node_drag() {
+                    let fid = this
+                        .state
+                        .features
+                        .selected_feature_id
+                        .clone()
+                        .unwrap_or_default();
+                    this.handle_dag_canvas_save_layout(fid, tid, layout, cx);
+                }
+                this.state.features.dag_canvas.finish_pan();
+                let _ = this.state.features.dag_canvas.finish_wire_drag();
+                cx.notify();
+                return;
+            }
+
+            let mut changed = this.state.features.dag_canvas.update_node_drag(wx, wy);
+            if !changed {
+                changed = this.state.features.dag_canvas.update_pan(wx, wy);
+            }
             if this.state.features.dag_canvas.connecting_wire.is_some() {
-                this.state
-                    .features
-                    .dag_canvas
-                    .update_wire_drag(pos_x, pos_y);
+                let (sx, sy) = this.state.features.dag_canvas.window_to_stage(wx, wy);
+                this.state.features.dag_canvas.update_wire_drag(sx, sy);
                 changed = true;
             }
             if changed {
@@ -749,6 +1034,12 @@ pub fn render_dag_canvas_section(
                         cx,
                     );
                     cx.notify();
+                } else if this.state.features.dag_canvas.panning.is_some() {
+                    let moved = this.state.features.dag_canvas.finish_pan();
+                    if !moved {
+                        this.state.features.dag_canvas.clear_selection();
+                    }
+                    cx.notify();
                 } else if this.state.features.dag_canvas.connecting_wire.is_some() {
                     let _ = this.state.features.dag_canvas.finish_wire_drag();
                     cx.notify();
@@ -758,8 +1049,9 @@ pub fn render_dag_canvas_section(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, ev: &gpui::MouseDownEvent, _window, cx| {
-                let sx: f32 = ev.position.x.into();
-                let sy: f32 = ev.position.y.into();
+                let wx: f32 = ev.position.x.into();
+                let wy: f32 = ev.position.y.into();
+                let (sx, sy) = this.state.features.dag_canvas.window_to_stage(wx, wy);
                 let (cx_pos, cy_pos) = this.state.features.dag_canvas.screen_to_canvas(sx, sy);
                 if let Some(edge) = this
                     .state
@@ -771,32 +1063,52 @@ pub fn render_dag_canvas_section(
                     this.state.features.dag_canvas.selected_task_id = None;
                 } else {
                     this.state.features.dag_canvas.selected_edge = None;
+                    this.state.features.dag_canvas.begin_pan(wx, wy);
                 }
                 cx.notify();
             }),
         )
-        .child(render_edge_canvas(
-            canvas_state.edges.clone(),
-            canvas_state.selected_edge.clone(),
-            connecting_wire,
-            canvas_state.pan_x,
-            canvas_state.pan_y,
-            canvas_state.zoom,
-            p,
-        ));
+        .child(render_edge_canvas(canvas_state, connecting_wire, p));
 
     for node in &canvas_state.nodes {
         let selected = canvas_state.selected_task_id.as_deref() == Some(node.task_id.as_str());
+        let dragging = dragged_task_id == Some(node.task_id.as_str());
+        let wire_hover = wire_hover_target.and_then(|(tid, valid)| {
+            if tid == node.task_id {
+                Some(valid)
+            } else {
+                None
+            }
+        });
         stage = stage.child(render_node_card(
             node,
-            selected,
-            locked,
+            NodeCardState {
+                selected,
+                dragging,
+                wire_hover,
+                locked,
+                feature_id: &feature.id,
+            },
             canvas_state,
-            &feature.id,
             p,
             cx,
         ));
     }
+
+    // Quiet bottom-left interaction hint
+    stage = stage.child(
+        div()
+            .absolute()
+            .left(px(10.0))
+            .bottom(px(8.0))
+            .px(px(7.0))
+            .py(px(2.5))
+            .rounded(px(5.0))
+            .bg(p.bg_card)
+            .text_size(px(10.0))
+            .text_color(p.text_muted)
+            .child("Kéo node để di chuyển · Kéo nền để pan · Scroll / Ctrl+Scroll để zoom · Click lại node để ẩn chi tiết"),
+    );
 
     let selected_task = canvas_state
         .selected_task_id
