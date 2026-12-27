@@ -1151,7 +1151,7 @@ pub fn load_message_attachment_bindings(
 
 /// Rehydrates `attachments` (and restores `clean_content`) onto matching user
 /// messages. Branch-context copies (`is_branch_context`) never consume match
-/// slots, and the first `baseline_user_count` matching prompts are skipped.
+/// slots, and the first `baseline_user_count` non-branch user messages are skipped.
 pub fn rehydrate_message_attachments(
     messages: &mut [ChatMessage],
     bindings: &[MessageAttachmentBinding],
@@ -1179,17 +1179,14 @@ pub fn rehydrate_message_attachments(
             continue;
         }
         let norm_clean = normalize_message_content(&binding.clean_content);
-        let mut seen_matches = 0usize;
-        for &idx in &user_indices {
+        for (user_pos, &idx) in user_indices.iter().enumerate() {
+            if user_pos < binding.baseline_user_count || used_steps.contains(&idx) {
+                continue;
+            }
             let content = messages[idx].content.clone();
             let norm = normalize_message_content(&content);
             let stripped_norm = normalize_message_content(strip_handoff_context(&content));
             if !keys.contains(&norm) && !keys.contains(&stripped_norm) {
-                continue;
-            }
-            let match_idx = seen_matches;
-            seen_matches = seen_matches.saturating_add(1);
-            if match_idx < binding.baseline_user_count || used_steps.contains(&idx) {
                 continue;
             }
             used_steps.insert(idx);
@@ -1741,6 +1738,88 @@ mod tests {
         )
         .unwrap();
         assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn rehydrate_uses_total_non_branch_user_position_for_baseline_user_count() {
+        let att_first = sample_attachment("att-2", "later.png");
+        let att_dup = sample_attachment("att-3", "dup-later.png");
+
+        let bindings = vec![
+            MessageAttachmentBinding {
+                id: "mbind-later".to_string(),
+                session_id: "sess-1".to_string(),
+                clean_content: "check this image".to_string(),
+                dispatched_content: "check this image".to_string(),
+                normalized_match_keys: Vec::new(),
+                // 1 prior non-branch user message ("hi").
+                baseline_user_count: 1,
+                attachments: vec![att_first.clone()],
+                created_at_ms: 1_800_000_000_001,
+            },
+            MessageAttachmentBinding {
+                id: "mbind-dup".to_string(),
+                session_id: "sess-1".to_string(),
+                clean_content: "check again".to_string(),
+                dispatched_content: "check again".to_string(),
+                normalized_match_keys: Vec::new(),
+                // 3 prior non-branch user messages ("hi", "check this image", "check again").
+                baseline_user_count: 3,
+                attachments: vec![att_dup.clone()],
+                created_at_ms: 1_800_000_000_002,
+            },
+        ];
+
+        let mut messages = vec![
+            ChatMessage {
+                id: "m0".into(),
+                session_id: "sess-1".into(),
+                step_index: 0,
+                role: "user".into(),
+                content: "hi".into(),
+                ..Default::default()
+            },
+            ChatMessage {
+                id: "m1".into(),
+                session_id: "sess-1".into(),
+                step_index: 1,
+                role: "assistant".into(),
+                content: "hello".into(),
+                ..Default::default()
+            },
+            ChatMessage {
+                id: "m2".into(),
+                session_id: "sess-1".into(),
+                step_index: 2,
+                role: "user".into(),
+                content: "check this image".into(),
+                ..Default::default()
+            },
+            ChatMessage {
+                id: "m3".into(),
+                session_id: "sess-1".into(),
+                step_index: 3,
+                role: "user".into(),
+                content: "check again".into(),
+                ..Default::default()
+            },
+            ChatMessage {
+                id: "m4".into(),
+                session_id: "sess-1".into(),
+                step_index: 4,
+                role: "user".into(),
+                content: "check again".into(),
+                ..Default::default()
+            },
+        ];
+
+        rehydrate_message_attachments(&mut messages, &bindings);
+
+        assert!(messages[0].attachments.is_empty());
+        assert!(messages[1].attachments.is_empty());
+        assert_eq!(messages[2].attachments, vec![att_first]);
+        assert!(messages[3].attachments.is_empty());
+        assert_eq!(messages[4].attachments, vec![att_dup]);
     }
 
     #[test]
