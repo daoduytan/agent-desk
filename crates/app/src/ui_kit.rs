@@ -594,10 +594,10 @@ pub fn toggle_switch(id: impl Into<ElementId>, checked: bool, p: &ThemeTokens) -
 
 /// 1px-wide full-height column divider with a 6px resize hit target. Renders
 /// `border_hairline` at rest and `focus_ring` on hover or while `active`
-/// (dragging). Keeping the 1px line in normal flex flow (without negative
-/// horizontal margins) prevents the next column's opaque background from
-/// painting over the divider. Uses the horizontal-resize cursor; the caller
-/// attaches `on_mouse_down` to start a drag (or reset on double-click).
+/// (dragging). The 6px outer handle uses `ml(-5px)` and `justify_end()` so its
+/// effective flow width is 1px, the full 6px hit box receives `on_mouse_down`
+/// without being occluded by the next column, and the 1px line sits flush on
+/// the right edge where the next column cannot paint over it.
 pub fn column_resize_handle(
     id: impl Into<ElementId>,
     active: bool,
@@ -613,19 +613,18 @@ pub fn column_resize_handle(
         .group(group.clone())
         .relative()
         .flex_shrink_0()
-        .w(px(1.0))
+        .w(px(6.0))
+        .ml(px(-5.0))
         .h_full()
-        .bg(if active { line_hot } else { line_idle })
+        .flex()
+        .justify_end()
         .cursor(CursorStyle::ResizeLeftRight)
-        .group_hover(group, move |style| style.bg(line_hot))
         .child(
             div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(px(-2.5))
-                .w(px(6.0))
-                .cursor(CursorStyle::ResizeLeftRight),
+                .w(px(1.0))
+                .h_full()
+                .bg(if active { line_hot } else { line_idle })
+                .group_hover(group, move |style| style.bg(line_hot)),
         )
 }
 
