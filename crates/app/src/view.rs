@@ -2035,7 +2035,7 @@ pub(crate) struct SessionLifecyclePopoverState {
 pub struct AgentDeskView {
     pub(crate) paths: WorkspacePaths,
     pub(crate) state: WorkspaceState,
-    acp: Arc<AgentRuntime>,
+    pub(crate) acp: Arc<AgentRuntime>,
     pub(crate) server_handle: Option<Arc<EmbeddedServerHandle>>,
     pub(crate) server_status: ServerRuntimeStatus,
     keep_awake: Arc<KeepAwakeManager>,
@@ -2189,6 +2189,12 @@ pub struct AgentDeskView {
     pub(crate) markdown_comment_input: Entity<ComposerView>,
     /// Overall review note text input inside the Review Tray.
     pub(crate) markdown_review_note_input: Entity<ComposerView>,
+    /// Inline review comment text input anchored to diff lines.
+    pub(crate) diff_comment_input: Entity<ComposerView>,
+    /// Custom focus instructions input inside the Ask Agent to Review modal.
+    pub(crate) review_modal_custom_focus_input: Entity<ComposerView>,
+    /// Overall review note input inside the Ask Agent to Review modal.
+    pub(crate) review_modal_overall_note_input: Entity<ComposerView>,
     /// Scroll handle for `MarkdownPanel` Read mode.
     pub(crate) markdown_panel_scroll: ScrollHandle,
     /// Open project `…` context menu popover (spec §4.6), rendered at root.
@@ -2592,6 +2598,56 @@ impl AgentDeskView {
                 move |_text, _window, cx| {
                     let _ = md_review_note_submit_weak.update(cx, |this, cx| {
                         this.handle_submit_review_tray(cx);
+                    });
+                },
+                cx,
+            );
+            input.set_allow_empty_submit(true);
+            input.set_clear_on_submit(false);
+            input.set_borderless(true);
+            input
+        });
+
+        let diff_comment_submit_weak = cx.entity().downgrade();
+        let diff_comment_input = cx.new(|cx| {
+            let mut input = ComposerView::new(
+                "Add inline review comment...",
+                move |_text, _window, cx| {
+                    let _ = diff_comment_submit_weak.update(cx, |this, cx| {
+                        this.handle_submit_diff_comment(cx);
+                    });
+                },
+                cx,
+            );
+            input.set_clear_on_submit(false);
+            input.set_borderless(true);
+            input
+        });
+
+        let review_custom_submit_weak = cx.entity().downgrade();
+        let review_modal_custom_focus_input = cx.new(|cx| {
+            let mut input = ComposerView::new(
+                "Describe custom review focus...",
+                move |_text, _window, cx| {
+                    let _ = review_custom_submit_weak.update(cx, |this, cx| {
+                        this.handle_submit_review_modal(cx);
+                    });
+                },
+                cx,
+            );
+            input.set_allow_empty_submit(true);
+            input.set_clear_on_submit(false);
+            input.set_borderless(true);
+            input
+        });
+
+        let review_note_submit_weak = cx.entity().downgrade();
+        let review_modal_overall_note_input = cx.new(|cx| {
+            let mut input = ComposerView::new(
+                "Overall review note (optional)...",
+                move |_text, _window, cx| {
+                    let _ = review_note_submit_weak.update(cx, |this, cx| {
+                        this.handle_submit_review_modal(cx);
                     });
                 },
                 cx,
@@ -3839,6 +3895,9 @@ impl AgentDeskView {
             markdown_panel_editor,
             markdown_comment_input,
             markdown_review_note_input,
+            diff_comment_input,
+            review_modal_custom_focus_input,
+            review_modal_overall_note_input,
             markdown_panel_scroll: ScrollHandle::new(),
             sidebar_popover: None,
             sidebar_project_remote_cache: HashMap::new(),
@@ -18760,6 +18819,10 @@ impl AgentDeskView {
             ActiveModal::GitForgeCherryPick => (
                 "gitforge-cherry-pick-backdrop",
                 self.render_gitforge_cherry_pick_modal(cx),
+            ),
+            ActiveModal::GitReviewSession => (
+                "git-review-session-backdrop",
+                self.render_git_review_session_modal(cx),
             ),
             ActiveModal::Shortcuts => ("shortcuts-backdrop", self.render_shortcuts_modal(cx)),
             ActiveModal::VoiceSettings => (
