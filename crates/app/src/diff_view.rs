@@ -4,18 +4,43 @@
 //! `diff_renamed_ink`) exclusively, with Lucide SVG icons and English copy
 //! aligned to `../agent-manager/web/src/components/chat/DiffPanel.tsx`.
 
+use agent_desk_core::acp::manager::StartSessionOptions;
 use agent_desk_core::gitdiff::{DiffFileGroup, DiffFileStatus, DiffLineType, DiffSource};
+use agent_desk_core::models::AgentType;
+use agent_desk_core::review_prompt::{ReviewFocusPreset, ReviewPromptInput, build_review_prompt};
 use gpui::{
-    AnyElement, Context, Div, Entity, FontWeight, Rgba, SharedString, Stateful, Styled, div, list,
-    prelude::*, px,
+    AnyElement, Context, Div, Entity, FontWeight, Rgba, SharedString, Stateful, Styled, Window,
+    div, list, prelude::*, px,
 };
 
-use crate::git_workbench_state::DiscardTarget;
+use crate::git_workbench_state::{
+    DiscardTarget, ReviewSessionMode, diff_line_anchor, format_diff_context_from_state,
+};
 use crate::icons::{IconName, icon};
 use crate::project_manager_state::ProjectManagerState;
-use crate::state::{DiffFilter, DiffRow, WorkspaceState};
+use crate::state::{ActiveModal, DiffFilter, DiffRow, WorkspaceState};
 use crate::theme::ThemeTokens;
 use crate::view::{AgentDeskView, split_diff_path};
+
+const REVIEW_AGENT_CHOICES: [AgentType; 6] = [
+    AgentType::Antigravity,
+    AgentType::OpenCode,
+    AgentType::Codex,
+    AgentType::Cline,
+    AgentType::Cursor,
+    AgentType::Devin,
+];
+
+const REVIEW_FOCUS_PRESETS: [ReviewFocusPreset; 4] = [
+    ReviewFocusPreset::BugsAndSecurity,
+    ReviewFocusPreset::MaintainabilityAndStyle,
+    ReviewFocusPreset::TestsAndEdgeCases,
+    ReviewFocusPreset::Custom,
+];
+
+fn review_agent_model_locked(agent: &AgentType) -> bool {
+    matches!(agent, AgentType::Other(_))
+}
 
 fn tinted(color: Rgba, alpha: f32) -> Rgba {
     Rgba { a: alpha, ..color }
@@ -171,7 +196,9 @@ impl AgentDeskView {
                         return div().into_any_element();
                     };
                     match row {
-                        DiffRow::SummaryBar => view.render_diff_summary_bar(p).into_any_element(),
+                        DiffRow::SummaryBar => view
+                            .render_diff_summary_bar(p, view_entity.clone())
+                            .into_any_element(),
                         DiffRow::InlineError(err) => view
                             .render_diff_inline_error(ix, err, p, view_entity.clone())
                             .into_any_element(),
@@ -287,7 +314,7 @@ impl AgentDeskView {
         }
     }
 
-    fn render_diff_summary_bar(&self, p: &ThemeTokens) -> Div {
+    fn render_diff_summary_bar(&self, p: &ThemeTokens, view_entity: Entity<Self>) -> Div {
         let Some(diff) = self.state.active_diff_state() else {
             return div();
         };
@@ -305,6 +332,7 @@ impl AgentDeskView {
         } else {
             "files"
         };
+        let pending_comments = diff.review_comments.len();
 
         let mut left = div()
             .flex()
@@ -395,7 +423,134 @@ impl AgentDeskView {
                     .child(format!("-{}", summary.total_deletions)),
             );
 
-        let mut bar = div()
+        if pending_comments > 0 {
+            let clear_entity = view_entity.clone();
+            let hover_bg = tinted(p.accent_amber, 0.24);
+            left = left.child(
+                div()
+                    .id("diff-pending-comments-badge")
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(p.accent_amber_border)
+                    .bg(p.accent_amber_surface)
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.accent_amber_ink)
+                    .child(format!(
+                        "{pending_comments} pending {}",
+                        if pending_comments == 1 {
+                            "comment"
+                        } else {
+                            "comments"
+                        }
+                    ))
+                    .child(
+                        div()
+                            .id("diff-clear-comments-btn")
+                            .px(px(3.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .text_size(px(10.5))
+                            .text_color(p.accent_amber_ink)
+                            .on_click(move |_event, _window, cx| {
+                                cx.stop_propagation();
+                                clear_entity.update(cx, |this, cx| {
+                                    this.handle_clear_diff_comments(cx);
+                                });
+                            })
+                            .child("×"),
+                    ),
+            );
+        }
+
+        let mut right = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.0))
+            .flex_shrink_0();
+
+        if diff.loading {
+            right = right.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.link_ink)
+                    .child("Refreshing..."),
+            );
+        }
+
+        if summary.total_files > 0 || pending_comments > 0 {
+            let mode1_entity = view_entity.clone();
+            let mode1_hover = tinted(p.accent_primary, 0.24);
+            let mode1_label = if pending_comments > 0 {
+                format!("Review in session ({pending_comments})")
+            } else {
+                "Ask agent to review".to_string()
+            };
+            right = right.child(
+                div()
+                    .id("diff-ask-review-current-btn")
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(tinted(p.accent_primary, 0.45))
+                    .bg(tinted(p.accent_primary, 0.14))
+                    .hover(move |s| s.bg(mode1_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_primary)
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        mode1_entity.update(cx, |this, cx| {
+                            this.handle_review_in_current_session(cx);
+                        });
+                    })
+                    .child(icon(IconName::Bot, p.accent_primary, px(12.0)))
+                    .child(mode1_label),
+            );
+
+            let mode2_entity = view_entity;
+            let mode2_hover = p.bg_hover;
+            right = right.child(
+                div()
+                    .id("diff-ask-review-modal-btn")
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .hover(move |s| s.bg(mode2_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        mode2_entity.update(cx, |this, cx| {
+                            this.handle_open_review_session_modal(cx);
+                        });
+                    })
+                    .child(icon(IconName::Plus, p.text_muted, px(12.0)))
+                    .child("New review session"),
+            );
+        }
+
+        let bar = div()
             .w_full()
             .px(px(12.0))
             .py(px(8.0))
@@ -407,17 +562,8 @@ impl AgentDeskView {
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .child(left);
-
-        if diff.loading {
-            bar = bar.child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(11.5))
-                    .text_color(p.link_ink)
-                    .child("Refreshing..."),
-            );
-        }
+            .child(left)
+            .child(right);
 
         div().w_full().pb(px(8.0)).child(bar)
     }
@@ -1485,14 +1631,66 @@ impl AgentDeskView {
             line.content.clone()
         };
 
-        div()
+        let line_type = line.line_type;
+        let anchor_line = diff_line_anchor(line_type, line.old_line, line.new_line);
+        let can_comment = anchor_line > 0;
+        let anchored_comments: Vec<(u64, String)> = self
+            .state
+            .active_diff_state()
+            .map(|diff| {
+                diff.review_comments
+                    .iter()
+                    .filter(|entry| {
+                        entry.comment.file_path == path
+                            && entry.comment.line == anchor_line
+                            && entry.comment.line_type == line_type
+                    })
+                    .map(|entry| (entry.id, entry.comment.body.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let active_draft = self
+            .state
+            .active_diff_state()
+            .and_then(|diff| diff.workbench.active_comment_draft.as_ref())
+            .filter(|draft| {
+                draft.file_path == path && draft.hunk_idx == hunk_idx && draft.line_idx == line_idx
+            })
+            .cloned();
+        let show_draft_composer = active_draft.is_some();
+        let editing_comment_id = active_draft.and_then(|d| d.editing_comment_id);
+        let has_below = !anchored_comments.is_empty() || show_draft_composer;
+
+        let click_path = path.to_string();
+        let click_entity = view_entity.clone();
+        let line_hover_bg = tinted(p.accent_primary, 0.08);
+        let line_row = div()
+            .id(SharedString::from(format!(
+                "diff-line-{hunk_idx}-{line_idx}-{anchor_line}"
+            )))
             .w_full()
             .min_w(px(0.0))
             .min_h(px(19.0))
-            .border_x_1()
-            .border_color(p.border_hairline)
             .bg(row_bg)
-            .when(is_last, |el| el.border_b_1().rounded_b(px(7.0)))
+            .when(can_comment, |el| {
+                el.cursor_pointer().hover(move |s| s.bg(line_hover_bg))
+            })
+            .when(can_comment, |el| {
+                el.on_click(move |_event, window, cx| {
+                    let target_path = click_path.clone();
+                    click_entity.update(cx, |this, cx| {
+                        this.handle_begin_diff_comment(
+                            target_path,
+                            hunk_idx,
+                            line_idx,
+                            anchor_line,
+                            line_type,
+                            window,
+                            cx,
+                        );
+                    });
+                })
+            })
             .flex()
             .items_start()
             .font_family("Menlo")
@@ -1512,6 +1710,7 @@ impl AgentDeskView {
             .child(if let Some(ws) = jump_ws.filter(|_| can_jump_line) {
                 let rel = path.to_string();
                 let line_no = line.new_line;
+                let jump_entity = view_entity.clone();
                 div()
                     .id(SharedString::from(format!(
                         "diff-ln-{hunk_idx}-{line_idx}-{line_no}"
@@ -1530,7 +1729,7 @@ impl AgentDeskView {
                         cx.stop_propagation();
                         let ws_c = ws.clone();
                         let rel_c = rel.clone();
-                        view_entity.update(cx, |this, cx| {
+                        jump_entity.update(cx, |this, cx| {
                             this.handle_open_file_in_editor(
                                 ws_c,
                                 rel_c,
@@ -1574,7 +1773,237 @@ impl AgentDeskView {
                     .overflow_x_hidden()
                     .text_color(content_color)
                     .child(content_text),
-            )
+            );
+
+        let mut container = div()
+            .w_full()
+            .min_w(px(0.0))
+            .border_x_1()
+            .border_color(p.border_hairline)
+            .when(is_last, |el| el.border_b_1().rounded_b(px(7.0)))
+            .flex()
+            .flex_col()
+            .child(line_row);
+
+        if has_below {
+            for (comment_id, comment_body) in anchored_comments {
+                if editing_comment_id == Some(comment_id) {
+                    continue;
+                }
+                let edit_path = path.to_string();
+                let edit_body = comment_body.clone();
+                let edit_entity = view_entity.clone();
+                let delete_entity = view_entity.clone();
+                let hover_bg = p.bg_hover;
+                let delete_hover = tinted(p.status_negative, 0.20);
+                container = container.child(
+                    div()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .border_t_1()
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_raised)
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div().flex().items_center().gap(px(6.0)).child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(tinted(p.accent_amber, 0.16))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.accent_amber_ink)
+                                            .child(format!("Review · line {anchor_line}")),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(p.text_primary)
+                                        .child(comment_body),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "diff-comment-edit-{comment_id}"
+                                        )))
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(p.border_hairline)
+                                        .bg(p.bg_card)
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_secondary)
+                                        .on_click(move |_event, window, cx| {
+                                            cx.stop_propagation();
+                                            let p_c = edit_path.clone();
+                                            let b_c = edit_body.clone();
+                                            edit_entity.update(cx, |this, cx| {
+                                                this.handle_start_edit_diff_comment(
+                                                    comment_id,
+                                                    p_c,
+                                                    hunk_idx,
+                                                    line_idx,
+                                                    anchor_line,
+                                                    line_type,
+                                                    b_c,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .child("Edit"),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "diff-comment-del-{comment_id}"
+                                        )))
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(p.status_negative_border)
+                                        .bg(p.status_negative_surface)
+                                        .hover(move |s| s.bg(delete_hover))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(p.status_negative_ink)
+                                        .on_click(move |_event, _window, cx| {
+                                            cx.stop_propagation();
+                                            delete_entity.update(cx, |this, cx| {
+                                                this.handle_delete_diff_comment(comment_id, cx);
+                                            });
+                                        })
+                                        .child("Delete"),
+                                ),
+                        ),
+                );
+            }
+
+            if show_draft_composer {
+                let save_entity = view_entity.clone();
+                let cancel_entity = view_entity;
+                let save_label = if editing_comment_id.is_some() {
+                    "Update comment"
+                } else {
+                    "Add comment"
+                };
+                let cancel_hover = p.bg_hover;
+                let save_hover = tinted(p.accent_primary, 0.28);
+                container = container.child(
+                    div()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .border_t_1()
+                        .border_color(p.accent_primary)
+                        .bg(p.bg_raised)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_muted)
+                                .child(format!(
+                                    "{} · {path}:{anchor_line}",
+                                    if editing_comment_id.is_some() {
+                                        "Edit inline comment"
+                                    } else {
+                                        "New inline comment"
+                                    }
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(p.border_hairline)
+                                .bg(p.bg_card)
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .child(self.diff_comment_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("diff-comment-cancel-btn")
+                                        .px(px(9.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .border_1()
+                                        .border_color(p.border_hairline)
+                                        .bg(p.bg_card)
+                                        .hover(move |s| s.bg(cancel_hover))
+                                        .cursor_pointer()
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_secondary)
+                                        .on_click(move |_event, _window, cx| {
+                                            cx.stop_propagation();
+                                            cancel_entity.update(cx, |this, cx| {
+                                                this.handle_cancel_diff_comment(cx);
+                                            });
+                                        })
+                                        .child("Cancel"),
+                                )
+                                .child(
+                                    div()
+                                        .id("diff-comment-save-btn")
+                                        .px(px(9.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .border_1()
+                                        .border_color(tinted(p.accent_primary, 0.55))
+                                        .bg(tinted(p.accent_primary, 0.18))
+                                        .hover(move |s| s.bg(save_hover))
+                                        .cursor_pointer()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .on_click(move |_event, _window, cx| {
+                                            cx.stop_propagation();
+                                            save_entity.update(cx, |this, cx| {
+                                                this.handle_submit_diff_comment(cx);
+                                            });
+                                        })
+                                        .child(save_label),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        container
     }
 
     /// Renders the mandatory confirmation modal before discarding tracked changes or deleting untracked files.
@@ -1787,6 +2216,832 @@ impl AgentDeskView {
             .text_size(px(11.5))
             .text_color(p.accent_amber_ink)
             .child("Diff content truncated because this file is large.")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_begin_diff_comment(
+        &mut self,
+        file_path: String,
+        hunk_idx: usize,
+        line_idx: usize,
+        line: u32,
+        line_type: DiffLineType,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sid) = self.state.selected_session_id.clone() else {
+            return;
+        };
+        let diff = self.state.diff_by_session.entry(sid).or_default();
+        diff.workbench
+            .begin_comment_draft(file_path, hunk_idx, line_idx, line, line_type);
+        self.diff_comment_input.update(cx, |input, cx| {
+            input.restore_text(String::new(), cx);
+        });
+        let handle = self.diff_comment_input.read(cx).focus_handle().clone();
+        window.focus(&handle);
+        self.sync_diff_list(false);
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_start_edit_diff_comment(
+        &mut self,
+        comment_id: u64,
+        file_path: String,
+        hunk_idx: usize,
+        line_idx: usize,
+        line: u32,
+        line_type: DiffLineType,
+        existing_body: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sid) = self.state.selected_session_id.clone() else {
+            return;
+        };
+        let diff = self.state.diff_by_session.entry(sid).or_default();
+        diff.workbench
+            .begin_edit_comment_draft(comment_id, file_path, hunk_idx, line_idx, line, line_type);
+        self.diff_comment_input.update(cx, |input, cx| {
+            input.restore_text(existing_body, cx);
+        });
+        let handle = self.diff_comment_input.read(cx).focus_handle().clone();
+        window.focus(&handle);
+        self.sync_diff_list(false);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_cancel_diff_comment(&mut self, cx: &mut Context<Self>) {
+        if let Some(sid) = self.state.selected_session_id.clone()
+            && let Some(diff) = self.state.diff_by_session.get_mut(&sid)
+        {
+            diff.workbench.clear_comment_draft();
+        }
+        self.diff_comment_input.update(cx, |input, cx| {
+            input.restore_text(String::new(), cx);
+        });
+        self.sync_diff_list(false);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_submit_diff_comment(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = self.state.selected_session_id.clone() else {
+            return;
+        };
+        let body = self.diff_comment_input.read(cx).content().to_string();
+        if body.trim().is_empty() {
+            return;
+        }
+        let draft = self
+            .state
+            .diff_by_session
+            .get(&sid)
+            .and_then(|diff| diff.workbench.active_comment_draft.clone());
+        let Some(draft) = draft else {
+            return;
+        };
+        let saved = if let Some(comment_id) = draft.editing_comment_id {
+            self.state
+                .edit_inline_review_comment(&sid, comment_id, body)
+        } else {
+            self.state
+                .add_inline_review_comment(&sid, draft.file_path, draft.line, draft.line_type, body)
+                .is_some()
+        };
+        if saved {
+            if let Some(diff) = self.state.diff_by_session.get_mut(&sid) {
+                diff.workbench.clear_comment_draft();
+            }
+            self.diff_comment_input.update(cx, |input, cx| {
+                input.restore_text(String::new(), cx);
+            });
+            self.sync_diff_list(false);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_delete_diff_comment(&mut self, comment_id: u64, cx: &mut Context<Self>) {
+        let Some(sid) = self.state.selected_session_id.clone() else {
+            return;
+        };
+        if self.state.delete_inline_review_comment(&sid, comment_id) {
+            if let Some(diff) = self.state.diff_by_session.get_mut(&sid)
+                && diff
+                    .workbench
+                    .active_comment_draft
+                    .as_ref()
+                    .and_then(|d| d.editing_comment_id)
+                    == Some(comment_id)
+            {
+                diff.workbench.clear_comment_draft();
+                self.diff_comment_input.update(cx, |input, cx| {
+                    input.restore_text(String::new(), cx);
+                });
+            }
+            self.sync_diff_list(false);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_clear_diff_comments(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = self.state.selected_session_id.clone() else {
+            return;
+        };
+        self.state.clear_inline_review_comments(&sid);
+        if let Some(diff) = self.state.diff_by_session.get_mut(&sid) {
+            diff.workbench.clear_comment_draft();
+        }
+        self.diff_comment_input.update(cx, |input, cx| {
+            input.restore_text(String::new(), cx);
+        });
+        self.sync_diff_list(false);
+        cx.notify();
+    }
+
+    fn build_active_review_diff_context(&self, session_id: &str) -> String {
+        let Some(diff) = self.state.diff_by_session.get(session_id) else {
+            return String::new();
+        };
+        let Some(summary) = diff.summary.as_ref() else {
+            return String::new();
+        };
+        format_diff_context_from_state(summary, &diff.file_patches)
+    }
+
+    /// Mode 1: sends formatted `build_review_prompt` output directly into the active session.
+    pub(crate) fn handle_review_in_current_session(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = self.state.selected_session_id.clone() else {
+            return;
+        };
+        let diff_text = self.build_active_review_diff_context(&sid);
+        let comments = self.state.inline_review_comments_for_prompt(&sid);
+        if diff_text.trim().is_empty() && comments.is_empty() {
+            return;
+        }
+        let input = ReviewPromptInput::new(diff_text, ReviewFocusPreset::BugsAndSecurity)
+            .with_comments(comments);
+        let prompt = build_review_prompt(&input);
+        self.state.clear_inline_review_comments(&sid);
+        if let Some(diff) = self.state.diff_by_session.get_mut(&sid) {
+            diff.workbench.clear_comment_draft();
+        }
+        self.sync_diff_list(false);
+        self.submit_prompt_with_optional_window(prompt, None, cx);
+        cx.notify();
+    }
+
+    /// Mode 2 entry: opens the dedicated review session modal prefilled with the active agent/model.
+    pub(crate) fn handle_open_review_session_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(sess) = self.state.active_session().cloned() else {
+            return;
+        };
+        let default_agent = if self.state.is_agent_enabled(&sess.agent_type) {
+            Some(sess.agent_type.as_str().to_string())
+        } else {
+            REVIEW_AGENT_CHOICES
+                .iter()
+                .find(|a| self.state.is_agent_enabled(a))
+                .map(|a| a.as_str().to_string())
+        };
+        let default_model = self.state.effective_model_for_active();
+        let diff = self
+            .state
+            .diff_by_session
+            .entry(sess.id.clone())
+            .or_default();
+        diff.workbench.review_modal.open(
+            ReviewSessionMode::NewSession,
+            default_agent,
+            default_model,
+        );
+        self.review_modal_custom_focus_input
+            .update(cx, |input, cx| {
+                input.restore_text(diff.workbench.review_modal.custom_prompt.clone(), cx);
+            });
+        self.review_modal_overall_note_input
+            .update(cx, |input, cx| {
+                input.restore_text(diff.workbench.review_modal.overall_note.clone(), cx);
+            });
+        self.state.active_modal = ActiveModal::GitReviewSession;
+        cx.notify();
+    }
+
+    pub(crate) fn handle_submit_review_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(sess) = self.state.active_session().cloned() else {
+            return;
+        };
+        let custom_focus = self
+            .review_modal_custom_focus_input
+            .read(cx)
+            .content()
+            .to_string();
+        let overall_note = self
+            .review_modal_overall_note_input
+            .read(cx)
+            .content()
+            .to_string();
+
+        let (mode, agent_raw, model, prompt_input) = {
+            let diff = self
+                .state
+                .diff_by_session
+                .entry(sess.id.clone())
+                .or_default();
+            diff.workbench.review_modal.set_custom_prompt(custom_focus);
+            diff.workbench.review_modal.set_overall_note(overall_note);
+            if !diff.workbench.review_modal.can_submit() {
+                diff.workbench.review_modal.error = Some(
+                    if matches!(
+                        diff.workbench.review_modal.focus_preset,
+                        ReviewFocusPreset::Custom
+                    ) && diff.workbench.review_modal.custom_prompt.trim().is_empty()
+                    {
+                        "Enter custom review focus instructions.".to_string()
+                    } else {
+                        "Select an agent to launch the review session.".to_string()
+                    },
+                );
+                cx.notify();
+                return;
+            }
+            let diff_text = format_diff_context_from_state(
+                diff.summary.as_ref().unwrap_or(&Default::default()),
+                &diff.file_patches,
+            );
+            let comments = diff
+                .review_comments
+                .iter()
+                .map(|entry| entry.comment.clone())
+                .collect();
+            let input = diff
+                .workbench
+                .review_modal
+                .to_review_prompt_input(diff_text, comments);
+            (
+                diff.workbench.review_modal.mode,
+                diff.workbench.review_modal.agent.clone(),
+                diff.workbench.review_modal.model.clone(),
+                input,
+            )
+        };
+
+        let prompt = build_review_prompt(&prompt_input);
+        match mode {
+            ReviewSessionMode::CurrentSession => {
+                self.state.clear_inline_review_comments(&sess.id);
+                if let Some(diff) = self.state.diff_by_session.get_mut(&sess.id) {
+                    diff.workbench.review_modal.close();
+                    diff.workbench.clear_comment_draft();
+                }
+                self.state.active_modal = ActiveModal::None;
+                self.sync_diff_list(false);
+                self.submit_prompt_with_optional_window(prompt, None, cx);
+                cx.notify();
+            }
+            ReviewSessionMode::NewSession => {
+                let Some(agent_type) = agent_raw.as_deref().and_then(AgentType::from_non_empty_str)
+                else {
+                    if let Some(diff) = self.state.diff_by_session.get_mut(&sess.id) {
+                        diff.workbench.review_modal.error =
+                            Some("Select an agent to launch the review session.".to_string());
+                    }
+                    cx.notify();
+                    return;
+                };
+                if !self.state.is_agent_enabled(&agent_type) {
+                    if let Some(diff) = self.state.diff_by_session.get_mut(&sess.id) {
+                        diff.workbench.review_modal.error = Some(format!(
+                            "{} is disabled in Settings.",
+                            agent_type.display_name()
+                        ));
+                    }
+                    cx.notify();
+                    return;
+                }
+                let start_model = if review_agent_model_locked(&agent_type) {
+                    None
+                } else {
+                    model
+                };
+                let workspace_path = sess.workspace_path.clone();
+                let start_result = self.acp.start_session_for_agent(
+                    agent_type,
+                    workspace_path,
+                    prompt,
+                    StartSessionOptions {
+                        model: start_model,
+                        dispatched_prompt: None,
+                        attachments: Vec::new(),
+                        on_created: None,
+                        on_create_failed: None,
+                        suppress_create_failed_event: false,
+                    },
+                );
+                match start_result {
+                    Ok(_) => {
+                        self.state.clear_inline_review_comments(&sess.id);
+                        if let Some(diff) = self.state.diff_by_session.get_mut(&sess.id) {
+                            diff.workbench.review_modal.close();
+                            diff.workbench.clear_comment_draft();
+                        }
+                        self.state.active_modal = ActiveModal::None;
+                        self.sync_diff_list(false);
+                    }
+                    Err(err) => {
+                        if let Some(diff) = self.state.diff_by_session.get_mut(&sess.id) {
+                            diff.workbench.review_modal.error = Some(err.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn render_git_review_session_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let Some(sess) = self.state.active_session() else {
+            return div()
+                .id("git-review-modal-empty")
+                .w(px(420.0))
+                .p(px(20.0))
+                .rounded(px(12.0))
+                .bg(p.bg_card)
+                .border_1()
+                .border_color(p.border_hairline)
+                .text_color(p.text_muted)
+                .child("No active session selected.");
+        };
+        let sid = sess.id.clone();
+        let diff = self.state.diff_by_session.get(&sid);
+        let modal = diff
+            .map(|d| d.workbench.review_modal.clone())
+            .unwrap_or_default();
+        let comment_count = diff.map_or(0, |d| d.review_comments.len());
+        let file_count = diff
+            .and_then(|d| d.summary.as_ref())
+            .map_or(0, |s| s.total_files);
+        let view_entity = cx.entity().clone();
+        let hover_bg = p.bg_hover;
+
+        // Mode switcher
+        let mut mode_row = div().flex().items_center().gap(px(6.0));
+        for (mode, id, label) in [
+            (
+                ReviewSessionMode::CurrentSession,
+                "review-modal-mode-current",
+                "Current session",
+            ),
+            (
+                ReviewSessionMode::NewSession,
+                "review-modal-mode-new",
+                "New review session",
+            ),
+        ] {
+            let active = modal.mode == mode;
+            let entity = view_entity.clone();
+            let sid_c = sid.clone();
+            mode_row = mode_row.child(
+                div()
+                    .id(id)
+                    .flex_1()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(if active {
+                        p.accent_primary
+                    } else {
+                        p.border_hairline
+                    })
+                    .bg(if active {
+                        tinted(p.accent_primary, 0.16)
+                    } else {
+                        p.bg_raised
+                    })
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if active {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .on_click(move |_event, _window, cx| {
+                        let s_c = sid_c.clone();
+                        entity.update(cx, |this, cx| {
+                            if let Some(d) = this.state.diff_by_session.get_mut(&s_c) {
+                                d.workbench.review_modal.set_mode(mode);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .child(label),
+            );
+        }
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(p.text_muted)
+                    .child(format!(
+                        "{file_count} changed {} · {comment_count} inline {}",
+                        if file_count == 1 { "file" } else { "files" },
+                        if comment_count == 1 {
+                            "comment"
+                        } else {
+                            "comments"
+                        }
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child("Mode"),
+                    )
+                    .child(mode_row),
+            );
+
+        // Agent & Model pickers (only in NewSession mode)
+        if modal.mode == ReviewSessionMode::NewSession {
+            let mut agent_chips = div().flex().flex_wrap().gap(px(6.0));
+            for agent in REVIEW_AGENT_CHOICES {
+                if !self.state.is_agent_enabled(&agent) {
+                    continue;
+                }
+                let active = modal.agent.as_deref() == Some(agent.as_str());
+                let entity = view_entity.clone();
+                let sid_c = sid.clone();
+                let agent_id = agent.as_str().to_string();
+                let chip_id = SharedString::from(format!("review-modal-agent-{}", agent.as_str()));
+                agent_chips = agent_chips.child(
+                    div()
+                        .id(chip_id)
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(if active {
+                            p.accent_primary
+                        } else {
+                            p.border_hairline
+                        })
+                        .bg(if active {
+                            tinted(p.accent_primary, 0.16)
+                        } else {
+                            p.bg_raised
+                        })
+                        .hover(move |s| s.bg(hover_bg))
+                        .cursor_pointer()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if active {
+                            p.text_primary
+                        } else {
+                            p.text_secondary
+                        })
+                        .on_click(move |_event, _window, cx| {
+                            let s_c = sid_c.clone();
+                            let a_c = agent_id.clone();
+                            entity.update(cx, |this, cx| {
+                                if let Some(d) = this.state.diff_by_session.get_mut(&s_c) {
+                                    d.workbench.review_modal.set_agent(Some(a_c));
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .child(agent.display_name().to_string()),
+                );
+            }
+
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child("Agent"),
+                    )
+                    .child(agent_chips),
+            );
+
+            if let Some(selected_agent) = modal
+                .agent
+                .as_deref()
+                .and_then(AgentType::from_non_empty_str)
+            {
+                let models = self.state.models_for_agent(&selected_agent);
+                if !models.is_empty() && !review_agent_model_locked(&selected_agent) {
+                    let mut model_chips = div().flex().flex_wrap().gap(px(6.0));
+                    for info in models {
+                        let active = modal.model.as_deref() == Some(info.id.as_str());
+                        let entity = view_entity.clone();
+                        let sid_c = sid.clone();
+                        let model_id = info.id.clone();
+                        let chip_id = SharedString::from(format!("review-modal-model-{}", info.id));
+                        let label = if info.name.trim().is_empty() {
+                            info.id.clone()
+                        } else {
+                            info.name.clone()
+                        };
+                        model_chips = model_chips.child(
+                            div()
+                                .id(chip_id)
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(if active {
+                                    p.accent_primary
+                                } else {
+                                    p.border_hairline
+                                })
+                                .bg(if active {
+                                    tinted(p.accent_primary, 0.16)
+                                } else {
+                                    p.bg_raised
+                                })
+                                .hover(move |s| s.bg(hover_bg))
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .text_color(if active {
+                                    p.text_primary
+                                } else {
+                                    p.text_secondary
+                                })
+                                .on_click(move |_event, _window, cx| {
+                                    let s_c = sid_c.clone();
+                                    let m_c = model_id.clone();
+                                    entity.update(cx, |this, cx| {
+                                        if let Some(d) = this.state.diff_by_session.get_mut(&s_c) {
+                                            d.workbench.review_modal.set_model(Some(m_c));
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .child(label),
+                        );
+                    }
+
+                    body = body.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_secondary)
+                                    .child("Model"),
+                            )
+                            .child(model_chips),
+                    );
+                }
+            }
+        }
+
+        // Review focus presets
+        let mut preset_chips = div().flex().flex_wrap().gap(px(6.0));
+        for preset in REVIEW_FOCUS_PRESETS {
+            let active = modal.focus_preset == preset;
+            let entity = view_entity.clone();
+            let sid_c = sid.clone();
+            let chip_id = SharedString::from(format!("review-modal-preset-{preset:?}"));
+            preset_chips = preset_chips.child(
+                div()
+                    .id(chip_id)
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if active {
+                        p.accent_primary
+                    } else {
+                        p.border_hairline
+                    })
+                    .bg(if active {
+                        tinted(p.accent_primary, 0.16)
+                    } else {
+                        p.bg_raised
+                    })
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if active {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .on_click(move |_event, _window, cx| {
+                        let s_c = sid_c.clone();
+                        entity.update(cx, |this, cx| {
+                            if let Some(d) = this.state.diff_by_session.get_mut(&s_c) {
+                                d.workbench.review_modal.set_focus_preset(preset);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .child(preset.label()),
+            );
+        }
+
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_secondary)
+                        .child("Review focus"),
+                )
+                .child(preset_chips),
+        );
+
+        if modal.focus_preset == ReviewFocusPreset::Custom {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child("Custom focus instructions"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_raised)
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .child(self.review_modal_custom_focus_input.clone()),
+                    ),
+            );
+        }
+
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_secondary)
+                        .child("Overall note (optional)"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_raised)
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .child(self.review_modal_overall_note_input.clone()),
+                ),
+        );
+
+        if let Some(err) = modal.error {
+            body = body.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.status_negative_border)
+                    .bg(p.status_negative_surface)
+                    .text_size(px(12.0))
+                    .text_color(p.status_negative_ink)
+                    .child(err),
+            );
+        }
+
+        let cancel_entity = view_entity.clone();
+        let cancel_sid = sid.clone();
+        let submit_entity = view_entity;
+        let submit_label = if modal.mode == ReviewSessionMode::NewSession {
+            "Launch review session"
+        } else {
+            "Send to current session"
+        };
+        let submit_hover = tinted(p.accent_primary, 0.28);
+
+        div()
+            .id("git-review-session-modal")
+            .w(px(520.0))
+            .max_w(px(560.0))
+            .p(px(18.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.bg_card)
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .on_click(|_e, _w, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div().flex().items_center().justify_between().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(14.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .child(icon(IconName::Bot, p.accent_primary, px(16.0)))
+                        .child("Ask agent to review"),
+                ),
+            )
+            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .pt(px(4.0))
+                    .child(
+                        div()
+                            .id("review-modal-cancel-btn")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_raised)
+                            .hover(move |s| s.bg(hover_bg))
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(p.text_secondary)
+                            .on_click(move |_event, _window, cx| {
+                                let s_c = cancel_sid.clone();
+                                cancel_entity.update(cx, |this, cx| {
+                                    if let Some(d) = this.state.diff_by_session.get_mut(&s_c) {
+                                        d.workbench.review_modal.close();
+                                    }
+                                    this.state.active_modal = ActiveModal::None;
+                                    cx.notify();
+                                });
+                            })
+                            .child("Cancel"),
+                    )
+                    .child(
+                        div()
+                            .id("review-modal-submit-btn")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(tinted(p.accent_primary, 0.55))
+                            .bg(tinted(p.accent_primary, 0.18))
+                            .hover(move |s| s.bg(submit_hover))
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .on_click(move |_event, _window, cx| {
+                                submit_entity.update(cx, |this, cx| {
+                                    this.handle_submit_review_modal(cx);
+                                });
+                            })
+                            .child(submit_label),
+                    ),
+            )
     }
 }
 

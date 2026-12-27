@@ -617,6 +617,7 @@ pub enum ActiveModal {
     GitForgeMergeConfirm,
     GitForgeCherryPick,
     GitDiscardConfirm,
+    GitReviewSession,
     VoiceSettings,
     Scripts,
 }

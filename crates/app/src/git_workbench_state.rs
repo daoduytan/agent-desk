@@ -5,7 +5,9 @@
 
 #![allow(dead_code)]
 
-use agent_desk_core::gitdiff::{DiffFileGroup, DiffLineType};
+use std::collections::HashMap;
+
+use agent_desk_core::gitdiff::{DiffFileGroup, DiffLineType, SessionDiffSummary, SessionFileDiff};
 use agent_desk_core::gitops::branches::{BranchInfo, DirtyWorkingTree};
 use agent_desk_core::gitops::commit::CommitLogEntry;
 use agent_desk_core::gitops::is_protected_branch;
@@ -478,10 +480,86 @@ impl CommitLogState {
     }
 }
 
+/// Pending inline comment composer anchor inside the diff viewer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffCommentDraft {
+    pub file_path: String,
+    pub hunk_idx: usize,
+    pub line_idx: usize,
+    pub line: u32,
+    pub line_type: DiffLineType,
+    pub editing_comment_id: Option<u64>,
+}
+
+/// Resolves the best 1-based line anchor number for a diff line.
+pub fn diff_line_anchor(line_type: DiffLineType, old_line: u32, new_line: u32) -> u32 {
+    match line_type {
+        DiffLineType::Del => {
+            if old_line > 0 {
+                old_line
+            } else {
+                new_line
+            }
+        }
+        DiffLineType::Add | DiffLineType::Context => {
+            if new_line > 0 {
+                new_line
+            } else {
+                old_line
+            }
+        }
+    }
+}
+
+/// Formats loaded unified diff patches (plus summary entries for unloaded files)
+/// into diff context suitable for `build_review_prompt`.
+pub fn format_diff_context_from_state(
+    summary: &SessionDiffSummary,
+    patches: &HashMap<String, SessionFileDiff>,
+) -> String {
+    let mut out = String::new();
+    for file in &summary.files {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        if let Some(patch) = patches.get(&file.path)
+            && !patch.hunks.is_empty()
+        {
+            let old_p = if file.old_path.is_empty() {
+                file.path.as_str()
+            } else {
+                file.old_path.as_str()
+            };
+            out.push_str(&format!("diff --git a/{old_p} b/{}\n", file.path));
+            for hunk in &patch.hunks {
+                out.push_str(&hunk.header);
+                out.push('\n');
+                for line in &hunk.lines {
+                    let prefix = match line.line_type {
+                        DiffLineType::Add => '+',
+                        DiffLineType::Del => '-',
+                        DiffLineType::Context => ' ',
+                    };
+                    out.push(prefix);
+                    out.push_str(&line.content);
+                    out.push('\n');
+                }
+            }
+        } else {
+            out.push_str(&format!(
+                "diff --git a/{} b/{} (+{} -{}, {:?})\n",
+                file.path, file.path, file.additions, file.deletions, file.status
+            ));
+        }
+    }
+    out
+}
+
 /// Aggregate pure UI state for all Git workbench controls attached to a session.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GitWorkbenchState {
     pub review_modal: ReviewModalState,
+    pub active_comment_draft: Option<DiffCommentDraft>,
     pub commit_bar: CommitBarState,
     pub discard_dialog: Option<DiscardConfirmDialog>,
     pub branch_switcher: BranchSwitcherState,
@@ -490,6 +568,47 @@ pub struct GitWorkbenchState {
 }
 
 impl GitWorkbenchState {
+    pub fn begin_comment_draft(
+        &mut self,
+        file_path: impl Into<String>,
+        hunk_idx: usize,
+        line_idx: usize,
+        line: u32,
+        line_type: DiffLineType,
+    ) {
+        self.active_comment_draft = Some(DiffCommentDraft {
+            file_path: file_path.into(),
+            hunk_idx,
+            line_idx,
+            line,
+            line_type,
+            editing_comment_id: None,
+        });
+    }
+
+    pub fn begin_edit_comment_draft(
+        &mut self,
+        comment_id: u64,
+        file_path: impl Into<String>,
+        hunk_idx: usize,
+        line_idx: usize,
+        line: u32,
+        line_type: DiffLineType,
+    ) {
+        self.active_comment_draft = Some(DiffCommentDraft {
+            file_path: file_path.into(),
+            hunk_idx,
+            line_idx,
+            line,
+            line_type,
+            editing_comment_id: Some(comment_id),
+        });
+    }
+
+    pub fn clear_comment_draft(&mut self) {
+        self.active_comment_draft = None;
+    }
+
     pub fn open_discard_file(&mut self, path: impl Into<String>, is_untracked: bool) {
         self.discard_dialog = Some(DiscardConfirmDialog::for_file(path, is_untracked));
     }
@@ -773,5 +892,65 @@ mod tests {
         log.set_entries(vec![sample_commit("1111111aaaaaaaa", "feat: first")]);
         assert!(log.selected_entry().is_none());
         assert!(!log.toggle_open());
+    }
+
+    #[test]
+    fn diff_line_anchor_and_context_formatter_handle_loaded_and_unloaded_files() {
+        use agent_desk_core::gitdiff::{DiffFileStatus, DiffFileSummary, DiffHunk, DiffLine};
+
+        assert_eq!(diff_line_anchor(DiffLineType::Add, 0, 12), 12);
+        assert_eq!(diff_line_anchor(DiffLineType::Del, 9, 0), 9);
+        assert_eq!(diff_line_anchor(DiffLineType::Context, 5, 7), 7);
+
+        let summary = SessionDiffSummary {
+            files: vec![
+                DiffFileSummary {
+                    path: "src/lib.rs".to_string(),
+                    status: DiffFileStatus::Modified,
+                    additions: 1,
+                    deletions: 1,
+                    ..DiffFileSummary::default()
+                },
+                DiffFileSummary {
+                    path: "src/unloaded.rs".to_string(),
+                    status: DiffFileStatus::Added,
+                    additions: 4,
+                    deletions: 0,
+                    ..DiffFileSummary::default()
+                },
+            ],
+            ..SessionDiffSummary::default()
+        };
+        let mut patches = HashMap::new();
+        patches.insert(
+            "src/lib.rs".to_string(),
+            SessionFileDiff {
+                path: "src/lib.rs".to_string(),
+                hunks: vec![DiffHunk {
+                    header: "@@ -1,2 +1,2 @@".to_string(),
+                    lines: vec![
+                        DiffLine {
+                            line_type: DiffLineType::Del,
+                            old_line: 1,
+                            new_line: 0,
+                            content: "let old = 1;".to_string(),
+                        },
+                        DiffLine {
+                            line_type: DiffLineType::Add,
+                            old_line: 0,
+                            new_line: 1,
+                            content: "let new = 2;".to_string(),
+                        },
+                    ],
+                }],
+                ..SessionFileDiff::default()
+            },
+        );
+
+        let formatted = format_diff_context_from_state(&summary, &patches);
+        assert!(formatted.contains("diff --git a/src/lib.rs b/src/lib.rs"));
+        assert!(formatted.contains("-let old = 1;"));
+        assert!(formatted.contains("+let new = 2;"));
+        assert!(formatted.contains("src/unloaded.rs (+4 -0, Added)"));
     }
 }
