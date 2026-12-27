@@ -13984,7 +13984,13 @@ impl AgentDeskView {
         }
 
         let has_wizard = perms.iter().any(|perm| !perm.questions.is_empty());
-        let mut cards = div().w_full().flex().flex_col().gap(px(8.0));
+        let mut cards = div()
+            .w_full()
+            .max_w(px(860.0))
+            .mx_auto()
+            .flex()
+            .flex_col()
+            .gap(px(8.0));
         for perm in perms {
             cards = cards.child(self.render_permission_card(perm, now_ms, cx));
         }
@@ -13997,7 +14003,7 @@ impl AgentDeskView {
                 .max_h(px(if has_wizard { 360.0 } else { 280.0 }))
                 .overflow_y_scroll()
                 .overflow_x_hidden()
-                .px(px(16.0))
+                .px(px(20.0))
                 .pt(px(10.0))
                 .pb(px(6.0))
                 .border_t_1()
