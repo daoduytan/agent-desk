@@ -8,7 +8,13 @@ use crate::models::CoreError;
 pub mod branches;
 pub mod commit;
 pub(crate) mod exec;
+pub mod staging;
 pub mod stash;
+
+pub use staging::{
+    build_hunk_patch, discard_file, discard_hunk, stage_all, stage_file, stage_hunk, unstage_all,
+    unstage_file, unstage_hunk,
+};
 
 /// Branches treated as protected by default when preparing commits or pushing.
 pub const PROTECTED_BRANCHES: &[&str] = &["main", "master"];
