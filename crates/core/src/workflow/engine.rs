@@ -98,6 +98,7 @@ pub struct WorkflowStartSessionParams {
     pub session_title: Option<String>,
     pub parent_session_id: Option<String>,
     pub group_id: Option<String>,
+    pub worktree: Option<crate::models::SessionWorktreeInfo>,
 }
 
 /// Parameters for sending a prompt to an existing workflow session.
@@ -3418,6 +3419,7 @@ impl WorkflowEngine {
             session_title: job.session_title.clone(),
             parent_session_id: job.parent_session_id.clone(),
             group_id: job.group_id.clone(),
+            worktree: None,
         });
         self.finish_new_session_dispatch(job, res);
     }
@@ -4992,7 +4994,7 @@ impl WorkflowEngine {
             return;
         };
 
-        let workspace_path = if job.worktree_isolated {
+        let (workspace_path, worktree_info) = if job.worktree_isolated {
             let repo_root = Path::new(&job.repo_root);
             let existing_path = PathBuf::from(&job.existing_wt_path);
             let handle_res = if !job.existing_wt_path.trim().is_empty() && existing_path.exists() {
@@ -5025,13 +5027,29 @@ impl WorkflowEngine {
                     let _ = upsert_workflow_run(store, &run);
                 }
             }
-            wt_path_str
+            let wt_info = crate::models::SessionWorktreeInfo {
+                repo_root: job.repo_root.clone(),
+                worktree_path: wt_path_str.clone(),
+                worktree_branch: handle.branch,
+                base_branch: job.feature_branch.clone(),
+            };
+            (wt_path_str, Some(wt_info))
         } else if job.use_integration_cwd {
-            integration_worktree_path(&job.repo_root, &job.run_id)
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| job.repo_root.clone())
+            match integration_worktree_path(&job.repo_root, &job.run_id) {
+                Ok(p) => {
+                    let wt_path_str = p.to_string_lossy().to_string();
+                    let wt_info = crate::models::SessionWorktreeInfo {
+                        repo_root: job.repo_root.clone(),
+                        worktree_path: wt_path_str.clone(),
+                        worktree_branch: job.feature_branch.clone(),
+                        base_branch: String::new(),
+                    };
+                    (wt_path_str, Some(wt_info))
+                }
+                Err(_) => (job.repo_root.clone(), None),
+            }
         } else {
-            job.repo_root.clone()
+            (job.repo_root.clone(), None)
         };
 
         let res = runner.start_new_session(WorkflowStartSessionParams {
@@ -5045,6 +5063,7 @@ impl WorkflowEngine {
             session_title: job.session_title.clone(),
             parent_session_id: None,
             group_id: job.group_id.clone(),
+            worktree: worktree_info,
         });
         self.finish_dag_agent_dispatch(job, res);
     }
@@ -6234,6 +6253,14 @@ impl WorkflowEngine {
                 }
                 seq
             };
+            let eval_worktree = (eval_cwd != Path::new(&workspace_path)).then(|| {
+                crate::models::SessionWorktreeInfo {
+                    repo_root: workspace_path.clone(),
+                    worktree_path: eval_cwd_str.clone(),
+                    worktree_branch: feature_branch.clone(),
+                    base_branch: base_branch.clone(),
+                }
+            });
             let res = runner.start_new_session(WorkflowStartSessionParams {
                 workflow_run_id: run_id.to_string(),
                 agent_type: default_agent.clone(),
@@ -6245,6 +6272,7 @@ impl WorkflowEngine {
                 session_title: session_title.clone(),
                 parent_session_id: None,
                 group_id: None,
+                worktree: eval_worktree,
             });
             if is_dag {
                 let job = DagAgentJob {

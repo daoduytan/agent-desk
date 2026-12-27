@@ -16,6 +16,7 @@ use agent_desk_core::auto_approve::AutoApproveManager;
 use agent_desk_core::feature::FeatureBrainstormLauncher;
 use agent_desk_core::metadata::{
     link_new_session_group_raw, link_new_session_parent_raw, set_session_title,
+    set_session_worktree,
 };
 use agent_desk_core::models::{AgentType, Session, SessionStatus};
 use agent_desk_core::settings_store::SettingsStore;
@@ -522,6 +523,7 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
             session_title,
             parent_session_id,
             group_id,
+            worktree,
         } = params;
         let settings_default_model = self.validate_agent_for_dispatch(&agent_type)?;
         if prompt.trim().is_empty() && attachments.is_empty() {
@@ -593,8 +595,14 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
         let upload_ids_for_cb = upload_ids.clone();
         let record_agent = agent_type.clone();
         let ws_for_cb = clean_ws.clone();
-        let project_for_cb =
-            extract_project_name_from_path(&clean_ws).unwrap_or_else(|| "workspace".to_string());
+        let project_path_for_name = worktree
+            .as_ref()
+            .map(|wt| wt.repo_root.trim())
+            .filter(|r| !r.is_empty())
+            .unwrap_or(&clean_ws);
+        let project_for_cb = extract_project_name_from_path(project_path_for_name)
+            .unwrap_or_else(|| "workspace".to_string());
+        let worktree_for_cb = worktree.filter(|wt| !wt.repo_root.trim().is_empty());
         let _paths_for_cb = self.paths.clone();
         let live_for_cb = Arc::clone(&self.live);
 
@@ -649,6 +657,15 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
                     if let Err(err) = set_session_title(store, new_sid, title) {
                         eprintln!(
                             "[agent-desk-server] warning: failed to set workflow session title for {new_sid}: {err}"
+                        );
+                    } else {
+                        updated_metadata = true;
+                    }
+                }
+                if let Some(ref wt_info) = worktree_for_cb {
+                    if let Err(err) = set_session_worktree(store, new_sid, wt_info) {
+                        eprintln!(
+                            "[agent-desk-server] warning: failed to save workflow session worktree for {new_sid}: {err}"
                         );
                     } else {
                         updated_metadata = true;
@@ -964,6 +981,7 @@ impl FeatureBrainstormLauncher for ServerWorkflowRunner {
             session_title: title_opt,
             parent_session_id: None,
             group_id: group_opt,
+            worktree: None,
         })
         .map_err(|err| err.to_string())
     }

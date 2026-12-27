@@ -4346,6 +4346,7 @@ impl AgentDeskView {
                 options: MarkdownRenderOptions {
                     highlight_skills: is_user,
                     highlight_agent_mentions: is_user,
+                    compact: false,
                 },
             };
             container = container.child(render_markdown_with_ctx(
@@ -4651,6 +4652,7 @@ impl AgentDeskView {
                         options: MarkdownRenderOptions {
                             highlight_skills: true,
                             highlight_agent_mentions: true,
+                            compact: false,
                         },
                     },
                 ));

@@ -1094,6 +1094,11 @@ pub fn format_progress_summary(done_tasks: usize, total_tasks: usize, percent: u
     format!("{done_tasks}/{total_tasks} ({percent}%)")
 }
 
+/// Compact inline task progress label (`done of total`), e.g. `1 of 4`.
+pub fn format_task_progress_of(done_tasks: usize, total_tasks: usize) -> String {
+    format!("{done_tasks} of {total_tasks}")
+}
+
 /// Formats a [`FeatureError`] into a concise English user-facing message.
 pub fn format_feature_error(err: &FeatureError) -> String {
     err.to_string()
@@ -2506,5 +2511,12 @@ mod tests {
             ui.count_features_for_status(FeatureStatusFilter::Done, None, None),
             0
         );
+    }
+
+    #[test]
+    fn format_task_progress_of_formats_done_and_total() {
+        assert_eq!(format_task_progress_of(0, 0), "0 of 0");
+        assert_eq!(format_task_progress_of(1, 4), "1 of 4");
+        assert_eq!(format_task_progress_of(4, 4), "4 of 4");
     }
 }

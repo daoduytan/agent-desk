@@ -120,6 +120,7 @@ impl AutomationSessionRunner for ServerWorkflowRunner {
                 session_title,
                 parent_session_id: None,
                 group_id,
+                worktree: None,
             },
         )
         .map_err(map_workflow_error)

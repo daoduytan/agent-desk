@@ -49,11 +49,12 @@ pub struct MarkdownCopyFeedbackCtx<'a> {
     pub copied_feedback_key: Option<&'a str>,
 }
 
-/// Feature flags controlling inline badge highlighting during Markdown parsing.
+/// Feature flags controlling inline badge highlighting and compact layout during Markdown parsing/rendering.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MarkdownRenderOptions {
     pub highlight_skills: bool,
     pub highlight_agent_mentions: bool,
+    pub compact: bool,
 }
 
 /// Full rendering context for [`render_markdown_with_ctx`].
@@ -2656,6 +2657,29 @@ pub fn render_markdown_with_file_links(
     )
 }
 
+/// Renders Markdown content using compact typography suitable for cards, task descriptions,
+/// spec previews, and inspector panels.
+pub fn render_markdown_compact(
+    content: &str,
+    id_prefix: &str,
+    p: &ThemeTokens,
+    text_color: Rgba,
+) -> Div {
+    render_markdown_with_ctx(
+        content,
+        id_prefix,
+        p,
+        text_color,
+        MarkdownRenderCtx {
+            options: MarkdownRenderOptions {
+                compact: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+}
+
 /// Renders Markdown content with full control over selection, clickable inline file links,
 /// block copy feedback, and user-message skill/agent-mention badge highlighting.
 pub fn render_markdown_with_ctx(
@@ -2666,14 +2690,19 @@ pub fn render_markdown_with_ctx(
     ctx: MarkdownRenderCtx<'_>,
 ) -> Div {
     let blocks = parse_markdown_with_options(content, ctx.options);
+    let (gap_px, text_px, line_px) = if ctx.options.compact {
+        (4.0, 12.0, 17.5)
+    } else {
+        (8.0, 13.5, 21.0)
+    };
     let mut col = div()
         .w_full()
         .min_w(px(0.0))
         .flex()
         .flex_col()
-        .gap(px(8.0))
-        .text_size(px(13.5))
-        .line_height(px(21.0))
+        .gap(px(gap_px))
+        .text_size(px(text_px))
+        .line_height(px(line_px))
         .text_color(text_color);
 
     for (idx, block) in blocks.iter().enumerate() {
@@ -2733,18 +2762,27 @@ fn render_block(
 
     match block {
         MarkdownBlock::Heading { level, inlines } => {
-            let (size_px, weight, pt_px) = match level {
-                1 => (18.0, FontWeight::BOLD, 6.0),
-                2 => (16.0, FontWeight::BOLD, 4.0),
-                3 => (14.5, FontWeight::SEMIBOLD, 2.0),
-                _ => (13.5, FontWeight::SEMIBOLD, 1.0),
+            let (size_px, weight, pt_px, lh_extra) = if ctx.options.compact {
+                match level {
+                    1 => (14.5, FontWeight::BOLD, 3.0, 5.5),
+                    2 => (13.5, FontWeight::BOLD, 2.0, 5.0),
+                    3 => (12.5, FontWeight::SEMIBOLD, 1.5, 5.0),
+                    _ => (12.0, FontWeight::SEMIBOLD, 1.0, 5.0),
+                }
+            } else {
+                match level {
+                    1 => (18.0, FontWeight::BOLD, 6.0, 7.0),
+                    2 => (16.0, FontWeight::BOLD, 4.0, 7.0),
+                    3 => (14.5, FontWeight::SEMIBOLD, 2.0, 7.0),
+                    _ => (13.5, FontWeight::SEMIBOLD, 1.0, 7.0),
+                }
             };
             div()
                 .w_full()
                 .min_w(px(0.0))
                 .pt(px(pt_px))
                 .text_size(px(size_px))
-                .line_height(px(size_px + 7.0))
+                .line_height(px(size_px + lh_extra))
                 .font_weight(weight)
                 .text_color(text_color)
                 .child(styled_inlines_with_widgets(
@@ -3444,6 +3482,7 @@ mod tests {
         let opts = MarkdownRenderOptions {
             highlight_skills: true,
             highlight_agent_mentions: true,
+            compact: false,
         };
         let blocks = parse_markdown_with_options(
             "/plan dùng @codex và $tdd nhưng bỏ qua `@agy` `/nope` [link @codex](https://example.com)",

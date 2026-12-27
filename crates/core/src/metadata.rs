@@ -253,6 +253,10 @@ pub fn apply_state_overrides_to_session(
             sess.project_name = workspace_basename(&wt.repo_root);
         }
         sess.worktree = Some(wt.clone());
+    } else if !overrides.session_projects.contains_key(&sess.id)
+        && let Some(repo_root) = infer_repo_root_from_managed_worktree(&sess.workspace_path)
+    {
+        sess.project_name = workspace_basename(repo_root);
     }
 
     if let Some(&completed_override) = overrides.session_completed_at.get(&sess.id) {
@@ -902,8 +906,24 @@ pub fn resolve_root_session_id(sessions: &[Session], session_id: &str) -> Option
     Some(cur.to_string())
 }
 
+/// Infers the parent repository root when `raw_path` points directly to a managed Agent Desk
+/// worktree directory (`<repo_root>/.worktrees/ad-<name>`).
+pub(crate) fn infer_repo_root_from_managed_worktree(raw_path: &str) -> Option<&str> {
+    let trimmed = raw_path.trim().trim_end_matches('/');
+    let marker = format!("/{}/", crate::worktree::WORKTREE_DIR_NAME);
+    let (repo_root, wt_name) = trimmed.rsplit_once(&marker)?;
+    if repo_root.is_empty()
+        || wt_name.contains('/')
+        || !wt_name.starts_with(crate::worktree::WORKTREE_PREFIX)
+    {
+        return None;
+    }
+    Some(repo_root)
+}
+
 /// Returns the path used to associate `sess` with a project: `worktree.repo_root` when isolated
-/// (and not explicitly moved via `session_projects`), otherwise `sess.workspace_path`.
+/// (and not explicitly moved via `session_projects`), otherwise the inferred repo root for a
+/// managed `.worktrees/ad-*` directory, otherwise `sess.workspace_path`.
 pub(crate) fn effective_session_project_path(sess: &Session) -> &str {
     if let Some(wt) = sess.worktree.as_ref()
         && !wt.repo_root.trim().is_empty()
@@ -912,6 +932,9 @@ pub(crate) fn effective_session_project_path(sess: &Session) -> &str {
                 == normalize_project_path(&wt.worktree_path))
     {
         return wt.repo_root.trim();
+    }
+    if let Some(repo_root) = infer_repo_root_from_managed_worktree(&sess.workspace_path) {
+        return repo_root;
     }
     &sess.workspace_path
 }
@@ -2750,7 +2773,7 @@ fn effective_session_project_name(sess: &Session) -> String {
     if !pn.is_empty() {
         pn.to_string()
     } else {
-        workspace_basename(&sess.workspace_path)
+        workspace_basename(effective_session_project_path(sess))
     }
 }
 
@@ -5039,5 +5062,55 @@ mod tests {
         };
         assert!(!session_belongs_to_project(&sess, &proj_a));
         assert!(session_belongs_to_project(&sess, &proj_b));
+    }
+
+    #[test]
+    fn managed_workflow_worktree_without_metadata_groups_under_repo_root() {
+        let proj = Project {
+            id: "p-main".into(),
+            name: "agent-desk-with-rust".into(),
+            path: "/Users/dev/agent-desk-with-rust".into(),
+            ..Project::default()
+        };
+        let mut sess = Session {
+            id: "s-dag-legacy".into(),
+            workspace_path:
+                "/Users/dev/agent-desk-with-rust/.worktrees/ad-wfr-1a2b-5-task-ftask-1a2b".into(),
+            project_name: "ad-wfr-1a2b-5-task-ftask-1a2b".into(),
+            worktree: None,
+            ..Session::default()
+        };
+        assert_eq!(
+            effective_session_project_path(&sess),
+            "/Users/dev/agent-desk-with-rust"
+        );
+        assert!(session_belongs_to_project(&sess, &proj));
+
+        let overrides = StateOverrides::default();
+        apply_state_overrides_to_session(&mut sess, "", &overrides, &HashSet::new());
+        assert_eq!(sess.project_name, "agent-desk-with-rust");
+    }
+
+    #[test]
+    fn managed_workflow_worktree_respects_explicit_project_override() {
+        let mut overrides = StateOverrides::default();
+        overrides.session_projects.insert(
+            "s-dag-moved".into(),
+            SessionProjectOverride {
+                workspace_path: "/tmp/other-repo".into(),
+                project_name: "other-repo".into(),
+            },
+        );
+        let mut sess = Session {
+            id: "s-dag-moved".into(),
+            workspace_path:
+                "/Users/dev/agent-desk-with-rust/.worktrees/ad-wfr-1a2b-5-task-ftask-1a2b".into(),
+            project_name: "ad-wfr-1a2b-5-task-ftask-1a2b".into(),
+            ..Session::default()
+        };
+        apply_state_overrides_to_session(&mut sess, "", &overrides, &HashSet::new());
+        assert_eq!(sess.workspace_path, "/tmp/other-repo");
+        assert_eq!(sess.project_name, "other-repo");
+        assert_eq!(effective_session_project_path(&sess), "/tmp/other-repo");
     }
 }

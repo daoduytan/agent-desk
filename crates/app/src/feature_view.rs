@@ -29,11 +29,12 @@ use crate::feature_state::{
     feature_offline_banner_text, feature_pre_confirm_step, feature_status_label,
     feature_task_status_label, format_dirty_workspace_warning, format_feature_error,
     format_merge_outcome, format_model_label, format_policy_summary, format_progress_summary,
-    format_wave_header, group_tasks_into_waves, is_dag_mode, parallel_running_task_count,
-    swap_task_order, task_row_primary_run_label, toggle_task_dependency,
-    top_bar_feature_indicators,
+    format_task_progress_of, format_wave_header, group_tasks_into_waves, is_dag_mode,
+    parallel_running_task_count, swap_task_order, task_row_primary_run_label,
+    toggle_task_dependency, top_bar_feature_indicators,
 };
 use crate::icons::{IconName, agent_logo, icon};
+use crate::markdown::render_markdown_compact;
 use crate::sidebar_view::{project_color_name, project_icon_name};
 use crate::state::{ChatViewMode, format_relative_time};
 use crate::theme::{ThemeMode, ThemeTokens, label_color_tokens};
@@ -310,6 +311,40 @@ fn progress_bar(percent: u8, tone: FeatureTone, p: &ThemeTokens) -> Div {
         .bg(p.bg_hover)
         .overflow_hidden()
         .child(div().h_full().w(gpui::relative(pct)).bg(fill))
+}
+
+fn task_progress_indicator(
+    done_tasks: usize,
+    total_tasks: usize,
+    percent: u8,
+    p: &ThemeTokens,
+) -> Div {
+    let pct = f32::from(percent.min(100)) / 100.0;
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .flex_shrink_0()
+        .child(icon(IconName::ClipboardCheck, p.text_muted, px(13.0)).flex_shrink_0())
+        .child(
+            div()
+                .w(px(44.0))
+                .h(px(6.0))
+                .rounded_full()
+                .border_1()
+                .border_color(p.border_strong)
+                .bg(p.bg_hover)
+                .overflow_hidden()
+                .child(div().h_full().w(gpui::relative(pct)).bg(p.text_muted)),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(11.0))
+                .line_height(px(14.0))
+                .text_color(p.text_muted)
+                .child(format_task_progress_of(done_tasks, total_tasks)),
+        )
 }
 
 fn dropdown_trigger(
@@ -3115,19 +3150,6 @@ impl AgentDeskView {
                 .items_center()
                 .gap(px(5.0))
                 .flex_shrink_0()
-                .when(view.progress.total_tasks > 0, |el| {
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .font_family("Menlo")
-                            .text_size(px(10.0))
-                            .text_color(p.text_muted)
-                            .child(format!(
-                                "{}/{}",
-                                view.progress.done_tasks, view.progress.total_tasks
-                            )),
-                    )
-                })
                 .child(compact_status_pill(
                     feature_status_label(view.progress.status),
                     tone,
@@ -3183,11 +3205,14 @@ impl AgentDeskView {
                 .child(meta_row);
 
             if view.progress.total_tasks > 0 {
-                card = card.child(div().pt(px(2.0)).w_full().child(progress_bar(
-                    view.progress.percent,
-                    tone,
-                    p,
-                )));
+                card = card.child(div().pt(px(2.0)).w_full().flex().items_center().child(
+                    task_progress_indicator(
+                        view.progress.done_tasks,
+                        view.progress.total_tasks,
+                        view.progress.percent,
+                        p,
+                    ),
+                ));
             }
 
             list = list.child(card);
@@ -3501,10 +3526,6 @@ impl AgentDeskView {
                 div()
                     .px(px(12.0))
                     .py(px(8.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(p.border_hairline)
-                    .bg(p.bg_card)
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -3740,12 +3761,15 @@ impl AgentDeskView {
             .h_full()
             .overflow_y_scroll()
             .track_scroll(&self.feat_detail_scroll)
-            .p(px(18.0))
+            .p(px(16.0))
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(12.0))
             .child(
                 div()
+                    .pb(px(12.0))
+                    .border_b_1()
+                    .border_color(p.border_hairline)
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -3834,10 +3858,19 @@ impl AgentDeskView {
             .when_some(supervisor_banner, |el, banner| {
                 el.child(self.render_supervisor_banner(&banner, p, cx))
             })
-            .child(settings_card)
-            .child(policy_panel)
+            .child(
+                div()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_card)
+                    .flex()
+                    .flex_col()
+                    .child(settings_card)
+                    .child(policy_panel)
+                    .child(req_section),
+            )
             .when_some(eval_card, |el, card| el.child(card))
-            .child(req_section)
             .when(!feature.confirmed, |el| {
                 el.child(self.render_brainstorm_spec_section(view, busy, p, cx))
             })
@@ -4000,18 +4033,17 @@ impl AgentDeskView {
 
         let mut panel = div()
             .px(px(12.0))
-            .py(px(9.0))
-            .rounded(px(8.0))
-            .border_1()
+            .py(px(8.0))
+            .border_t_1()
             .border_color(if dirty {
                 p.accent_primary
             } else {
                 p.border_hairline
             })
-            .bg(p.bg_card)
+            .when(dirty, |el| el.bg(p.bg_raised))
             .flex()
             .flex_col()
-            .gap(px(9.0))
+            .gap(px(8.0))
             .child(
                 div()
                     .flex()
@@ -4948,9 +4980,12 @@ impl AgentDeskView {
                         .border_1()
                         .border_color(p.border_hairline)
                         .bg(p.bg_raised)
-                        .text_size(px(12.0))
-                        .text_color(p.text_primary)
-                        .child(feature.spec_markdown.clone()),
+                        .child(render_markdown_compact(
+                            &feature.spec_markdown,
+                            &format!("feat-spec-{}", feature.id),
+                            p,
+                            p.text_primary,
+                        )),
                 )
             })
             .when(!feature.spec_exported_path.trim().is_empty(), |el| {
@@ -5014,11 +5049,10 @@ impl AgentDeskView {
         }
 
         div()
-            .p(px(12.0))
-            .rounded(px(8.0))
-            .border_1()
+            .px(px(12.0))
+            .py(px(8.0))
+            .border_t_1()
             .border_color(p.border_hairline)
-            .bg(p.bg_card)
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -5057,13 +5091,12 @@ impl AgentDeskView {
                     .child(actions),
             )
             .when(expanded, |el| {
-                el.child(
-                    div()
-                        .text_size(px(12.5))
-                        .line_height(px(18.0))
-                        .text_color(p.text_secondary)
-                        .child(feature.requirement.clone()),
-                )
+                el.child(render_markdown_compact(
+                    &feature.requirement,
+                    &format!("feat-req-{}", feature.id),
+                    p,
+                    p.text_secondary,
+                ))
             })
     }
 
@@ -5107,11 +5140,16 @@ impl AgentDeskView {
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
-                                .child(format!(
-                                    "Tasks ({}/{})",
-                                    view.progress.done_tasks, view.progress.total_tasks
-                                )),
+                                .child("Tasks"),
                         )
+                        .when(view.progress.total_tasks > 0, |el| {
+                            el.child(task_progress_indicator(
+                                view.progress.done_tasks,
+                                view.progress.total_tasks,
+                                view.progress.percent,
+                                p,
+                            ))
+                        })
                         .when(has_dag, |el| {
                             el.child(status_badge("DAG Waves", FeatureTone::Accent, p))
                         })
@@ -5127,37 +5165,50 @@ impl AgentDeskView {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
                         .child(
-                            compact_button(
-                                "feat-tasks-mode-list",
-                                "List",
-                                self.state.features.tasks_view_mode
-                                    == FeatureTasksViewMode::WaveList,
-                                false,
-                                false,
-                                p,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.features.tasks_view_mode =
-                                    FeatureTasksViewMode::WaveList;
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            compact_button(
-                                "feat-tasks-mode-graph",
-                                "Graph",
-                                self.state.features.tasks_view_mode == FeatureTasksViewMode::Graph,
-                                false,
-                                false,
-                                p,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.features.tasks_view_mode = FeatureTasksViewMode::Graph;
-                                this.state.features.sync_dag_canvas();
-                                cx.notify();
-                            })),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .p(px(2.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(p.border_hairline)
+                                .bg(p.bg_raised)
+                                .child(
+                                    segment_chip(
+                                        "feat-tasks-mode-list",
+                                        "List",
+                                        self.state.features.tasks_view_mode
+                                            == FeatureTasksViewMode::WaveList,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.state.features.tasks_view_mode =
+                                                FeatureTasksViewMode::WaveList;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    segment_chip(
+                                        "feat-tasks-mode-graph",
+                                        "Graph",
+                                        self.state.features.tasks_view_mode
+                                            == FeatureTasksViewMode::Graph,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.state.features.tasks_view_mode =
+                                                FeatureTasksViewMode::Graph;
+                                            this.state.features.sync_dag_canvas();
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
                         )
                         .child(
                             compact_button(
@@ -5177,7 +5228,15 @@ impl AgentDeskView {
                 ),
         );
 
-        if let Some(draft) = editor_for_this {
+        let is_graph_view = !feature.tasks.is_empty()
+            && self.state.features.tasks_view_mode == FeatureTasksViewMode::Graph;
+        let editing_task_id = editor_for_this.and_then(|d| d.task_id.as_deref());
+        let editing_inline = !is_graph_view
+            && editing_task_id.is_some_and(|tid| feature.tasks.iter().any(|t| t.id == tid));
+
+        if let Some(draft) = editor_for_this
+            && !editing_inline
+        {
             section = section.child(self.render_task_editor_card(
                 &feature.default_agent,
                 draft.task_id.is_some(),
@@ -5187,9 +5246,7 @@ impl AgentDeskView {
             ));
         }
 
-        if !feature.tasks.is_empty()
-            && self.state.features.tasks_view_mode == FeatureTasksViewMode::Graph
-        {
+        if is_graph_view {
             let locked = busy || is_run_busy;
             return section.child(crate::dag_canvas_view::render_dag_canvas_section(
                 feature,
@@ -5285,6 +5342,16 @@ impl AgentDeskView {
                 let Some(task) = feature.tasks.get(wave_task.task_index) else {
                     continue;
                 };
+                if editing_inline && editing_task_id == Some(task.id.as_str()) {
+                    wave_block = wave_block.child(self.render_task_editor_card(
+                        &feature.default_agent,
+                        true,
+                        busy,
+                        p,
+                        cx,
+                    ));
+                    continue;
+                }
                 let is_checkpoint_task = checkpoint_task_id == Some(task.id.as_str());
                 wave_block = wave_block.child(self.render_task_row(
                     feature,
@@ -5869,13 +5936,12 @@ impl AgentDeskView {
                                         el.child(dep_row)
                                     })
                                     .when(!task.description.trim().is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .text_size(px(12.0))
-                                                .line_height(px(17.0))
-                                                .text_color(p.text_secondary)
-                                                .child(task.description.clone()),
-                                        )
+                                        el.child(render_markdown_compact(
+                                            &task.description,
+                                            &format!("feat-task-desc-{tid}"),
+                                            p,
+                                            p.text_secondary,
+                                        ))
                                     })
                                     .when(!task.last_error.trim().is_empty(), |el| {
                                         el.child(
@@ -6221,12 +6287,12 @@ impl AgentDeskView {
                     }),
             )
             .when(!task.output_summary.trim().is_empty(), |el| {
-                el.child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(p.text_secondary)
-                        .child(task.output_summary.clone()),
-                )
+                el.child(render_markdown_compact(
+                    &task.output_summary,
+                    &format!("feat-task-output-{}", task.id),
+                    p,
+                    p.text_secondary,
+                ))
             });
 
         if is_checkpoint_task {

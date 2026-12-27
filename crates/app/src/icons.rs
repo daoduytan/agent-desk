@@ -108,10 +108,12 @@ pub enum IconName {
     StatusSpinner,
     // Composer stop button ring spinner
     StopRingSpinner,
+    // Feature task progress
+    ClipboardCheck,
 }
 
 impl IconName {
-    pub const ALL: [Self; 73] = [
+    pub const ALL: [Self; 74] = [
         Self::Terminal,
         Self::Settings,
         Self::Search,
@@ -185,6 +187,7 @@ impl IconName {
         Self::Volume2,
         Self::StatusSpinner,
         Self::StopRingSpinner,
+        Self::ClipboardCheck,
     ];
 
     /// Asset path looked up by [`AgentDeskAssets`], e.g. `"icons/terminal.svg"`.
@@ -263,6 +266,7 @@ impl IconName {
             Self::Volume2 => "icons/volume-2.svg",
             Self::StatusSpinner => "icons/status-spinner.svg",
             Self::StopRingSpinner => "icons/stop-ring-spinner.svg",
+            Self::ClipboardCheck => "icons/clipboard-check.svg",
         }
     }
 
@@ -347,6 +351,7 @@ fn icon_bytes(name: IconName) -> &'static [u8] {
         IconName::Volume2 => include_bytes!("../assets/icons/volume-2.svg"),
         IconName::StatusSpinner => include_bytes!("../assets/icons/status-spinner.svg"),
         IconName::StopRingSpinner => include_bytes!("../assets/icons/stop-ring-spinner.svg"),
+        IconName::ClipboardCheck => include_bytes!("../assets/icons/clipboard-check.svg"),
     }
 }
 
