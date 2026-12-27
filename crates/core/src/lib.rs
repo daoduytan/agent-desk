@@ -18,6 +18,7 @@ pub mod extensions;
 pub mod feature;
 pub mod gitdiff;
 pub mod gitforge;
+pub mod gitops;
 pub mod handoff;
 pub mod hooks;
 pub mod hub_reader;
