@@ -1,0 +1,1133 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use super::{GitOpsError, exec, is_protected_branch};
+use crate::gitdiff::parse::{DiffCommitRange, GIT_EMPTY_TREE_HASH};
+
+/// Default number of recent commits requested by the commit log UI.
+pub const DEFAULT_COMMIT_LOG_LIMIT: usize = 20;
+/// Upper bound enforced by [`list_commits`] so responses stay bounded.
+pub const MAX_COMMIT_LOG_LIMIT: usize = 100;
+
+const GIT_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(120);
+const COMMIT_LOG_FORMAT: &str = "%H%x00%h%x00%an%x00%ae%x00%at%x00%aI%x00%s%x00";
+
+/// Force-push flags that safe push operations must never pass to `git push`.
+pub const FORBIDDEN_PUSH_FLAGS: &[&str] = &["--force", "-f", "--force-with-lease"];
+
+/// Branch, commit, pull, and push operations exposed by the Git integration layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitOutcome {
+    pub commit_hash: String,
+    pub short_hash: String,
+    pub branch: Option<String>,
+    pub is_protected_branch: bool,
+    pub message: String,
+}
+
+/// Result of a safe (`--ff-only`) pull.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullOutcome {
+    pub branch: String,
+    pub upstream: String,
+    pub head_oid: String,
+    pub updated: bool,
+    pub is_protected_branch: bool,
+}
+
+/// Result of a safe (never forced) push.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushOutcome {
+    pub branch: String,
+    pub remote: String,
+    pub upstream_ref: String,
+    pub head_oid: String,
+    pub is_protected_branch: bool,
+}
+
+/// Result of committing the index and then pushing it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitAndPushOutcome {
+    pub commit: CommitOutcome,
+    pub push: PushOutcome,
+}
+
+/// One entry in the recent commit log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitLogEntry {
+    pub sha: String,
+    pub short_sha: String,
+    pub subject: String,
+    pub author: String,
+    pub author_email: String,
+    pub timestamp: i64,
+    pub date: String,
+}
+
+/// Commits everything currently staged, requiring a non-blank message and a non-empty index.
+pub fn commit_staged(
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    message: &str,
+) -> Result<CommitOutcome, GitOpsError> {
+    let repo_root = exec::resolve_repo_root(workspace_path, allowed_roots)?;
+    let message = validate_commit_message(message)?;
+    if !has_staged_changes(&repo_root)? {
+        return Err(GitOpsError::NothingToCommit(
+            "no staged changes to commit".to_string(),
+        ));
+    }
+
+    let branch = current_branch(&repo_root)?;
+    let protected = branch.as_deref().is_some_and(is_protected_branch);
+
+    exec::run_git_timeout(&repo_root, &["commit", "-m", message], GIT_WRITE_TIMEOUT).map_err(
+        |err| match err {
+            GitOpsError::CommandFailed(msg)
+                if msg.to_ascii_lowercase().contains("nothing to commit") =>
+            {
+                GitOpsError::NothingToCommit("no staged changes to commit".to_string())
+            }
+            other => other,
+        },
+    )?;
+
+    let commit_hash = exec::run_git_text(&repo_root, &["rev-parse", "HEAD"])?;
+    let short_hash = exec::run_git_text(&repo_root, &["rev-parse", "--short", "HEAD"])?;
+
+    Ok(CommitOutcome {
+        commit_hash,
+        short_hash,
+        branch,
+        is_protected_branch: protected,
+        message: message.to_string(),
+    })
+}
+
+/// Pulls the current branch from its upstream using fast-forward only.
+pub fn pull(
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+) -> Result<PullOutcome, GitOpsError> {
+    let repo_root = exec::resolve_repo_root(workspace_path, allowed_roots)?;
+    let branch = current_branch(&repo_root)?.ok_or_else(|| {
+        GitOpsError::CommandFailed(
+            "cannot pull from detached HEAD; checkout a branch first".to_string(),
+        )
+    })?;
+    if !exec::has_head(&repo_root)? {
+        return Err(GitOpsError::NoUpstream(format!(
+            "branch '{branch}' has no commits or upstream branch configured"
+        )));
+    }
+    let upstream = resolve_upstream(&repo_root, &branch)?.ok_or_else(|| {
+        GitOpsError::NoUpstream(format!(
+            "branch '{branch}' has no upstream branch configured"
+        ))
+    })?;
+
+    let head_before = exec::run_git_text(&repo_root, &["rev-parse", "HEAD"])?;
+    exec::run_git_timeout(
+        &repo_root,
+        &["pull", "--ff-only", "--no-rebase"],
+        GIT_NETWORK_TIMEOUT,
+    )
+    .map_err(map_pull_error)?;
+    let head_after = exec::run_git_text(&repo_root, &["rev-parse", "HEAD"])?;
+
+    Ok(PullOutcome {
+        branch: branch.clone(),
+        upstream: upstream.display,
+        updated: head_after != head_before,
+        head_oid: head_after,
+        is_protected_branch: is_protected_branch(&branch),
+    })
+}
+
+/// Pushes the current branch to its configured upstream without ever forcing.
+pub fn push(
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+) -> Result<PushOutcome, GitOpsError> {
+    let repo_root = exec::resolve_repo_root(workspace_path, allowed_roots)?;
+    let branch = current_branch(&repo_root)?.ok_or_else(|| {
+        GitOpsError::CommandFailed(
+            "cannot push from detached HEAD; checkout a branch first".to_string(),
+        )
+    })?;
+    if !exec::has_head(&repo_root)? {
+        return Err(GitOpsError::NoUpstream(format!(
+            "cannot push: branch '{branch}' has no commits yet"
+        )));
+    }
+    let upstream = resolve_upstream(&repo_root, &branch)?.ok_or_else(|| {
+        GitOpsError::NoUpstream(format!(
+            "branch '{branch}' has no upstream branch configured; set an upstream before pushing"
+        ))
+    })?;
+
+    let head_oid = exec::run_git_text(&repo_root, &["rev-parse", "HEAD"])?;
+    let refspec = format!("HEAD:{}", upstream.merge_ref);
+    let push_args = build_push_args(upstream.remote.as_str(), refspec.as_str());
+    exec::run_git_timeout(&repo_root, &push_args, GIT_NETWORK_TIMEOUT).map_err(map_push_error)?;
+
+    Ok(PushOutcome {
+        branch: branch.clone(),
+        remote: upstream.remote,
+        upstream_ref: upstream.merge_ref,
+        head_oid,
+        is_protected_branch: is_protected_branch(&branch),
+    })
+}
+
+/// Commits staged changes and then pushes the resulting commit.
+pub fn commit_and_push(
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    message: &str,
+) -> Result<CommitAndPushOutcome, GitOpsError> {
+    let commit = commit_staged(workspace_path, allowed_roots, message)?;
+    match push(workspace_path, allowed_roots) {
+        Ok(push) => Ok(CommitAndPushOutcome { commit, push }),
+        Err(err) => Err(with_commit_context(err, &commit)),
+    }
+}
+
+/// Lists up to `limit` recent commits (newest first), including the root commit.
+pub fn list_commits(
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    limit: usize,
+) -> Result<Vec<CommitLogEntry>, GitOpsError> {
+    let repo_root = exec::resolve_repo_root(workspace_path, allowed_roots)?;
+    if limit == 0 || !exec::has_head(&repo_root)? {
+        return Ok(Vec::new());
+    }
+
+    let effective_limit = limit.min(MAX_COMMIT_LOG_LIMIT);
+    let limit_arg = effective_limit.to_string();
+    let format_arg = format!("--format={COMMIT_LOG_FORMAT}");
+    let out = exec::run_git(
+        &repo_root,
+        &[
+            "log",
+            "--no-color",
+            "--no-show-signature",
+            "-n",
+            limit_arg.as_str(),
+            format_arg.as_str(),
+        ],
+    )?;
+    let mut entries = parse_commit_log(&out)?;
+    entries.truncate(effective_limit);
+    Ok(entries)
+}
+
+/// Resolves the diff range that isolates a single commit for the diff viewer.
+pub fn commit_diff_range(
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    commit_ref: &str,
+) -> Result<DiffCommitRange, GitOpsError> {
+    let repo_root = exec::resolve_repo_root(workspace_path, allowed_roots)?;
+    let clean_ref = exec::validate_ref(commit_ref)?;
+
+    let commit_spec = format!("{clean_ref}^{{commit}}");
+    let commit_sha = match exec::try_run_git_text(
+        &repo_root,
+        &["rev-parse", "--verify", "--quiet", commit_spec.as_str()],
+    )? {
+        Some(sha) if !sha.is_empty() => sha,
+        _ => {
+            return Err(GitOpsError::InvalidRef(format!(
+                "unknown commit: {commit_ref}"
+            )));
+        }
+    };
+
+    let parent_spec = format!("{commit_sha}^");
+    let base_ref = match exec::try_run_git_text(
+        &repo_root,
+        &["rev-parse", "--verify", "--quiet", parent_spec.as_str()],
+    )? {
+        Some(parent) if !parent.is_empty() => parent,
+        _ => GIT_EMPTY_TREE_HASH.to_string(),
+    };
+
+    Ok(DiffCommitRange {
+        base_ref,
+        end_ref: commit_sha,
+    })
+}
+
+struct UpstreamTarget {
+    remote: String,
+    merge_ref: String,
+    display: String,
+}
+
+fn build_push_args<'a>(remote: &'a str, refspec: &'a str) -> Vec<&'a str> {
+    let args = vec!["push", remote, refspec];
+    debug_assert!(
+        args.iter().all(|arg| !FORBIDDEN_PUSH_FLAGS.contains(arg)),
+        "safe push must never pass force flags"
+    );
+    args
+}
+
+fn current_branch(repo_root: &Path) -> Result<Option<String>, GitOpsError> {
+    match exec::try_run_git_text(repo_root, &["symbolic-ref", "--quiet", "--short", "HEAD"])? {
+        Some(branch) if !branch.is_empty() => Ok(Some(branch)),
+        _ => Ok(None),
+    }
+}
+
+fn validate_commit_message(message: &str) -> Result<&str, GitOpsError> {
+    if message.contains('\0') {
+        return Err(GitOpsError::CommandFailed(
+            "invalid commit message: contains NUL byte".to_string(),
+        ));
+    }
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return Err(GitOpsError::EmptyCommitMessage(
+            "commit message must not be blank".to_string(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn has_staged_changes(repo_root: &Path) -> Result<bool, GitOpsError> {
+    let out = exec::run_git(repo_root, &["diff", "--cached", "--name-only", "-z"])?;
+    Ok(out.iter().any(|&byte| byte != 0))
+}
+
+fn resolve_upstream(repo_root: &Path, branch: &str) -> Result<Option<UpstreamTarget>, GitOpsError> {
+    let remote_key = format!("branch.{branch}.remote");
+    let merge_key = format!("branch.{branch}.merge");
+    let Some(remote_raw) =
+        exec::try_run_git_text(repo_root, &["config", "--get", remote_key.as_str()])?
+    else {
+        return Ok(None);
+    };
+    let Some(merge_raw) =
+        exec::try_run_git_text(repo_root, &["config", "--get", merge_key.as_str()])?
+    else {
+        return Ok(None);
+    };
+    if remote_raw.is_empty() || merge_raw.is_empty() {
+        return Ok(None);
+    }
+
+    let remote = exec::validate_ref(&remote_raw)?;
+    let merge_ref = exec::validate_ref(&merge_raw)?;
+    let short_name = merge_ref.strip_prefix("refs/heads/").unwrap_or(&merge_ref);
+    let display = if remote == "." {
+        short_name.to_string()
+    } else {
+        format!("{remote}/{short_name}")
+    };
+
+    Ok(Some(UpstreamTarget {
+        remote,
+        merge_ref,
+        display,
+    }))
+}
+
+fn is_fast_forward_violation(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("non-fast-forward")
+        || lower.contains("fetch first")
+        || lower.contains("updates were rejected")
+        || lower.contains("not possible to fast-forward")
+        || lower.contains("cannot fast-forward")
+        || lower.contains("divergent branches")
+}
+
+fn map_push_error(err: GitOpsError) -> GitOpsError {
+    match err {
+        GitOpsError::CommandFailed(message) if is_fast_forward_violation(&message) => {
+            GitOpsError::NonFastForward(format!(
+                "push rejected (non-fast-forward): remote has commits not present locally; run pull --ff-only and retry. {message}"
+            ))
+        }
+        other => other,
+    }
+}
+
+fn map_pull_error(err: GitOpsError) -> GitOpsError {
+    match err {
+        GitOpsError::CommandFailed(message) if is_fast_forward_violation(&message) => {
+            GitOpsError::NonFastForward(format!(
+                "pull rejected (non-fast-forward): local and upstream branches diverged; cannot fast-forward. {message}"
+            ))
+        }
+        other => other,
+    }
+}
+
+fn with_commit_context(err: GitOpsError, commit: &CommitOutcome) -> GitOpsError {
+    let suffix = format!(
+        " (local commit {} was created but not pushed)",
+        commit.short_hash
+    );
+    match err {
+        GitOpsError::CommandFailed(msg) => GitOpsError::CommandFailed(format!("{msg}{suffix}")),
+        GitOpsError::NoUpstream(msg) => GitOpsError::NoUpstream(format!("{msg}{suffix}")),
+        GitOpsError::NonFastForward(msg) => GitOpsError::NonFastForward(format!("{msg}{suffix}")),
+        GitOpsError::Timeout(msg) => GitOpsError::Timeout(format!("{msg}{suffix}")),
+        GitOpsError::SpawnFailed(msg) => GitOpsError::SpawnFailed(format!("{msg}{suffix}")),
+        other => other,
+    }
+}
+
+fn parse_commit_log(raw: &[u8]) -> Result<Vec<CommitLogEntry>, GitOpsError> {
+    let text = String::from_utf8_lossy(raw);
+    let mut tokens = text.split('\0');
+    let mut entries = Vec::new();
+
+    while let Some(sha_raw) = tokens.next() {
+        let sha = sha_raw.trim_start_matches(['\r', '\n']);
+        if sha.is_empty() {
+            break;
+        }
+        let (
+            Some(short_sha),
+            Some(author),
+            Some(author_email),
+            Some(timestamp_raw),
+            Some(date),
+            Some(subject),
+        ) = (
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+        )
+        else {
+            return Err(GitOpsError::Parse(format!(
+                "incomplete commit log record for {sha}"
+            )));
+        };
+        let timestamp = timestamp_raw.trim().parse::<i64>().map_err(|_| {
+            GitOpsError::Parse(format!(
+                "invalid commit timestamp for {sha}: {timestamp_raw:?}"
+            ))
+        })?;
+        entries.push(CommitLogEntry {
+            sha: sha.to_string(),
+            short_sha: short_sha.to_string(),
+            subject: subject.to_string(),
+            author: author.to_string(),
+            author_email: author_email.to_string(),
+            timestamp,
+            date: date.to_string(),
+        });
+    }
+
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gitdiff::parse::{DiffCommitRange, DiffFileStatus, GIT_EMPTY_TREE_HASH};
+    use crate::gitops::exec;
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "agent-desk-gitops-commit-{prefix}-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) -> String {
+        git_ok_env(dir, args, &[])
+    }
+
+    fn git_ok_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> String {
+        let mut cmd = Command::new("git");
+        cmd.arg("-c")
+            .arg("user.name=Test User")
+            .arg("-c")
+            .arg("user.email=test@example.com")
+            .arg("-c")
+            .arg("commit.gpgsign=false")
+            .arg("-c")
+            .arg("core.quotepath=false")
+            .arg("-c")
+            .arg("protocol.file.allow=always")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
+        let output = cmd.output().expect("spawn test git command");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string()
+    }
+
+    fn configure_test_repo(dir: &Path) {
+        git_ok(dir, &["config", "user.name", "Test User"]);
+        git_ok(dir, &["config", "user.email", "test@example.com"]);
+        git_ok(dir, &["config", "commit.gpgsign", "false"]);
+        git_ok(dir, &["config", "core.quotepath", "false"]);
+        git_ok(dir, &["config", "protocol.file.allow", "always"]);
+    }
+
+    fn init_repo(dir: &Path, branch: &str) {
+        fs::create_dir_all(dir).expect("create repo dir");
+        git_ok(dir, &["init", "-b", branch]);
+        configure_test_repo(dir);
+    }
+
+    fn init_bare_remote(dir: &Path, branch: &str) {
+        fs::create_dir_all(dir).expect("create bare remote dir");
+        git_ok(dir, &["init", "--bare", "-b", branch]);
+    }
+
+    fn write_file(dir: &Path, rel: &str, contents: &[u8]) {
+        let full = dir.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(full, contents).expect("write test file");
+    }
+
+    fn seed_remote(temp: &TempDir) -> (PathBuf, PathBuf) {
+        let remote = temp.path().join("remote.git");
+        init_bare_remote(&remote, "main");
+        let seed = temp.path().join("seed");
+        init_repo(&seed, "main");
+        write_file(&seed, "README.md", b"seed\n");
+        git_ok(&seed, &["add", "-A"]);
+        git_ok(&seed, &["commit", "-m", "seed commit"]);
+        let remote_str = remote.to_string_lossy().into_owned();
+        git_ok(&seed, &["remote", "add", "origin", &remote_str]);
+        git_ok(&seed, &["push", "-u", "origin", "main"]);
+        (remote, seed)
+    }
+
+    fn clone_repo(remote: &Path, dest: &Path) {
+        let parent = dest.parent().expect("clone parent");
+        let remote_str = remote.to_string_lossy().into_owned();
+        let dest_str = dest.to_string_lossy().into_owned();
+        git_ok(parent, &["clone", &remote_str, &dest_str]);
+        configure_test_repo(dest);
+    }
+
+    fn commit_file_with_date(
+        dir: &Path,
+        file_name: &str,
+        contents: &str,
+        message: &str,
+        author: &str,
+        email: &str,
+        timestamp: i64,
+    ) -> String {
+        write_file(dir, file_name, contents.as_bytes());
+        git_ok(dir, &["add", "--", file_name]);
+        let name_cfg = format!("user.name={author}");
+        let email_cfg = format!("user.email={email}");
+        let date = format!("{timestamp} +0000");
+        git_ok_env(
+            dir,
+            &[
+                "-c",
+                name_cfg.as_str(),
+                "-c",
+                email_cfg.as_str(),
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                message,
+            ],
+            &[
+                ("GIT_AUTHOR_DATE", date.as_str()),
+                ("GIT_COMMITTER_DATE", date.as_str()),
+            ],
+        );
+        git_ok(dir, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn push_arguments_never_include_force_flags() {
+        let args = build_push_args("origin", "HEAD:refs/heads/main");
+        assert_eq!(args, ["push", "origin", "HEAD:refs/heads/main"]);
+        assert!(FORBIDDEN_PUSH_FLAGS.contains(&"--force"));
+        assert!(FORBIDDEN_PUSH_FLAGS.contains(&"--force-with-lease"));
+        for flag in FORBIDDEN_PUSH_FLAGS {
+            assert!(
+                !args.contains(flag),
+                "force flag {flag} must never be passed"
+            );
+        }
+    }
+
+    #[test]
+    fn commit_staged_rejects_blank_messages_and_empty_index() {
+        let temp = TempDir::new("commit-reject");
+        let repo = temp.path().join("repo");
+        init_repo(&repo, "main");
+        write_file(&repo, "a.txt", b"hello\n");
+        git_ok(&repo, &["add", "a.txt"]);
+
+        for blank in ["", "   ", "\n\t  \n"] {
+            let err = commit_staged(&repo, None, blank).expect_err("blank message rejected");
+            assert!(
+                matches!(err, GitOpsError::EmptyCommitMessage(_)),
+                "unexpected error for {blank:?}: {err:?}"
+            );
+        }
+        assert!(
+            !exec::has_head(&repo).expect("check head"),
+            "no commit created"
+        );
+
+        let initial = commit_staged(&repo, None, "initial").expect("initial commit");
+        let head = git_ok(&repo, &["rev-parse", "HEAD"]);
+        assert_eq!(initial.commit_hash, head);
+
+        let err = commit_staged(&repo, None, "clean index").expect_err("clean index rejected");
+        assert!(matches!(err, GitOpsError::NothingToCommit(_)), "{err:?}");
+        assert_eq!(git_ok(&repo, &["rev-parse", "HEAD"]), head);
+
+        write_file(&repo, "a.txt", b"modified\n");
+        write_file(&repo, "untracked.txt", b"new\n");
+        let err = commit_staged(&repo, None, "unstaged only").expect_err("unstaged rejected");
+        assert!(matches!(err, GitOpsError::NothingToCommit(_)), "{err:?}");
+        assert_eq!(git_ok(&repo, &["rev-parse", "HEAD"]), head);
+
+        git_ok(&repo, &["add", "a.txt"]);
+        let err = commit_staged(&repo, None, "  ").expect_err("blank with staged rejected");
+        assert!(matches!(err, GitOpsError::EmptyCommitMessage(_)), "{err:?}");
+        assert_eq!(git_ok(&repo, &["rev-parse", "HEAD"]), head);
+    }
+
+    #[test]
+    fn commit_staged_commits_index_only_and_reports_branch_metadata() {
+        let temp = TempDir::new("commit-meta");
+        let repo = temp.path().join("repo");
+        init_repo(&repo, "main");
+        write_file(&repo, "a.txt", b"one\n");
+        git_ok(&repo, &["add", "a.txt"]);
+        write_file(&repo, "a.txt", b"one\nunstaged\n");
+        write_file(&repo, "b.txt", b"untracked\n");
+
+        let outcome =
+            commit_staged(&repo, None, "  feat: initial commit  ").expect("commit staged");
+        assert_eq!(outcome.commit_hash, git_ok(&repo, &["rev-parse", "HEAD"]));
+        assert_eq!(
+            outcome.short_hash,
+            git_ok(&repo, &["rev-parse", "--short", "HEAD"])
+        );
+        assert_eq!(outcome.commit_hash.len(), 40);
+        assert!(outcome.commit_hash.starts_with(&outcome.short_hash));
+        assert_eq!(outcome.branch.as_deref(), Some("main"));
+        assert!(outcome.is_protected_branch);
+        assert_eq!(outcome.message, "feat: initial commit");
+
+        let json = serde_json::to_value(&outcome).expect("serialize outcome");
+        assert_eq!(json["commitHash"], outcome.commit_hash.as_str());
+        assert_eq!(json["isProtectedBranch"], true);
+
+        assert_eq!(git_ok(&repo, &["show", "HEAD:a.txt"]), "one");
+        let status = git_ok(&repo, &["status", "--porcelain=v1"]);
+        assert!(status.contains(" M a.txt"), "status: {status:?}");
+        assert!(status.contains("?? b.txt"), "status: {status:?}");
+
+        git_ok(&repo, &["checkout", "-b", "feature/git-ops"]);
+        git_ok(&repo, &["add", "-A"]);
+        let feature = commit_staged(&repo, None, "feat: feature work").expect("feature commit");
+        assert_eq!(feature.branch.as_deref(), Some("feature/git-ops"));
+        assert!(!feature.is_protected_branch);
+
+        git_ok(&repo, &["checkout", "--detach", "HEAD"]);
+        write_file(&repo, "c.txt", b"detached\n");
+        git_ok(&repo, &["add", "c.txt"]);
+        let detached = commit_staged(&repo, None, "detached commit").expect("detached commit");
+        assert_eq!(detached.branch, None);
+        assert!(!detached.is_protected_branch);
+    }
+
+    #[test]
+    fn commit_staged_creates_root_commit_on_unborn_head() {
+        let temp = TempDir::new("commit-root");
+        let repo = temp.path().join("repo");
+        init_repo(&repo, "main");
+        write_file(&repo, "root.txt", b"root\n");
+        git_ok(&repo, &["add", "root.txt"]);
+
+        let outcome = commit_staged(&repo, None, "root commit").expect("root commit");
+        assert_eq!(outcome.branch.as_deref(), Some("main"));
+        assert!(outcome.is_protected_branch);
+        assert_eq!(
+            git_ok(&repo, &["rev-list", "--max-parents=0", "HEAD"]),
+            outcome.commit_hash
+        );
+    }
+
+    #[test]
+    fn pull_fast_forwards_and_rejects_diverged_branch() {
+        let temp = TempDir::new("pull");
+        let (remote, _seed) = seed_remote(&temp);
+        let work = temp.path().join("work");
+        let other = temp.path().join("other");
+        clone_repo(&remote, &work);
+        clone_repo(&remote, &other);
+
+        write_file(&other, "remote.txt", b"remote\n");
+        git_ok(&other, &["add", "-A"]);
+        git_ok(&other, &["commit", "-m", "remote change"]);
+        git_ok(&other, &["push"]);
+        let remote_head = git_ok(&other, &["rev-parse", "HEAD"]);
+
+        let before = git_ok(&work, &["rev-parse", "HEAD"]);
+        let pulled = pull(&work, None).expect("fast-forward pull");
+        assert_eq!(pulled.branch, "main");
+        assert_eq!(pulled.upstream, "origin/main");
+        assert!(pulled.updated);
+        assert_eq!(pulled.head_oid, remote_head);
+        assert!(pulled.is_protected_branch);
+        assert_ne!(pulled.head_oid, before);
+        assert_eq!(git_ok(&work, &["rev-parse", "HEAD"]), remote_head);
+        assert_eq!(
+            fs::read(work.join("remote.txt")).expect("pulled file"),
+            b"remote\n"
+        );
+
+        let up_to_date = pull(&work, None).expect("up-to-date pull");
+        assert!(!up_to_date.updated);
+        assert_eq!(up_to_date.head_oid, remote_head);
+
+        write_file(&work, "local.txt", b"local\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "-m", "local work"]);
+        let local_head = git_ok(&work, &["rev-parse", "HEAD"]);
+
+        write_file(&other, "remote2.txt", b"remote2\n");
+        git_ok(&other, &["add", "-A"]);
+        git_ok(&other, &["commit", "-m", "remote work 2"]);
+        git_ok(&other, &["push"]);
+        let remote_head2 = git_ok(&other, &["rev-parse", "HEAD"]);
+
+        let err = pull(&work, None).expect_err("diverged pull rejected");
+        assert!(matches!(err, GitOpsError::NonFastForward(_)), "{err:?}");
+        let message = err.to_string().to_ascii_lowercase();
+        assert!(message.contains("fast-forward"), "message: {message}");
+        assert_eq!(
+            git_ok(&work, &["rev-parse", "HEAD"]),
+            local_head,
+            "pull must not merge or rebase"
+        );
+        assert_eq!(
+            git_ok(&remote, &["rev-parse", "refs/heads/main"]),
+            remote_head2
+        );
+        assert!(work.join("local.txt").exists());
+    }
+
+    #[test]
+    fn pull_requires_branch_and_upstream() {
+        let temp = TempDir::new("pull-preconditions");
+        let repo = temp.path().join("repo");
+        init_repo(&repo, "main");
+        write_file(&repo, "a.txt", b"a\n");
+        git_ok(&repo, &["add", "-A"]);
+        git_ok(&repo, &["commit", "-m", "initial"]);
+
+        let err = pull(&repo, None).expect_err("no upstream");
+        assert!(matches!(err, GitOpsError::NoUpstream(_)), "{err:?}");
+
+        git_ok(&repo, &["checkout", "--detach", "HEAD"]);
+        let err = pull(&repo, None).expect_err("detached head");
+        assert!(matches!(err, GitOpsError::CommandFailed(_)), "{err:?}");
+        assert!(err.to_string().to_ascii_lowercase().contains("detached"));
+    }
+
+    #[test]
+    fn push_fast_forwards_and_never_forces_diverged_remote() {
+        let temp = TempDir::new("push");
+        let (remote, _seed) = seed_remote(&temp);
+        let work = temp.path().join("work");
+        let other = temp.path().join("other");
+        clone_repo(&remote, &work);
+        clone_repo(&remote, &other);
+
+        write_file(&work, "work.txt", b"work\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "-m", "local work"]);
+        let work_head = git_ok(&work, &["rev-parse", "HEAD"]);
+
+        write_file(&other, "other.txt", b"other\n");
+        git_ok(&other, &["add", "-A"]);
+        git_ok(&other, &["commit", "-m", "remote work"]);
+        git_ok(&other, &["push"]);
+        let other_head = git_ok(&other, &["rev-parse", "HEAD"]);
+
+        let err = push(&work, None).expect_err("diverged push rejected");
+        assert!(matches!(err, GitOpsError::NonFastForward(_)), "{err:?}");
+        let message = err.to_string().to_ascii_lowercase();
+        assert!(message.contains("non-fast-forward"), "message: {message}");
+        assert!(message.contains("pull"), "message: {message}");
+        assert_eq!(
+            git_ok(&remote, &["rev-parse", "refs/heads/main"]),
+            other_head,
+            "remote must never be overwritten by a forced push"
+        );
+        assert_eq!(git_ok(&work, &["rev-parse", "HEAD"]), work_head);
+
+        let fresh = temp.path().join("fresh");
+        clone_repo(&remote, &fresh);
+        write_file(&fresh, "fresh.txt", b"fresh\n");
+        git_ok(&fresh, &["add", "-A"]);
+        git_ok(&fresh, &["commit", "-m", "fast-forward push"]);
+        let fresh_head = git_ok(&fresh, &["rev-parse", "HEAD"]);
+
+        let pushed = push(&fresh, None).expect("fast-forward push");
+        assert_eq!(pushed.branch, "main");
+        assert_eq!(pushed.remote, "origin");
+        assert_eq!(pushed.upstream_ref, "refs/heads/main");
+        assert_eq!(pushed.head_oid, fresh_head);
+        assert!(pushed.is_protected_branch);
+        assert_eq!(
+            git_ok(&remote, &["rev-parse", "refs/heads/main"]),
+            fresh_head
+        );
+
+        git_ok(&fresh, &["checkout", "-b", "feature/x"]);
+        write_file(&fresh, "feature.txt", b"feature\n");
+        git_ok(&fresh, &["add", "-A"]);
+        git_ok(&fresh, &["commit", "-m", "feature push"]);
+        let feature_head = git_ok(&fresh, &["rev-parse", "HEAD"]);
+
+        let err = push(&fresh, None).expect_err("missing upstream");
+        assert!(matches!(err, GitOpsError::NoUpstream(_)), "{err:?}");
+
+        git_ok(&fresh, &["config", "branch.feature/x.remote", "origin"]);
+        git_ok(
+            &fresh,
+            &["config", "branch.feature/x.merge", "refs/heads/feature/x"],
+        );
+        let pushed_feature = push(&fresh, None).expect("feature push");
+        assert_eq!(pushed_feature.branch, "feature/x");
+        assert!(!pushed_feature.is_protected_branch);
+        assert_eq!(pushed_feature.head_oid, feature_head);
+        assert_eq!(
+            git_ok(&remote, &["rev-parse", "refs/heads/feature/x"]),
+            feature_head
+        );
+    }
+
+    #[test]
+    fn commit_and_push_commits_then_pushes_fast_forward() {
+        let temp = TempDir::new("commit-push-ok");
+        let (remote, _seed) = seed_remote(&temp);
+        let work = temp.path().join("work");
+        clone_repo(&remote, &work);
+        write_file(&work, "feature.txt", b"feature\n");
+        git_ok(&work, &["add", "-A"]);
+
+        let outcome = commit_and_push(&work, None, "feat: add feature").expect("commit and push");
+        assert_eq!(
+            outcome.commit.commit_hash,
+            git_ok(&work, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(outcome.commit.branch.as_deref(), Some("main"));
+        assert!(outcome.commit.is_protected_branch);
+        assert_eq!(outcome.push.head_oid, outcome.commit.commit_hash);
+        assert_eq!(outcome.push.remote, "origin");
+        assert!(outcome.push.is_protected_branch);
+        assert_eq!(
+            git_ok(&remote, &["rev-parse", "refs/heads/main"]),
+            outcome.commit.commit_hash
+        );
+        assert_eq!(
+            git_ok(&remote, &["log", "-1", "--format=%s", "refs/heads/main"]),
+            "feat: add feature"
+        );
+    }
+
+    #[test]
+    fn commit_and_push_rejects_when_diverged_without_force_pushing() {
+        let temp = TempDir::new("commit-push-diverge");
+        let (remote, _seed) = seed_remote(&temp);
+        let work = temp.path().join("work");
+        let other = temp.path().join("other");
+        clone_repo(&remote, &work);
+        clone_repo(&remote, &other);
+
+        write_file(&other, "other.txt", b"other\n");
+        git_ok(&other, &["add", "-A"]);
+        git_ok(&other, &["commit", "-m", "remote work"]);
+        git_ok(&other, &["push"]);
+        let remote_head = git_ok(&other, &["rev-parse", "HEAD"]);
+
+        write_file(&work, "work.txt", b"work\n");
+        git_ok(&work, &["add", "-A"]);
+        let head_before = git_ok(&work, &["rev-parse", "HEAD"]);
+
+        let err = commit_and_push(&work, None, "local work commit").expect_err("diverged");
+        assert!(matches!(err, GitOpsError::NonFastForward(_)), "{err:?}");
+        let message = err.to_string();
+        assert!(
+            message.to_ascii_lowercase().contains("non-fast-forward"),
+            "message: {message}"
+        );
+        assert!(message.contains("local commit"), "message: {message}");
+
+        let local_head = git_ok(&work, &["rev-parse", "HEAD"]);
+        assert_ne!(local_head, head_before, "commit is kept locally");
+        assert_eq!(
+            git_ok(&work, &["log", "-1", "--format=%s"]),
+            "local work commit"
+        );
+        assert!(
+            message.contains(&git_ok(&work, &["rev-parse", "--short", "HEAD"])),
+            "error should include local commit hash: {message}"
+        );
+        assert_eq!(
+            git_ok(&remote, &["rev-parse", "refs/heads/main"]),
+            remote_head,
+            "remote must stay untouched"
+        );
+    }
+
+    #[test]
+    fn commit_and_push_rejects_blank_or_empty_index_without_committing() {
+        let temp = TempDir::new("commit-push-reject");
+        let repo = temp.path().join("repo");
+        init_repo(&repo, "main");
+        write_file(&repo, "a.txt", b"a\n");
+        git_ok(&repo, &["add", "-A"]);
+        git_ok(&repo, &["commit", "-m", "initial"]);
+        let head = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        let err = commit_and_push(&repo, None, "nothing staged").expect_err("empty index");
+        assert!(matches!(err, GitOpsError::NothingToCommit(_)), "{err:?}");
+        assert_eq!(git_ok(&repo, &["rev-parse", "HEAD"]), head);
+
+        write_file(&repo, "a.txt", b"changed\n");
+        git_ok(&repo, &["add", "a.txt"]);
+        let err = commit_and_push(&repo, None, "  ").expect_err("blank message");
+        assert!(matches!(err, GitOpsError::EmptyCommitMessage(_)), "{err:?}");
+        assert_eq!(git_ok(&repo, &["rev-parse", "HEAD"]), head);
+    }
+
+    #[test]
+    fn list_commits_returns_recent_commits_including_root_and_respects_limit() {
+        let temp = TempDir::new("log");
+        let repo = temp.path().join("repo");
+        init_repo(&repo, "main");
+        let base = 1_700_000_000i64;
+        let root = commit_file_with_date(
+            &repo,
+            "f1.txt",
+            "1\n",
+            "first root",
+            "Alice",
+            "alice@example.com",
+            base,
+        );
+        let second = commit_file_with_date(
+            &repo,
+            "f2.txt",
+            "2\n",
+            "second change",
+            "Bob",
+            "bob@example.com",
+            base + 60,
+        );
+        let third = commit_file_with_date(
+            &repo,
+            "f3.txt",
+            "3\n",
+            "third | unicode ✓",
+            "Test User",
+            "test@example.com",
+            base + 120,
+        );
+
+        let all = list_commits(&repo, None, 20).expect("list all commits");
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].sha, third);
+        assert_eq!(
+            all[0].short_sha,
+            git_ok(&repo, &["rev-parse", "--short", "HEAD"])
+        );
+        assert_eq!(all[0].subject, "third | unicode ✓");
+        assert_eq!(all[0].author, "Test User");
+        assert_eq!(all[0].author_email, "test@example.com");
+        assert_eq!(all[0].timestamp, base + 120);
+        assert!(
+            all[0].date.starts_with("2023-11-14T22:15:20"),
+            "date: {}",
+            all[0].date
+        );
+        assert_eq!(all[1].sha, second);
+        assert_eq!(all[1].subject, "second change");
+        assert_eq!(all[1].author, "Bob");
+        assert_eq!(all[1].author_email, "bob@example.com");
+        assert_eq!(all[1].timestamp, base + 60);
+        assert_eq!(all[2].sha, root);
+        assert_eq!(all[2].subject, "first root");
+        assert_eq!(
+            all.iter().filter(|entry| entry.sha == root).count(),
+            1,
+            "root commit must be included"
+        );
+
+        let two = list_commits(&repo, None, 2).expect("limit two");
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0].sha, third);
+        assert_eq!(two[1].sha, second);
+
+        let three = list_commits(&repo, None, 3).expect("limit three includes root");
+        assert_eq!(three.len(), 3);
+        assert_eq!(three[2].sha, root);
+
+        assert!(list_commits(&repo, None, 0).expect("zero limit").is_empty());
+
+        let unborn = temp.path().join("unborn");
+        init_repo(&unborn, "main");
+        assert!(
+            list_commits(&unborn, None, 20)
+                .expect("unborn repo has no commits")
+                .is_empty()
+        );
+
+        let plain = temp.path().join("plain");
+        fs::create_dir_all(&plain).expect("create plain dir");
+        let err = list_commits(&plain, None, 20).expect_err("non-git rejected");
+        assert!(matches!(err, GitOpsError::NotGitRepo(_)), "{err:?}");
+    }
+
+    #[test]
+    fn commit_diff_range_isolates_single_commit_including_root() {
+        let temp = TempDir::new("range");
+        let repo = temp.path().join("repo");
+        init_repo(&repo, "main");
+        let base = 1_700_000_000i64;
+        let root = commit_file_with_date(
+            &repo,
+            "root.txt",
+            "root\n",
+            "root commit",
+            "Test User",
+            "test@example.com",
+            base,
+        );
+        let second = commit_file_with_date(
+            &repo,
+            "second.txt",
+            "second\n",
+            "second commit",
+            "Test User",
+            "test@example.com",
+            base + 60,
+        );
+        let third = commit_file_with_date(
+            &repo,
+            "third.txt",
+            "line1\nline2\n",
+            "third commit",
+            "Test User",
+            "test@example.com",
+            base + 120,
+        );
+
+        let range = commit_diff_range(&repo, None, "HEAD").expect("HEAD range");
+        assert_eq!(
+            range,
+            DiffCommitRange {
+                base_ref: second.clone(),
+                end_ref: third.clone(),
+            }
+        );
+        let by_short =
+            commit_diff_range(&repo, None, &third[..7]).expect("short sha resolves to commit");
+        assert_eq!(by_short, range);
+
+        let root_range = commit_diff_range(&repo, None, &root).expect("root range");
+        assert_eq!(
+            root_range,
+            DiffCommitRange {
+                base_ref: GIT_EMPTY_TREE_HASH.to_string(),
+                end_ref: root.clone(),
+            }
+        );
+
+        let file_diff = crate::gitdiff::repo::compute_workspace_file_diff(
+            &repo,
+            None,
+            "third.txt",
+            None,
+            Some(&range),
+        )
+        .expect("diff viewer inspects single commit");
+        assert_eq!(file_diff.path, "third.txt");
+        assert_eq!(file_diff.status, DiffFileStatus::Added);
+        assert_eq!(file_diff.additions, 2);
+        assert!(!file_diff.hunks.is_empty());
+
+        for bad in [
+            "nope-does-not-exist",
+            "--upload-pack=evil",
+            "HEAD extra",
+            "",
+        ] {
+            let err = commit_diff_range(&repo, None, bad).expect_err("invalid ref rejected");
+            assert!(
+                matches!(err, GitOpsError::InvalidRef(_)),
+                "bad ref {bad:?} produced {err:?}"
+            );
+        }
+    }
+}

@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::GitOpsError;
 use crate::gitdiff::repo::{
@@ -25,7 +26,16 @@ pub(crate) fn resolve_repo_root(
 
 /// Runs `git` with `GIT_COMMAND_TIMEOUT`, returning raw stdout bytes on success.
 pub(crate) fn run_git(repo_root: &Path, args: &[&str]) -> Result<Vec<u8>, GitOpsError> {
-    run_git_with_timeout(repo_root, args, GIT_COMMAND_TIMEOUT).map_err(map_git_exec_error)
+    run_git_timeout(repo_root, args, GIT_COMMAND_TIMEOUT)
+}
+
+/// Runs `git` with an explicit timeout, returning raw stdout bytes on success.
+pub(crate) fn run_git_timeout(
+    repo_root: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<u8>, GitOpsError> {
+    run_git_with_timeout(repo_root, args, timeout).map_err(map_git_exec_error)
 }
 
 /// Runs `git` and returns trimmed UTF-8 stdout.
@@ -64,7 +74,6 @@ pub(crate) fn validate_repo_path(
 }
 
 /// Validates a Git revision/ref through the shared ref guard.
-#[allow(dead_code)] // Shared with gitops operations added in follow-up modules.
 pub(crate) fn validate_ref(ref_str: &str) -> Result<String, GitOpsError> {
     match validate_git_ref(ref_str) {
         Ok(clean) => Ok(clean.to_string()),
