@@ -430,6 +430,7 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
         .merge(workflow_routes)
         .merge(crate::feature_routes::build_feature_router())
         .merge(crate::gitforge_routes::build_gitforge_router())
+        .merge(crate::gitops_routes::build_gitops_router())
         .merge(crate::extensions_routes::build_extensions_router())
         .route("/ws", get(ws_upgrade))
         .route_layer(middleware::from_fn_with_state(
@@ -5562,7 +5563,7 @@ async fn resolve_session_with_snapshot(
     Ok((snapshot, session))
 }
 
-async fn resolve_session(
+pub(crate) async fn resolve_session(
     state: &Arc<AppServerState>,
     session_id: &str,
 ) -> Result<Session, ApiError> {
