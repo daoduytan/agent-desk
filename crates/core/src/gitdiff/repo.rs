@@ -1082,6 +1082,96 @@ fn compute_committed_task_summary(
     Ok(summary)
 }
 
+/// Computes a [`SessionDiffSummary`] isolating a single commit range (`base_ref..end_ref`).
+pub fn compute_commit_diff_summary(
+    session_id: &str,
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    range: &DiffCommitRange,
+) -> Result<SessionDiffSummary, CoreError> {
+    let mut summary = SessionDiffSummary {
+        session_id: session_id.to_string(),
+        workspace_path: workspace_path.to_string_lossy().into_owned(),
+        ..SessionDiffSummary::default()
+    };
+
+    let Some(repo_root) = resolve_git_repo_root(workspace_path, allowed_roots)? else {
+        return Ok(summary);
+    };
+
+    summary.is_git_repo = true;
+    summary.repo_root = repo_root.to_string_lossy().into_owned();
+    summary.branch = resolve_git_branch(&repo_root);
+    let has_head = has_git_head(&repo_root)?;
+    let ahead_behind = gitops::read_ahead_behind(&repo_root, has_head);
+    summary.ahead = ahead_behind.ahead;
+    summary.behind = ahead_behind.behind;
+
+    let ns_args = [
+        "diff",
+        "--name-status",
+        "-z",
+        "-M",
+        range.base_ref.as_str(),
+        range.end_ref.as_str(),
+    ];
+    let ns_out = run_git_with_timeout(&repo_root, &ns_args, GIT_COMMAND_TIMEOUT)?;
+    let entries = parse_name_status_z(&ns_out);
+
+    let numstat_args = [
+        "diff",
+        "--numstat",
+        "-z",
+        "-M",
+        range.base_ref.as_str(),
+        range.end_ref.as_str(),
+    ];
+    let numstat_out = run_git_with_timeout(&repo_root, &numstat_args, GIT_COMMAND_TIMEOUT)?;
+    let numstats = parse_numstat_z(&numstat_out);
+
+    let mut files = Vec::with_capacity(entries.len());
+    let mut total_additions: usize = 0;
+    let mut total_deletions: usize = 0;
+
+    for entry in entries {
+        let mut item = DiffFileSummary {
+            path: entry.path.clone(),
+            old_path: entry.old_path,
+            status: entry.status,
+            additions: 0,
+            deletions: 0,
+            is_binary: false,
+            touched_by_task: false,
+            ..DiffFileSummary::default()
+        };
+        if let Some(stat) = numstats.get(&entry.path) {
+            item.additions = stat.additions;
+            item.deletions = stat.deletions;
+            item.is_binary = stat.is_binary;
+        }
+        total_additions = total_additions.saturating_add(item.additions);
+        total_deletions = total_deletions.saturating_add(item.deletions);
+        files.push(item);
+    }
+
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+
+    summary.source = DiffSource::Committed;
+    summary.committed_range = Some(range.clone());
+    summary.has_task_filter = false;
+    summary.total_files = files.len();
+    summary.total_additions = total_additions;
+    summary.total_deletions = total_deletions;
+
+    if files.len() > MAX_DIFF_SUMMARY_FILES {
+        summary.truncated = true;
+        files.truncate(MAX_DIFF_SUMMARY_FILES);
+    }
+    summary.files = files;
+
+    Ok(summary)
+}
+
 fn inspect_untracked_summary(repo_root: &Path, rel_path: &str) -> Result<(usize, bool), CoreError> {
     let (_, abs_path) = validate_repo_file_path(repo_root, rel_path)?;
     let mut file = File::open(&abs_path)?;
