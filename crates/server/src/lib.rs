@@ -6,6 +6,7 @@ mod extensions_routes;
 mod feature_routes;
 pub mod gitforge_bridge;
 mod gitforge_routes;
+mod gitops_routes;
 pub mod hook_bridge;
 pub mod live;
 pub mod ls_poller;

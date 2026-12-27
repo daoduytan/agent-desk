@@ -507,6 +507,7 @@ impl GitHubProvider {
                 deletions: parsed.deletions,
                 is_binary: parsed.is_binary,
                 touched_by_task: false,
+                ..DiffFileSummary::default()
             });
             file_patches.insert(f.filename, parsed);
         }

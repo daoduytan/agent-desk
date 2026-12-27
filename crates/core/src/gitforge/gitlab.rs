@@ -450,6 +450,7 @@ impl GitLabProvider {
                 deletions: parsed.deletions,
                 is_binary: parsed.is_binary,
                 touched_by_task: false,
+                ..DiffFileSummary::default()
             });
             file_patches.insert(path, parsed);
         }

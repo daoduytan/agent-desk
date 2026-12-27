@@ -9,12 +9,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::gitdiff::parse::{
-    BINARY_SNIFF_BYTES, DiffCommitRange, DiffFileStatus, DiffFileSummary, DiffHunk, DiffLine,
-    DiffLineType, DiffSource, FileLineChanges, GIT_EMPTY_TREE_HASH, GitStatusEntry,
+    BINARY_SNIFF_BYTES, DiffCommitRange, DiffFileGroup, DiffFileStatus, DiffFileSummary, DiffHunk,
+    DiffLine, DiffLineType, DiffSource, FileLineChanges, GIT_EMPTY_TREE_HASH, GitStatusEntry,
     MAX_DIFF_FILE_BYTES, MAX_DIFF_FILE_LINES, MAX_DIFF_SUMMARY_FILES, ParsedUnifiedDiff,
     SessionDiffSummary, SessionFileDiff, TaskDiffScope, map_diff_to_line_changes,
     parse_git_status_z, parse_name_status_z, parse_numstat_z, parse_unified_diff_stream,
 };
+use crate::gitops;
 use crate::models::CoreError;
 
 /// Default timeout enforced on every read-only `git` subprocess invocation.
@@ -23,7 +24,7 @@ pub const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STDERR_CAPTURE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
-enum GitExecError {
+pub(crate) enum GitExecError {
     Spawn(String),
     TimedOut(String),
     Failed(String),
@@ -185,6 +186,9 @@ pub fn compute_workspace_diff_summary(
     )?;
     let entries = parse_git_status_z(&status_out);
     let has_head = has_git_head(&repo_root)?;
+    let ahead_behind = gitops::read_ahead_behind(&repo_root, has_head);
+    summary.ahead = ahead_behind.ahead;
+    summary.behind = ahead_behind.behind;
 
     if entries.is_empty() {
         if !touched_rel_set.is_empty() && has_head {
@@ -196,62 +200,122 @@ pub fn compute_workspace_diff_summary(
     summary.source = DiffSource::WorkingTree;
     summary.committed_range = None;
 
-    let numstat_out = if has_head {
-        run_git_with_timeout(
-            &repo_root,
-            &["diff", "--numstat", "-z", "-M", "HEAD"],
-            GIT_COMMAND_TIMEOUT,
-        )?
-    } else {
-        run_git_with_timeout(
+    let has_staged = entries.iter().any(|e| e.staged);
+    let has_unstaged = entries.iter().any(|e| e.unstaged);
+
+    let staged_numstats = if has_staged {
+        let out = run_git_with_timeout(
             &repo_root,
             &["diff", "--cached", "--numstat", "-z", "-M"],
             GIT_COMMAND_TIMEOUT,
-        )?
+        )?;
+        parse_numstat_z(&out)
+    } else {
+        std::collections::HashMap::new()
     };
-    let numstats = parse_numstat_z(&numstat_out);
+
+    let unstaged_numstats = if has_unstaged {
+        let out = run_git_with_timeout(
+            &repo_root,
+            &["diff", "--numstat", "-z", "-M"],
+            GIT_COMMAND_TIMEOUT,
+        )?;
+        parse_numstat_z(&out)
+    } else {
+        std::collections::HashMap::new()
+    };
 
     let mut files = Vec::with_capacity(entries.len());
     let mut total_additions: usize = 0;
     let mut total_deletions: usize = 0;
 
     for entry in entries {
-        let mut item = DiffFileSummary {
-            path: entry.path.clone(),
-            old_path: entry.old_path.clone(),
-            status: entry.status,
-            additions: 0,
-            deletions: 0,
-            is_binary: false,
-            touched_by_task: false,
-        };
+        let touched_by_task = touched_rel_set.contains(&entry.path)
+            || (!entry.old_path.is_empty() && touched_rel_set.contains(&entry.old_path));
 
-        if entry.status == DiffFileStatus::Untracked {
+        if entry.is_untracked() {
+            let mut item = DiffFileSummary {
+                path: entry.path.clone(),
+                old_path: entry.old_path,
+                status: entry.status,
+                group: DiffFileGroup::Untracked,
+                additions: 0,
+                deletions: 0,
+                is_binary: false,
+                touched_by_task,
+            };
             if let Ok((additions, is_binary)) = inspect_untracked_summary(&repo_root, &entry.path) {
                 item.additions = additions;
                 item.is_binary = is_binary;
             }
-        } else if let Some(stat) = numstats.get(&entry.path) {
-            item.additions = stat.additions;
-            item.deletions = stat.deletions;
-            item.is_binary = stat.is_binary;
+            total_additions = total_additions.saturating_add(item.additions);
+            total_deletions = total_deletions.saturating_add(item.deletions);
+            files.push(item);
+            continue;
         }
 
-        if touched_rel_set.contains(&entry.path)
-            || (!entry.old_path.is_empty() && touched_rel_set.contains(&entry.old_path))
-        {
-            item.touched_by_task = true;
+        if entry.staged {
+            let mut item = DiffFileSummary {
+                path: entry.path.clone(),
+                old_path: entry.old_path.clone(),
+                status: entry.status,
+                group: DiffFileGroup::Staged,
+                additions: 0,
+                deletions: 0,
+                is_binary: false,
+                touched_by_task,
+            };
+            if let Some(stat) = staged_numstats.get(&entry.path) {
+                item.additions = stat.additions;
+                item.deletions = stat.deletions;
+                item.is_binary = stat.is_binary;
+            }
+            total_additions = total_additions.saturating_add(item.additions);
+            total_deletions = total_deletions.saturating_add(item.deletions);
+            files.push(item);
         }
 
-        total_additions = total_additions.saturating_add(item.additions);
-        total_deletions = total_deletions.saturating_add(item.deletions);
-        files.push(item);
+        if entry.unstaged {
+            let unstaged_status = if entry.staged
+                && matches!(
+                    entry.status,
+                    DiffFileStatus::Added | DiffFileStatus::Renamed
+                ) {
+                DiffFileStatus::Modified
+            } else {
+                entry.status
+            };
+            let unstaged_old_path = if entry.staged && entry.status == DiffFileStatus::Renamed {
+                String::new()
+            } else {
+                entry.old_path.clone()
+            };
+            let mut item = DiffFileSummary {
+                path: entry.path.clone(),
+                old_path: unstaged_old_path,
+                status: unstaged_status,
+                group: DiffFileGroup::Unstaged,
+                additions: 0,
+                deletions: 0,
+                is_binary: false,
+                touched_by_task,
+            };
+            if let Some(stat) = unstaged_numstats.get(&entry.path) {
+                item.additions = stat.additions;
+                item.deletions = stat.deletions;
+                item.is_binary = stat.is_binary;
+            }
+            total_additions = total_additions.saturating_add(item.additions);
+            total_deletions = total_deletions.saturating_add(item.deletions);
+            files.push(item);
+        }
     }
 
     files.sort_by(|a, b| {
         b.touched_by_task
             .cmp(&a.touched_by_task)
             .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| diff_group_sort_rank(a.group).cmp(&diff_group_sort_rank(b.group)))
     });
 
     summary.has_task_filter = files.iter().any(|f| f.touched_by_task);
@@ -268,6 +332,14 @@ pub fn compute_workspace_diff_summary(
     Ok(summary)
 }
 
+fn diff_group_sort_rank(group: DiffFileGroup) -> u8 {
+    match group {
+        DiffFileGroup::Staged => 0,
+        DiffFileGroup::Unstaged => 1,
+        DiffFileGroup::Untracked => 2,
+    }
+}
+
 /// Computes the lazy-loaded parsed unified diff (or synthesized untracked/unborn added diff)
 /// for a single repository-relative path in either working-tree or committed mode.
 pub fn compute_workspace_file_diff(
@@ -276,6 +348,29 @@ pub fn compute_workspace_file_diff(
     rel_path: &str,
     old_path: Option<&str>,
     committed_range: Option<&DiffCommitRange>,
+) -> Result<SessionFileDiff, CoreError> {
+    compute_workspace_file_diff_for_group(
+        workspace_path,
+        allowed_roots,
+        rel_path,
+        old_path,
+        committed_range,
+        None,
+    )
+}
+
+/// Computes the lazy-loaded parsed unified diff for a single repository-relative path,
+/// optionally scoped to a specific working-tree [`DiffFileGroup`].
+///
+/// Passing `group = None` preserves the existing combined working-tree default (`HEAD` vs
+/// working tree, or `--cached` when `HEAD` is unborn).
+pub fn compute_workspace_file_diff_for_group(
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    rel_path: &str,
+    old_path: Option<&str>,
+    committed_range: Option<&DiffCommitRange>,
+    group: Option<DiffFileGroup>,
 ) -> Result<SessionFileDiff, CoreError> {
     let repo_root = resolve_git_repo_root(workspace_path, allowed_roots)?;
     let Some(repo_root) = repo_root else {
@@ -376,6 +471,96 @@ pub fn compute_workspace_file_diff(
         .ok_or_else(|| CoreError::Git(format!("diff file not found: {clean_rel}")))?;
 
     let has_head = has_git_head(&repo_root)?;
+
+    match group {
+        Some(DiffFileGroup::Untracked) => {
+            if !target_entry.is_untracked() {
+                return Err(CoreError::Git(format!(
+                    "diff file is not untracked: {clean_rel}"
+                )));
+            }
+            return read_file_as_added_diff(&clean_rel, &abs_path, target_entry);
+        }
+        Some(DiffFileGroup::Staged) => {
+            if !target_entry.staged {
+                return Err(CoreError::Git(format!(
+                    "diff file is not staged: {clean_rel}"
+                )));
+            }
+            let validated_entry_old = if !target_entry.old_path.is_empty() {
+                Some(validate_repo_file_path(&repo_root, &target_entry.old_path)?.0)
+            } else {
+                clean_old
+            };
+            let mut diff_args: Vec<&str> = vec![
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                "-M",
+                "--cached",
+                "--",
+            ];
+            if target_entry.status == DiffFileStatus::Renamed
+                && let Some(ref old) = validated_entry_old
+            {
+                diff_args.push(old.as_str());
+                diff_args.push(clean_rel.as_str());
+            } else {
+                diff_args.push(clean_rel.as_str());
+            }
+            let parsed = run_and_parse_unified_diff(&repo_root, &diff_args, GIT_COMMAND_TIMEOUT)?;
+            return Ok(SessionFileDiff {
+                path: clean_rel,
+                old_path: if target_entry.status == DiffFileStatus::Renamed {
+                    validated_entry_old.unwrap_or_default()
+                } else {
+                    target_entry.old_path.clone()
+                },
+                status: target_entry.status,
+                is_binary: parsed.is_binary,
+                truncated: parsed.truncated,
+                additions: parsed.additions,
+                deletions: parsed.deletions,
+                hunks: parsed.hunks,
+            });
+        }
+        Some(DiffFileGroup::Unstaged) => {
+            if !target_entry.unstaged {
+                return Err(CoreError::Git(format!(
+                    "diff file is not unstaged: {clean_rel}"
+                )));
+            }
+            let diff_args: Vec<&str> = vec![
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                "-M",
+                "--",
+                clean_rel.as_str(),
+            ];
+            let parsed = run_and_parse_unified_diff(&repo_root, &diff_args, GIT_COMMAND_TIMEOUT)?;
+            let unstaged_status = if target_entry.staged
+                && matches!(
+                    target_entry.status,
+                    DiffFileStatus::Added | DiffFileStatus::Renamed
+                ) {
+                DiffFileStatus::Modified
+            } else {
+                target_entry.status
+            };
+            return Ok(SessionFileDiff {
+                path: clean_rel,
+                old_path: String::new(),
+                status: unstaged_status,
+                is_binary: parsed.is_binary,
+                truncated: parsed.truncated,
+                additions: parsed.additions,
+                deletions: parsed.deletions,
+                hunks: parsed.hunks,
+            });
+        }
+        None => {}
+    }
 
     if target_entry.status == DiffFileStatus::Untracked
         || (!has_head
@@ -540,7 +725,7 @@ fn existing_ancestor_within_root(resolved_repo_root: &Path, joined: &Path) -> bo
     false
 }
 
-fn validate_git_ref(ref_str: &str) -> Result<&str, CoreError> {
+pub(crate) fn validate_git_ref(ref_str: &str) -> Result<&str, CoreError> {
     let trimmed = ref_str.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('-')
@@ -669,7 +854,7 @@ fn resolve_git_branch(repo_root: &Path) -> String {
     String::new()
 }
 
-fn has_git_head(repo_root: &Path) -> Result<bool, CoreError> {
+pub(crate) fn has_git_head(repo_root: &Path) -> Result<bool, CoreError> {
     match run_git_with_timeout(
         repo_root,
         &["rev-parse", "--verify", "HEAD"],
@@ -863,6 +1048,7 @@ fn compute_committed_task_summary(
             deletions: 0,
             is_binary: false,
             touched_by_task: true,
+            ..DiffFileSummary::default()
         };
         if let Some(stat) = numstats.get(&entry.path) {
             item.additions = stat.additions;
@@ -882,6 +1068,96 @@ fn compute_committed_task_summary(
 
     summary.source = DiffSource::Committed;
     summary.committed_range = Some(range);
+    summary.has_task_filter = false;
+    summary.total_files = files.len();
+    summary.total_additions = total_additions;
+    summary.total_deletions = total_deletions;
+
+    if files.len() > MAX_DIFF_SUMMARY_FILES {
+        summary.truncated = true;
+        files.truncate(MAX_DIFF_SUMMARY_FILES);
+    }
+    summary.files = files;
+
+    Ok(summary)
+}
+
+/// Computes a [`SessionDiffSummary`] isolating a single commit range (`base_ref..end_ref`).
+pub fn compute_commit_diff_summary(
+    session_id: &str,
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    range: &DiffCommitRange,
+) -> Result<SessionDiffSummary, CoreError> {
+    let mut summary = SessionDiffSummary {
+        session_id: session_id.to_string(),
+        workspace_path: workspace_path.to_string_lossy().into_owned(),
+        ..SessionDiffSummary::default()
+    };
+
+    let Some(repo_root) = resolve_git_repo_root(workspace_path, allowed_roots)? else {
+        return Ok(summary);
+    };
+
+    summary.is_git_repo = true;
+    summary.repo_root = repo_root.to_string_lossy().into_owned();
+    summary.branch = resolve_git_branch(&repo_root);
+    let has_head = has_git_head(&repo_root)?;
+    let ahead_behind = gitops::read_ahead_behind(&repo_root, has_head);
+    summary.ahead = ahead_behind.ahead;
+    summary.behind = ahead_behind.behind;
+
+    let ns_args = [
+        "diff",
+        "--name-status",
+        "-z",
+        "-M",
+        range.base_ref.as_str(),
+        range.end_ref.as_str(),
+    ];
+    let ns_out = run_git_with_timeout(&repo_root, &ns_args, GIT_COMMAND_TIMEOUT)?;
+    let entries = parse_name_status_z(&ns_out);
+
+    let numstat_args = [
+        "diff",
+        "--numstat",
+        "-z",
+        "-M",
+        range.base_ref.as_str(),
+        range.end_ref.as_str(),
+    ];
+    let numstat_out = run_git_with_timeout(&repo_root, &numstat_args, GIT_COMMAND_TIMEOUT)?;
+    let numstats = parse_numstat_z(&numstat_out);
+
+    let mut files = Vec::with_capacity(entries.len());
+    let mut total_additions: usize = 0;
+    let mut total_deletions: usize = 0;
+
+    for entry in entries {
+        let mut item = DiffFileSummary {
+            path: entry.path.clone(),
+            old_path: entry.old_path,
+            status: entry.status,
+            additions: 0,
+            deletions: 0,
+            is_binary: false,
+            touched_by_task: false,
+            ..DiffFileSummary::default()
+        };
+        if let Some(stat) = numstats.get(&entry.path) {
+            item.additions = stat.additions;
+            item.deletions = stat.deletions;
+            item.is_binary = stat.is_binary;
+        }
+        total_additions = total_additions.saturating_add(item.additions);
+        total_deletions = total_deletions.saturating_add(item.deletions);
+        files.push(item);
+    }
+
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+
+    summary.source = DiffSource::Committed;
+    summary.committed_range = Some(range.clone());
     summary.has_task_filter = false;
     summary.total_files = files.len();
     summary.total_additions = total_additions;
@@ -1061,7 +1337,7 @@ fn read_all_bounded<R: Read>(mut reader: R, max_capture: usize) -> Vec<u8> {
     captured
 }
 
-fn run_git_with_timeout(
+pub(crate) fn run_git_with_timeout(
     dir: &Path,
     args: &[&str],
     timeout: Duration,
@@ -1603,7 +1879,7 @@ mod tests {
         assert_eq!(summary.source, DiffSource::WorkingTree);
         assert!(summary.committed_range.is_none());
         assert!(summary.has_task_filter);
-        assert_eq!(summary.total_files, 7);
+        assert_eq!(summary.total_files, 8);
 
         // Touched files come first, sorted by path ASC: mod.txt, notes.txt.
         assert_eq!(summary.files[0].path, "mod.txt");
@@ -1637,11 +1913,20 @@ mod tests {
         let renamed = summary
             .files
             .iter()
-            .find(|f| f.path == "new_name.txt")
-            .expect("renamed");
+            .find(|f| f.path == "new_name.txt" && f.group == DiffFileGroup::Staged)
+            .expect("staged renamed");
         assert_eq!(renamed.status, DiffFileStatus::Renamed);
         assert_eq!(renamed.old_path, "old_name.txt");
-        assert_eq!(renamed.additions, 1);
+        assert_eq!(renamed.additions, 0);
+
+        let renamed_unstaged = summary
+            .files
+            .iter()
+            .find(|f| f.path == "new_name.txt" && f.group == DiffFileGroup::Unstaged)
+            .expect("unstaged edit on renamed file");
+        assert_eq!(renamed_unstaged.status, DiffFileStatus::Modified);
+        assert_eq!(renamed_unstaged.old_path, "");
+        assert_eq!(renamed_unstaged.additions, 1);
 
         let bin = summary
             .files
@@ -2014,5 +2299,264 @@ mod tests {
                 other => panic!("expected CoreError::Git for {bad:?}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn compute_workspace_diff_summary_groups_staged_unstaged_partial_and_untracked() {
+        let outer = TempDirGuard::new("groups");
+        let repo_dir = outer.path().join("repo");
+        init_repo(&repo_dir);
+
+        write_file_rel(&repo_dir, "partial.txt", b"base 1\nbase 2\nbase 3\n");
+        write_file_rel(&repo_dir, "staged_only.txt", b"s1\ns2\n");
+        write_file_rel(&repo_dir, "unstaged_only.txt", b"u1\nu2\n");
+        git_in(&repo_dir, &["add", "."]);
+        git_in(&repo_dir, &["commit", "-m", "baseline"]);
+
+        // Staged-only edit
+        write_file_rel(&repo_dir, "staged_only.txt", b"s1\ns2-staged\n");
+        git_in(&repo_dir, &["add", "staged_only.txt"]);
+
+        // Unstaged-only edit
+        write_file_rel(&repo_dir, "unstaged_only.txt", b"u1\nu2-unstaged\n");
+
+        // Partially staged (MM): stage line 1 edit, then edit line 3 without staging
+        write_file_rel(&repo_dir, "partial.txt", b"base 1-staged\nbase 2\nbase 3\n");
+        git_in(&repo_dir, &["add", "partial.txt"]);
+        write_file_rel(
+            &repo_dir,
+            "partial.txt",
+            b"base 1-staged\nbase 2\nbase 3-unstaged\nbase 4-unstaged\n",
+        );
+
+        // Staged add + unstaged modification (AM)
+        write_file_rel(&repo_dir, "new_am.txt", b"added\n");
+        git_in(&repo_dir, &["add", "new_am.txt"]);
+        write_file_rel(&repo_dir, "new_am.txt", b"added\nmodified-unstaged\n");
+
+        // Untracked file
+        write_file_rel(&repo_dir, "untracked.txt", b"hello\n");
+
+        let summary = compute_workspace_diff_summary(
+            "sess-groups",
+            &repo_dir,
+            None,
+            &TaskDiffScope::default(),
+        )
+        .expect("grouped summary");
+
+        // No upstream configured -> ahead/behind default to 0.
+        assert_eq!(summary.ahead, 0);
+        assert_eq!(summary.behind, 0);
+        assert_eq!(summary.source, DiffSource::WorkingTree);
+
+        // Expected entries: new_am(S,U), partial(S,U), staged_only(S), unstaged_only(U), untracked(?) = 7.
+        assert_eq!(summary.total_files, 7);
+
+        let partial_entries: Vec<_> = summary
+            .files
+            .iter()
+            .filter(|f| f.path == "partial.txt")
+            .collect();
+        assert_eq!(partial_entries.len(), 2);
+        assert_eq!(partial_entries[0].group, DiffFileGroup::Staged);
+        assert_eq!(partial_entries[0].status, DiffFileStatus::Modified);
+        assert_eq!(partial_entries[0].additions, 1);
+        assert_eq!(partial_entries[0].deletions, 1);
+        assert_eq!(partial_entries[1].group, DiffFileGroup::Unstaged);
+        assert_eq!(partial_entries[1].status, DiffFileStatus::Modified);
+        assert_eq!(partial_entries[1].additions, 2);
+        assert_eq!(partial_entries[1].deletions, 1);
+
+        let am_entries: Vec<_> = summary
+            .files
+            .iter()
+            .filter(|f| f.path == "new_am.txt")
+            .collect();
+        assert_eq!(am_entries.len(), 2);
+        assert_eq!(am_entries[0].group, DiffFileGroup::Staged);
+        assert_eq!(am_entries[0].status, DiffFileStatus::Added);
+        assert_eq!(am_entries[0].additions, 1);
+        assert_eq!(am_entries[1].group, DiffFileGroup::Unstaged);
+        assert_eq!(am_entries[1].status, DiffFileStatus::Modified);
+        assert_eq!(am_entries[1].additions, 1);
+
+        let staged_only = summary
+            .files
+            .iter()
+            .find(|f| f.path == "staged_only.txt")
+            .expect("staged_only");
+        assert_eq!(staged_only.group, DiffFileGroup::Staged);
+
+        let unstaged_only = summary
+            .files
+            .iter()
+            .find(|f| f.path == "unstaged_only.txt")
+            .expect("unstaged_only");
+        assert_eq!(unstaged_only.group, DiffFileGroup::Unstaged);
+
+        let untracked = summary
+            .files
+            .iter()
+            .find(|f| f.path == "untracked.txt")
+            .expect("untracked");
+        assert_eq!(untracked.group, DiffFileGroup::Untracked);
+        assert_eq!(untracked.status, DiffFileStatus::Untracked);
+
+        // Staged diff for partial.txt contains only line 1 change.
+        let staged_diff = compute_workspace_file_diff_for_group(
+            &repo_dir,
+            None,
+            "partial.txt",
+            None,
+            None,
+            Some(DiffFileGroup::Staged),
+        )
+        .expect("staged partial diff");
+        assert_eq!(staged_diff.additions, 1);
+        assert_eq!(staged_diff.deletions, 1);
+        assert!(
+            staged_diff.hunks[0]
+                .lines
+                .iter()
+                .any(|l| l.line_type == DiffLineType::Add && l.content == "base 1-staged")
+        );
+        assert!(
+            !staged_diff.hunks[0]
+                .lines
+                .iter()
+                .any(|l| l.content == "base 3-unstaged")
+        );
+
+        // Unstaged diff for partial.txt contains only line 3-4 changes.
+        let unstaged_diff = compute_workspace_file_diff_for_group(
+            &repo_dir,
+            None,
+            "partial.txt",
+            None,
+            None,
+            Some(DiffFileGroup::Unstaged),
+        )
+        .expect("unstaged partial diff");
+        assert_eq!(unstaged_diff.additions, 2);
+        assert_eq!(unstaged_diff.deletions, 1);
+        assert!(
+            unstaged_diff.hunks[0]
+                .lines
+                .iter()
+                .any(|l| l.line_type == DiffLineType::Add && l.content == "base 3-unstaged")
+        );
+        assert!(
+            !unstaged_diff.hunks[0]
+                .lines
+                .iter()
+                .any(|l| l.line_type == DiffLineType::Add && l.content == "base 1-staged")
+        );
+
+        // Default compute_workspace_file_diff preserves combined HEAD vs working-tree diff.
+        let combined_diff = compute_workspace_file_diff(&repo_dir, None, "partial.txt", None, None)
+            .expect("combined partial diff");
+        assert_eq!(combined_diff.additions, 3);
+        assert_eq!(combined_diff.deletions, 2);
+
+        // Untracked group diff works and rejects tracked files.
+        let untracked_diff = compute_workspace_file_diff_for_group(
+            &repo_dir,
+            None,
+            "untracked.txt",
+            None,
+            None,
+            Some(DiffFileGroup::Untracked),
+        )
+        .expect("untracked group diff");
+        assert_eq!(untracked_diff.status, DiffFileStatus::Untracked);
+        assert_eq!(untracked_diff.additions, 1);
+
+        assert!(
+            compute_workspace_file_diff_for_group(
+                &repo_dir,
+                None,
+                "staged_only.txt",
+                None,
+                None,
+                Some(DiffFileGroup::Unstaged),
+            )
+            .is_err()
+        );
+        assert!(
+            compute_workspace_file_diff_for_group(
+                &repo_dir,
+                None,
+                "unstaged_only.txt",
+                None,
+                None,
+                Some(DiffFileGroup::Staged),
+            )
+            .is_err()
+        );
+        assert!(
+            compute_workspace_file_diff_for_group(
+                &repo_dir,
+                None,
+                "partial.txt",
+                None,
+                None,
+                Some(DiffFileGroup::Untracked),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn compute_workspace_diff_summary_populates_ahead_behind_counts() {
+        let outer = TempDirGuard::new("ahead-behind");
+        let remote = outer.path().join("remote.git");
+        fs::create_dir_all(&remote).expect("create remote dir");
+        git_in(&remote, &["init", "--bare", "-b", "main"]);
+
+        let seed = outer.path().join("seed");
+        init_repo(&seed);
+        write_file_rel(&seed, "seed.txt", b"seed\n");
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "seed"]);
+        let remote_str = remote.to_string_lossy().into_owned();
+        git_in(&seed, &["remote", "add", "origin", &remote_str]);
+        git_in(&seed, &["push", "-u", "origin", "main"]);
+
+        let work = outer.path().join("work");
+        let other = outer.path().join("other");
+        git_in(
+            outer.path(),
+            &["clone", &remote_str, &work.to_string_lossy()],
+        );
+        git_in(
+            outer.path(),
+            &["clone", &remote_str, &other.to_string_lossy()],
+        );
+
+        write_file_rel(&work, "ahead.txt", b"ahead\n");
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-m", "ahead commit"]);
+
+        let ahead_summary =
+            compute_workspace_diff_summary("sess-ahead", &work, None, &TaskDiffScope::default())
+                .expect("ahead summary");
+        assert_eq!(ahead_summary.ahead, 1);
+        assert_eq!(ahead_summary.behind, 0);
+
+        write_file_rel(&other, "behind1.txt", b"b1\n");
+        git_in(&other, &["add", "."]);
+        git_in(&other, &["commit", "-m", "behind 1"]);
+        write_file_rel(&other, "behind2.txt", b"b2\n");
+        git_in(&other, &["add", "."]);
+        git_in(&other, &["commit", "-m", "behind 2"]);
+        git_in(&other, &["push"]);
+        git_in(&work, &["fetch"]);
+
+        let diverged_summary =
+            compute_workspace_diff_summary("sess-div", &work, None, &TaskDiffScope::default())
+                .expect("diverged summary");
+        assert_eq!(diverged_summary.ahead, 1);
+        assert_eq!(diverged_summary.behind, 2);
     }
 }

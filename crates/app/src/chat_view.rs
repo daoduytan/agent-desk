@@ -3529,7 +3529,46 @@ impl AgentDeskView {
                                     .text_color(p.text_secondary)
                                     .child(wt.worktree_branch.clone()),
                             );
+                        let wt_for_pr = wt.clone();
+                        let session_title_for_pr = sess.title.clone();
+                        let create_pr_btn = div()
+                            .id("chat-header-create-pr-btn")
+                            .flex_shrink_0()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_raised)
+                            .hover(|s| s.bg(p.bg_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                icon(IconName::GitPullRequest, p.accent_primary, px(11.0))
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .child("Create PR/MR"),
+                            )
+                            .on_click(cx.listener(move |this, _e, _w, cx| {
+                                this.open_create_pr_from_worktree_session(
+                                    wt_for_pr.clone(),
+                                    session_title_for_pr.clone(),
+                                    cx,
+                                );
+                            }));
                         el.child(crate::ui_kit::with_tooltip(badge, tooltip, p))
+                            .child(crate::ui_kit::with_tooltip(
+                                create_pr_btn,
+                                "Open Pull Requests view prefilled with this worktree branch",
+                                p,
+                            ))
                     })
             };
 
