@@ -223,6 +223,7 @@ pub enum DiffRow {
     },
     HunkHeader {
         path: String,
+        hunk_idx: usize,
         header: String,
     },
     DiffLine {
@@ -615,6 +616,7 @@ pub enum ActiveModal {
     GitForgeAccounts,
     GitForgeMergeConfirm,
     GitForgeCherryPick,
+    GitDiscardConfirm,
     VoiceSettings,
     Scripts,
 }
@@ -5400,6 +5402,7 @@ impl WorkspaceState {
                     for (hunk_idx, hunk) in patch.hunks.iter().enumerate() {
                         rows.push(DiffRow::HunkHeader {
                             path: file.path.clone(),
+                            hunk_idx,
                             header: hunk.header.clone(),
                         });
                         for line_idx in 0..hunk.lines.len() {
@@ -10656,6 +10659,7 @@ mod tests {
                 },
                 DiffRow::HunkHeader {
                     path: "src/hunked.rs".into(),
+                    hunk_idx: 0,
                     header: "@@ -1,2 +1,3 @@".into(),
                 },
                 DiffRow::DiffLine {
@@ -12409,7 +12413,7 @@ mod tests {
             let expanded_rows = state.build_diff_rows();
             assert!(expanded_rows.iter().any(|row| matches!(
                 row,
-                DiffRow::HunkHeader { path, header }
+                DiffRow::HunkHeader { path, header, .. }
                     if path == "src/lib.rs" && header.starts_with("@@ ")
             )));
 
@@ -12574,7 +12578,7 @@ mod tests {
             }));
             assert!(rows.iter().any(|row| matches!(
                 row,
-                DiffRow::HunkHeader { path, header }
+                DiffRow::HunkHeader { path, header, .. }
                     if path == "src/app.rs" && header.starts_with("@@ ")
             )));
 

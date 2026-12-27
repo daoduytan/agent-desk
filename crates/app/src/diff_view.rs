@@ -4,12 +4,13 @@
 //! `diff_renamed_ink`) exclusively, with Lucide SVG icons and English copy
 //! aligned to `../agent-manager/web/src/components/chat/DiffPanel.tsx`.
 
-use agent_desk_core::gitdiff::{DiffFileStatus, DiffLineType, DiffSource};
+use agent_desk_core::gitdiff::{DiffFileGroup, DiffFileStatus, DiffLineType, DiffSource};
 use gpui::{
-    AnyElement, Context, Div, Entity, FontWeight, Rgba, SharedString, Styled, div, list,
+    AnyElement, Context, Div, Entity, FontWeight, Rgba, SharedString, Stateful, Styled, div, list,
     prelude::*, px,
 };
 
+use crate::git_workbench_state::DiscardTarget;
 use crate::icons::{IconName, icon};
 use crate::project_manager_state::ProjectManagerState;
 use crate::state::{DiffFilter, DiffRow, WorkspaceState};
@@ -30,6 +31,78 @@ pub fn diff_status_badge_tokens(status: &DiffFileStatus, p: &ThemeTokens) -> (&'
         DiffFileStatus::Renamed => ("R", p.diff_renamed_ink),
         DiffFileStatus::Untracked => ("?", p.text_muted),
     }
+}
+
+/// Formats ahead/behind counts as `↑n ↓m` when either count is non-zero.
+pub fn format_ahead_behind_badge(ahead: u32, behind: u32) -> Option<String> {
+    if ahead == 0 && behind == 0 {
+        None
+    } else {
+        Some(format!("↑{ahead} ↓{behind}"))
+    }
+}
+
+/// Accent ink color for a working-tree [`DiffFileGroup`] header.
+pub fn diff_group_accent_color(group: DiffFileGroup, p: &ThemeTokens) -> Rgba {
+    match group {
+        DiffFileGroup::Staged => p.diff_add_ink,
+        DiffFileGroup::Unstaged => p.accent_amber_ink,
+        DiffFileGroup::Untracked => p.text_muted,
+    }
+}
+
+/// Which staging/discard actions should be displayed for a file/hunk in `source` & `group`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiffGroupActions {
+    pub can_stage: bool,
+    pub can_unstage: bool,
+    pub can_discard: bool,
+    pub is_untracked_delete: bool,
+}
+
+/// Computes available file-level staging/discard actions for a diff entry.
+pub fn file_group_actions(source: DiffSource, group: DiffFileGroup) -> DiffGroupActions {
+    if source != DiffSource::WorkingTree {
+        return DiffGroupActions {
+            can_stage: false,
+            can_unstage: false,
+            can_discard: false,
+            is_untracked_delete: false,
+        };
+    }
+    match group {
+        DiffFileGroup::Staged => DiffGroupActions {
+            can_stage: false,
+            can_unstage: true,
+            can_discard: false,
+            is_untracked_delete: false,
+        },
+        DiffFileGroup::Unstaged => DiffGroupActions {
+            can_stage: true,
+            can_unstage: false,
+            can_discard: true,
+            is_untracked_delete: false,
+        },
+        DiffFileGroup::Untracked => DiffGroupActions {
+            can_stage: true,
+            can_unstage: false,
+            can_discard: true,
+            is_untracked_delete: true,
+        },
+    }
+}
+
+/// Computes available hunk-level staging/discard actions for a diff hunk.
+pub fn hunk_group_actions(source: DiffSource, group: DiffFileGroup) -> DiffGroupActions {
+    if source != DiffSource::WorkingTree || group == DiffFileGroup::Untracked {
+        return DiffGroupActions {
+            can_stage: false,
+            can_unstage: false,
+            can_discard: false,
+            is_untracked_delete: false,
+        };
+    }
+    file_group_actions(source, group)
 }
 
 /// English empty-state copy for the Diff Viewer summary rows.
@@ -125,18 +198,15 @@ impl AgentDeskView {
                             group,
                             count,
                             collapsed,
-                        } => div()
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_muted)
-                            .child(if *collapsed { "▸" } else { "▾" })
-                            .child(crate::git_workbench_state::diff_group_label(*group))
-                            .child(format!("({count})"))
+                        } => view
+                            .render_diff_group_header(
+                                ix,
+                                *group,
+                                *count,
+                                *collapsed,
+                                p,
+                                view_entity.clone(),
+                            )
                             .into_any_element(),
                         DiffRow::FileHeader { path } => view
                             .render_diff_file_header(ix, path, p, view_entity.clone())
@@ -158,10 +228,22 @@ impl AgentDeskView {
                             )
                             .into_any_element()
                         }
-                        DiffRow::HunkHeader { path, header } => {
+                        DiffRow::HunkHeader {
+                            path,
+                            hunk_idx,
+                            header,
+                        } => {
                             let is_last = view.is_last_row_for_diff_file(ix, path);
-                            view.render_diff_hunk_header(header, is_last, p)
-                                .into_any_element()
+                            view.render_diff_hunk_header(
+                                ix,
+                                path,
+                                *hunk_idx,
+                                header,
+                                is_last,
+                                p,
+                                view_entity.clone(),
+                            )
+                            .into_any_element()
                         }
                         DiffRow::DiffLine {
                             path,
@@ -248,6 +330,30 @@ impl AgentDeskView {
                     .child(icon(IconName::GitBranch, p.text_muted, px(12.0)))
                     .child(branch_name.to_string()),
             );
+
+        if let Some(ab_text) = format_ahead_behind_badge(summary.ahead, summary.behind) {
+            left = left.child(
+                div()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .font_family("Menlo")
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if summary.behind > 0 {
+                        p.accent_amber_ink
+                    } else {
+                        p.diff_add_ink
+                    })
+                    .child(ab_text),
+            );
+        }
 
         if summary.source == DiffSource::Committed {
             left = left.child(
@@ -492,6 +598,142 @@ impl AgentDeskView {
             )
     }
 
+    fn render_diff_group_header(
+        &self,
+        ix: usize,
+        group: DiffFileGroup,
+        count: usize,
+        collapsed: bool,
+        p: &ThemeTokens,
+        view_entity: Entity<Self>,
+    ) -> Div {
+        let accent = diff_group_accent_color(group, p);
+        let label = crate::git_workbench_state::diff_group_label(group);
+        let is_working_tree = self
+            .state
+            .active_diff_state()
+            .and_then(|diff| diff.summary.as_ref())
+            .is_some_and(|summary| summary.source == DiffSource::WorkingTree);
+
+        let left = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .min_w(px(0.0))
+            .child(icon(
+                if collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                },
+                p.text_muted,
+                px(13.0),
+            ))
+            .child(
+                div()
+                    .w(px(7.0))
+                    .h(px(7.0))
+                    .rounded(px(999.0))
+                    .bg(accent)
+                    .flex_shrink_0(),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(tinted(accent, 0.35))
+                    .bg(tinted(accent, 0.12))
+                    .font_family("Menlo")
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(accent)
+                    .child(count.to_string()),
+            );
+
+        let mut right = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+        if is_working_tree {
+            let hover_bg = p.bg_hover;
+            let action_entity = view_entity.clone();
+            let (btn_id, btn_label, btn_icon, is_unstage) = match group {
+                DiffFileGroup::Staged => (
+                    format!("diff-group-unstage-all-{ix}"),
+                    "Unstage all",
+                    IconName::RotateCcw,
+                    true,
+                ),
+                DiffFileGroup::Unstaged | DiffFileGroup::Untracked => (
+                    format!("diff-group-stage-all-{ix}"),
+                    "Stage all",
+                    IconName::Plus,
+                    false,
+                ),
+            };
+            right = right.child(
+                div()
+                    .id(SharedString::from(btn_id))
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        action_entity.update(cx, |this, cx| {
+                            if is_unstage {
+                                this.handle_git_unstage_all(cx);
+                            } else {
+                                this.handle_git_stage_all(cx);
+                            }
+                        });
+                    })
+                    .child(icon(btn_icon, accent, px(10.5)))
+                    .child(btn_label),
+            );
+        }
+
+        let toggle_entity = view_entity;
+        let hover_bg = p.bg_hover;
+        div().w_full().pt(px(10.0)).pb(px(2.0)).child(
+            div()
+                .id(SharedString::from(format!("diff-group-hdr-{ix}")))
+                .w_full()
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .hover(move |s| s.bg(hover_bg))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .on_click(move |_event, _window, cx| {
+                    toggle_entity.update(cx, |this, cx| {
+                        this.handle_toggle_diff_group(group, cx);
+                    });
+                })
+                .child(left)
+                .child(right),
+        )
+    }
+
     fn render_diff_file_header(
         &self,
         ix: usize,
@@ -617,6 +859,112 @@ impl AgentDeskView {
                         .child(format!("-{}", file.deletions)),
                 );
         }
+        let actions = file_group_actions(summary.source, file.group);
+        if actions.can_stage {
+            let stage_path = path.to_string();
+            let stage_entity = view_entity.clone();
+            let hover_bg = tinted(p.diff_add_ink, 0.16);
+            right = right.child(
+                div()
+                    .id(SharedString::from(format!("diff-file-stage-{ix}")))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(tinted(p.diff_add_ink, 0.35))
+                    .bg(p.bg_raised)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.diff_add_ink)
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        let target = stage_path.clone();
+                        stage_entity.update(cx, |this, cx| {
+                            this.handle_git_stage_file(target, cx);
+                        });
+                    })
+                    .child(icon(IconName::Plus, p.diff_add_ink, px(10.5)))
+                    .child("Stage"),
+            );
+        }
+        if actions.can_unstage {
+            let unstage_path = path.to_string();
+            let unstage_entity = view_entity.clone();
+            let hover_bg = p.bg_hover;
+            right = right.child(
+                div()
+                    .id(SharedString::from(format!("diff-file-unstage-{ix}")))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        let target = unstage_path.clone();
+                        unstage_entity.update(cx, |this, cx| {
+                            this.handle_git_unstage_file(target, cx);
+                        });
+                    })
+                    .child(icon(IconName::RotateCcw, p.text_muted, px(10.5)))
+                    .child("Unstage"),
+            );
+        }
+        if actions.can_discard {
+            let discard_path = path.to_string();
+            let is_untracked = actions.is_untracked_delete;
+            let discard_entity = view_entity.clone();
+            let hover_bg = tinted(p.status_negative, 0.2);
+            right = right.child(
+                div()
+                    .id(SharedString::from(format!("diff-file-discard-{ix}")))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p.status_negative_border)
+                    .bg(p.status_negative_surface)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.status_negative_ink)
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        let target = discard_path.clone();
+                        discard_entity.update(cx, |this, cx| {
+                            this.handle_request_discard_file(target, is_untracked, cx);
+                        });
+                    })
+                    .child(icon(
+                        if is_untracked {
+                            IconName::Trash
+                        } else {
+                            IconName::RotateCcw
+                        },
+                        p.status_negative_ink,
+                        px(10.5),
+                    ))
+                    .child(if is_untracked { "Delete" } else { "Discard" }),
+            );
+        }
         if file.status != DiffFileStatus::Deleted
             && !file.is_binary
             && let Some(sess) = self.state.active_session()
@@ -661,6 +1009,112 @@ impl AgentDeskView {
                         px(11.0),
                     ))
                     .child("Open & review"),
+            );
+        }
+        let actions = file_group_actions(summary.source, file.group);
+        if actions.can_stage {
+            let stage_path = path.to_string();
+            let stage_entity = view_entity.clone();
+            let hover_bg = tinted(p.diff_add_ink, 0.16);
+            right = right.child(
+                div()
+                    .id(SharedString::from(format!("diff-file-stage-{ix}")))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(tinted(p.diff_add_ink, 0.35))
+                    .bg(p.bg_raised)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.diff_add_ink)
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        let target = stage_path.clone();
+                        stage_entity.update(cx, |this, cx| {
+                            this.handle_git_stage_file(target, cx);
+                        });
+                    })
+                    .child(icon(IconName::Plus, p.diff_add_ink, px(10.5)))
+                    .child("Stage"),
+            );
+        }
+        if actions.can_unstage {
+            let unstage_path = path.to_string();
+            let unstage_entity = view_entity.clone();
+            let hover_bg = p.bg_hover;
+            right = right.child(
+                div()
+                    .id(SharedString::from(format!("diff-file-unstage-{ix}")))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        let target = unstage_path.clone();
+                        unstage_entity.update(cx, |this, cx| {
+                            this.handle_git_unstage_file(target, cx);
+                        });
+                    })
+                    .child(icon(IconName::RotateCcw, p.text_muted, px(10.5)))
+                    .child("Unstage"),
+            );
+        }
+        if actions.can_discard {
+            let discard_path = path.to_string();
+            let is_untracked = actions.is_untracked_delete;
+            let discard_entity = view_entity.clone();
+            let hover_bg = tinted(p.status_negative, 0.2);
+            right = right.child(
+                div()
+                    .id(SharedString::from(format!("diff-file-discard-{ix}")))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p.status_negative_border)
+                    .bg(p.status_negative_surface)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.status_negative_ink)
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        let target = discard_path.clone();
+                        discard_entity.update(cx, |this, cx| {
+                            this.handle_request_discard_file(target, is_untracked, cx);
+                        });
+                    })
+                    .child(icon(
+                        if is_untracked {
+                            IconName::Trash
+                        } else {
+                            IconName::RotateCcw
+                        },
+                        p.status_negative_ink,
+                        px(10.5),
+                    ))
+                    .child(if is_untracked { "Delete" } else { "Discard" }),
             );
         }
         if file.status != DiffFileStatus::Deleted
@@ -823,21 +1277,144 @@ impl AgentDeskView {
         row
     }
 
-    fn render_diff_hunk_header(&self, header: &str, is_last: bool, p: &ThemeTokens) -> Div {
+    #[allow(clippy::too_many_arguments)]
+    fn render_diff_hunk_header(
+        &self,
+        ix: usize,
+        path: &str,
+        hunk_idx: usize,
+        header: &str,
+        is_last: bool,
+        p: &ThemeTokens,
+        view_entity: Entity<Self>,
+    ) -> Div {
+        let actions = self
+            .state
+            .active_diff_state()
+            .and_then(|diff| {
+                let summary = diff.summary.as_ref()?;
+                let file = summary.files.iter().find(|f| f.path == path)?;
+                Some(hunk_group_actions(summary.source, file.group))
+            })
+            .unwrap_or(DiffGroupActions {
+                can_stage: false,
+                can_unstage: false,
+                can_discard: false,
+                is_untracked_delete: false,
+            });
+
+        let mut right = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
+        if actions.can_stage {
+            let stage_path = path.to_string();
+            let stage_entity = view_entity.clone();
+            let hover_bg = tinted(p.diff_add_ink, 0.16);
+            right = right.child(
+                div()
+                    .id(SharedString::from(format!("diff-hunk-stage-{ix}")))
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(tinted(p.diff_add_ink, 0.35))
+                    .bg(p.bg_raised)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.diff_add_ink)
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        let target = stage_path.clone();
+                        stage_entity.update(cx, |this, cx| {
+                            this.handle_git_stage_hunk(target, hunk_idx, cx);
+                        });
+                    })
+                    .child("Stage"),
+            );
+        }
+        if actions.can_unstage {
+            let unstage_path = path.to_string();
+            let unstage_entity = view_entity.clone();
+            let hover_bg = p.bg_hover;
+            right = right.child(
+                div()
+                    .id(SharedString::from(format!("diff-hunk-unstage-{ix}")))
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        let target = unstage_path.clone();
+                        unstage_entity.update(cx, |this, cx| {
+                            this.handle_git_unstage_hunk(target, hunk_idx, cx);
+                        });
+                    })
+                    .child("Unstage"),
+            );
+        }
+        if actions.can_discard {
+            let discard_path = path.to_string();
+            let discard_header = header.to_string();
+            let discard_entity = view_entity;
+            let hover_bg = tinted(p.status_negative, 0.2);
+            right = right.child(
+                div()
+                    .id(SharedString::from(format!("diff-hunk-discard-{ix}")))
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p.status_negative_border)
+                    .bg(p.status_negative_surface)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.status_negative_ink)
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        let target = discard_path.clone();
+                        let hdr = discard_header.clone();
+                        discard_entity.update(cx, |this, cx| {
+                            this.handle_request_discard_hunk(target, hunk_idx, hdr, cx);
+                        });
+                    })
+                    .child("Discard"),
+            );
+        }
+
         div()
             .w_full()
             .min_w(px(0.0))
-            .overflow_x_hidden()
             .px(px(10.0))
             .py(px(4.0))
             .border_x_1()
             .border_color(p.border_hairline)
             .bg(p.diff_hunk_bg)
             .when(is_last, |el| el.border_b_1().rounded_b(px(7.0)))
-            .font_family("Menlo")
-            .text_size(px(11.5))
-            .text_color(p.diff_hunk_ink)
-            .child(header.to_string())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_x_hidden()
+                    .font_family("Menlo")
+                    .text_size(px(11.5))
+                    .text_color(p.diff_hunk_ink)
+                    .child(header.to_string()),
+            )
+            .child(right)
     }
 
     fn render_diff_line(
@@ -1000,6 +1577,203 @@ impl AgentDeskView {
             )
     }
 
+    /// Renders the mandatory confirmation modal before discarding tracked changes or deleting untracked files.
+    pub(crate) fn render_git_discard_confirm_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let dialog = self
+            .state
+            .active_diff_state()
+            .and_then(|diff| diff.workbench.discard_dialog.as_ref());
+
+        let (title, description, confirm_label, hunk_header, submitting, error) = match dialog {
+            Some(d) => (
+                d.title(),
+                d.description(),
+                d.confirm_label(),
+                match &d.target {
+                    DiscardTarget::Hunk { header, .. } => Some(header.clone()),
+                    _ => None,
+                },
+                d.submitting,
+                d.error.clone(),
+            ),
+            None => (
+                "Discard changes?".to_string(),
+                "This action cannot be undone.",
+                "Discard",
+                None,
+                false,
+                None,
+            ),
+        };
+
+        let header = div()
+            .px(px(14.0))
+            .py(px(10.0))
+            .border_b_1()
+            .border_color(p.border_hairline)
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(icon(
+                        IconName::AlertTriangle,
+                        p.status_negative_ink,
+                        px(15.0),
+                    ))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("Confirm Discard"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("git-discard-close-btn")
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .hover(|style| style.bg(p.bg_hover))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.handle_cancel_git_discard(window, cx);
+                    }))
+                    .child("✕"),
+            );
+
+        let mut body = div()
+            .p(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_primary)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child(description),
+            );
+
+        if let Some(hunk_hdr) = hunk_header {
+            body = body.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.diff_hunk_bg)
+                    .font_family("Menlo")
+                    .text_size(px(11.0))
+                    .text_color(p.diff_hunk_ink)
+                    .child(hunk_hdr),
+            );
+        }
+
+        if let Some(err) = error {
+            body = body.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.status_negative_border)
+                    .bg(p.status_negative_surface)
+                    .text_xs()
+                    .text_color(p.status_negative_ink)
+                    .child(err),
+            );
+        }
+
+        let confirm_hover = tinted(p.status_negative, 0.25);
+        let footer = div()
+            .px(px(14.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(p.border_hairline)
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .id("git-discard-cancel-btn")
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .hover(|s| s.bg(p.bg_hover))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_primary)
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.handle_cancel_git_discard(window, cx);
+                    }))
+                    .child("Cancel"),
+            )
+            .child(
+                div()
+                    .id("git-discard-confirm-btn")
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.status_negative_border)
+                    .bg(p.status_negative_surface)
+                    .when(!submitting, |el| {
+                        el.hover(move |s| s.bg(confirm_hover)).cursor_pointer()
+                    })
+                    .when(submitting, |el| el.opacity(0.6))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.status_negative_ink)
+                    .when(!submitting, |el| {
+                        el.on_click(cx.listener(|this, _event, _window, cx| {
+                            this.handle_confirm_git_discard(cx);
+                        }))
+                    })
+                    .child(if submitting {
+                        "Discarding..."
+                    } else {
+                        confirm_label
+                    }),
+            );
+
+        div()
+            .id("git-discard-confirm-modal")
+            .w(px(440.0))
+            .max_w(px(480.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.bg_card)
+            .flex()
+            .flex_col()
+            .on_click(|_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .child(header)
+            .child(body)
+            .child(footer)
+    }
+
     fn render_diff_file_truncated(&self, is_last: bool, p: &ThemeTokens) -> Div {
         div()
             .w_full()
@@ -1061,6 +1835,65 @@ mod tests {
         assert_eq!(
             english_diff_empty_msg("Custom message").as_ref(),
             "Custom message"
+        );
+    }
+
+    #[test]
+    fn format_ahead_behind_badge_omits_when_synced_and_formats_counts() {
+        assert_eq!(format_ahead_behind_badge(0, 0), None);
+        assert_eq!(format_ahead_behind_badge(2, 0).as_deref(), Some("↑2 ↓0"));
+        assert_eq!(format_ahead_behind_badge(0, 3).as_deref(), Some("↑0 ↓3"));
+        assert_eq!(format_ahead_behind_badge(4, 1).as_deref(), Some("↑4 ↓1"));
+    }
+
+    #[test]
+    fn file_and_hunk_group_actions_respect_source_and_group() {
+        assert_eq!(
+            file_group_actions(DiffSource::WorkingTree, DiffFileGroup::Staged),
+            DiffGroupActions {
+                can_stage: false,
+                can_unstage: true,
+                can_discard: false,
+                is_untracked_delete: false,
+            }
+        );
+        assert_eq!(
+            file_group_actions(DiffSource::WorkingTree, DiffFileGroup::Unstaged),
+            DiffGroupActions {
+                can_stage: true,
+                can_unstage: false,
+                can_discard: true,
+                is_untracked_delete: false,
+            }
+        );
+        assert_eq!(
+            file_group_actions(DiffSource::WorkingTree, DiffFileGroup::Untracked),
+            DiffGroupActions {
+                can_stage: true,
+                can_unstage: false,
+                can_discard: true,
+                is_untracked_delete: true,
+            }
+        );
+        // Untracked files do not expose hunk-level actions.
+        assert_eq!(
+            hunk_group_actions(DiffSource::WorkingTree, DiffFileGroup::Untracked),
+            DiffGroupActions {
+                can_stage: false,
+                can_unstage: false,
+                can_discard: false,
+                is_untracked_delete: false,
+            }
+        );
+        // Committed diffs are read-only.
+        assert_eq!(
+            file_group_actions(DiffSource::Committed, DiffFileGroup::Unstaged),
+            DiffGroupActions {
+                can_stage: false,
+                can_unstage: false,
+                can_discard: false,
+                is_untracked_delete: false,
+            }
         );
     }
 }

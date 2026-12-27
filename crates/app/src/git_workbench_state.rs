@@ -216,11 +216,19 @@ impl CommitBarState {
 /// Target of a destructive discard confirmation dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiscardTarget {
-    File { path: String, is_untracked: bool },
+    File {
+        path: String,
+        is_untracked: bool,
+    },
+    Hunk {
+        path: String,
+        hunk_idx: usize,
+        header: String,
+    },
     AllChanges,
 }
 
-/// Confirmation dialog state for discarding file or working-tree changes.
+/// Confirmation dialog state for discarding file, hunk, or working-tree changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscardConfirmDialog {
     pub target: DiscardTarget,
@@ -234,6 +242,18 @@ impl DiscardConfirmDialog {
             target: DiscardTarget::File {
                 path: path.into(),
                 is_untracked,
+            },
+            submitting: false,
+            error: None,
+        }
+    }
+
+    pub fn for_hunk(path: impl Into<String>, hunk_idx: usize, header: impl Into<String>) -> Self {
+        Self {
+            target: DiscardTarget::Hunk {
+                path: path.into(),
+                hunk_idx,
+                header: header.into(),
             },
             submitting: false,
             error: None,
@@ -258,6 +278,7 @@ impl DiscardConfirmDialog {
                 path,
                 is_untracked: false,
             } => format!("Discard changes in `{path}`?"),
+            DiscardTarget::Hunk { path, .. } => format!("Discard hunk in `{path}`?"),
             DiscardTarget::AllChanges => "Discard all working-tree changes?".to_string(),
         }
     }
@@ -270,10 +291,27 @@ impl DiscardConfirmDialog {
             DiscardTarget::File {
                 is_untracked: false,
                 ..
-            } => "Local modifications in this file will be reverted to HEAD.",
+            } => "Local unstaged modifications in this file will be reverted.",
+            DiscardTarget::Hunk { .. } => {
+                "Only this hunk will be reverted from your working tree. Staged changes and other hunks stay intact."
+            }
             DiscardTarget::AllChanges => {
                 "All unstaged modifications and untracked files will be discarded."
             }
+        }
+    }
+
+    pub fn confirm_label(&self) -> &'static str {
+        match &self.target {
+            DiscardTarget::File {
+                is_untracked: true, ..
+            } => "Delete file",
+            DiscardTarget::File {
+                is_untracked: false,
+                ..
+            } => "Discard changes",
+            DiscardTarget::Hunk { .. } => "Discard hunk",
+            DiscardTarget::AllChanges => "Discard all",
         }
     }
 }
@@ -456,6 +494,15 @@ impl GitWorkbenchState {
         self.discard_dialog = Some(DiscardConfirmDialog::for_file(path, is_untracked));
     }
 
+    pub fn open_discard_hunk(
+        &mut self,
+        path: impl Into<String>,
+        hunk_idx: usize,
+        header: impl Into<String>,
+    ) {
+        self.discard_dialog = Some(DiscardConfirmDialog::for_hunk(path, hunk_idx, header));
+    }
+
     pub fn open_discard_all(&mut self) {
         self.discard_dialog = Some(DiscardConfirmDialog::for_all());
     }
@@ -621,16 +668,26 @@ mod tests {
         let modified = workbench.discard_dialog.as_ref().expect("dialog open");
         assert!(modified.title().contains("Discard changes"));
         assert!(modified.title().contains("src/main.rs"));
-        assert!(modified.description().contains("reverted to HEAD"));
+        assert!(modified.description().contains("reverted"));
+        assert_eq!(modified.confirm_label(), "Discard changes");
 
         workbench.open_discard_file("scratch.txt", true);
         let untracked = workbench.discard_dialog.as_ref().expect("dialog open");
         assert!(untracked.title().contains("Delete untracked file"));
         assert!(untracked.description().contains("permanently removed"));
+        assert_eq!(untracked.confirm_label(), "Delete file");
+
+        workbench.open_discard_hunk("src/lib.rs", 2, "@@ -10,3 +10,5 @@");
+        let hunk = workbench.discard_dialog.as_ref().expect("dialog open");
+        assert!(hunk.title().contains("Discard hunk"));
+        assert!(hunk.title().contains("src/lib.rs"));
+        assert!(hunk.description().contains("Only this hunk"));
+        assert_eq!(hunk.confirm_label(), "Discard hunk");
 
         workbench.open_discard_all();
         let all = workbench.discard_dialog.as_ref().expect("dialog open");
         assert!(all.title().contains("all working-tree changes"));
+        assert_eq!(all.confirm_label(), "Discard all");
 
         workbench.dismiss_discard_dialog();
         assert!(workbench.discard_dialog.is_none());
