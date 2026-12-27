@@ -5129,6 +5129,11 @@ impl AgentDeskView {
         });
         self.clear_project_manager_inputs(cx);
         self.clear_gitforge_sensitive_inputs(cx);
+        if let Some(sid) = self.state.selected_session_id.clone()
+            && let Some(diff) = self.state.diff_by_session.get_mut(&sid)
+        {
+            diff.workbench.dismiss_discard_dialog();
+        }
         self.sync_composer_state(cx);
     }
 
@@ -7232,6 +7237,302 @@ impl AgentDeskView {
             return;
         };
         self.request_diff_file_load(session_id, path, cx);
+    }
+
+    pub(crate) fn handle_toggle_diff_group(
+        &mut self,
+        group: agent_desk_core::gitdiff::DiffFileGroup,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.new_session_draft.is_some() {
+            return;
+        }
+        let Some(session_id) = self.state.selected_session_id.clone() else {
+            return;
+        };
+        self.state.toggle_diff_group(&session_id, group);
+        self.sync_diff_list(false);
+        cx.notify();
+    }
+
+    fn active_diff_write_target(&self) -> Option<(String, PathBuf)> {
+        if self.state.new_session_draft.is_some() {
+            return None;
+        }
+        let session_id = self.state.selected_session_id.clone()?;
+        let workspace = self
+            .state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|sess| sess.id == session_id)
+            .map(|sess| sess.workspace_path.trim().to_string())
+            .filter(|ws| !ws.is_empty())?;
+        Some((session_id, PathBuf::from(workspace)))
+    }
+
+    fn run_git_staging_write<F>(&mut self, session_id: String, op: F, cx: &mut Context<Self>)
+    where
+        F: FnOnce() -> Result<(), agent_desk_core::gitops::GitOpsError> + Send + 'static,
+    {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { op().map_err(|err| err.to_string()) })
+                .await;
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(()) => {
+                    view.request_diff_summary_load(session_id, true, cx);
+                }
+                Err(err) => {
+                    if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                        diff.error = Some(err);
+                    }
+                    if view.state.selected_session_id.as_deref() == Some(session_id.as_str()) {
+                        view.sync_diff_list(false);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_git_stage_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some((session_id, repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        self.run_git_staging_write(
+            session_id,
+            move || agent_desk_core::gitops::staging::stage_file(&repo_root, &path),
+            cx,
+        );
+    }
+
+    pub(crate) fn handle_git_unstage_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some((session_id, repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        self.run_git_staging_write(
+            session_id,
+            move || agent_desk_core::gitops::staging::unstage_file(&repo_root, &path),
+            cx,
+        );
+    }
+
+    pub(crate) fn handle_git_stage_all(&mut self, cx: &mut Context<Self>) {
+        let Some((session_id, repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        self.run_git_staging_write(
+            session_id,
+            move || agent_desk_core::gitops::staging::stage_all(&repo_root),
+            cx,
+        );
+    }
+
+    pub(crate) fn handle_git_unstage_all(&mut self, cx: &mut Context<Self>) {
+        let Some((session_id, repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        self.run_git_staging_write(
+            session_id,
+            move || agent_desk_core::gitops::staging::unstage_all(&repo_root),
+            cx,
+        );
+    }
+
+    pub(crate) fn handle_git_stage_hunk(
+        &mut self,
+        path: String,
+        hunk_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((session_id, repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        let Some(hunk) = self
+            .state
+            .diff_by_session
+            .get(&session_id)
+            .and_then(|diff| diff.file_patches.get(&path))
+            .and_then(|patch| patch.hunks.get(hunk_idx))
+            .cloned()
+        else {
+            return;
+        };
+        self.run_git_staging_write(
+            session_id,
+            move || agent_desk_core::gitops::staging::stage_hunk(&repo_root, &path, &hunk),
+            cx,
+        );
+    }
+
+    pub(crate) fn handle_git_unstage_hunk(
+        &mut self,
+        path: String,
+        hunk_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((session_id, repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        let Some(hunk) = self
+            .state
+            .diff_by_session
+            .get(&session_id)
+            .and_then(|diff| diff.file_patches.get(&path))
+            .and_then(|patch| patch.hunks.get(hunk_idx))
+            .cloned()
+        else {
+            return;
+        };
+        self.run_git_staging_write(
+            session_id,
+            move || agent_desk_core::gitops::staging::unstage_hunk(&repo_root, &path, &hunk),
+            cx,
+        );
+    }
+
+    pub(crate) fn handle_request_discard_file(
+        &mut self,
+        path: String,
+        is_untracked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.new_session_draft.is_some() {
+            return;
+        }
+        let Some(session_id) = self.state.selected_session_id.clone() else {
+            return;
+        };
+        self.state
+            .diff_by_session
+            .entry(session_id)
+            .or_default()
+            .workbench
+            .open_discard_file(path, is_untracked);
+        self.state.active_modal = ActiveModal::GitDiscardConfirm;
+        cx.notify();
+    }
+
+    pub(crate) fn handle_request_discard_hunk(
+        &mut self,
+        path: String,
+        hunk_idx: usize,
+        header: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.new_session_draft.is_some() {
+            return;
+        }
+        let Some(session_id) = self.state.selected_session_id.clone() else {
+            return;
+        };
+        self.state
+            .diff_by_session
+            .entry(session_id)
+            .or_default()
+            .workbench
+            .open_discard_hunk(path, hunk_idx, header);
+        self.state.active_modal = ActiveModal::GitDiscardConfirm;
+        cx.notify();
+    }
+
+    pub(crate) fn handle_cancel_git_discard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sid) = self.state.selected_session_id.clone()
+            && let Some(diff) = self.state.diff_by_session.get_mut(&sid)
+        {
+            diff.workbench.dismiss_discard_dialog();
+        }
+        if self.state.active_modal == ActiveModal::GitDiscardConfirm {
+            self.close_active_modal(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_confirm_git_discard(&mut self, cx: &mut Context<Self>) {
+        let Some((session_id, repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        let target = {
+            let Some(diff) = self.state.diff_by_session.get_mut(&session_id) else {
+                return;
+            };
+            let Some(dialog) = diff.workbench.discard_dialog.as_mut() else {
+                return;
+            };
+            if dialog.submitting {
+                return;
+            }
+            dialog.submitting = true;
+            dialog.error = None;
+            dialog.target.clone()
+        };
+        cx.notify();
+
+        let hunk_opt = match &target {
+            crate::git_workbench_state::DiscardTarget::Hunk { path, hunk_idx, .. } => self
+                .state
+                .diff_by_session
+                .get(&session_id)
+                .and_then(|diff| diff.file_patches.get(path))
+                .and_then(|patch| patch.hunks.get(*hunk_idx))
+                .cloned(),
+            _ => None,
+        };
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match target {
+                        crate::git_workbench_state::DiscardTarget::File { path, .. } => {
+                            agent_desk_core::gitops::staging::discard_file(&repo_root, &path)
+                                .map_err(|err| err.to_string())
+                        }
+                        crate::git_workbench_state::DiscardTarget::Hunk { path, .. } => {
+                            let Some(hunk) = hunk_opt else {
+                                return Err("Hunk is no longer loaded; please refresh the diff."
+                                    .to_string());
+                            };
+                            agent_desk_core::gitops::staging::discard_hunk(&repo_root, &path, &hunk)
+                                .map_err(|err| err.to_string())
+                        }
+                        crate::git_workbench_state::DiscardTarget::AllChanges => {
+                            Err("Discard all is not yet enabled.".to_string())
+                        }
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(()) => {
+                    if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                        diff.workbench.dismiss_discard_dialog();
+                    }
+                    if view.state.active_modal == ActiveModal::GitDiscardConfirm {
+                        view.close_active_modal_without_focus(cx);
+                    }
+                    view.request_diff_summary_load(session_id, true, cx);
+                }
+                Err(err) => {
+                    if let Some(diff) = view.state.diff_by_session.get_mut(&session_id)
+                        && let Some(dialog) = diff.workbench.discard_dialog.as_mut()
+                    {
+                        dialog.submitting = false;
+                        dialog.error = Some(err);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn request_skills_discovery(&mut self, cx: &mut Context<Self>) {
@@ -18760,6 +19061,10 @@ impl AgentDeskView {
             ActiveModal::GitForgeCherryPick => (
                 "gitforge-cherry-pick-backdrop",
                 self.render_gitforge_cherry_pick_modal(cx),
+            ),
+            ActiveModal::GitDiscardConfirm => (
+                "git-discard-confirm-backdrop",
+                self.render_git_discard_confirm_modal(cx),
             ),
             ActiveModal::Shortcuts => ("shortcuts-backdrop", self.render_shortcuts_modal(cx)),
             ActiveModal::VoiceSettings => (
