@@ -776,39 +776,22 @@ impl AgentDeskView {
             );
         }
 
-        actions = actions.child(
-            crate::ui_kit::with_tooltip(
-                icon_button(
-                    "md-panel-close-btn",
-                    IconName::X,
-                    px(24.0),
-                    px(14.0),
-                    false,
-                    p,
-                ),
-                "Close panel",
-                p,
-            )
-            .on_click(cx.listener(|this, _e, _w, cx| {
-                this.handle_close_markdown_panel(cx);
-            })),
-        );
-
         let title_icon = if is_code {
             IconName::Code
         } else {
             IconName::Book
         };
 
-        let mut header_left = div()
-            .flex_1()
+        let mut title_row = div()
+            .w_full()
             .min_w(px(0.0))
             .flex()
             .items_center()
             .gap(px(6.0))
-            .child(icon(title_icon, p.accent_primary, px(14.0)).flex_shrink_0())
+            .child(icon(title_icon, p.accent_primary, px(13.5)).flex_shrink_0())
             .child(
                 div()
+                    .flex_1()
                     .min_w(px(0.0))
                     .truncate()
                     .font_family("Menlo")
@@ -818,8 +801,27 @@ impl AgentDeskView {
                     .child(display_title),
             );
 
+        if is_dirty {
+            title_row = title_row.child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.accent_amber_ink)
+                    .flex_shrink_0()
+                    .child("•"),
+            );
+        }
+
+        let mut meta_badges = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .overflow_x_hidden();
+
         if is_artifact {
-            header_left = header_left.child(
+            meta_badges = meta_badges.child(
                 div()
                     .px(px(5.0))
                     .py(px(1.5))
@@ -834,7 +836,7 @@ impl AgentDeskView {
         }
 
         if let Some(badge) = lang_badge.filter(|_| is_code) {
-            header_left = header_left.child(
+            meta_badges = meta_badges.child(
                 div()
                     .px(px(5.0))
                     .py(px(1.5))
@@ -884,35 +886,31 @@ impl AgentDeskView {
                         .child(format!("-{}", changes.deletions)),
                 );
             }
-            header_left = header_left.child(diff_badge);
-        }
-
-        if is_dirty {
-            header_left = header_left.child(
-                div()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(p.accent_amber_ink)
-                    .flex_shrink_0()
-                    .child("•"),
-            );
+            meta_badges = meta_badges.child(diff_badge);
         }
 
         let header = div()
             .w_full()
-            .min_h(px(42.0))
             .px(px(12.0))
-            .py(px(6.0))
+            .py(px(7.0))
             .flex_shrink_0()
             .border_b_1()
             .border_color(p.border_hairline)
             .bg(p.bg_card)
             .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(header_left)
-            .child(actions);
+            .flex_col()
+            .gap(px(5.0))
+            .child(title_row)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(meta_badges)
+                    .child(actions),
+            );
 
         let mut root = div()
             .id("markdown-split-panel")

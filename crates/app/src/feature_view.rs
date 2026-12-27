@@ -15,8 +15,8 @@ use agent_desk_core::workflow::{
     WorkflowEngine, WorkflowError, WorkflowRetrySessionMode, WorkflowRun, WorkflowRunStatus,
 };
 use gpui::{
-    Context, Div, ElementId, FontWeight, MouseButton, Rgba, SharedString, Stateful, Window, div,
-    prelude::*, px,
+    Context, Div, ElementId, FontWeight, MouseButton, MouseDownEvent, Rgba, SharedString, Stateful,
+    Window, div, prelude::*, px,
 };
 
 use crate::feature_state::{
@@ -1798,15 +1798,56 @@ impl AgentDeskView {
         let mut columns = div().flex_1().min_h(px(0.0)).w_full().flex().flex_row();
 
         if !ui.sidebar_collapsed {
-            columns = columns.child(self.render_feature_sidebar_pane(
-                active_path.as_deref(),
-                active_name.as_deref(),
-                p,
-                cx,
-            ));
+            columns = columns
+                .child(self.render_feature_sidebar_pane(
+                    active_path.as_deref(),
+                    active_name.as_deref(),
+                    p,
+                    cx,
+                ))
+                .child(
+                    ui_kit::column_resize_handle(
+                        "column-resize-sidebar",
+                        self.column_drag.is_some_and(|drag| {
+                            drag.column == crate::shell_layout::ResizeColumn::Sidebar
+                        }),
+                        p,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                            this.on_column_resize_down(
+                                crate::shell_layout::ResizeColumn::Sidebar,
+                                event,
+                                cx,
+                            );
+                        }),
+                    ),
+                );
         }
 
-        columns = columns.child(master_list).child(col3);
+        columns = columns
+            .child(master_list)
+            .child(
+                ui_kit::column_resize_handle(
+                    "column-resize-inbox",
+                    self.column_drag.is_some_and(|drag| {
+                        drag.column == crate::shell_layout::ResizeColumn::Inbox
+                    }),
+                    p,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                        this.on_column_resize_down(
+                            crate::shell_layout::ResizeColumn::Inbox,
+                            event,
+                            cx,
+                        );
+                    }),
+                ),
+            )
+            .child(col3);
 
         root = root.child(columns);
 
@@ -2054,8 +2095,6 @@ impl AgentDeskView {
             .flex_shrink_0()
             .h_full()
             .bg(p.bg_deep)
-            .border_r_1()
-            .border_color(p.border_hairline)
             .overflow_y_scroll()
             .overflow_x_hidden()
             .px(px(10.0))
@@ -2919,8 +2958,6 @@ impl AgentDeskView {
                 .w(px(self.state.shell_layout.inbox_width))
                 .flex_shrink_0()
                 .h_full()
-                .border_r_1()
-                .border_color(p.border_hairline)
                 .bg(p.bg_session_list)
                 .flex()
                 .flex_col()
@@ -3160,8 +3197,6 @@ impl AgentDeskView {
             .w(px(self.state.shell_layout.inbox_width))
             .flex_shrink_0()
             .h_full()
-            .border_r_1()
-            .border_color(p.border_hairline)
             .bg(p.bg_session_list)
             .flex()
             .flex_col()

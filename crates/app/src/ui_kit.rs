@@ -592,10 +592,12 @@ pub fn toggle_switch(id: impl Into<ElementId>, checked: bool, p: &ThemeTokens) -
         )
 }
 
-/// 6px-wide full-height gutter between columns. A centered 1px line shows
+/// 1px-wide full-height column divider with a 6px resize hit target. Renders
 /// `border_hairline` at rest and `focus_ring` on hover or while `active`
-/// (dragging). Uses the horizontal-resize cursor; the caller attaches
-/// `on_mouse_down` to start a drag (or reset on double-click).
+/// (dragging). Keeping the 1px line in normal flex flow (without negative
+/// horizontal margins) prevents the next column's opaque background from
+/// painting over the divider. Uses the horizontal-resize cursor; the caller
+/// attaches `on_mouse_down` to start a drag (or reset on double-click).
 pub fn column_resize_handle(
     id: impl Into<ElementId>,
     active: bool,
@@ -609,19 +611,21 @@ pub fn column_resize_handle(
     div()
         .id(element_id)
         .group(group.clone())
-        .w(px(6.0))
-        .mx(px(-2.5))
+        .relative()
+        .flex_shrink_0()
+        .w(px(1.0))
         .h_full()
-        .flex()
-        .items_center()
-        .justify_center()
+        .bg(if active { line_hot } else { line_idle })
         .cursor(CursorStyle::ResizeLeftRight)
+        .group_hover(group, move |style| style.bg(line_hot))
         .child(
             div()
-                .w(px(1.0))
-                .h_full()
-                .bg(if active { line_hot } else { line_idle })
-                .group_hover(group, move |style| style.bg(line_hot)),
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(-2.5))
+                .w(px(6.0))
+                .cursor(CursorStyle::ResizeLeftRight),
         )
 }
 

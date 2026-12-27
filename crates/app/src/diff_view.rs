@@ -83,87 +83,97 @@ impl AgentDeskView {
         }
 
         let view_entity = cx.entity().clone();
-        list(self.diff_list.clone(), move |ix, _window, cx| {
-            let view = view_entity.read(cx);
-            let Some(row) = view.diff_rows.get(ix) else {
-                return div().into_any_element();
-            };
-            match row {
-                DiffRow::SummaryBar => view.render_diff_summary_bar(p).into_any_element(),
-                DiffRow::InlineError(err) => view
-                    .render_diff_inline_error(ix, err, p, view_entity.clone())
-                    .into_any_element(),
-                DiffRow::TruncatedSummary { shown, total } => view
-                    .render_diff_truncated_summary(*shown, *total, p)
-                    .into_any_element(),
-                DiffRow::FilterBar {
-                    task_count,
-                    all_count,
-                    active_filter,
-                } => view
-                    .render_diff_filter_bar(
-                        *task_count,
-                        *all_count,
-                        *active_filter,
-                        p,
-                        view_entity.clone(),
-                    )
-                    .into_any_element(),
-                DiffRow::EmptyState(msg) => view.render_diff_empty_state(msg, p).into_any_element(),
-                DiffRow::FileHeader { path } => view
-                    .render_diff_file_header(ix, path, p, view_entity.clone())
-                    .into_any_element(),
-                DiffRow::FileStatus {
-                    path,
-                    message,
-                    is_error,
-                } => {
-                    let is_last = view.is_last_row_for_diff_file(ix, path);
-                    view.render_diff_file_status(
-                        ix,
-                        path,
-                        message,
-                        *is_error,
-                        is_last,
-                        p,
-                        view_entity.clone(),
-                    )
-                    .into_any_element()
-                }
-                DiffRow::HunkHeader { path, header } => {
-                    let is_last = view.is_last_row_for_diff_file(ix, path);
-                    view.render_diff_hunk_header(header, is_last, p)
-                        .into_any_element()
-                }
-                DiffRow::DiffLine {
-                    path,
-                    hunk_idx,
-                    line_idx,
-                } => {
-                    let is_last = view.is_last_row_for_diff_file(ix, path);
-                    view.render_diff_line(
-                        path,
-                        *hunk_idx,
-                        *line_idx,
-                        is_last,
-                        p,
-                        view_entity.clone(),
-                    )
-                    .into_any_element()
-                }
-                DiffRow::FileTruncated { path } => {
-                    let is_last = view.is_last_row_for_diff_file(ix, path);
-                    view.render_diff_file_truncated(is_last, p)
-                        .into_any_element()
-                }
-            }
-        })
-        .flex_1()
-        .min_h(px(0.0))
-        .size_full()
-        .px(px(16.0))
-        .py(px(12.0))
-        .into_any_element()
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .px(px(16.0))
+            .py(px(12.0))
+            .flex()
+            .flex_col()
+            .child(
+                list(self.diff_list.clone(), move |ix, _window, cx| {
+                    let view = view_entity.read(cx);
+                    let Some(row) = view.diff_rows.get(ix) else {
+                        return div().into_any_element();
+                    };
+                    match row {
+                        DiffRow::SummaryBar => view.render_diff_summary_bar(p).into_any_element(),
+                        DiffRow::InlineError(err) => view
+                            .render_diff_inline_error(ix, err, p, view_entity.clone())
+                            .into_any_element(),
+                        DiffRow::TruncatedSummary { shown, total } => view
+                            .render_diff_truncated_summary(*shown, *total, p)
+                            .into_any_element(),
+                        DiffRow::FilterBar {
+                            task_count,
+                            all_count,
+                            active_filter,
+                        } => view
+                            .render_diff_filter_bar(
+                                *task_count,
+                                *all_count,
+                                *active_filter,
+                                p,
+                                view_entity.clone(),
+                            )
+                            .into_any_element(),
+                        DiffRow::EmptyState(msg) => {
+                            view.render_diff_empty_state(msg, p).into_any_element()
+                        }
+                        DiffRow::FileHeader { path } => view
+                            .render_diff_file_header(ix, path, p, view_entity.clone())
+                            .into_any_element(),
+                        DiffRow::FileStatus {
+                            path,
+                            message,
+                            is_error,
+                        } => {
+                            let is_last = view.is_last_row_for_diff_file(ix, path);
+                            view.render_diff_file_status(
+                                ix,
+                                path,
+                                message,
+                                *is_error,
+                                is_last,
+                                p,
+                                view_entity.clone(),
+                            )
+                            .into_any_element()
+                        }
+                        DiffRow::HunkHeader { path, header } => {
+                            let is_last = view.is_last_row_for_diff_file(ix, path);
+                            view.render_diff_hunk_header(header, is_last, p)
+                                .into_any_element()
+                        }
+                        DiffRow::DiffLine {
+                            path,
+                            hunk_idx,
+                            line_idx,
+                        } => {
+                            let is_last = view.is_last_row_for_diff_file(ix, path);
+                            view.render_diff_line(
+                                path,
+                                *hunk_idx,
+                                *line_idx,
+                                is_last,
+                                p,
+                                view_entity.clone(),
+                            )
+                            .into_any_element()
+                        }
+                        DiffRow::FileTruncated { path } => {
+                            let is_last = view.is_last_row_for_diff_file(ix, path);
+                            view.render_diff_file_truncated(is_last, p)
+                                .into_any_element()
+                        }
+                    }
+                })
+                .flex_1()
+                .min_h(px(0.0))
+                .size_full(),
+            )
+            .into_any_element()
     }
 
     fn is_last_row_for_diff_file(&self, ix: usize, path: &str) -> bool {

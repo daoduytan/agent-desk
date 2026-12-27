@@ -21,8 +21,8 @@ use agent_desk_core::workflow::{
 use agent_desk_core::workspace_files::list_workspace_files;
 use gpui::{
     AnyElement, Context, Div, ElementId, ExternalPaths, FontWeight, Image, ImageFormat,
-    MouseButton, ObjectFit, PathPromptOptions, Rgba, SharedString, Stateful, Window, div, img,
-    prelude::*, px,
+    MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions, Rgba, SharedString, Stateful,
+    Window, div, img, prelude::*, px,
 };
 
 use crate::attachment_state::{
@@ -4020,6 +4020,25 @@ impl AgentDeskView {
             .bg(p.bg_session_detail)
             .overflow_hidden()
             .child(sidebar)
+            .child(
+                crate::ui_kit::column_resize_handle(
+                    "column-resize-sidebar",
+                    self.column_drag.is_some_and(|drag| {
+                        drag.column == crate::shell_layout::ResizeColumn::Sidebar
+                    }),
+                    p,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                        this.on_column_resize_down(
+                            crate::shell_layout::ResizeColumn::Sidebar,
+                            event,
+                            cx,
+                        );
+                    }),
+                ),
+            )
             .child(content.child(div().flex_1().min_h(px(0.0)).w_full().flex().child(body)))
     }
 
@@ -4041,8 +4060,6 @@ impl AgentDeskView {
             .flex_shrink_0()
             .h_full()
             .bg(p.bg_deep)
-            .border_r_1()
-            .border_color(p.border_hairline)
             .overflow_y_scroll()
             .overflow_x_hidden()
             .px(px(10.0))
@@ -4518,8 +4535,6 @@ impl AgentDeskView {
             .w(px(self.state.shell_layout.inbox_width))
             .h_full()
             .flex_shrink_0()
-            .border_r_1()
-            .border_color(p.border_hairline)
             .bg(p.bg_session_list)
             .flex()
             .flex_col()
@@ -4579,6 +4594,25 @@ impl AgentDeskView {
             .flex()
             .flex_row()
             .child(left_pane)
+            .child(
+                crate::ui_kit::column_resize_handle(
+                    "column-resize-inbox",
+                    self.column_drag.is_some_and(|drag| {
+                        drag.column == crate::shell_layout::ResizeColumn::Inbox
+                    }),
+                    p,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                        this.on_column_resize_down(
+                            crate::shell_layout::ResizeColumn::Inbox,
+                            event,
+                            cx,
+                        );
+                    }),
+                ),
+            )
             .child(right_pane)
     }
 

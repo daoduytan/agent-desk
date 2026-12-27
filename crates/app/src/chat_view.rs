@@ -1073,7 +1073,6 @@ impl AgentDeskView {
                 .flex()
                 .flex_col()
                 .child(self.render_right_pane_tab_bar(sid, p, cx))
-                .child(self.render_diff_split_header(sid, p, cx))
                 .child(self.render_diff_body(p, cx))
                 .into_any_element()
         } else if self.chat_rows.is_empty() {
@@ -1692,110 +1691,6 @@ impl AgentDeskView {
                     ));
                 }
             }
-            if let Some(d) = self.state.new_session_draft.as_ref()
-                && d.branch_source.is_none()
-                && d.parent_session_id.is_none()
-                && !d.submitting
-            {
-                let isolate = d.isolate_worktree;
-                let nudge_msg = if isolate {
-                    None
-                } else {
-                    self.state.worktree_nudge_for_draft().message()
-                };
-                let (bg, border, fg) = if isolate {
-                    (
-                        p.status_positive_surface,
-                        p.status_positive,
-                        p.status_positive_ink,
-                    )
-                } else {
-                    (p.bg_raised, p.border_hairline, p.text_secondary)
-                };
-                let mut bar = div()
-                    .w_full()
-                    .px(px(16.0))
-                    .pb(px(6.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id("draft-isolate-worktree-toggle")
-                            .flex_shrink_0()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(border)
-                            .bg(bg)
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                if let Some(draft) = this.state.new_session_draft.as_mut() {
-                                    draft.isolate_worktree = !draft.isolate_worktree;
-                                }
-                                cx.notify();
-                            }))
-                            .child(icon(IconName::GitBranch, fg, px(12.0)))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(fg)
-                                    .child(if isolate {
-                                        "Tách worktree: Bật"
-                                    } else {
-                                        "Tách worktree"
-                                    }),
-                            ),
-                    );
-                if isolate {
-                    bar = bar.child(
-                        div()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_size(px(11.0))
-                            .text_color(p.text_muted)
-                            .child("Tạo branch mới ad/session-… trong .worktrees/"),
-                    );
-                } else if let Some(msg) = nudge_msg {
-                    bar = bar
-                        .child(
-                            div()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_size(px(11.0))
-                                .text_color(p.accent_amber_ink)
-                                .child(msg),
-                        )
-                        .child(
-                            div()
-                                .id("draft-isolate-worktree-nudge-enable")
-                                .flex_shrink_0()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .border_1()
-                                .border_color(p.accent_amber)
-                                .bg(p.accent_amber_surface)
-                                .cursor_pointer()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.accent_amber_ink)
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    if let Some(draft) = this.state.new_session_draft.as_mut() {
-                                        draft.isolate_worktree = true;
-                                    }
-                                    cx.notify();
-                                }))
-                                .child("Bật"),
-                        );
-                }
-                col = col.child(bar);
-            }
             col = col.child(self.render_composer_bar(composer_pane_width, window, cx));
             col.on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.handle_external_file_drop(paths.paths(), cx);
@@ -1834,8 +1729,6 @@ impl AgentDeskView {
                 .flex_shrink_0()
                 .h_full()
                 .min_h(px(0.0))
-                .border_l_1()
-                .border_color(p.border_hairline)
                 .bg(p.bg_session_detail)
                 .text_color(p.text_primary)
                 .flex()
@@ -1844,9 +1737,7 @@ impl AgentDeskView {
             if is_markdown_panel_open {
                 right_pane = right_pane.child(self.render_markdown_panel(p, cx));
             } else {
-                right_pane = right_pane
-                    .child(self.render_diff_split_header(sid, p, cx))
-                    .child(self.render_diff_body(p, cx));
+                right_pane = right_pane.child(self.render_diff_body(p, cx));
             }
 
             let right_pane_el = if self.diff_split_drag.is_none() {
@@ -1996,101 +1887,49 @@ impl AgentDeskView {
                     .child(files_tab),
             )
             .child(
-                crate::ui_kit::with_tooltip(
-                    crate::ui_kit::icon_button(
-                        "right-pane-close-btn",
-                        IconName::X,
-                        px(24.0),
-                        px(13.0),
-                        false,
-                        p,
-                    ),
-                    "Close pane",
-                    p,
-                )
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.toggle_right_pane(cx);
-                })),
-            )
-    }
-
-    fn render_diff_split_header(
-        &self,
-        session_id: &str,
-        p: &'static ThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let file_count = self
-            .state
-            .diff_by_session
-            .get(session_id)
-            .and_then(|d| d.summary.as_ref())
-            .map(|s| s.files.len())
-            .unwrap_or(0);
-        let refresh_sid = session_id.to_string();
-        div()
-            .h(px(44.0))
-            .flex_shrink_0()
-            .px(px(12.0))
-            .border_b_1()
-            .border_color(p.border_hairline)
-            .bg(p.bg_session_detail)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.0))
-                    .min_w(px(0.0))
-                    .child(icon(IconName::FileDiff, p.accent_primary, px(14.0)))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("Git Diff"),
-                    )
-                    .when(file_count > 0, |el| {
-                        el.child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded_full()
-                                .bg(p.bg_raised)
-                                .border_1()
-                                .border_color(p.border_hairline)
-                                .font_family("Menlo")
-                                .text_size(px(10.5))
-                                .text_color(p.text_secondary)
-                                .child(file_count.to_string()),
-                        )
-                    }),
-            )
-            .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(4.0))
                     .flex_shrink_0()
+                    .when(diff_active, |el| {
+                        let refresh_sid = session_id.to_string();
+                        el.child(
+                            crate::ui_kit::with_tooltip(
+                                crate::ui_kit::icon_button(
+                                    "diff-split-refresh-btn",
+                                    IconName::RefreshCw,
+                                    px(24.0),
+                                    px(13.0),
+                                    false,
+                                    p,
+                                ),
+                                "Refresh diff",
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _event, _window, cx| {
+                                    this.request_diff_summary_load(refresh_sid.clone(), true, cx);
+                                },
+                            )),
+                        )
+                    })
                     .child(
                         crate::ui_kit::with_tooltip(
                             crate::ui_kit::icon_button(
-                                "diff-split-refresh-btn",
-                                IconName::RefreshCw,
-                                px(26.0),
-                                px(13.5),
+                                "right-pane-close-btn",
+                                IconName::X,
+                                px(24.0),
+                                px(13.0),
                                 false,
                                 p,
                             ),
-                            "Refresh diff",
+                            "Close pane",
                             p,
                         )
                         .on_click(cx.listener(
-                            move |this, _event, _window, cx| {
-                                this.request_diff_summary_load(refresh_sid.clone(), true, cx);
+                            |this, _event, _window, cx| {
+                                this.toggle_right_pane(cx);
                             },
                         )),
                     ),

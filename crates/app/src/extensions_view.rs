@@ -6,7 +6,10 @@ use agent_desk_core::extensions::{
     SkillOverlayInput, SkillUpdateInput, SubagentInput,
 };
 use agent_desk_core::models::AgentType;
-use gpui::{Context, Div, FontWeight, Rgba, SharedString, Stateful, div, prelude::*, px, rgb};
+use gpui::{
+    Context, Div, FontWeight, MouseButton, MouseDownEvent, Rgba, SharedString, Stateful, div,
+    prelude::*, px, rgb,
+};
 
 use crate::extensions_state::{
     ExtensionsModalKind, ExtensionsScopeFilter, ExtensionsTab, PendingExtensionDelete,
@@ -1000,7 +1003,27 @@ impl AgentDeskView {
 
         let mut body = div().flex_1().min_h(px(0.0)).w_full().flex().flex_row();
         if !ext.sidebar_collapsed {
-            body = body.child(self.render_extensions_sidebar_pane(p, cx));
+            body = body
+                .child(self.render_extensions_sidebar_pane(p, cx))
+                .child(
+                    crate::ui_kit::column_resize_handle(
+                        "column-resize-sidebar",
+                        self.column_drag.is_some_and(|drag| {
+                            drag.column == crate::shell_layout::ResizeColumn::Sidebar
+                        }),
+                        p,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                            this.on_column_resize_down(
+                                crate::shell_layout::ResizeColumn::Sidebar,
+                                event,
+                                cx,
+                            );
+                        }),
+                    ),
+                );
         }
         body = body.child(main_pane);
 
@@ -1026,12 +1049,10 @@ impl AgentDeskView {
 
         let mut col = div()
             .id("ext-sidebar-scroll")
-            .w(px(240.0))
+            .w(px(self.state.shell_layout.sidebar_width))
             .flex_shrink_0()
             .h_full()
             .bg(p.bg_deep)
-            .border_r_1()
-            .border_color(p.border_hairline)
             .overflow_y_scroll()
             .px(px(6.0))
             .py(px(8.0))

@@ -520,10 +520,12 @@ pub(crate) fn resolve_composer_action_layout(
 
 /// Minimum chat pane width (px) required to display the inline
 /// `"Enter to send · ⇧Enter for newline"` footer hint without crowding toolbar controls.
+#[cfg(test)]
 pub(crate) const COMPOSER_SEND_HINT_MIN_CHAT_WIDTH: f32 = 560.0;
 
 /// Returns `true` when the composer footer has enough horizontal room to show
 /// the inline send hint without colliding with the left toolbar.
+#[cfg(test)]
 pub(crate) fn should_show_composer_send_hint(
     show_send_hint: bool,
     available_chat_width: f32,
@@ -17773,10 +17775,77 @@ impl AgentDeskView {
         }
 
         // Unified Go-style composer card: borderless textarea on top, tools + send footer inside.
-        let show_send_hint = should_show_composer_send_hint(
-            editable && !active_local_turn && eligibility == ComposerEligibility::Enabled,
-            available_chat_width,
-        );
+        let auto_approve_btn: Option<AnyElement> = if self.state.new_session_draft.is_none() {
+            self.state.active_session().map(|sess| {
+                let session_direct = self
+                    .state
+                    .auto_approve
+                    .sessions
+                    .iter()
+                    .any(|(k, &v)| v && k.trim() == sess.id.trim());
+                let session_project =
+                    (!sess.project_name.trim().is_empty()).then_some(sess.project_name.as_str());
+                let auto_source = self
+                    .state
+                    .effective_auto_approve_source(&sess.id, session_project);
+                let aa_enabled = session_direct || auto_source.is_some();
+                let aa_tip = if self.auto_approve_pending {
+                    "Auto-Approve: Updating..."
+                } else {
+                    session_auto_approve_badge(session_direct, auto_source)
+                };
+                let aa_sid = sess.id.clone();
+                let icon_color = if aa_enabled {
+                    p.status_positive_ink
+                } else {
+                    p.text_muted
+                };
+                let bg_idle = if aa_enabled {
+                    p.status_positive_surface
+                } else {
+                    Rgba::default()
+                };
+                let border_idle = if aa_enabled {
+                    p.status_positive_border
+                } else {
+                    Rgba::default()
+                };
+                let hover_bg = p.bg_hover;
+                let btn = div()
+                    .id("composer-auto-approve-btn")
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(border_idle)
+                    .bg(bg_idle)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .when(self.auto_approve_pending, |el| el.opacity(0.6))
+                    .when(!self.auto_approve_pending, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.toggle_auto_approve(
+                                    AutoApproveScope::Session,
+                                    Some(aa_sid.clone()),
+                                    !session_direct,
+                                    cx,
+                                );
+                            }))
+                    })
+                    .child(crate::icons::icon(
+                        crate::icons::IconName::ShieldCheck,
+                        icon_color,
+                        px(15.0),
+                    ));
+                crate::ui_kit::with_tooltip(btn, aa_tip, p).into_any_element()
+            })
+        } else {
+            None
+        };
         let composer_footer = div()
             .w_full()
             .px(px(10.0))
@@ -17799,15 +17868,7 @@ impl AgentDeskView {
                     .items_center()
                     .gap(px(8.0))
                     .flex_shrink_0()
-                    .when(show_send_hint, |el| {
-                        el.child(
-                            div()
-                                .whitespace_nowrap()
-                                .text_size(px(11.0))
-                                .text_color(p.text_muted)
-                                .child("Enter to send · ⇧Enter for newline"),
-                        )
-                    })
+                    .when_some(auto_approve_btn, |el, btn| el.child(btn))
                     .when(
                         (self.state.voice.settings.enabled && self.state.voice.stt_supported)
                             || self.state.voice.speaking,
@@ -18097,17 +18158,110 @@ impl AgentDeskView {
                 None
             };
 
+            let (worktree_pill, worktree_hint) = if draft.branch_source.is_none()
+                && draft.parent_session_id.is_none()
+                && !draft.submitting
+            {
+                let isolate = draft.isolate_worktree;
+                let nudge_msg = if isolate {
+                    None
+                } else {
+                    self.state.worktree_nudge_for_draft().message()
+                };
+                let has_nudge = !isolate && nudge_msg.is_some();
+                let (bg, border, fg) = if isolate {
+                    (
+                        p.status_positive_surface,
+                        p.status_positive,
+                        p.status_positive_ink,
+                    )
+                } else if has_nudge {
+                    (p.accent_amber_surface, p.accent_amber, p.accent_amber_ink)
+                } else {
+                    (p.bg_raised, p.border_hairline, p.text_secondary)
+                };
+                let pill = div()
+                    .id("draft-isolate-worktree-toggle")
+                    .flex_shrink_0()
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(border)
+                    .bg(bg)
+                    .when(!isolate && !has_nudge, |el| {
+                        el.hover(move |s| s.bg(chip_hover))
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(fg)
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        if let Some(draft) = this.state.new_session_draft.as_mut() {
+                            draft.isolate_worktree = !draft.isolate_worktree;
+                        }
+                        cx.notify();
+                    }))
+                    .child(crate::icons::icon(
+                        crate::icons::IconName::GitBranch,
+                        fg,
+                        px(12.0),
+                    ))
+                    .child(if isolate {
+                        "Tách worktree: Bật"
+                    } else {
+                        "Tách worktree"
+                    })
+                    .when(has_nudge, |el| {
+                        el.child(
+                            div()
+                                .w(px(5.0))
+                                .h(px(5.0))
+                                .rounded_full()
+                                .bg(p.accent_amber),
+                        )
+                    });
+                let hint = if isolate {
+                    Some(
+                        div()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(p.text_muted)
+                            .child("ad/session-… trong .worktrees/"),
+                    )
+                } else {
+                    nudge_msg.map(|msg| {
+                        div()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(p.accent_amber_ink)
+                            .child(msg)
+                    })
+                };
+                (Some(pill), hint)
+            } else {
+                (None, None)
+            };
+
             Some(
                 div()
                     .w_full()
                     .max_w(px(860.0))
                     .mx_auto()
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .gap(px(6.0))
                     .child(pill_wrap)
-                    .when_some(group_pill, |el, pill| el.child(pill)),
+                    .when_some(group_pill.map(|el| el.flex_shrink_0()), |el, pill| {
+                        el.child(pill)
+                    })
+                    .when_some(worktree_pill, |el, pill| el.child(pill))
+                    .when_some(worktree_hint, |el, hint| el.child(hint)),
             )
         } else if let Some(sess) = self.state.active_session() {
             use crate::icons::IconName;
