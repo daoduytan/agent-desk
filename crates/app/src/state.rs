@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::extensions_state::{ExtensionsTab, ExtensionsUiState, SkillModelHintState};
+use crate::git_workbench_state::{DIFF_GROUP_ORDER, GitWorkbenchState, InlineReviewCommentEntry};
 use crate::gitforge_state::GitForgeUiState;
 use crate::inbox_state::DEFAULT_VISIBLE_RECENT_THREADS;
 use crate::notifications::DesktopNotificationState;
@@ -30,7 +31,9 @@ use agent_desk_core::coding_agents::{
     AgentDiscoveryStatus, CodingAgentSettings, INTEGRATED_CODING_AGENTS,
 };
 use agent_desk_core::feature::{FeatureStatus, FeatureView};
-use agent_desk_core::gitdiff::{DiffFileSummary, SessionDiffSummary, SessionFileDiff};
+use agent_desk_core::gitdiff::{
+    DiffFileGroup, DiffFileSummary, DiffLineType, DiffSource, SessionDiffSummary, SessionFileDiff,
+};
 use agent_desk_core::metadata::{
     StateOverrides, apply_state_overrides_to_session, is_deleted_in_state_overrides,
     normalize_session_hierarchy_and_groups, resolve_root_session_id, session_belongs_to_project,
@@ -47,6 +50,7 @@ use agent_desk_core::questions::{
 use agent_desk_core::reply_suggestions::{
     ReplySuggestionResult, get_reply_suggestions_for_messages,
 };
+use agent_desk_core::review_prompt::InlineReviewComment;
 use agent_desk_core::skills::{SkillInfo, skills_for_workspace};
 use agent_desk_core::spotlight::{normalize_search_text, score_spotlight_match};
 use agent_desk_core::streaming::{StreamingBlock, apply_streaming_update};
@@ -166,19 +170,27 @@ pub enum DiffFilter {
     All,
 }
 
-/// Per-session cached Git diff summary, lazy file patches, expansion state, and generation guards.
+/// Per-session cached Git diff summary, lazy file patches, expansion state, inline comments,
+/// workbench controls, and generation guards.
 #[derive(Debug, Clone, Default)]
 pub struct SessionDiffState {
     pub summary: Option<SessionDiffSummary>,
     pub loading: bool,
     pub error: Option<String>,
     pub filter: DiffFilter,
+    pub collapsed_groups: HashSet<DiffFileGroup>,
     pub expanded_files: HashSet<String>,
     pub file_loading: HashSet<String>,
     pub file_patches: HashMap<String, SessionFileDiff>,
     pub file_errors: HashMap<String, String>,
     pub summary_generation: u64,
     pub file_generations: HashMap<String, u64>,
+    #[allow(dead_code)]
+    pub review_comments: Vec<InlineReviewCommentEntry>,
+    #[allow(dead_code)]
+    pub next_review_comment_id: u64,
+    #[allow(dead_code)]
+    pub workbench: GitWorkbenchState,
 }
 
 /// Flattened virtualized row entry for the Git Diff Viewer `gpui::list`.
@@ -196,6 +208,11 @@ pub enum DiffRow {
         active_filter: DiffFilter,
     },
     EmptyState(&'static str),
+    GroupHeader {
+        group: DiffFileGroup,
+        count: usize,
+        collapsed: bool,
+    },
     FileHeader {
         path: String,
     },
@@ -5136,6 +5153,146 @@ impl WorkspaceState {
         }
     }
 
+    /// Toggles collapse state for a working-tree diff group header (`Staged`, `Unstaged`, `Untracked`).
+    #[allow(dead_code)]
+    pub fn toggle_diff_group(&mut self, session_id: &str, group: DiffFileGroup) -> bool {
+        let diff = self
+            .diff_by_session
+            .entry(session_id.to_string())
+            .or_default();
+        if diff.collapsed_groups.remove(&group) {
+            false
+        } else {
+            diff.collapsed_groups.insert(group);
+            true
+        }
+    }
+
+    /// Adds a pending inline review comment and returns its stable ID (`None` if `body` is blank).
+    #[allow(dead_code)]
+    pub fn add_inline_review_comment(
+        &mut self,
+        session_id: &str,
+        file_path: impl Into<String>,
+        line: u32,
+        line_type: DiffLineType,
+        body: impl Into<String>,
+    ) -> Option<u64> {
+        let body = body.into();
+        if body.trim().is_empty() {
+            return None;
+        }
+        let diff = self
+            .diff_by_session
+            .entry(session_id.to_string())
+            .or_default();
+        let id = diff.next_review_comment_id;
+        diff.next_review_comment_id = diff.next_review_comment_id.saturating_add(1);
+        diff.review_comments.push(InlineReviewCommentEntry::new(
+            id,
+            file_path,
+            line,
+            line_type,
+            body.trim(),
+        ));
+        Some(id)
+    }
+
+    /// Updates an existing inline review comment body; returns `false` if missing or blank.
+    #[allow(dead_code)]
+    pub fn edit_inline_review_comment(
+        &mut self,
+        session_id: &str,
+        comment_id: u64,
+        body: impl Into<String>,
+    ) -> bool {
+        let body = body.into();
+        if body.trim().is_empty() {
+            return false;
+        }
+        let Some(diff) = self.diff_by_session.get_mut(session_id) else {
+            return false;
+        };
+        let Some(entry) = diff
+            .review_comments
+            .iter_mut()
+            .find(|entry| entry.id == comment_id)
+        else {
+            return false;
+        };
+        entry.comment.body = body.trim().to_string();
+        true
+    }
+
+    /// Deletes a pending inline review comment by ID; returns `true` when removed.
+    #[allow(dead_code)]
+    pub fn delete_inline_review_comment(&mut self, session_id: &str, comment_id: u64) -> bool {
+        let Some(diff) = self.diff_by_session.get_mut(session_id) else {
+            return false;
+        };
+        let before = diff.review_comments.len();
+        diff.review_comments.retain(|entry| entry.id != comment_id);
+        diff.review_comments.len() != before
+    }
+
+    /// Removes all pending inline review comments for `session_id` and returns how many were cleared.
+    #[allow(dead_code)]
+    pub fn clear_inline_review_comments(&mut self, session_id: &str) -> usize {
+        let Some(diff) = self.diff_by_session.get_mut(session_id) else {
+            return 0;
+        };
+        let count = diff.review_comments.len();
+        diff.review_comments.clear();
+        count
+    }
+
+    /// Returns the number of pending inline review comments stored for `session_id`.
+    #[allow(dead_code)]
+    pub fn pending_review_comment_count(&self, session_id: &str) -> usize {
+        self.diff_by_session
+            .get(session_id)
+            .map_or(0, |diff| diff.review_comments.len())
+    }
+
+    /// Returns the pending inline review comment count for the active session.
+    #[allow(dead_code)]
+    pub fn active_pending_review_comment_count(&self) -> usize {
+        self.active_diff_state()
+            .map_or(0, |diff| diff.review_comments.len())
+    }
+
+    /// Returns all pending inline review comments anchored to `file_path` in `session_id`.
+    #[allow(dead_code)]
+    pub fn inline_review_comments_for_file(
+        &self,
+        session_id: &str,
+        file_path: &str,
+    ) -> Vec<&InlineReviewCommentEntry> {
+        self.diff_by_session
+            .get(session_id)
+            .map(|diff| {
+                diff.review_comments
+                    .iter()
+                    .filter(|entry| entry.comment.file_path == file_path)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Clones all pending inline review comments for `session_id` into prompt builder inputs.
+    #[allow(dead_code)]
+    pub fn inline_review_comments_for_prompt(&self, session_id: &str) -> Vec<InlineReviewComment> {
+        self.diff_by_session
+            .get(session_id)
+            .map(|diff| {
+                diff.review_comments
+                    .iter()
+                    .map(|entry| entry.comment.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Flattens the active session's Git diff state into virtualized rows for `gpui::list`.
     pub fn build_diff_rows(&self) -> Vec<DiffRow> {
         if self.new_session_draft.is_some() || self.selected_session_id.is_none() {
@@ -5201,12 +5358,12 @@ impl WorkspaceState {
             return rows;
         }
 
-        for file in visible {
+        let push_file_rows = |rows: &mut Vec<DiffRow>, file: &DiffFileSummary| {
             rows.push(DiffRow::FileHeader {
                 path: file.path.clone(),
             });
             if !diff.expanded_files.contains(&file.path) {
-                continue;
+                return;
             }
             if diff.file_loading.contains(&file.path) && !diff.file_patches.contains_key(&file.path)
             {
@@ -5265,6 +5422,35 @@ impl WorkspaceState {
                     message: "Đang tải nội dung diff...".to_string(),
                     is_error: false,
                 });
+            }
+        };
+
+        if summary.source == DiffSource::WorkingTree {
+            for group in DIFF_GROUP_ORDER {
+                let group_files: Vec<&DiffFileSummary> = visible
+                    .iter()
+                    .copied()
+                    .filter(|file| file.group == group)
+                    .collect();
+                if group_files.is_empty() {
+                    continue;
+                }
+                let collapsed = diff.collapsed_groups.contains(&group);
+                rows.push(DiffRow::GroupHeader {
+                    group,
+                    count: group_files.len(),
+                    collapsed,
+                });
+                if collapsed {
+                    continue;
+                }
+                for file in group_files {
+                    push_file_rows(&mut rows, file);
+                }
+            }
+        } else {
+            for file in visible {
+                push_file_rows(&mut rows, file);
             }
         }
 
@@ -10460,6 +10646,11 @@ mod tests {
                     all_count: 7,
                     active_filter: DiffFilter::Task,
                 },
+                DiffRow::GroupHeader {
+                    group: agent_desk_core::gitdiff::DiffFileGroup::Unstaged,
+                    count: 6,
+                    collapsed: false,
+                },
                 DiffRow::FileHeader {
                     path: "src/hunked.rs".into(),
                 },
@@ -10521,6 +10712,182 @@ mod tests {
         // Opening a new-session draft yields empty diff rows.
         assert_eq!(state.begin_new_session_draft(), Ok(()));
         assert!(state.build_diff_rows().is_empty());
+    }
+
+    #[test]
+    fn build_diff_rows_groups_staged_unstaged_and_untracked_and_supports_group_collapse() {
+        use agent_desk_core::gitdiff::{DiffFileGroup, DiffFileStatus};
+
+        let mut s1 = make_session("s1");
+        s1.workspace_path = "/ws/alpha".into();
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s1],
+            ..WorkspaceSnapshot::default()
+        });
+
+        let mut staged = make_diff_file("src/staged.rs", DiffFileStatus::Modified, true, false);
+        staged.group = DiffFileGroup::Staged;
+        let mut unstaged = make_diff_file("src/unstaged.rs", DiffFileStatus::Modified, true, false);
+        unstaged.group = DiffFileGroup::Unstaged;
+        let mut untracked = make_diff_file("src/new.rs", DiffFileStatus::Untracked, true, false);
+        untracked.group = DiffFileGroup::Untracked;
+
+        let summary_gen = state.begin_diff_summary_load("s1");
+        assert!(state.apply_diff_summary_result(
+            "s1",
+            summary_gen,
+            Ok(make_diff_summary(
+                "s1",
+                true,
+                false,
+                vec![untracked, unstaged, staged]
+            ))
+        ));
+
+        // Canonical order: Staged -> Unstaged -> Untracked.
+        assert_eq!(
+            state.build_diff_rows(),
+            vec![
+                DiffRow::SummaryBar,
+                DiffRow::GroupHeader {
+                    group: DiffFileGroup::Staged,
+                    count: 1,
+                    collapsed: false,
+                },
+                DiffRow::FileHeader {
+                    path: "src/staged.rs".into(),
+                },
+                DiffRow::GroupHeader {
+                    group: DiffFileGroup::Unstaged,
+                    count: 1,
+                    collapsed: false,
+                },
+                DiffRow::FileHeader {
+                    path: "src/unstaged.rs".into(),
+                },
+                DiffRow::GroupHeader {
+                    group: DiffFileGroup::Untracked,
+                    count: 1,
+                    collapsed: false,
+                },
+                DiffRow::FileHeader {
+                    path: "src/new.rs".into(),
+                },
+            ]
+        );
+
+        // Collapsing Unstaged hides only its files while preserving other groups.
+        assert!(state.toggle_diff_group("s1", DiffFileGroup::Unstaged));
+        assert_eq!(
+            state.build_diff_rows(),
+            vec![
+                DiffRow::SummaryBar,
+                DiffRow::GroupHeader {
+                    group: DiffFileGroup::Staged,
+                    count: 1,
+                    collapsed: false,
+                },
+                DiffRow::FileHeader {
+                    path: "src/staged.rs".into(),
+                },
+                DiffRow::GroupHeader {
+                    group: DiffFileGroup::Unstaged,
+                    count: 1,
+                    collapsed: true,
+                },
+                DiffRow::GroupHeader {
+                    group: DiffFileGroup::Untracked,
+                    count: 1,
+                    collapsed: false,
+                },
+                DiffRow::FileHeader {
+                    path: "src/new.rs".into(),
+                },
+            ]
+        );
+
+        // Expanding Unstaged again restores its file header.
+        assert!(!state.toggle_diff_group("s1", DiffFileGroup::Unstaged));
+        assert!(state.build_diff_rows().contains(&DiffRow::FileHeader {
+            path: "src/unstaged.rs".into(),
+        }));
+    }
+
+    #[test]
+    fn inline_review_comment_crud_updates_counts_and_survives_expansion_toggles_and_cache_invalidation()
+     {
+        use agent_desk_core::gitdiff::{DiffFileStatus, DiffLineType};
+
+        let mut s1 = make_session("s1");
+        s1.workspace_path = "/ws/alpha".into();
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s1],
+            ..WorkspaceSnapshot::default()
+        });
+
+        let summary_gen = state.begin_diff_summary_load("s1");
+        assert!(state.apply_diff_summary_result(
+            "s1",
+            summary_gen,
+            Ok(make_diff_summary(
+                "s1",
+                true,
+                false,
+                vec![make_diff_file(
+                    "src/lib.rs",
+                    DiffFileStatus::Modified,
+                    true,
+                    false
+                )]
+            ))
+        ));
+
+        // Blank comments are rejected.
+        assert_eq!(
+            state.add_inline_review_comment("s1", "src/lib.rs", 10, DiffLineType::Add, "   "),
+            None
+        );
+        assert_eq!(state.pending_review_comment_count("s1"), 0);
+
+        let id1 = state
+            .add_inline_review_comment("s1", "src/lib.rs", 10, DiffLineType::Add, "Check bounds")
+            .expect("first comment added");
+        let id2 = state
+            .add_inline_review_comment("s1", "src/other.rs", 4, DiffLineType::Del, "Keep guard")
+            .expect("second comment added");
+        assert_ne!(id1, id2);
+        assert_eq!(state.pending_review_comment_count("s1"), 2);
+        assert_eq!(state.active_pending_review_comment_count(), 2);
+
+        // Edit succeeds for valid body and fails for blank or unknown ID.
+        assert!(!state.edit_inline_review_comment("s1", id1, "  "));
+        assert!(!state.edit_inline_review_comment("s1", 999, "Nope"));
+        assert!(state.edit_inline_review_comment("s1", id1, "Use saturating_add"));
+        assert_eq!(
+            state.inline_review_comments_for_file("s1", "src/lib.rs")[0]
+                .comment
+                .body,
+            "Use saturating_add"
+        );
+
+        // Toggling file expansion and invalidating diff cache preserves comments.
+        state.toggle_diff_file("s1", "src/lib.rs");
+        state.toggle_diff_file("s1", "src/lib.rs");
+        state.invalidate_session_diff("s1");
+        assert_eq!(state.pending_review_comment_count("s1"), 2);
+
+        // Prompt export includes both comments in order.
+        let prompt_comments = state.inline_review_comments_for_prompt("s1");
+        assert_eq!(prompt_comments.len(), 2);
+        assert_eq!(prompt_comments[0].body, "Use saturating_add");
+        assert_eq!(prompt_comments[1].body, "Keep guard");
+
+        // Delete updates counts cleanly.
+        assert!(!state.delete_inline_review_comment("s1", 999));
+        assert!(state.delete_inline_review_comment("s1", id1));
+        assert_eq!(state.pending_review_comment_count("s1"), 1);
+        assert_eq!(state.clear_inline_review_comments("s1"), 1);
+        assert_eq!(state.active_pending_review_comment_count(), 0);
     }
 
     #[test]
