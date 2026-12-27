@@ -157,6 +157,13 @@ impl ReviewModalState {
     }
 }
 
+/// Pending commit action awaiting explicit confirmation on a protected branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingProtectedAction {
+    Commit,
+    CommitAndPush,
+}
+
 /// Draft and safety state for the Git commit bar.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CommitBarState {
@@ -164,6 +171,7 @@ pub struct CommitBarState {
     pub branch: Option<String>,
     pub is_protected_branch: bool,
     pub protected_branch_acknowledged: bool,
+    pub pending_protected_action: Option<PendingProtectedAction>,
     pub generating_message: bool,
     pub committing: bool,
     pub pushing: bool,
@@ -180,6 +188,7 @@ impl CommitBarState {
             self.branch = normalized;
             self.is_protected_branch = self.branch.as_deref().is_some_and(is_protected_branch);
             self.protected_branch_acknowledged = false;
+            self.pending_protected_action = None;
         }
     }
 
@@ -190,6 +199,20 @@ impl CommitBarState {
 
     pub fn acknowledge_protected_branch(&mut self, acknowledged: bool) {
         self.protected_branch_acknowledged = acknowledged;
+        if acknowledged {
+            self.pending_protected_action = None;
+        }
+    }
+
+    /// Requests a protected-branch confirmation prompt for `action`.
+    pub fn request_protected_confirmation(&mut self, action: PendingProtectedAction) {
+        self.pending_protected_action = Some(action);
+        self.error = None;
+    }
+
+    /// Dismisses any pending protected-branch confirmation prompt.
+    pub fn cancel_protected_confirmation(&mut self) {
+        self.pending_protected_action = None;
     }
 
     /// Returns `true` when committing or pushing requires an explicit protected-branch confirmation.
@@ -202,15 +225,48 @@ impl CommitBarState {
         staged_count > 0
             && !self.draft_message.trim().is_empty()
             && !self.committing
+            && !self.pushing
             && !self.generating_message
+    }
+
+    /// Returns `true` when the Commit & Push button should be enabled (never force-pushes).
+    pub fn can_commit_and_push(&self, staged_count: usize) -> bool {
+        self.can_commit(staged_count)
     }
 
     /// Clears the commit message draft and resets the protected-branch acknowledgement.
     pub fn clear_draft(&mut self) {
         self.draft_message.clear();
         self.protected_branch_acknowledged = false;
+        self.pending_protected_action = None;
         self.error = None;
     }
+}
+
+/// Formats a concise warning message describing dirty working-tree changes blocking a branch switch.
+pub fn format_dirty_tree_summary(dirty: &DirtyWorkingTree) -> String {
+    let mut parts = Vec::new();
+    if dirty.staged_count > 0 {
+        parts.push(format!("{} staged", dirty.staged_count));
+    }
+    if dirty.unstaged_count > 0 {
+        parts.push(format!("{} unstaged", dirty.unstaged_count));
+    }
+    if dirty.untracked_count > 0 {
+        parts.push(format!("{} untracked", dirty.untracked_count));
+    }
+    if dirty.conflicted_count > 0 {
+        parts.push(format!("{} conflicted", dirty.conflicted_count));
+    }
+    let summary = if parts.is_empty() {
+        "uncommitted changes".to_string()
+    } else {
+        parts.join(", ")
+    };
+    format!(
+        "Cannot switch to `{}` with dirty working tree ({summary}). Stash changes and switch?",
+        dirty.target_branch
+    )
 }
 
 /// Target of a destructive discard confirmation dialog.
@@ -657,6 +713,32 @@ mod tests {
         bar.clear_draft();
         assert_eq!(bar.draft_message, "");
         assert!(!bar.can_commit(2));
+        assert!(!bar.can_commit_and_push(2));
+
+        bar.request_protected_confirmation(PendingProtectedAction::CommitAndPush);
+        assert_eq!(
+            bar.pending_protected_action,
+            Some(PendingProtectedAction::CommitAndPush)
+        );
+        bar.cancel_protected_confirmation();
+        assert_eq!(bar.pending_protected_action, None);
+    }
+
+    #[test]
+    fn format_dirty_tree_summary_lists_nonzero_counts() {
+        let dirty = DirtyWorkingTree {
+            current_branch: Some("main".to_string()),
+            target_branch: "feat/ui".to_string(),
+            staged_count: 1,
+            unstaged_count: 2,
+            untracked_count: 0,
+            conflicted_count: 0,
+        };
+        let msg = format_dirty_tree_summary(&dirty);
+        assert!(msg.contains("feat/ui"));
+        assert!(msg.contains("1 staged"));
+        assert!(msg.contains("2 unstaged"));
+        assert!(!msg.contains("untracked"));
     }
 
     #[test]

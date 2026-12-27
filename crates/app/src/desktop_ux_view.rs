@@ -201,9 +201,12 @@ fn collect_visible_subagents(node: &SplitLayoutNode, out: &mut Vec<(String, Stri
 }
 
 impl AgentDeskView {
-    pub(crate) fn all_text_inputs(&self) -> [&Entity<ComposerView>; 64] {
+    pub(crate) fn all_text_inputs(&self) -> [&Entity<ComposerView>; 67] {
         [
             &self.composer,
+            &self.git_commit_msg_input,
+            &self.git_branch_input,
+            &self.git_stash_msg_input,
             &self.markdown_panel_editor,
             &self.markdown_comment_input,
             &self.markdown_review_note_input,

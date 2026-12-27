@@ -201,6 +201,24 @@ pub fn commit_and_push(
     }
 }
 
+/// Reads the currently staged unified diff (`git diff --cached --no-color`),
+/// truncated to `max_bytes` on a UTF-8 character boundary.
+pub fn read_staged_diff(
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    max_bytes: usize,
+) -> Result<String, GitOpsError> {
+    let repo_root = exec::resolve_repo_root(workspace_path, allowed_roots)?;
+    let raw = exec::run_git(&repo_root, &["diff", "--cached", "--no-color"])?;
+    let slice = if raw.len() > max_bytes {
+        &raw[..max_bytes]
+    } else {
+        raw.as_slice()
+    };
+    let text = String::from_utf8_lossy(slice);
+    Ok(text.into_owned())
+}
+
 /// Lists up to `limit` recent commits (newest first), including the root commit.
 pub fn list_commits(
     workspace_path: &Path,

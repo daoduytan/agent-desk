@@ -2103,6 +2103,9 @@ pub struct AgentDeskView {
     pub(crate) gf_comment_input: Entity<ComposerView>,
     pub(crate) gf_merge_message_input: Entity<ComposerView>,
     pub(crate) gf_branch_search_input: Entity<ComposerView>,
+    pub(crate) git_commit_msg_input: Entity<ComposerView>,
+    pub(crate) git_branch_input: Entity<ComposerView>,
+    pub(crate) git_stash_msg_input: Entity<ComposerView>,
     pub(crate) gf_account_label_input: Entity<ComposerView>,
     pub(crate) gf_account_base_url_input: Entity<ComposerView>,
     pub(crate) gf_account_token_input: Entity<ComposerView>,
@@ -2968,6 +2971,60 @@ impl AgentDeskView {
             true,
             cx,
         );
+        let git_commit_msg_input = {
+            let submit_weak = cx.entity().downgrade();
+            cx.new(|cx| {
+                let mut input = ComposerView::new(
+                    "Commit message...",
+                    move |_text, _window, cx| {
+                        let _ = submit_weak.update(cx, |this, cx| {
+                            this.handle_git_commit(false, cx);
+                        });
+                    },
+                    cx,
+                );
+                input.set_single_line(true);
+                input.set_allow_empty_submit(false);
+                input.set_clear_on_submit(false);
+                input
+            })
+        };
+        let git_branch_input = {
+            let submit_weak = cx.entity().downgrade();
+            cx.new(|cx| {
+                let mut input = ComposerView::new(
+                    "Filter or new branch name...",
+                    move |_text, _window, cx| {
+                        let _ = submit_weak.update(cx, |this, cx| {
+                            this.handle_create_branch(cx);
+                        });
+                    },
+                    cx,
+                );
+                input.set_single_line(true);
+                input.set_allow_empty_submit(false);
+                input.set_clear_on_submit(false);
+                input
+            })
+        };
+        let git_stash_msg_input = {
+            let submit_weak = cx.entity().downgrade();
+            cx.new(|cx| {
+                let mut input = ComposerView::new(
+                    "Stash message (optional)...",
+                    move |_text, _window, cx| {
+                        let _ = submit_weak.update(cx, |this, cx| {
+                            this.handle_push_stash(cx);
+                        });
+                    },
+                    cx,
+                );
+                input.set_single_line(true);
+                input.set_allow_empty_submit(true);
+                input.set_clear_on_submit(false);
+                input
+            })
+        };
         let gf_account_base_url_input = make_wf_modal_input(
             "Base URL (để trống cho github.com / gitlab.com hoặc domain tự host)...",
             true,
@@ -3141,6 +3198,40 @@ impl AgentDeskView {
                     && d.commit_message_draft != text
                 {
                     d.commit_message_draft = text;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&git_commit_msg_input, |this, input, cx| {
+                let Some(sid) = this.state.selected_session_id.clone() else {
+                    return;
+                };
+                let text = input.read(cx).content().to_string();
+                let diff = this.state.diff_by_session.entry(sid).or_default();
+                if diff.workbench.commit_bar.draft_message != text {
+                    diff.workbench.commit_bar.set_draft_message(text);
+                    cx.notify();
+                }
+            }),
+            cx.observe(&git_branch_input, |this, input, cx| {
+                let Some(sid) = this.state.selected_session_id.clone() else {
+                    return;
+                };
+                let text = input.read(cx).content().to_string();
+                let diff = this.state.diff_by_session.entry(sid).or_default();
+                if diff.workbench.branch_switcher.filter != text {
+                    diff.workbench.branch_switcher.set_filter(text.clone());
+                    diff.workbench.branch_switcher.new_branch_name = text;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&git_stash_msg_input, |this, input, cx| {
+                let Some(sid) = this.state.selected_session_id.clone() else {
+                    return;
+                };
+                let text = input.read(cx).content().to_string();
+                let diff = this.state.diff_by_session.entry(sid).or_default();
+                if diff.workbench.stash_list.draft_message != text {
+                    diff.workbench.stash_list.draft_message = text;
                     cx.notify();
                 }
             }),
@@ -3762,6 +3853,9 @@ impl AgentDeskView {
             gf_comment_input,
             gf_merge_message_input,
             gf_branch_search_input,
+            git_commit_msg_input,
+            git_branch_input,
+            git_stash_msg_input,
             gf_account_label_input,
             gf_account_base_url_input,
             gf_account_token_input,
@@ -4838,6 +4932,9 @@ impl AgentDeskView {
             self.gf_comment_input.read(cx).focus_handle(),
             self.gf_merge_message_input.read(cx).focus_handle(),
             self.gf_branch_search_input.read(cx).focus_handle(),
+            self.git_commit_msg_input.read(cx).focus_handle(),
+            self.git_branch_input.read(cx).focus_handle(),
+            self.git_stash_msg_input.read(cx).focus_handle(),
             self.gf_account_label_input.read(cx).focus_handle(),
             self.gf_account_base_url_input.read(cx).focus_handle(),
             self.gf_account_token_input.read(cx).focus_handle(),
@@ -7533,6 +7630,868 @@ impl AgentDeskView {
             });
         })
         .detach();
+    }
+
+    // --- Git Workbench: Commit Bar, Branch Switcher, Stash Drawer, Mini Commit Log ---
+
+    pub(crate) fn handle_git_ai_generate_commit_message(&mut self, cx: &mut Context<Self>) {
+        let Some((session_id, repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        {
+            let diff = self
+                .state
+                .diff_by_session
+                .entry(session_id.clone())
+                .or_default();
+            if diff.workbench.commit_bar.generating_message {
+                return;
+            }
+            diff.workbench.commit_bar.generating_message = true;
+            diff.workbench.commit_bar.error = None;
+            diff.workbench.commit_bar.status_message = None;
+        }
+        cx.notify();
+
+        const MAX_COMMIT_DIFF_BYTES: usize = 64 * 1024;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    agent_desk_core::gitops::commit::read_staged_diff(
+                        &repo_root,
+                        None,
+                        MAX_COMMIT_DIFF_BYTES,
+                    )
+                    .map_err(|err| err.to_string())
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                    diff.workbench.commit_bar.generating_message = false;
+                }
+                match result {
+                    Ok(staged_diff) if staged_diff.trim().is_empty() => {
+                        if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                            diff.workbench.commit_bar.error = Some(
+                                "No staged changes to generate a commit message for.".to_string(),
+                            );
+                        }
+                    }
+                    Ok(staged_diff) => {
+                        let prompt = agent_desk_core::review_prompt::build_commit_message_prompt(
+                            &staged_diff,
+                        );
+                        if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                            diff.workbench.commit_bar.status_message = Some(
+                                "Sent AI commit message prompt to active session.".to_string(),
+                            );
+                        }
+                        view.submit_prompt_with_optional_window(prompt, None, cx);
+                    }
+                    Err(err) => {
+                        if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                            diff.workbench.commit_bar.error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_git_commit(&mut self, push: bool, cx: &mut Context<Self>) {
+        let Some((session_id, _repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        let (needs_confirm, can_run) = {
+            let diff = self
+                .state
+                .diff_by_session
+                .entry(session_id.clone())
+                .or_default();
+            let staged_count = diff.staged_file_count();
+            let bar = &diff.workbench.commit_bar;
+            if bar.draft_message.trim().is_empty() {
+                let diff = self.state.diff_by_session.entry(session_id).or_default();
+                diff.workbench.commit_bar.error =
+                    Some("Commit message must not be blank.".to_string());
+                cx.notify();
+                return;
+            }
+            if staged_count == 0 {
+                let diff = self.state.diff_by_session.entry(session_id).or_default();
+                diff.workbench.commit_bar.error =
+                    Some("Stage at least one file before committing.".to_string());
+                cx.notify();
+                return;
+            }
+            let can = if push {
+                bar.can_commit_and_push(staged_count)
+            } else {
+                bar.can_commit(staged_count)
+            };
+            (bar.needs_protected_branch_confirmation(), can)
+        };
+        if !can_run {
+            return;
+        }
+        if needs_confirm {
+            let action = if push {
+                crate::git_workbench_state::PendingProtectedAction::CommitAndPush
+            } else {
+                crate::git_workbench_state::PendingProtectedAction::Commit
+            };
+            if let Some(diff) = self.state.diff_by_session.get_mut(&session_id) {
+                diff.workbench
+                    .commit_bar
+                    .request_protected_confirmation(action);
+            }
+            cx.notify();
+            return;
+        }
+        self.execute_git_commit(push, cx);
+    }
+
+    pub(crate) fn handle_git_confirm_protected_commit(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.state.selected_session_id.clone() else {
+            return;
+        };
+        let push = {
+            let Some(diff) = self.state.diff_by_session.get_mut(&session_id) else {
+                return;
+            };
+            let Some(action) = diff.workbench.commit_bar.pending_protected_action else {
+                return;
+            };
+            diff.workbench.commit_bar.acknowledge_protected_branch(true);
+            matches!(
+                action,
+                crate::git_workbench_state::PendingProtectedAction::CommitAndPush
+            )
+        };
+        self.execute_git_commit(push, cx);
+    }
+
+    pub(crate) fn handle_git_cancel_protected_commit(&mut self, cx: &mut Context<Self>) {
+        if let Some(sid) = self.state.selected_session_id.clone()
+            && let Some(diff) = self.state.diff_by_session.get_mut(&sid)
+        {
+            diff.workbench.commit_bar.cancel_protected_confirmation();
+            cx.notify();
+        }
+    }
+
+    fn execute_git_commit(&mut self, push: bool, cx: &mut Context<Self>) {
+        let Some((session_id, repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        let message = {
+            let diff = self
+                .state
+                .diff_by_session
+                .entry(session_id.clone())
+                .or_default();
+            if diff.workbench.commit_bar.committing || diff.workbench.commit_bar.pushing {
+                return;
+            }
+            diff.workbench.commit_bar.committing = true;
+            diff.workbench.commit_bar.pushing = push;
+            diff.workbench.commit_bar.error = None;
+            diff.workbench.commit_bar.status_message = None;
+            diff.workbench.commit_bar.draft_message.clone()
+        };
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result: Result<String, String> = cx
+                .background_executor()
+                .spawn(async move {
+                    if push {
+                        let outcome = agent_desk_core::gitops::commit::commit_and_push(
+                            &repo_root, None, &message,
+                        )
+                        .map_err(|err| err.to_string())?;
+                        Ok(format!(
+                            "Committed {} and pushed to {}.",
+                            outcome.commit.short_hash, outcome.push.branch
+                        ))
+                    } else {
+                        let outcome = agent_desk_core::gitops::commit::commit_staged(
+                            &repo_root, None, &message,
+                        )
+                        .map_err(|err| err.to_string())?;
+                        Ok(format!("Committed {}.", outcome.short_hash))
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(msg) => {
+                        if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                            diff.workbench.commit_bar.committing = false;
+                            diff.workbench.commit_bar.pushing = false;
+                            diff.workbench.commit_bar.clear_draft();
+                            diff.workbench.commit_bar.status_message = Some(msg);
+                        }
+                        if view.state.selected_session_id.as_deref() == Some(session_id.as_str()) {
+                            view.git_commit_msg_input.update(cx, |input, cx| {
+                                input.restore_text(String::new(), cx);
+                            });
+                        }
+                        view.request_diff_summary_load(session_id.clone(), true, cx);
+                        if view
+                            .state
+                            .diff_by_session
+                            .get(&session_id)
+                            .is_some_and(|d| d.workbench.commit_log.open)
+                        {
+                            view.handle_refresh_commit_log(cx);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                            diff.workbench.commit_bar.committing = false;
+                            diff.workbench.commit_bar.pushing = false;
+                            diff.workbench.commit_bar.error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_toggle_branch_switcher(&mut self, cx: &mut Context<Self>) {
+        let Some((session_id, _repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        let opening = {
+            let diff = self.state.diff_by_session.entry(session_id).or_default();
+            if diff.workbench.branch_switcher.open {
+                diff.workbench.branch_switcher.close();
+                false
+            } else {
+                diff.workbench.branch_switcher.open();
+                diff.workbench.stash_list.open = false;
+                diff.workbench.commit_log.open = false;
+                true
+            }
+        };
+        if opening {
+            self.handle_refresh_branches(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_refresh_branches(&mut self, cx: &mut Context<Self>) {
+        let Some((session_id, repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        {
+            let diff = self
+                .state
+                .diff_by_session
+                .entry(session_id.clone())
+                .or_default();
+            diff.workbench.branch_switcher.loading = true;
+            diff.workbench.branch_switcher.error = None;
+        }
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    agent_desk_core::gitops::branches::list_branches(&repo_root, None)
+                        .map_err(|err| err.to_string())
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                    match result {
+                        Ok(branches) => {
+                            diff.workbench.branch_switcher.set_branches(branches);
+                        }
+                        Err(err) => {
+                            diff.workbench.branch_switcher.loading = false;
+                            diff.workbench.branch_switcher.error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_switch_branch(&mut self, target: String, cx: &mut Context<Self>) {
+        let Some((session_id, repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        {
+            let diff = self
+                .state
+                .diff_by_session
+                .entry(session_id.clone())
+                .or_default();
+            if diff.workbench.branch_switcher.switching {
+                return;
+            }
+            diff.workbench.branch_switcher.switching = true;
+            diff.workbench.branch_switcher.error = None;
+            diff.workbench.branch_switcher.dirty_tree_prompt = None;
+        }
+        cx.notify();
+
+        let target_for_bg = target.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    agent_desk_core::gitops::branches::switch_branch(
+                        &repo_root,
+                        None,
+                        &target_for_bg,
+                    )
+                    .map_err(|err| err.to_string())
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(agent_desk_core::gitops::branches::SwitchBranchOutcome::Switched {
+                        branch,
+                        ..
+                    }) => {
+                        if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                            diff.workbench.branch_switcher.switching = false;
+                            diff.workbench.branch_switcher.close();
+                            diff.workbench.commit_bar.set_branch(Some(branch.clone()));
+                            diff.workbench.commit_bar.status_message =
+                                Some(format!("Switched to branch `{branch}`."));
+                        }
+                        if view.state.selected_session_id.as_deref() == Some(session_id.as_str()) {
+                            view.git_branch_input.update(cx, |input, cx| {
+                                input.restore_text(String::new(), cx);
+                            });
+                        }
+                        view.request_diff_summary_load(session_id, true, cx);
+                    }
+                    Ok(agent_desk_core::gitops::branches::SwitchBranchOutcome::DirtyTree(
+                        dirty,
+                    )) => {
+                        if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                            diff.workbench.branch_switcher.show_dirty_tree_prompt(dirty);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                            diff.workbench.branch_switcher.switching = false;
+                            diff.workbench.branch_switcher.error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_stash_and_switch_branch(&mut self, cx: &mut Context<Self>) {
+        let Some((session_id, repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        let Some(target) = self
+            .state
+            .diff_by_session
+            .get(&session_id)
+            .and_then(|d| d.workbench.branch_switcher.dirty_tree_prompt.as_ref())
+            .map(|d| d.target_branch.clone())
+        else {
+            return;
+        };
+        if let Some(diff) = self.state.diff_by_session.get_mut(&session_id) {
+            diff.workbench.branch_switcher.switching = true;
+            diff.workbench.branch_switcher.error = None;
+        }
+        cx.notify();
+
+        let target_for_bg = target.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let stash_msg = format!("Auto-stash before switching to {target_for_bg}");
+                    agent_desk_core::gitops::stash::push_stash(
+                        &repo_root,
+                        None,
+                        Some(&stash_msg),
+                        true,
+                    )
+                    .map_err(|err| err.to_string())?;
+                    agent_desk_core::gitops::branches::switch_branch(
+                        &repo_root,
+                        None,
+                        &target_for_bg,
+                    )
+                    .map_err(|err| err.to_string())
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(agent_desk_core::gitops::branches::SwitchBranchOutcome::Switched {
+                        branch,
+                        ..
+                    }) => {
+                        if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                            diff.workbench.branch_switcher.switching = false;
+                            diff.workbench.branch_switcher.close();
+                            diff.workbench.commit_bar.set_branch(Some(branch.clone()));
+                            diff.workbench.commit_bar.status_message =
+                                Some(format!("Stashed changes and switched to `{branch}`."));
+                        }
+                        if view.state.selected_session_id.as_deref() == Some(session_id.as_str()) {
+                            view.git_branch_input.update(cx, |input, cx| {
+                                input.restore_text(String::new(), cx);
+                            });
+                        }
+                        view.request_diff_summary_load(session_id, true, cx);
+                    }
+                    Ok(agent_desk_core::gitops::branches::SwitchBranchOutcome::DirtyTree(
+                        dirty,
+                    )) => {
+                        if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                            diff.workbench.branch_switcher.show_dirty_tree_prompt(dirty);
+                            diff.workbench.branch_switcher.error =
+                                Some("Working tree is still dirty after stashing.".to_string());
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                            diff.workbench.branch_switcher.switching = false;
+                            diff.workbench.branch_switcher.error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_dismiss_dirty_tree_prompt(&mut self, cx: &mut Context<Self>) {
+        if let Some(sid) = self.state.selected_session_id.clone()
+            && let Some(diff) = self.state.diff_by_session.get_mut(&sid)
+        {
+            diff.workbench.branch_switcher.dismiss_dirty_tree_prompt();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_create_branch(&mut self, cx: &mut Context<Self>) {
+        let Some((session_id, repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        let name = {
+            let diff = self
+                .state
+                .diff_by_session
+                .entry(session_id.clone())
+                .or_default();
+            if diff.workbench.branch_switcher.creating {
+                return;
+            }
+            let raw = diff
+                .workbench
+                .branch_switcher
+                .new_branch_name
+                .trim()
+                .to_string();
+            if raw.is_empty() {
+                diff.workbench.branch_switcher.error =
+                    Some("Enter a branch name to create.".to_string());
+                cx.notify();
+                return;
+            }
+            diff.workbench.branch_switcher.creating = true;
+            diff.workbench.branch_switcher.error = None;
+            raw
+        };
+        cx.notify();
+
+        let name_for_bg = name.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    agent_desk_core::gitops::branches::create_branch(
+                        &repo_root,
+                        None,
+                        &name_for_bg,
+                        None,
+                    )
+                    .map_err(|err| err.to_string())
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(created) => {
+                        if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                            diff.workbench.branch_switcher.creating = false;
+                            diff.workbench.branch_switcher.new_branch_name.clear();
+                            diff.workbench.branch_switcher.filter.clear();
+                            diff.workbench.commit_bar.status_message =
+                                Some(format!("Created branch `{}`.", created.name));
+                        }
+                        if view.state.selected_session_id.as_deref() == Some(session_id.as_str()) {
+                            view.git_branch_input.update(cx, |input, cx| {
+                                input.restore_text(String::new(), cx);
+                            });
+                        }
+                        view.handle_refresh_branches(cx);
+                    }
+                    Err(err) => {
+                        if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                            diff.workbench.branch_switcher.creating = false;
+                            diff.workbench.branch_switcher.error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_toggle_stash_drawer(&mut self, cx: &mut Context<Self>) {
+        let Some((session_id, _repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        let opening = {
+            let diff = self.state.diff_by_session.entry(session_id).or_default();
+            let open = diff.workbench.stash_list.toggle_open();
+            if open {
+                diff.workbench.branch_switcher.close();
+                diff.workbench.commit_log.open = false;
+            }
+            open
+        };
+        if opening {
+            self.handle_refresh_stashes(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_toggle_stash_include_untracked(&mut self, cx: &mut Context<Self>) {
+        if let Some(sid) = self.state.selected_session_id.clone() {
+            let diff = self.state.diff_by_session.entry(sid).or_default();
+            diff.workbench.stash_list.include_untracked =
+                !diff.workbench.stash_list.include_untracked;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_refresh_stashes(&mut self, cx: &mut Context<Self>) {
+        let Some((session_id, repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        {
+            let diff = self
+                .state
+                .diff_by_session
+                .entry(session_id.clone())
+                .or_default();
+            diff.workbench.stash_list.loading = true;
+            diff.workbench.stash_list.error = None;
+        }
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    agent_desk_core::gitops::stash::list_stashes(&repo_root, None)
+                        .map_err(|err| err.to_string())
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                    match result {
+                        Ok(entries) => {
+                            diff.workbench.stash_list.set_entries(entries);
+                        }
+                        Err(err) => {
+                            diff.workbench.stash_list.loading = false;
+                            diff.workbench.stash_list.error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_push_stash(&mut self, cx: &mut Context<Self>) {
+        let Some((session_id, repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        let (msg, include_untracked) = {
+            let diff = self
+                .state
+                .diff_by_session
+                .entry(session_id.clone())
+                .or_default();
+            if diff.workbench.stash_list.busy {
+                return;
+            }
+            diff.workbench.stash_list.busy = true;
+            diff.workbench.stash_list.error = None;
+            let raw = diff.workbench.stash_list.draft_message.trim().to_string();
+            let msg = if raw.is_empty() { None } else { Some(raw) };
+            (msg, diff.workbench.stash_list.include_untracked)
+        };
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    agent_desk_core::gitops::stash::push_stash(
+                        &repo_root,
+                        None,
+                        msg.as_deref(),
+                        include_untracked,
+                    )
+                    .map_err(|err| err.to_string())
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(Some(_entry)) => {
+                        if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                            diff.workbench.stash_list.busy = false;
+                            diff.workbench.stash_list.draft_message.clear();
+                            diff.workbench.commit_bar.status_message =
+                                Some("Changes saved to stash.".to_string());
+                        }
+                        if view.state.selected_session_id.as_deref() == Some(session_id.as_str()) {
+                            view.git_stash_msg_input.update(cx, |input, cx| {
+                                input.restore_text(String::new(), cx);
+                            });
+                        }
+                        view.handle_refresh_stashes(cx);
+                        view.request_diff_summary_load(session_id, true, cx);
+                    }
+                    Ok(None) => {
+                        if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                            diff.workbench.stash_list.busy = false;
+                            diff.workbench.stash_list.error =
+                                Some("No local changes to stash.".to_string());
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                            diff.workbench.stash_list.busy = false;
+                            diff.workbench.stash_list.error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_pop_stash(&mut self, stash_ref: Option<String>, cx: &mut Context<Self>) {
+        let Some((session_id, repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        {
+            let diff = self
+                .state
+                .diff_by_session
+                .entry(session_id.clone())
+                .or_default();
+            if diff.workbench.stash_list.busy {
+                return;
+            }
+            diff.workbench.stash_list.busy = true;
+            diff.workbench.stash_list.error = None;
+        }
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    agent_desk_core::gitops::stash::pop_stash(
+                        &repo_root,
+                        None,
+                        stash_ref.as_deref(),
+                    )
+                    .map_err(|err| err.to_string())
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(()) => {
+                        if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                            diff.workbench.stash_list.busy = false;
+                            diff.workbench.commit_bar.status_message =
+                                Some("Popped stash into working tree.".to_string());
+                        }
+                        view.handle_refresh_stashes(cx);
+                        view.request_diff_summary_load(session_id, true, cx);
+                    }
+                    Err(err) => {
+                        if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                            diff.workbench.stash_list.busy = false;
+                            diff.workbench.stash_list.error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_toggle_commit_log(&mut self, cx: &mut Context<Self>) {
+        let Some((session_id, _repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        let opening = {
+            let diff = self.state.diff_by_session.entry(session_id).or_default();
+            let open = diff.workbench.commit_log.toggle_open();
+            if open {
+                diff.workbench.branch_switcher.close();
+                diff.workbench.stash_list.open = false;
+            }
+            open
+        };
+        if opening {
+            self.handle_refresh_commit_log(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_refresh_commit_log(&mut self, cx: &mut Context<Self>) {
+        let Some((session_id, repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        {
+            let diff = self
+                .state
+                .diff_by_session
+                .entry(session_id.clone())
+                .or_default();
+            diff.workbench.commit_log.loading = true;
+            diff.workbench.commit_log.error = None;
+        }
+        cx.notify();
+
+        const MINI_COMMIT_LOG_LIMIT: usize = 15;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    agent_desk_core::gitops::commit::list_commits(
+                        &repo_root,
+                        None,
+                        MINI_COMMIT_LOG_LIMIT,
+                    )
+                    .map_err(|err| err.to_string())
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
+                    match result {
+                        Ok(entries) => {
+                            diff.workbench.commit_log.set_entries(entries);
+                        }
+                        Err(err) => {
+                            diff.workbench.commit_log.loading = false;
+                            diff.workbench.commit_log.error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_inspect_commit(
+        &mut self,
+        entry: agent_desk_core::gitops::commit::CommitLogEntry,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((session_id, repo_root)) = self.active_diff_write_target() else {
+            return;
+        };
+        let generation = self.state.begin_diff_summary_load(&session_id);
+        if let Some(diff) = self.state.diff_by_session.get_mut(&session_id) {
+            diff.workbench.commit_log.select(Some(entry.sha.clone()));
+            diff.inspected_commit = Some(entry.clone());
+        }
+        if self.state.selected_session_id.as_deref() == Some(session_id.as_str()) {
+            self.sync_diff_list(false);
+            cx.notify();
+        }
+
+        let sid_bg = session_id.clone();
+        let sha_bg = entry.sha.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let range = agent_desk_core::gitops::commit::commit_diff_range(
+                        &repo_root, None, &sha_bg,
+                    )
+                    .map_err(|err| err.to_string())?;
+                    agent_desk_core::gitdiff::compute_commit_diff_summary(
+                        &sid_bg, &repo_root, None, &range,
+                    )
+                    .map_err(|err| err.to_string())
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if view
+                    .state
+                    .apply_diff_summary_result(&session_id, generation, result)
+                    && view.state.selected_session_id.as_deref() == Some(session_id.as_str())
+                {
+                    view.sync_diff_list(true);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_exit_commit_inspection(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.state.selected_session_id.clone() else {
+            return;
+        };
+        if let Some(diff) = self.state.diff_by_session.get_mut(&session_id) {
+            diff.inspected_commit = None;
+            diff.workbench.commit_log.select(None);
+        }
+        self.request_diff_summary_load(session_id, true, cx);
     }
 
     pub(crate) fn request_skills_discovery(&mut self, cx: &mut Context<Self>) {
@@ -21824,6 +22783,9 @@ impl AgentDeskView {
             &self.gf_comment_input,
             &self.gf_merge_message_input,
             &self.gf_branch_search_input,
+            &self.git_commit_msg_input,
+            &self.git_branch_input,
+            &self.git_stash_msg_input,
             &self.gf_account_label_input,
             &self.gf_account_base_url_input,
             &self.gf_account_token_input,

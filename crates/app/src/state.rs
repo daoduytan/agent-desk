@@ -191,6 +191,23 @@ pub struct SessionDiffState {
     pub next_review_comment_id: u64,
     #[allow(dead_code)]
     pub workbench: GitWorkbenchState,
+    pub inspected_commit: Option<agent_desk_core::gitops::commit::CommitLogEntry>,
+}
+
+impl SessionDiffState {
+    /// Returns the number of staged files in the currently loaded diff summary.
+    pub fn staged_file_count(&self) -> usize {
+        self.summary
+            .as_ref()
+            .filter(|s| s.source == DiffSource::WorkingTree)
+            .map(|s| {
+                s.files
+                    .iter()
+                    .filter(|f| f.group == DiffFileGroup::Staged)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
 }
 
 /// Flattened virtualized row entry for the Git Diff Viewer `gpui::list`.
@@ -5072,6 +5089,13 @@ impl WorkspaceState {
                 for file_gen in diff.file_generations.values_mut() {
                     *file_gen = file_gen.saturating_add(1);
                 }
+                diff.workbench
+                    .commit_bar
+                    .set_branch(if summary.branch.trim().is_empty() {
+                        None
+                    } else {
+                        Some(summary.branch.clone())
+                    });
                 diff.summary = Some(summary);
                 diff.error = None;
             }

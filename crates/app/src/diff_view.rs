@@ -155,124 +155,1226 @@ impl AgentDeskView {
                 .into_any_element();
         }
 
+        let show_workbench = self
+            .state
+            .active_diff_state()
+            .and_then(|diff| diff.summary.as_ref())
+            .is_some_and(|summary| summary.is_git_repo);
+
         let view_entity = cx.entity().clone();
-        div()
+        let mut root = div()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
             .px(px(16.0))
             .py(px(12.0))
             .flex()
-            .flex_col()
-            .child(
-                list(self.diff_list.clone(), move |ix, _window, cx| {
-                    let view = view_entity.read(cx);
-                    let Some(row) = view.diff_rows.get(ix) else {
-                        return div().into_any_element();
-                    };
-                    match row {
-                        DiffRow::SummaryBar => view.render_diff_summary_bar(p).into_any_element(),
-                        DiffRow::InlineError(err) => view
-                            .render_diff_inline_error(ix, err, p, view_entity.clone())
-                            .into_any_element(),
-                        DiffRow::TruncatedSummary { shown, total } => view
-                            .render_diff_truncated_summary(*shown, *total, p)
-                            .into_any_element(),
-                        DiffRow::FilterBar {
-                            task_count,
-                            all_count,
-                            active_filter,
-                        } => view
-                            .render_diff_filter_bar(
-                                *task_count,
-                                *all_count,
-                                *active_filter,
-                                p,
-                                view_entity.clone(),
-                            )
-                            .into_any_element(),
-                        DiffRow::EmptyState(msg) => {
-                            view.render_diff_empty_state(msg, p).into_any_element()
-                        }
-                        DiffRow::GroupHeader {
-                            group,
-                            count,
-                            collapsed,
-                        } => view
-                            .render_diff_group_header(
-                                ix,
-                                *group,
-                                *count,
-                                *collapsed,
-                                p,
-                                view_entity.clone(),
-                            )
-                            .into_any_element(),
-                        DiffRow::FileHeader { path } => view
-                            .render_diff_file_header(ix, path, p, view_entity.clone())
-                            .into_any_element(),
-                        DiffRow::FileStatus {
+            .flex_col();
+
+        if show_workbench {
+            root = root.child(self.render_git_workbench_header(p, cx));
+        }
+
+        root.child(
+            list(self.diff_list.clone(), move |ix, _window, cx| {
+                let view = view_entity.read(cx);
+                let Some(row) = view.diff_rows.get(ix) else {
+                    return div().into_any_element();
+                };
+                match row {
+                    DiffRow::SummaryBar => view.render_diff_summary_bar(p).into_any_element(),
+                    DiffRow::InlineError(err) => view
+                        .render_diff_inline_error(ix, err, p, view_entity.clone())
+                        .into_any_element(),
+                    DiffRow::TruncatedSummary { shown, total } => view
+                        .render_diff_truncated_summary(*shown, *total, p)
+                        .into_any_element(),
+                    DiffRow::FilterBar {
+                        task_count,
+                        all_count,
+                        active_filter,
+                    } => view
+                        .render_diff_filter_bar(
+                            *task_count,
+                            *all_count,
+                            *active_filter,
+                            p,
+                            view_entity.clone(),
+                        )
+                        .into_any_element(),
+                    DiffRow::EmptyState(msg) => {
+                        view.render_diff_empty_state(msg, p).into_any_element()
+                    }
+                    DiffRow::GroupHeader {
+                        group,
+                        count,
+                        collapsed,
+                    } => view
+                        .render_diff_group_header(
+                            ix,
+                            *group,
+                            *count,
+                            *collapsed,
+                            p,
+                            view_entity.clone(),
+                        )
+                        .into_any_element(),
+                    DiffRow::FileHeader { path } => view
+                        .render_diff_file_header(ix, path, p, view_entity.clone())
+                        .into_any_element(),
+                    DiffRow::FileStatus {
+                        path,
+                        message,
+                        is_error,
+                    } => {
+                        let is_last = view.is_last_row_for_diff_file(ix, path);
+                        view.render_diff_file_status(
+                            ix,
                             path,
                             message,
-                            is_error,
-                        } => {
-                            let is_last = view.is_last_row_for_diff_file(ix, path);
-                            view.render_diff_file_status(
-                                ix,
-                                path,
-                                message,
-                                *is_error,
-                                is_last,
-                                p,
-                                view_entity.clone(),
-                            )
-                            .into_any_element()
-                        }
-                        DiffRow::HunkHeader {
-                            path,
-                            hunk_idx,
-                            header,
-                        } => {
-                            let is_last = view.is_last_row_for_diff_file(ix, path);
-                            view.render_diff_hunk_header(
-                                ix,
-                                path,
-                                *hunk_idx,
-                                header,
-                                is_last,
-                                p,
-                                view_entity.clone(),
-                            )
-                            .into_any_element()
-                        }
-                        DiffRow::DiffLine {
-                            path,
-                            hunk_idx,
-                            line_idx,
-                        } => {
-                            let is_last = view.is_last_row_for_diff_file(ix, path);
-                            view.render_diff_line(
-                                path,
-                                *hunk_idx,
-                                *line_idx,
-                                is_last,
-                                p,
-                                view_entity.clone(),
-                            )
-                            .into_any_element()
-                        }
-                        DiffRow::FileTruncated { path } => {
-                            let is_last = view.is_last_row_for_diff_file(ix, path);
-                            view.render_diff_file_truncated(is_last, p)
-                                .into_any_element()
-                        }
+                            *is_error,
+                            is_last,
+                            p,
+                            view_entity.clone(),
+                        )
+                        .into_any_element()
                     }
-                })
-                .flex_1()
-                .min_h(px(0.0))
-                .size_full(),
+                    DiffRow::HunkHeader {
+                        path,
+                        hunk_idx,
+                        header,
+                    } => {
+                        let is_last = view.is_last_row_for_diff_file(ix, path);
+                        view.render_diff_hunk_header(
+                            ix,
+                            path,
+                            *hunk_idx,
+                            header,
+                            is_last,
+                            p,
+                            view_entity.clone(),
+                        )
+                        .into_any_element()
+                    }
+                    DiffRow::DiffLine {
+                        path,
+                        hunk_idx,
+                        line_idx,
+                    } => {
+                        let is_last = view.is_last_row_for_diff_file(ix, path);
+                        view.render_diff_line(
+                            path,
+                            *hunk_idx,
+                            *line_idx,
+                            is_last,
+                            p,
+                            view_entity.clone(),
+                        )
+                        .into_any_element()
+                    }
+                    DiffRow::FileTruncated { path } => {
+                        let is_last = view.is_last_row_for_diff_file(ix, path);
+                        view.render_diff_file_truncated(is_last, p)
+                            .into_any_element()
+                    }
+                }
+            })
+            .flex_1()
+            .min_h(px(0.0))
+            .size_full(),
+        )
+        .into_any_element()
+    }
+
+    fn render_git_workbench_header(&self, p: &ThemeTokens, cx: &mut Context<Self>) -> Div {
+        let Some(diff) = self.state.active_diff_state() else {
+            return div();
+        };
+        let branch_label = diff
+            .summary
+            .as_ref()
+            .map(|s| s.branch.as_str())
+            .filter(|b| !b.trim().is_empty())
+            .unwrap_or("HEAD")
+            .to_string();
+        let is_protected = diff.workbench.commit_bar.is_protected_branch;
+        let branch_open = diff.workbench.branch_switcher.open;
+        let stash_open = diff.workbench.stash_list.open;
+        let stash_count = diff.workbench.stash_list.entries.len();
+        let log_open = diff.workbench.commit_log.open;
+        let inspecting_commit = diff.inspected_commit.is_some();
+
+        type ToggleHandler = Box<dyn Fn(&mut AgentDeskView, &mut Context<AgentDeskView>)>;
+        let make_toggle_btn = |id: &'static str,
+                               active: bool,
+                               ic: IconName,
+                               label: String,
+                               badge: Option<String>,
+                               on_click: ToggleHandler| {
+            let bg = if active {
+                tinted(p.accent_primary, 0.16)
+            } else {
+                p.bg_raised
+            };
+            let hover = if active {
+                tinted(p.accent_primary, 0.24)
+            } else {
+                p.bg_hover
+            };
+            let border = if active {
+                p.accent_primary
+            } else {
+                p.border_hairline
+            };
+            let ink = if active {
+                p.text_primary
+            } else {
+                p.text_secondary
+            };
+            let mut btn = div()
+                .id(id)
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .hover(move |s| s.bg(hover))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ink)
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    on_click(this, cx);
+                }))
+                .child(icon(
+                    ic,
+                    if active {
+                        p.accent_primary
+                    } else {
+                        p.text_muted
+                    },
+                    px(12.5),
+                ))
+                .child(label);
+            if let Some(badge_text) = badge {
+                btn = btn.child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(0.5))
+                        .rounded(px(999.0))
+                        .bg(tinted(p.accent_primary, 0.18))
+                        .font_family("Menlo")
+                        .text_size(px(10.0))
+                        .text_color(p.link_ink)
+                        .child(badge_text),
+                );
+            }
+            btn
+        };
+
+        let toolbar = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(make_toggle_btn(
+                        "git-branch-switcher-btn",
+                        branch_open,
+                        IconName::GitBranch,
+                        if is_protected {
+                            format!("{branch_label} (protected)")
+                        } else {
+                            branch_label
+                        },
+                        None,
+                        Box::new(|this, cx| this.handle_toggle_branch_switcher(cx)),
+                    ))
+                    .child(make_toggle_btn(
+                        "git-stash-drawer-btn",
+                        stash_open,
+                        IconName::Layers,
+                        "Stash".to_string(),
+                        (stash_count > 0).then(|| stash_count.to_string()),
+                        Box::new(|this, cx| this.handle_toggle_stash_drawer(cx)),
+                    ))
+                    .child(make_toggle_btn(
+                        "git-commit-log-btn",
+                        log_open,
+                        IconName::Clock,
+                        "Log".to_string(),
+                        None,
+                        Box::new(|this, cx| this.handle_toggle_commit_log(cx)),
+                    )),
+            );
+
+        let mut wrapper = div()
+            .w_full()
+            .pb(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(toolbar);
+
+        if branch_open {
+            wrapper = wrapper.child(self.render_branch_switcher_panel(p, cx));
+        }
+        if stash_open {
+            wrapper = wrapper.child(self.render_stash_drawer(p, cx));
+        }
+        if log_open {
+            wrapper = wrapper.child(self.render_commit_log_panel(p, cx));
+        }
+        if inspecting_commit {
+            wrapper = wrapper.child(self.render_commit_inspection_banner(p, cx));
+        } else {
+            wrapper = wrapper.child(self.render_git_commit_bar(p, cx));
+        }
+
+        wrapper
+    }
+
+    fn render_git_commit_bar(&self, p: &ThemeTokens, cx: &mut Context<Self>) -> Div {
+        let Some(diff) = self.state.active_diff_state() else {
+            return div();
+        };
+        let bar = &diff.workbench.commit_bar;
+        let staged_count = diff.staged_file_count();
+        let can_commit = bar.can_commit(staged_count);
+        let can_push = bar.can_commit_and_push(staged_count);
+        let generating = bar.generating_message;
+        let committing = bar.committing;
+        let pushing = bar.pushing;
+        let pending_protected = bar.pending_protected_action;
+        let branch_name = bar.branch.as_deref().unwrap_or("main").to_string();
+
+        let ai_btn = div()
+            .id("git-ai-commit-msg-btn")
+            .flex_shrink_0()
+            .px(px(8.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(tinted(p.accent_primary, 0.45))
+            .bg(tinted(p.accent_primary, 0.12))
+            .when(!generating, |el| {
+                el.hover(|s| s.bg(tinted(p.accent_primary, 0.22)))
+                    .cursor_pointer()
+            })
+            .when(generating, |el| el.opacity(0.6))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(p.link_ink)
+            .when(!generating, |el| {
+                el.on_click(cx.listener(|this, _event, _window, cx| {
+                    this.handle_git_ai_generate_commit_message(cx);
+                }))
+            })
+            .child(icon(IconName::Bot, p.link_ink, px(12.0)))
+            .child(if generating {
+                "Generating..."
+            } else {
+                "AI Message"
+            });
+
+        let commit_btn = div()
+            .id("git-commit-btn")
+            .flex_shrink_0()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if can_commit {
+                tinted(p.diff_add_ink, 0.5)
+            } else {
+                p.border_hairline
+            })
+            .bg(if can_commit {
+                tinted(p.diff_add_ink, 0.16)
+            } else {
+                p.bg_raised
+            })
+            .when(can_commit, |el| {
+                el.hover(|s| s.bg(tinted(p.diff_add_ink, 0.26)))
+                    .cursor_pointer()
+            })
+            .when(!can_commit, |el| el.opacity(0.5))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if can_commit {
+                p.diff_add_ink
+            } else {
+                p.text_muted
+            })
+            .when(can_commit, |el| {
+                el.on_click(cx.listener(|this, _event, _window, cx| {
+                    this.handle_git_commit(false, cx);
+                }))
+            })
+            .child(if committing && !pushing {
+                "Committing..."
+            } else {
+                "Commit"
+            });
+
+        let commit_push_btn = div()
+            .id("git-commit-and-push-btn")
+            .flex_shrink_0()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if can_push {
+                p.accent_primary
+            } else {
+                p.border_hairline
+            })
+            .bg(if can_push {
+                tinted(p.accent_primary, 0.18)
+            } else {
+                p.bg_raised
+            })
+            .when(can_push, |el| {
+                el.hover(|s| s.bg(tinted(p.accent_primary, 0.28)))
+                    .cursor_pointer()
+            })
+            .when(!can_push, |el| el.opacity(0.5))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if can_push {
+                p.text_primary
+            } else {
+                p.text_muted
+            })
+            .when(can_push, |el| {
+                el.on_click(cx.listener(|this, _event, _window, cx| {
+                    this.handle_git_commit(true, cx);
+                }))
+            })
+            .child(if pushing {
+                "Pushing..."
+            } else {
+                "Commit & Push"
+            });
+
+        let mut panel = div()
+            .w_full()
+            .p(px(8.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(self.git_commit_msg_input.clone()),
+                    )
+                    .child(ai_btn)
+                    .child(commit_btn)
+                    .child(commit_push_btn),
+            );
+
+        if let Some(action) = pending_protected {
+            let action_label = match action {
+                crate::git_workbench_state::PendingProtectedAction::Commit => "commit directly to",
+                crate::git_workbench_state::PendingProtectedAction::CommitAndPush => {
+                    "commit and push directly to"
+                }
+            };
+            panel = panel.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.accent_amber_border)
+                    .bg(p.accent_amber_surface)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.5))
+                            .text_color(p.accent_amber_ink)
+                            .child(icon(IconName::AlertTriangle, p.accent_amber_ink, px(13.0)))
+                            .child(format!(
+                                "Protected branch `{branch_name}`: confirm {action_label} `{branch_name}`? (Force-push is disabled.)"
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id("git-protected-cancel-btn")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(p.border_hairline)
+                                    .bg(p.bg_raised)
+                                    .hover(|s| s.bg(p.bg_hover))
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_primary)
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.handle_git_cancel_protected_commit(cx);
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("git-protected-confirm-btn")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(p.accent_amber_border)
+                                    .bg(tinted(p.accent_amber_ink, 0.2))
+                                    .hover(|s| s.bg(tinted(p.accent_amber_ink, 0.3)))
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.accent_amber_ink)
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.handle_git_confirm_protected_commit(cx);
+                                    }))
+                                    .child("Confirm"),
+                            ),
+                    ),
+            );
+        }
+
+        if let Some(err) = &bar.error {
+            panel = panel.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.status_negative_ink)
+                    .child(err.clone()),
+            );
+        } else if let Some(msg) = &bar.status_message {
+            panel = panel.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.diff_add_ink)
+                    .child(msg.clone()),
+            );
+        }
+
+        panel
+    }
+
+    fn render_branch_switcher_panel(&self, p: &ThemeTokens, cx: &mut Context<Self>) -> Div {
+        let Some(diff) = self.state.active_diff_state() else {
+            return div();
+        };
+        let switcher = &diff.workbench.branch_switcher;
+        let filtered = switcher.filtered_branches();
+        let can_create = !switcher.creating && !switcher.new_branch_name.trim().is_empty();
+
+        let mut panel = div()
+            .w_full()
+            .p(px(8.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.bg_card)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(self.git_branch_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("git-create-branch-btn")
+                            .flex_shrink_0()
+                            .px(px(9.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_raised)
+                            .when(can_create, |el| {
+                                el.hover(|s| s.bg(p.bg_hover)).cursor_pointer()
+                            })
+                            .when(!can_create, |el| el.opacity(0.5))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .when(can_create, |el| {
+                                el.on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.handle_create_branch(cx);
+                                }))
+                            })
+                            .child(icon(IconName::GitBranchPlus, p.text_muted, px(12.0)))
+                            .child(if switcher.creating {
+                                "Creating..."
+                            } else {
+                                "Create"
+                            }),
+                    ),
+            );
+
+        if let Some(dirty) = &switcher.dirty_tree_prompt {
+            let prompt_msg = crate::git_workbench_state::format_dirty_tree_summary(dirty);
+            panel = panel.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.accent_amber_border)
+                    .bg(p.accent_amber_surface)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.5))
+                            .text_color(p.accent_amber_ink)
+                            .child(icon(IconName::AlertTriangle, p.accent_amber_ink, px(13.0)))
+                            .child(prompt_msg),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id("git-dirty-switch-cancel-btn")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(p.border_hairline)
+                                    .bg(p.bg_raised)
+                                    .hover(|s| s.bg(p.bg_hover))
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_primary)
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.handle_dismiss_dirty_tree_prompt(cx);
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("git-stash-and-switch-btn")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(p.accent_amber_border)
+                                    .bg(tinted(p.accent_amber_ink, 0.2))
+                                    .hover(|s| s.bg(tinted(p.accent_amber_ink, 0.3)))
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.accent_amber_ink)
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.handle_stash_and_switch_branch(cx);
+                                    }))
+                                    .child("Stash & Switch"),
+                            ),
+                    ),
+            );
+        }
+
+        if let Some(err) = &switcher.error {
+            panel = panel.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.status_negative_ink)
+                    .child(err.clone()),
+            );
+        }
+
+        if switcher.loading {
+            panel = panel.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.text_muted)
+                    .child("Loading branches..."),
+            );
+        } else if filtered.is_empty() {
+            panel = panel.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.text_muted)
+                    .child("No matching branches."),
+            );
+        } else {
+            let mut rows = div()
+                .id("git-branch-list-scroll")
+                .w_full()
+                .max_h(px(180.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            for (idx, branch) in filtered.iter().enumerate() {
+                let target_name = branch.name.clone();
+                let is_current = branch.is_current;
+                let is_remote = branch.is_remote;
+                let is_protected = branch.is_protected;
+                rows = rows.child(
+                    div()
+                        .id(SharedString::from(format!("git-branch-item-{idx}")))
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .bg(if is_current {
+                            tinted(p.accent_primary, 0.14)
+                        } else {
+                            p.bg_card
+                        })
+                        .hover(|s| s.bg(p.bg_hover))
+                        .when(!is_current && !is_remote, |el| el.cursor_pointer())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .when(!is_current && !is_remote, |el| {
+                            el.on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.handle_switch_branch(target_name.clone(), cx);
+                            }))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w(px(0.0))
+                                .font_family("Menlo")
+                                .text_size(px(11.5))
+                                .text_color(if is_current {
+                                    p.text_primary
+                                } else {
+                                    p.text_secondary
+                                })
+                                .child(icon(
+                                    IconName::GitBranch,
+                                    if is_current {
+                                        p.accent_primary
+                                    } else {
+                                        p.text_muted
+                                    },
+                                    px(11.5),
+                                ))
+                                .child(branch.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .flex_shrink_0()
+                                .when(is_protected, |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(0.5))
+                                            .rounded(px(999.0))
+                                            .bg(p.accent_amber_surface)
+                                            .text_size(px(10.0))
+                                            .text_color(p.accent_amber_ink)
+                                            .child("protected"),
+                                    )
+                                })
+                                .when(is_remote, |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(0.5))
+                                            .rounded(px(999.0))
+                                            .bg(p.bg_raised)
+                                            .text_size(px(10.0))
+                                            .text_color(p.text_muted)
+                                            .child("remote"),
+                                    )
+                                })
+                                .when(is_current, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(p.link_ink)
+                                            .child("current"),
+                                    )
+                                }),
+                        ),
+                );
+            }
+            panel = panel.child(rows);
+        }
+
+        panel
+    }
+
+    fn render_stash_drawer(&self, p: &ThemeTokens, cx: &mut Context<Self>) -> Div {
+        let Some(diff) = self.state.active_diff_state() else {
+            return div();
+        };
+        let stashes = &diff.workbench.stash_list;
+        let include_untracked = stashes.include_untracked;
+        let busy = stashes.busy;
+
+        let mut panel = div()
+            .w_full()
+            .p(px(8.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.bg_card)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(self.git_stash_msg_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("git-stash-untracked-toggle")
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(if include_untracked {
+                                p.accent_primary
+                            } else {
+                                p.border_hairline
+                            })
+                            .bg(if include_untracked {
+                                tinted(p.accent_primary, 0.14)
+                            } else {
+                                p.bg_raised
+                            })
+                            .hover(|s| s.bg(p.bg_hover))
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(if include_untracked {
+                                p.text_primary
+                            } else {
+                                p.text_secondary
+                            })
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.handle_toggle_stash_include_untracked(cx);
+                            }))
+                            .child("Untracked"),
+                    )
+                    .child(
+                        div()
+                            .id("git-stash-push-btn")
+                            .flex_shrink_0()
+                            .px(px(9.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_raised)
+                            .when(!busy, |el| el.hover(|s| s.bg(p.bg_hover)).cursor_pointer())
+                            .when(busy, |el| el.opacity(0.5))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .when(!busy, |el| {
+                                el.on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.handle_push_stash(cx);
+                                }))
+                            })
+                            .child("Push"),
+                    ),
+            );
+
+        if let Some(err) = &stashes.error {
+            panel = panel.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.status_negative_ink)
+                    .child(err.clone()),
+            );
+        }
+
+        if stashes.loading {
+            panel = panel.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.text_muted)
+                    .child("Loading stashes..."),
+            );
+        } else if stashes.entries.is_empty() {
+            panel = panel.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.text_muted)
+                    .child("No stashes saved yet."),
+            );
+        } else {
+            let mut rows = div()
+                .id("git-stash-list-scroll")
+                .w_full()
+                .max_h(px(180.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(4.0));
+            for (idx, entry) in stashes.entries.iter().enumerate() {
+                let reference = entry.reference.clone();
+                let branch_tag = entry.branch.clone().unwrap_or_default();
+                rows = rows.child(
+                    div()
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_raised)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .font_family("Menlo")
+                                        .text_size(px(10.5))
+                                        .text_color(p.link_ink)
+                                        .child(entry.reference.clone()),
+                                )
+                                .when(!branch_tag.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .font_family("Menlo")
+                                            .text_size(px(10.5))
+                                            .text_color(p.text_muted)
+                                            .child(branch_tag),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .overflow_x_hidden()
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_primary)
+                                        .child(entry.message.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("git-stash-pop-{idx}")))
+                                .flex_shrink_0()
+                                .px(px(7.0))
+                                .py(px(2.5))
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(p.border_hairline)
+                                .bg(p.bg_card)
+                                .when(!busy, |el| el.hover(|s| s.bg(p.bg_hover)).cursor_pointer())
+                                .when(busy, |el| el.opacity(0.5))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .when(!busy, |el| {
+                                    el.on_click(cx.listener(move |this, _event, _window, cx| {
+                                        this.handle_pop_stash(Some(reference.clone()), cx);
+                                    }))
+                                })
+                                .child("Pop"),
+                        ),
+                );
+            }
+            panel = panel.child(rows);
+        }
+
+        panel
+    }
+
+    fn render_commit_log_panel(&self, p: &ThemeTokens, cx: &mut Context<Self>) -> Div {
+        let Some(diff) = self.state.active_diff_state() else {
+            return div();
+        };
+        let log = &diff.workbench.commit_log;
+
+        let mut panel = div()
+            .w_full()
+            .p(px(8.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.bg_card)
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("Recent commits"),
+                    )
+                    .child(
+                        div()
+                            .id("git-commit-log-refresh-btn")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(p.bg_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.0))
+                            .text_color(p.text_muted)
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.handle_refresh_commit_log(cx);
+                            }))
+                            .child(icon(IconName::RefreshCw, p.text_muted, px(11.0)))
+                            .child("Refresh"),
+                    ),
+            );
+
+        if let Some(err) = &log.error {
+            panel = panel.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.status_negative_ink)
+                    .child(err.clone()),
+            );
+        }
+
+        if log.loading {
+            panel = panel.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.text_muted)
+                    .child("Loading commits..."),
+            );
+        } else if log.entries.is_empty() {
+            panel = panel.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.text_muted)
+                    .child("No commits yet."),
+            );
+        } else {
+            let mut rows = div()
+                .id("git-commit-log-scroll")
+                .w_full()
+                .max_h(px(200.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            for (idx, entry) in log.entries.iter().enumerate() {
+                let is_selected = log.selected_sha.as_deref() == Some(entry.sha.as_str());
+                let entry_clone = entry.clone();
+                rows = rows.child(
+                    div()
+                        .id(SharedString::from(format!("git-commit-log-item-{idx}")))
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .bg(if is_selected {
+                            tinted(p.accent_primary, 0.16)
+                        } else {
+                            p.bg_card
+                        })
+                        .hover(|s| s.bg(p.bg_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.handle_inspect_commit(entry_clone.clone(), cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family("Menlo")
+                                        .text_size(px(11.0))
+                                        .text_color(p.link_ink)
+                                        .child(entry.short_sha.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .overflow_x_hidden()
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_primary)
+                                        .child(entry.subject.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .text_color(p.text_muted)
+                                .child(entry.author.clone()),
+                        ),
+                );
+            }
+            panel = panel.child(rows);
+        }
+
+        panel
+    }
+
+    fn render_commit_inspection_banner(&self, p: &ThemeTokens, cx: &mut Context<Self>) -> Div {
+        let Some(entry) = self
+            .state
+            .active_diff_state()
+            .and_then(|d| d.inspected_commit.as_ref())
+        else {
+            return div();
+        };
+
+        div()
+            .w_full()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(tinted(p.link_ink, 0.45))
+            .bg(p.diff_hunk_bg)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .font_family("Menlo")
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.diff_hunk_ink)
+                            .child(entry.short_sha.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_x_hidden()
+                            .text_size(px(12.0))
+                            .text_color(p.text_primary)
+                            .child(entry.subject.clone()),
+                    ),
             )
-            .into_any_element()
+            .child(
+                div()
+                    .id("git-exit-commit-inspect-btn")
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .py(px(3.5))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .hover(|s| s.bg(p.bg_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_primary)
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.handle_exit_commit_inspection(cx);
+                    }))
+                    .child(icon(IconName::ArrowLeft, p.text_muted, px(11.0)))
+                    .child("Back to working tree"),
+            )
     }
 
     fn is_last_row_for_diff_file(&self, ix: usize, path: &str) -> bool {
