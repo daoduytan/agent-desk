@@ -121,6 +121,23 @@ impl AgentDeskView {
                         DiffRow::EmptyState(msg) => {
                             view.render_diff_empty_state(msg, p).into_any_element()
                         }
+                        DiffRow::GroupHeader {
+                            group,
+                            count,
+                            collapsed,
+                        } => div()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_muted)
+                            .child(if *collapsed { "▸" } else { "▾" })
+                            .child(crate::git_workbench_state::diff_group_label(*group))
+                            .child(format!("({count})"))
+                            .into_any_element(),
                         DiffRow::FileHeader { path } => view
                             .render_diff_file_header(ix, path, p, view_entity.clone())
                             .into_any_element(),
