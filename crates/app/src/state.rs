@@ -9967,6 +9967,7 @@ mod tests {
             deletions: if is_binary { 0 } else { 1 },
             is_binary,
             touched_by_task,
+            ..agent_desk_core::gitdiff::DiffFileSummary::default()
         }
     }
 
@@ -10005,6 +10006,7 @@ mod tests {
             total_additions,
             total_deletions,
             files,
+            ..agent_desk_core::gitdiff::SessionDiffSummary::default()
         }
     }
 

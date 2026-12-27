@@ -98,6 +98,45 @@ pub fn is_protected_branch(branch: &str) -> bool {
     PROTECTED_BRANCHES.contains(&branch.trim())
 }
 
+/// Reads ahead/behind counts for the current branch relative to its upstream.
+///
+/// Returns `AheadBehind::default()` when `HEAD` is unborn or detached, when no upstream is
+/// configured, or when the lookup fails.
+pub(crate) fn read_ahead_behind(repo_root: &Path, has_head: bool) -> AheadBehind {
+    if !has_head {
+        return AheadBehind::default();
+    }
+    let on_branch = matches!(
+        exec::try_run_git_text(repo_root, &["symbolic-ref", "--quiet", "--short", "HEAD"]),
+        Ok(Some(branch)) if !branch.is_empty()
+    );
+    if !on_branch {
+        return AheadBehind::default();
+    }
+    let has_upstream = matches!(
+        exec::try_run_git_text(
+            repo_root,
+            &[
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "@{upstream}",
+            ],
+        ),
+        Ok(Some(name)) if !name.is_empty()
+    );
+    if !has_upstream {
+        return AheadBehind::default();
+    }
+    match exec::run_git_text(
+        repo_root,
+        &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+    ) {
+        Ok(out) => parse_ahead_behind(&out).unwrap_or_default(),
+        Err(_) => AheadBehind::default(),
+    }
+}
+
 /// Reads the repository status for `workspace_path`, enforcing `allowed_roots` when supplied.
 pub fn read_repo_status(
     workspace_path: &Path,
