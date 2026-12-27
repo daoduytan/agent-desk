@@ -1,4 +1,8 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::GitOpsError;
 use crate::gitdiff::repo::{
@@ -51,8 +55,121 @@ pub(crate) fn has_head(repo_root: &Path) -> Result<bool, GitOpsError> {
     has_git_head(repo_root).map_err(map_core_error)
 }
 
+/// Runs `git` with `GIT_COMMAND_TIMEOUT`, feeding `stdin_bytes` to stdin and returning stdout.
+pub(crate) fn run_git_with_stdin(
+    repo_root: &Path,
+    args: &[&str],
+    stdin_bytes: &[u8],
+) -> Result<Vec<u8>, GitOpsError> {
+    let mut child = Command::new("git")
+        .arg("-c")
+        .arg("core.quotepath=false")
+        .args(args)
+        .current_dir(repo_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            GitOpsError::SpawnFailed(format!("failed to spawn git {}: {err}", args.join(" ")))
+        })?;
+
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(GitOpsError::SpawnFailed(
+            "git stdin pipe unavailable".to_string(),
+        ));
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(GitOpsError::SpawnFailed(
+            "git stdout pipe unavailable".to_string(),
+        ));
+    };
+    let Some(mut stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(GitOpsError::SpawnFailed(
+            "git stderr pipe unavailable".to_string(),
+        ));
+    };
+
+    let input = stdin_bytes.to_vec();
+    let stdin_handle = thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut buf);
+        buf
+    });
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ =
+            std::io::Read::read_to_end(&mut std::io::Read::take(&mut stderr, 64 * 1024), &mut buf);
+        buf
+    });
+
+    let deadline = Instant::now().checked_add(GIT_COMMAND_TIMEOUT);
+    let mut sleep_ms: u64 = 1;
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                if let Some(dl) = deadline {
+                    let now = Instant::now();
+                    if now >= dl {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = stdin_handle.join();
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
+                        return Err(GitOpsError::Timeout(format!(
+                            "git {} timed out after {:?}",
+                            args.join(" "),
+                            GIT_COMMAND_TIMEOUT
+                        )));
+                    }
+                    let remaining = dl.saturating_duration_since(now);
+                    thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
+                    sleep_ms = (sleep_ms.saturating_mul(2)).min(10);
+                } else {
+                    thread::sleep(Duration::from_millis(sleep_ms));
+                    sleep_ms = (sleep_ms.saturating_mul(2)).min(10);
+                }
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(err);
+            }
+        }
+    };
+
+    let _ = stdin_handle.join();
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+    let status = status.map_err(|err| {
+        GitOpsError::CommandFailed(format!("git {} wait failed: {err}", args.join(" ")))
+    })?;
+
+    if !status.success() {
+        let stderr_str = String::from_utf8_lossy(&stderr_bytes);
+        return Err(GitOpsError::CommandFailed(format!(
+            "git {} failed ({status}): {}",
+            args.join(" "),
+            stderr_str.trim()
+        )));
+    }
+
+    Ok(stdout_bytes)
+}
+
 /// Validates a repository-relative path through the shared traversal/symlink guard.
-#[allow(dead_code)] // Shared with gitops write operations added in follow-up modules.
 pub(crate) fn validate_repo_path(
     repo_root: &Path,
     rel_path: &str,
