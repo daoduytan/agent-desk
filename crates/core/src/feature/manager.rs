@@ -32,8 +32,9 @@ use super::models::{
     normalize_task_orders,
 };
 use super::planner::{
-    PlannedTaskDraft, build_brainstorm_kickoff_prompt, build_planning_prompt,
-    build_planning_prompt_from_spec, build_spec_draft_prompt, extract_spec_markdown,
+    AgentAvailability, PlannedTaskDraft, allocate_agents_for_tasks,
+    build_brainstorm_kickoff_prompt, build_planning_prompt_from_spec_with_context,
+    build_planning_prompt_with_context, build_spec_draft_prompt, extract_spec_markdown,
     parse_planned_tasks,
 };
 use super::store::{
@@ -213,6 +214,8 @@ pub struct FeatureManager {
     settings_store: Arc<SettingsStore>,
     workflow_engine: Arc<WorkflowEngine>,
     brainstorm_launcher: RwLock<Option<Arc<dyn FeatureBrainstormLauncher>>>,
+    agent_availability_provider:
+        RwLock<Option<Arc<dyn Fn() -> Vec<AgentAvailability> + Send + Sync>>>,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     mu: Mutex<ManagerState>,
 }
@@ -257,6 +260,7 @@ impl FeatureManager {
             settings_store,
             workflow_engine: Arc::clone(&workflow_engine),
             brainstorm_launcher: RwLock::new(None),
+            agent_availability_provider: RwLock::new(None),
             on_change,
             mu: Mutex::new(ManagerState::default()),
         });
@@ -271,6 +275,40 @@ impl FeatureManager {
             .write()
             .unwrap_or_else(|p| p.into_inner());
         *slot = Some(launcher);
+    }
+
+    /// Installs an optional provider supplying enabled coding agents and live quota availability
+    /// for DAG task planning and allocation. When unset, falls back to enabled agents from
+    /// [`SettingsStore::get_coding_agent_settings`] with unknown quota treated as usable.
+    pub fn set_agent_availability_provider(
+        &self,
+        provider: Arc<dyn Fn() -> Vec<AgentAvailability> + Send + Sync>,
+    ) {
+        let mut slot = self
+            .agent_availability_provider
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        *slot = Some(provider);
+    }
+
+    fn resolve_agent_availability(&self) -> Vec<AgentAvailability> {
+        let provider = self
+            .agent_availability_provider
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(p) = provider {
+            return p();
+        }
+        let settings = self
+            .settings_store
+            .get_coding_agent_settings()
+            .unwrap_or_default();
+        crate::coding_agents::INTEGRATED_CODING_AGENTS
+            .iter()
+            .filter(|agent| settings.is_enabled(agent))
+            .map(|agent| AgentAvailability::from_quota(agent.clone(), None))
+            .collect()
     }
 
     fn brainstorm_launcher(&self) -> Option<Arc<dyn FeatureBrainstormLauncher>> {
@@ -1476,18 +1514,32 @@ impl FeatureManager {
             upsert_feature(&self.settings_store, &feature)?;
         }
 
+        let availability = self.resolve_agent_availability();
+        let healthy_agents: Vec<AgentType> = availability
+            .iter()
+            .filter(|a| !a.exhausted)
+            .map(|a| a.agent_type.clone())
+            .collect();
         let prompt = if !skip_spec_check
             && feature.spec_approved
             && !feature.spec_markdown.trim().is_empty()
         {
-            build_planning_prompt_from_spec(
+            build_planning_prompt_from_spec_with_context(
                 &feature.requirement,
                 &feature.title,
                 &feature.spec_markdown,
                 note_str,
+                &healthy_agents,
+                None,
             )
         } else {
-            build_planning_prompt(&feature.requirement, &feature.title, note_str)
+            build_planning_prompt_with_context(
+                &feature.requirement,
+                &feature.title,
+                note_str,
+                &healthy_agents,
+                None,
+            )
         };
         let plan_name = truncate_chars(
             &format!("Plan: {}", feature.title.trim()),
@@ -2546,7 +2598,9 @@ impl WorkflowTaskHook for FeatureManager {
                                 feature.title = new_title;
                             }
                         }
-                        feature.tasks = map_planned_tasks_to_feature_tasks(draft.tasks, now_ms);
+                        let availability = self.resolve_agent_availability();
+                        feature.tasks =
+                            map_planned_tasks_to_feature_tasks(draft.tasks, &availability, now_ms);
                         feature.plan_error.clear();
                         feature.finished_at_ms = None;
                     }
@@ -3042,8 +3096,10 @@ fn is_view_active_for_sort(view: &FeatureView) -> bool {
 
 fn map_planned_tasks_to_feature_tasks(
     draft_tasks: Vec<PlannedTaskDraft>,
+    availability: &[AgentAvailability],
     now_ms: i64,
 ) -> Vec<FeatureTask> {
+    let allocations = allocate_agents_for_tasks(&draft_tasks, availability);
     let mut ids: Vec<String> = Vec::with_capacity(draft_tasks.len());
     let mut key_to_id: HashMap<String, String> = HashMap::with_capacity(draft_tasks.len());
 
@@ -3061,8 +3117,9 @@ fn map_planned_tasks_to_feature_tasks(
     draft_tasks
         .into_iter()
         .zip(ids)
+        .zip(allocations)
         .enumerate()
-        .map(|(idx, (item, task_id))| {
+        .map(|(idx, ((item, task_id), (agent_type, fallback_agents)))| {
             let mut seen_deps = HashSet::new();
             let depends_on: Vec<String> = item
                 .depends_on_keys
@@ -3078,8 +3135,8 @@ fn map_planned_tasks_to_feature_tasks(
                 acceptance_criteria: item.acceptance_criteria,
                 status: FeatureTaskStatus::Draft,
                 order: idx,
-                agent_type: item.suggested_agent,
-                fallback_agents: dedupe_agents(item.fallback_agents),
+                agent_type,
+                fallback_agents: dedupe_agents(fallback_agents),
                 depends_on,
                 created_at_ms: now_ms,
                 updated_at_ms: now_ms,
@@ -5225,7 +5282,8 @@ mod tests {
         let t0 = &view.feature.tasks[0];
         let t1 = &view.feature.tasks[1];
         assert_eq!(t0.agent_type, Some(AgentType::Codex));
-        assert_eq!(t0.fallback_agents, vec![AgentType::OpenCode]);
+        assert_eq!(t0.fallback_agents.first(), Some(&AgentType::OpenCode));
+        assert!(!t0.fallback_agents.contains(&AgentType::Codex));
         assert!(t0.depends_on.is_empty());
         assert_eq!(t1.agent_type, Some(AgentType::OpenCode));
         assert_eq!(t1.depends_on, vec![t0.id.clone()]);
@@ -5669,5 +5727,33 @@ mod tests {
         assert_eq!(agg.deletions, 0);
         assert!(agg.diff.contains("a.txt"));
         assert!(agg.diff.contains("b.txt"));
+    }
+
+    #[test]
+    fn test_map_planned_tasks_skips_exhausted_and_populates_fallbacks() {
+        let draft_tasks = vec![
+            PlannedTaskDraft {
+                key: "a".to_string(),
+                title: "Backend".to_string(),
+                suggested_agent: Some(AgentType::Antigravity),
+                ..Default::default()
+            },
+            PlannedTaskDraft {
+                key: "b".to_string(),
+                title: "Frontend".to_string(),
+                suggested_agent: None,
+                ..Default::default()
+            },
+        ];
+        let availability = vec![
+            AgentAvailability::from_quota(AgentType::Antigravity, Some(0.0)),
+            AgentAvailability::from_quota(AgentType::Codex, Some(0.85)),
+            AgentAvailability::from_quota(AgentType::OpenCode, Some(0.5)),
+        ];
+        let mapped = map_planned_tasks_to_feature_tasks(draft_tasks, &availability, BASE_TS);
+        assert_eq!(mapped[0].agent_type, Some(AgentType::Codex));
+        assert_eq!(mapped[0].fallback_agents, vec![AgentType::OpenCode]);
+        assert_eq!(mapped[1].agent_type, Some(AgentType::OpenCode));
+        assert_eq!(mapped[1].fallback_agents, vec![AgentType::Codex]);
     }
 }

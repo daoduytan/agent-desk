@@ -9,6 +9,103 @@ use crate::workflow::WorkflowTemplate;
 /// Maximum number of tasks retained from a single AI planning response.
 pub const MAX_PLANNED_TASKS: usize = 30;
 
+/// Remaining quota fraction at or below which an agent is treated as exhausted for task allocation.
+pub const QUOTA_EXHAUSTED_THRESHOLD: f64 = 0.01;
+
+/// Live availability and remaining quota information for a single enabled coding agent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentAvailability {
+    pub agent_type: AgentType,
+    /// Lowest remaining quota fraction (`0.0..=1.0`) across quota buckets, or `None` when
+    /// quota data is unavailable/unsupported for this agent.
+    pub remaining_fraction: Option<f64>,
+    /// True when the agent should not receive new primary task assignments.
+    pub exhausted: bool,
+}
+
+impl AgentAvailability {
+    /// Builds an availability entry treating an agent with unknown quota as usable.
+    pub fn from_quota(agent_type: AgentType, remaining_fraction: Option<f64>) -> Self {
+        let clamped = remaining_fraction.map(|f| f.clamp(0.0, 1.0));
+        let exhausted = clamped.is_some_and(|f| f <= QUOTA_EXHAUSTED_THRESHOLD);
+        Self {
+            agent_type,
+            remaining_fraction: clamped,
+            exhausted,
+        }
+    }
+}
+
+/// Allocates `(primary_agent, fallback_agents)` for planned tasks based on enabled agents and
+/// live quota availability.
+///
+/// - Exhausted agents are skipped whenever at least one healthy agent exists.
+/// - Healthy AI-suggested agents are kept; blank or exhausted/disabled suggestions are assigned
+///   round-robin across healthy agents (sorted highest remaining quota first, unknown = neutral).
+/// - Each task's `fallback_agents` is populated with the remaining healthy agents (AI fallbacks
+///   first, deduplicated, excluding the primary agent).
+pub fn allocate_agents_for_tasks(
+    tasks: &[PlannedTaskDraft],
+    availability: &[AgentAvailability],
+) -> Vec<(Option<AgentType>, Vec<AgentType>)> {
+    let mut healthy: Vec<&AgentAvailability> = availability
+        .iter()
+        .filter(|entry| !entry.exhausted)
+        .collect();
+
+    // Deduplicate while preserving highest known remaining quota first.
+    healthy.sort_by(|a, b| {
+        let sa = a.remaining_fraction.unwrap_or(0.5);
+        let sb = b.remaining_fraction.unwrap_or(0.5);
+        sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut healthy_agents: Vec<AgentType> = Vec::new();
+    for entry in healthy {
+        if !healthy_agents.contains(&entry.agent_type) {
+            healthy_agents.push(entry.agent_type.clone());
+        }
+    }
+
+    if healthy_agents.is_empty() {
+        return tasks
+            .iter()
+            .map(|task| (task.suggested_agent.clone(), task.fallback_agents.clone()))
+            .collect();
+    }
+
+    let mut rr_cursor = 0usize;
+    tasks
+        .iter()
+        .map(|task| {
+            let primary = if let Some(ref suggested) = task.suggested_agent
+                && healthy_agents.contains(suggested)
+            {
+                suggested.clone()
+            } else {
+                let picked = healthy_agents[rr_cursor % healthy_agents.len()].clone();
+                rr_cursor = rr_cursor.saturating_add(1);
+                picked
+            };
+
+            let mut fallbacks: Vec<AgentType> = Vec::new();
+            for candidate in &task.fallback_agents {
+                if candidate != &primary
+                    && healthy_agents.contains(candidate)
+                    && !fallbacks.contains(candidate)
+                {
+                    fallbacks.push(candidate.clone());
+                }
+            }
+            for candidate in &healthy_agents {
+                if candidate != &primary && !fallbacks.contains(candidate) {
+                    fallbacks.push(candidate.clone());
+                }
+            }
+            (Some(primary), fallbacks)
+        })
+        .collect()
+}
+
 /// Normalized feature draft parsed from a planning agent's output.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PlannedFeatureDraft {
@@ -314,12 +411,44 @@ pub fn build_planning_prompt_from_spec(
     spec_markdown: &str,
     note: &str,
 ) -> String {
+    build_planning_prompt_from_spec_with_context(
+        requirement,
+        existing_title,
+        spec_markdown,
+        note,
+        &[],
+        None,
+    )
+}
+
+/// Builds a planning prompt from an approved Markdown specification while providing enabled
+/// coding agents and an optional workflow template hint for DAG task distribution.
+pub fn build_planning_prompt_from_spec_with_context(
+    requirement: &str,
+    existing_title: &str,
+    spec_markdown: &str,
+    note: &str,
+    available_agents: &[AgentType],
+    template_hint: Option<&WorkflowTemplate>,
+) -> String {
     let spec = spec_markdown.trim();
     if spec.is_empty() {
-        return build_planning_prompt(requirement, existing_title, note);
+        return build_planning_prompt_with_context(
+            requirement,
+            existing_title,
+            note,
+            available_agents,
+            template_hint,
+        );
     }
 
-    let mut prompt = build_planning_prompt(requirement, existing_title, note);
+    let mut prompt = build_planning_prompt_with_context(
+        requirement,
+        existing_title,
+        note,
+        available_agents,
+        template_hint,
+    );
     prompt.push_str("\nApproved Design Spec (follow this closely when splitting tasks):\n");
     prompt.push_str(spec);
     prompt.push('\n');
@@ -1212,5 +1341,79 @@ Here are the tasks without any fences:
             build_planning_prompt("Req", "Title", "Note"),
             build_planning_prompt_with_context("Req", "Title", "Note", &[], None)
         );
+    }
+
+    #[test]
+    fn test_allocate_agents_skips_exhausted_and_round_robins_healthy() {
+        let tasks = vec![
+            PlannedTaskDraft {
+                title: "T1".to_string(),
+                suggested_agent: Some(AgentType::Antigravity),
+                ..Default::default()
+            },
+            PlannedTaskDraft {
+                title: "T2".to_string(),
+                suggested_agent: None,
+                ..Default::default()
+            },
+            PlannedTaskDraft {
+                title: "T3".to_string(),
+                suggested_agent: None,
+                ..Default::default()
+            },
+        ];
+        let availability = vec![
+            AgentAvailability::from_quota(AgentType::Antigravity, Some(0.0)),
+            AgentAvailability::from_quota(AgentType::Codex, Some(0.8)),
+            AgentAvailability::from_quota(AgentType::OpenCode, Some(0.4)),
+        ];
+
+        let alloc = allocate_agents_for_tasks(&tasks, &availability);
+        assert_eq!(alloc.len(), 3);
+        assert_eq!(alloc[0].0, Some(AgentType::Codex));
+        assert_eq!(alloc[0].1, vec![AgentType::OpenCode]);
+        assert_eq!(alloc[1].0, Some(AgentType::OpenCode));
+        assert_eq!(alloc[1].1, vec![AgentType::Codex]);
+        assert_eq!(alloc[2].0, Some(AgentType::Codex));
+    }
+
+    #[test]
+    fn test_allocate_agents_keeps_healthy_suggestion_and_gracefully_handles_all_exhausted() {
+        let tasks = vec![PlannedTaskDraft {
+            title: "T1".to_string(),
+            suggested_agent: Some(AgentType::OpenCode),
+            fallback_agents: vec![AgentType::Antigravity],
+            ..Default::default()
+        }];
+        let healthy_mix = vec![
+            AgentAvailability::from_quota(AgentType::Codex, Some(0.9)),
+            AgentAvailability::from_quota(AgentType::OpenCode, Some(0.5)),
+            AgentAvailability::from_quota(AgentType::Antigravity, Some(0.0)),
+        ];
+        let alloc = allocate_agents_for_tasks(&tasks, &healthy_mix);
+        assert_eq!(alloc[0].0, Some(AgentType::OpenCode));
+        assert_eq!(alloc[0].1, vec![AgentType::Codex]);
+
+        let all_exhausted = vec![AgentAvailability::from_quota(
+            AgentType::Antigravity,
+            Some(0.0),
+        )];
+        let fallback_alloc = allocate_agents_for_tasks(&tasks, &all_exhausted);
+        assert_eq!(fallback_alloc[0].0, Some(AgentType::OpenCode));
+    }
+
+    #[test]
+    fn test_build_planning_prompt_from_spec_with_context_includes_agents() {
+        let prompt = build_planning_prompt_from_spec_with_context(
+            "Req",
+            "Title",
+            "## Design",
+            "",
+            &[AgentType::Codex, AgentType::OpenCode],
+            None,
+        );
+        assert!(prompt.contains("Approved Design Spec"));
+        assert!(prompt.contains("codex"));
+        assert!(prompt.contains("opencode"));
     }
 }

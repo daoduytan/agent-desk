@@ -1517,6 +1517,33 @@ fn start_inner(
                 });
             });
 
+        if let Some(ref fm) = state.feature_manager
+            && let Some(ref store) = state.settings_store
+        {
+            let avail_state = Arc::downgrade(&state);
+            let avail_store = Arc::clone(store);
+            fm.set_agent_availability_provider(Arc::new(move || {
+                let settings = avail_store.get_coding_agent_settings().unwrap_or_default();
+                let quotas = avail_state
+                    .upgrade()
+                    .map(|s| read_unpoisoned(&s.live).coding_agent_quotas.clone())
+                    .unwrap_or_default();
+                agent_desk_core::coding_agents::INTEGRATED_CODING_AGENTS
+                    .iter()
+                    .filter(|agent| settings.is_enabled(agent))
+                    .map(|agent| {
+                        let remaining = quotas.get(agent.as_str()).and_then(
+                            agent_desk_core::coding_agent_quota::quota_min_remaining_fraction,
+                        );
+                        agent_desk_core::feature::AgentAvailability::from_quota(
+                            agent.clone(),
+                            remaining,
+                        )
+                    })
+                    .collect()
+            }));
+        }
+
         let startup_quota_state = Arc::clone(&state);
         let _ = thread::Builder::new()
             .name("agent-desk-startup-quota-refresh".to_string())
