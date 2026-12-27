@@ -204,6 +204,8 @@ enum PlanningReconcileAction {
     SetError { error: String },
 }
 
+type AgentAvailabilityProvider = Arc<dyn Fn() -> Vec<AgentAvailability> + Send + Sync>;
+
 /// Coordinates Feature/Task persistence in `state.db`, AI planning, run compilation,
 /// [`WorkflowTaskHook`] sync, and startup reconciliation.
 ///
@@ -214,8 +216,7 @@ pub struct FeatureManager {
     settings_store: Arc<SettingsStore>,
     workflow_engine: Arc<WorkflowEngine>,
     brainstorm_launcher: RwLock<Option<Arc<dyn FeatureBrainstormLauncher>>>,
-    agent_availability_provider:
-        RwLock<Option<Arc<dyn Fn() -> Vec<AgentAvailability> + Send + Sync>>>,
+    agent_availability_provider: RwLock<Option<AgentAvailabilityProvider>>,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     mu: Mutex<ManagerState>,
 }

@@ -23,7 +23,7 @@ pub const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STDERR_CAPTURE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
-enum GitExecError {
+pub(crate) enum GitExecError {
     Spawn(String),
     TimedOut(String),
     Failed(String),
@@ -540,7 +540,7 @@ fn existing_ancestor_within_root(resolved_repo_root: &Path, joined: &Path) -> bo
     false
 }
 
-fn validate_git_ref(ref_str: &str) -> Result<&str, CoreError> {
+pub(crate) fn validate_git_ref(ref_str: &str) -> Result<&str, CoreError> {
     let trimmed = ref_str.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('-')
@@ -669,7 +669,7 @@ fn resolve_git_branch(repo_root: &Path) -> String {
     String::new()
 }
 
-fn has_git_head(repo_root: &Path) -> Result<bool, CoreError> {
+pub(crate) fn has_git_head(repo_root: &Path) -> Result<bool, CoreError> {
     match run_git_with_timeout(
         repo_root,
         &["rev-parse", "--verify", "HEAD"],
@@ -1061,7 +1061,7 @@ fn read_all_bounded<R: Read>(mut reader: R, max_capture: usize) -> Vec<u8> {
     captured
 }
 
-fn run_git_with_timeout(
+pub(crate) fn run_git_with_timeout(
     dir: &Path,
     args: &[&str],
     timeout: Duration,
