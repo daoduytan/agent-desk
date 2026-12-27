@@ -2,10 +2,12 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_desk_core::gitdiff::DiffLineType;
+use agent_desk_core::gitforge::models::PRCreateInput;
 use agent_desk_core::gitforge::{
     CreateRemoteRepoInput, GitAccountPublic, GitProvider, PRCherryPickInput, PRMergeInput,
     PRReviewInput, PullRequestDetail, PullRequestSummary, redact_token,
 };
+use agent_desk_core::models::SessionWorktreeInfo;
 use gpui::{
     Context, Div, FontWeight, MouseButton, MouseDownEvent, SharedString, Stateful, Window, div,
     prelude::*, px, rgb,
@@ -114,6 +116,183 @@ impl AgentDeskView {
         self.sync_gitforge_snapshot(cx);
         self.load_gitforge_prs(refresh, cx);
         cx.notify();
+    }
+
+    /// Switches to the Pull Requests view (`ChatViewMode::PullRequests`) and prefills the
+    /// PR/MR creation form from an isolated git worktree session.
+    pub(crate) fn open_create_pr_from_worktree_session(
+        &mut self,
+        wt: SessionWorktreeInfo,
+        session_title: String,
+        cx: &mut Context<Self>,
+    ) {
+        let mut source_branch = wt.worktree_branch.trim().to_string();
+        if source_branch.is_empty()
+            && !wt.worktree_path.trim().is_empty()
+            && let Ok((branch, _dirty)) = agent_desk_core::worktree::current_branch_and_dirty(
+                std::path::Path::new(wt.worktree_path.trim()),
+            )
+            && branch != "HEAD"
+        {
+            source_branch = branch;
+        }
+
+        let matched_repo_id = self.match_watched_repo_for_path(&wt.repo_root);
+        self.state.gitforge.open_create_pr_from_worktree(
+            &session_title,
+            &wt.repo_root,
+            &wt.worktree_path,
+            &source_branch,
+            &wt.base_branch,
+            matched_repo_id,
+        );
+
+        if let Some(form) = self.state.gitforge.create_pr_form.clone() {
+            self.gf_create_pr_title_input.update(cx, |input, cx| {
+                input.restore_text(form.title_draft, cx);
+            });
+            self.gf_create_pr_target_input.update(cx, |input, cx| {
+                input.restore_text(form.target_branch, cx);
+            });
+            self.gf_create_pr_body_input.update(cx, |input, cx| {
+                input.restore_text(form.body_draft, cx);
+            });
+        }
+
+        self.open_pull_requests_view(false, cx);
+    }
+
+    fn match_watched_repo_for_path(&self, repo_root: &str) -> Option<String> {
+        let root = repo_root.trim();
+        if root.is_empty() {
+            return None;
+        }
+        let remote_out = Command::new("git")
+            .args(["-C", root, "remote", "get-url", "origin"])
+            .output()
+            .ok()?;
+        if !remote_out.status.success() {
+            return None;
+        }
+        let remote_url = String::from_utf8_lossy(&remote_out.stdout);
+        let full_name = crate::feature_state::normalize_remote_repo_full_name(&remote_url)?;
+        self.state
+            .gitforge
+            .watched_repos
+            .iter()
+            .find(|r| r.full_name.eq_ignore_ascii_case(&full_name))
+            .map(|r| r.id.clone())
+    }
+
+    pub(crate) fn close_gitforge_create_pr_form(&mut self, cx: &mut Context<Self>) {
+        self.state.gitforge.close_create_pr_form();
+        self.gf_create_pr_title_input.update(cx, |input, cx| {
+            input.restore_text(String::new(), cx);
+        });
+        self.gf_create_pr_target_input.update(cx, |input, cx| {
+            input.restore_text(String::new(), cx);
+        });
+        self.gf_create_pr_body_input.update(cx, |input, cx| {
+            input.restore_text(String::new(), cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn submit_gitforge_create_pr(&mut self, cx: &mut Context<Self>) {
+        if let Err(reason) = self.state.gitforge.can_submit_create_pr() {
+            if let Some(form) = self.state.gitforge.create_pr_form.as_mut() {
+                form.error = Some(reason.to_string());
+            }
+            cx.notify();
+            return;
+        }
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
+            if let Some(form) = self.state.gitforge.create_pr_form.as_mut() {
+                form.error = Some("Embedded server is not ready.".to_string());
+            }
+            cx.notify();
+            return;
+        };
+        let Some(form) = self.state.gitforge.create_pr_form.as_mut() else {
+            return;
+        };
+        let Some(repo_id) = form.repo_id.clone() else {
+            return;
+        };
+        form.busy = true;
+        form.error = None;
+
+        let worktree_path = if !form.worktree_path.trim().is_empty() {
+            form.worktree_path.trim().to_string()
+        } else {
+            form.repo_root.trim().to_string()
+        };
+        let push_before_create = form.push_before_create;
+        let head = form.source_branch.trim().to_string();
+        let base = form.target_branch.trim().to_string();
+        let title = form.title_draft.trim().to_string();
+        let body = form.body_draft.clone();
+        let draft = form.draft;
+        let provider = self
+            .state
+            .gitforge
+            .watched_repos
+            .iter()
+            .find(|r| r.id == repo_id)
+            .map(|r| r.provider)
+            .unwrap_or(GitProvider::Github);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if push_before_create && !worktree_path.is_empty() {
+                        let push_out = Command::new("git")
+                            .args(["-C", &worktree_path, "push", "-u", "origin", &head])
+                            .output()
+                            .map_err(|e| format!("Failed to run git push: {e}"))?;
+                        if !push_out.status.success() {
+                            let stderr = String::from_utf8_lossy(&push_out.stderr);
+                            return Err(format!("git push failed: {}", stderr.trim()));
+                        }
+                    }
+                    mgr.create_pr(
+                        &repo_id,
+                        &PRCreateInput {
+                            title,
+                            body,
+                            head_branch: head,
+                            base_branch: base,
+                            draft,
+                        },
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(created) => {
+                        view.close_gitforge_create_pr_form(cx);
+                        let prefix = pr_number_prefix(provider);
+                        view.state.gitforge.notice = Some(format!(
+                            "Created {prefix}{}: {}",
+                            created.number, created.html_url
+                        ));
+                        view.load_gitforge_prs(true, cx);
+                    }
+                    Err(err_msg) => {
+                        if let Some(f) = view.state.gitforge.create_pr_form.as_mut() {
+                            f.busy = false;
+                            f.error = Some(err_msg);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn load_gitforge_prs(&mut self, refresh: bool, cx: &mut Context<Self>) {
@@ -1914,6 +2093,13 @@ impl AgentDeskView {
             );
         }
 
+        if let Some(form) = gf.create_pr_form.as_ref() {
+            pane = pane.child(self.render_gitforge_create_pr_panel(form, cx));
+            if gf.detail.is_none() {
+                return pane;
+            }
+        }
+
         if gf.detail_loading && gf.detail.is_none() {
             return pane.child(
                 div()
@@ -2047,6 +2233,355 @@ impl AgentDeskView {
                 this.state.gitforge.detail_tab = tab;
                 cx.notify();
             }))
+    }
+
+    fn render_gitforge_create_pr_panel(
+        &self,
+        form: &crate::gitforge_state::GitForgeCreatePrState,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let gf = &self.state.gitforge;
+        let selected_repo_name = form
+            .repo_id
+            .as_deref()
+            .and_then(|rid| gf.watched_repos.iter().find(|r| r.id == rid))
+            .map(|r| r.full_name.clone())
+            .unwrap_or_else(|| "No watched repository matched".to_string());
+
+        let mut repo_pills = div().flex().flex_wrap().gap(px(6.0));
+        for repo in &gf.watched_repos {
+            let rid = repo.id.clone();
+            let active = form.repo_id.as_deref() == Some(repo.id.as_str());
+            repo_pills = repo_pills.child(
+                div()
+                    .id(SharedString::from(format!("gf-create-repo-{}", repo.id)))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(if active {
+                        p.accent_primary
+                    } else {
+                        p.border_hairline
+                    })
+                    .bg(if active { p.bg_hover } else { p.bg_raised })
+                    .text_size(px(11.0))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .cursor_pointer()
+                    .child(short_repo_name(&repo.full_name).to_string())
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        if let Some(f) = this.state.gitforge.create_pr_form.as_mut() {
+                            f.repo_id = Some(rid.clone());
+                            f.error = None;
+                        }
+                        this.state.gitforge.repo_filter_id = Some(rid.clone());
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let mut card = div()
+            .mx(px(24.0))
+            .mt(px(16.0))
+            .mb(px(12.0))
+            .p(px(16.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(icon(IconName::GitPullRequest, p.accent_primary, px(15.0)))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child("Create PR / MR from Worktree"),
+                            ),
+                    )
+                    .child(
+                        ui_kit::icon_button(
+                            "gf-create-pr-close",
+                            IconName::X,
+                            px(24.0),
+                            px(13.0),
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _e, _w, cx| {
+                            this.close_gitforge_create_pr_form(cx);
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(p.text_muted)
+                            .child(format!("Repository: {selected_repo_name}")),
+                    )
+                    .child(repo_pills),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_raised)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(icon(IconName::GitBranch, p.text_muted, px(11.0)))
+                            .child(div().text_size(px(11.5)).text_color(p.text_primary).child(
+                                if form.source_branch.is_empty() {
+                                    "unknown branch".to_string()
+                                } else {
+                                    form.source_branch.clone()
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(p.text_muted)
+                            .child("→"),
+                    )
+                    .child(
+                        div()
+                            .w(px(220.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_page)
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .child(self.gf_create_pr_target_input.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.text_secondary)
+                            .child("Title"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_page)
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .child(self.gf_create_pr_title_input.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.text_secondary)
+                            .child("Description"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_h(px(76.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_page)
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .child(self.gf_create_pr_body_input.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .id("gf-create-pr-push-toggle")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(if form.push_before_create {
+                                p.accent_primary
+                            } else {
+                                p.border_hairline
+                            })
+                            .bg(if form.push_before_create {
+                                p.bg_hover
+                            } else {
+                                p.bg_raised
+                            })
+                            .text_size(px(11.0))
+                            .text_color(p.text_primary)
+                            .cursor_pointer()
+                            .child(if form.push_before_create {
+                                "Push branch before creating: On"
+                            } else {
+                                "Push branch before creating: Off"
+                            })
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                if let Some(f) = this.state.gitforge.create_pr_form.as_mut() {
+                                    f.push_before_create = !f.push_before_create;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("gf-create-pr-draft-toggle")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(if form.draft {
+                                p.accent_primary
+                            } else {
+                                p.border_hairline
+                            })
+                            .bg(if form.draft { p.bg_hover } else { p.bg_raised })
+                            .text_size(px(11.0))
+                            .text_color(p.text_primary)
+                            .cursor_pointer()
+                            .child(if form.draft {
+                                "Draft: Yes"
+                            } else {
+                                "Draft: No"
+                            })
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                if let Some(f) = this.state.gitforge.create_pr_form.as_mut() {
+                                    f.draft = !f.draft;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        if let Some(err) = &form.error {
+            card = card.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(crate::theme::status_tint_for_hex(0xef4444, 0.133, p))
+                    .border_1()
+                    .border_color(p.status_negative_border)
+                    .text_size(px(11.5))
+                    .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
+                    .child(err.clone()),
+            );
+        }
+
+        let submit_disabled = form.busy || gf.can_submit_create_pr().is_err();
+        card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("gf-create-pr-cancel")
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_raised)
+                        .hover(|s| s.bg(p.bg_hover))
+                        .text_size(px(12.0))
+                        .text_color(p.text_secondary)
+                        .cursor_pointer()
+                        .child("Cancel")
+                        .on_click(cx.listener(|this, _e, _w, cx| {
+                            this.close_gitforge_create_pr_form(cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("gf-create-pr-submit")
+                        .px(px(14.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(if submit_disabled {
+                            p.bg_raised
+                        } else {
+                            p.btn_primary_bg
+                        })
+                        .hover(|s| {
+                            if submit_disabled {
+                                s
+                            } else {
+                                s.bg(p.btn_primary_hover)
+                            }
+                        })
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if submit_disabled {
+                            p.text_muted
+                        } else {
+                            p.btn_primary_ink
+                        })
+                        .cursor_pointer()
+                        .child(if form.busy {
+                            "Creating..."
+                        } else {
+                            "Create PR / MR"
+                        })
+                        .on_click(cx.listener(|this, _e, _w, cx| {
+                            this.submit_gitforge_create_pr(cx);
+                        })),
+                ),
+        )
     }
 
     fn render_gitforge_detail_header(

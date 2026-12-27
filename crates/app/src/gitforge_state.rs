@@ -84,6 +84,22 @@ pub struct GitForgeCherryPickDialogState {
     pub error: Option<String>,
 }
 
+/// Form state for creating a new PR / MR (e.g., bridged from an isolated worktree session).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GitForgeCreatePrState {
+    pub repo_id: Option<String>,
+    pub repo_root: String,
+    pub worktree_path: String,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub title_draft: String,
+    pub body_draft: String,
+    pub draft: bool,
+    pub push_before_create: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
 /// Pure UI state for Desktop GitHub & GitLab PR/MR workspace and accounts modal
 /// (100% unit-testable without GPUI / GPU).
 #[derive(Debug, Clone, Default)]
@@ -114,6 +130,7 @@ pub struct GitForgeUiState {
     pub action_busy: bool,
     pub notice: Option<String>,
 
+    pub create_pr_form: Option<GitForgeCreatePrState>,
     pub merge_dialog: Option<GitForgeMergeDialogState>,
     pub cherry_pick_dialog: Option<GitForgeCherryPickDialogState>,
 
@@ -170,6 +187,131 @@ impl GitForgeUiState {
         } else if let Some(first) = self.accounts.first() {
             self.picker_account_id = Some(first.id.clone());
         }
+        if let Some(form) = self.create_pr_form.as_mut() {
+            let valid = form
+                .repo_id
+                .as_deref()
+                .is_some_and(|rid| self.watched_repos.iter().any(|r| r.id == rid));
+            if !valid {
+                form.repo_id = self.watched_repos.first().map(|r| r.id.clone());
+            }
+            if form.target_branch.trim().is_empty()
+                && let Some(rid) = form.repo_id.as_deref()
+                && let Some(repo) = self.watched_repos.iter().find(|r| r.id == rid)
+                && !repo.default_branch.trim().is_empty()
+            {
+                form.target_branch = repo.default_branch.trim().to_string();
+            }
+        }
+    }
+
+    /// Opens the PR/MR creation form prefilled from an isolated git worktree session.
+    ///
+    /// Existing PR list/selection state is preserved so switching back or browsing other PRs
+    /// continues to work cleanly.
+    pub fn open_create_pr_from_worktree(
+        &mut self,
+        session_title: &str,
+        repo_root: &str,
+        worktree_path: &str,
+        source_branch: &str,
+        base_branch: &str,
+        matched_repo_id: Option<String>,
+    ) {
+        let clean_source = source_branch.trim().to_string();
+        let resolved_repo_id = matched_repo_id
+            .filter(|rid| {
+                self.watched_repos.is_empty() || self.watched_repos.iter().any(|r| &r.id == rid)
+            })
+            .or_else(|| {
+                self.repo_filter_id
+                    .clone()
+                    .filter(|rid| self.watched_repos.iter().any(|r| &r.id == rid))
+            })
+            .or_else(|| self.watched_repos.first().map(|r| r.id.clone()));
+
+        if let Some(ref rid) = resolved_repo_id {
+            self.repo_filter_id = Some(rid.clone());
+        }
+
+        let repo_default_branch = resolved_repo_id
+            .as_deref()
+            .and_then(|rid| self.watched_repos.iter().find(|r| r.id == rid))
+            .map(|r| r.default_branch.trim())
+            .filter(|b| !b.is_empty());
+        let clean_base = base_branch.trim();
+        let target_branch = if !clean_base.is_empty() {
+            clean_base.to_string()
+        } else if let Some(default_b) = repo_default_branch {
+            default_b.to_string()
+        } else {
+            "main".to_string()
+        };
+
+        let clean_title = session_title.trim();
+        let title_draft = if !clean_title.is_empty() {
+            clean_title.to_string()
+        } else {
+            clean_source.clone()
+        };
+
+        let body_draft = if !clean_source.is_empty() {
+            format!(
+                "Created from isolated worktree session (`{clean_source}` → `{target_branch}`)."
+            )
+        } else {
+            String::new()
+        };
+
+        self.notice = None;
+        self.detail_error = None;
+        self.create_pr_form = Some(GitForgeCreatePrState {
+            repo_id: resolved_repo_id,
+            repo_root: repo_root.trim().to_string(),
+            worktree_path: worktree_path.trim().to_string(),
+            source_branch: clean_source,
+            target_branch,
+            title_draft,
+            body_draft,
+            draft: false,
+            push_before_create: true,
+            busy: false,
+            error: None,
+        });
+    }
+
+    /// Closes the PR/MR creation form without touching PR list or merge state.
+    pub fn close_create_pr_form(&mut self) {
+        self.create_pr_form = None;
+    }
+
+    /// Validates whether the active PR/MR creation form can be submitted to `GitForgeManager::create_pr`.
+    pub fn can_submit_create_pr(&self) -> Result<(), &'static str> {
+        let Some(form) = self.create_pr_form.as_ref() else {
+            return Err("No PR/MR creation form is open");
+        };
+        if form.busy {
+            return Err("PR/MR creation is already in progress");
+        }
+        if form
+            .repo_id
+            .as_deref()
+            .is_none_or(|rid| rid.trim().is_empty())
+        {
+            return Err("Select a watched repository first");
+        }
+        if form.title_draft.trim().is_empty() {
+            return Err("Title is required");
+        }
+        let source = form.source_branch.trim();
+        let target = form.target_branch.trim();
+        if source.is_empty() || target.is_empty() {
+            return Err("Source and target branches are required");
+        }
+        if source == target {
+            return Err("Source and target branches must be different");
+        }
+        Ok(())
     }
 
     /// Clears sensitive PAT draft input (always called when submitting or closing modal).
@@ -586,5 +728,135 @@ mod tests {
             got,
             "**Gộp MR**\n\n**Quan trọng:** sửa lỗi.\n- mục 1\n- mục 2\n\nXong."
         );
+    }
+
+    fn sample_watched_repo(id: &str, full_name: &str, default_branch: &str) -> WatchedRepo {
+        WatchedRepo {
+            id: id.to_string(),
+            full_name: full_name.to_string(),
+            default_branch: default_branch.to_string(),
+            provider: GitProvider::Github,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn open_create_pr_from_worktree_prefills_branches_and_title() {
+        let mut ui = GitForgeUiState {
+            watched_repos: vec![
+                sample_watched_repo("r1", "org/other", "main"),
+                sample_watched_repo("r2", "org/app", "develop"),
+            ],
+            prs: vec![sample_pr(GitProvider::Github, "open", false)],
+            ..Default::default()
+        };
+
+        ui.open_create_pr_from_worktree(
+            "Implement worktree PR bridge",
+            "/tmp/repo",
+            "/tmp/repo/.worktrees/ad-session-123",
+            "ad/session-123",
+            "main",
+            Some("r2".to_string()),
+        );
+
+        assert_eq!(ui.repo_filter_id.as_deref(), Some("r2"));
+        assert_eq!(ui.prs.len(), 1);
+        let form = ui.create_pr_form.as_ref().unwrap();
+        assert_eq!(form.repo_id.as_deref(), Some("r2"));
+        assert_eq!(form.repo_root, "/tmp/repo");
+        assert_eq!(form.worktree_path, "/tmp/repo/.worktrees/ad-session-123");
+        assert_eq!(form.source_branch, "ad/session-123");
+        assert_eq!(form.target_branch, "main");
+        assert_eq!(form.title_draft, "Implement worktree PR bridge");
+        assert!(form.body_draft.contains("ad/session-123"));
+        assert!(form.push_before_create);
+        assert!(!form.draft);
+        assert!(ui.can_submit_create_pr().is_ok());
+    }
+
+    #[test]
+    fn open_create_pr_from_worktree_falls_back_to_branch_and_repo_default_branch() {
+        let mut ui = GitForgeUiState {
+            watched_repos: vec![sample_watched_repo("r1", "org/app", "develop")],
+            ..Default::default()
+        };
+
+        ui.open_create_pr_from_worktree(
+            "   ",
+            "/tmp/repo",
+            "/tmp/repo/.worktrees/ad-session-456",
+            "feat/bridge",
+            "",
+            None,
+        );
+
+        let form = ui.create_pr_form.as_ref().unwrap();
+        assert_eq!(form.repo_id.as_deref(), Some("r1"));
+        assert_eq!(form.source_branch, "feat/bridge");
+        assert_eq!(form.target_branch, "develop");
+        assert_eq!(form.title_draft, "feat/bridge");
+    }
+
+    #[test]
+    fn can_submit_create_pr_validates_required_fields_and_matching_branches() {
+        let mut ui = GitForgeUiState::default();
+        assert!(ui.can_submit_create_pr().is_err());
+
+        ui.open_create_pr_from_worktree(
+            "My PR",
+            "/tmp/repo",
+            "/tmp/wt",
+            "feat/x",
+            "main",
+            Some("r1".to_string()),
+        );
+        assert!(ui.can_submit_create_pr().is_ok());
+
+        ui.create_pr_form.as_mut().unwrap().target_branch = "feat/x".to_string();
+        assert_eq!(
+            ui.can_submit_create_pr(),
+            Err("Source and target branches must be different")
+        );
+
+        ui.create_pr_form.as_mut().unwrap().target_branch = "main".to_string();
+        ui.create_pr_form.as_mut().unwrap().title_draft = "  ".to_string();
+        assert_eq!(ui.can_submit_create_pr(), Err("Title is required"));
+
+        ui.create_pr_form.as_mut().unwrap().title_draft = "My PR".to_string();
+        ui.create_pr_form.as_mut().unwrap().repo_id = None;
+        assert_eq!(
+            ui.can_submit_create_pr(),
+            Err("Select a watched repository first")
+        );
+    }
+
+    #[test]
+    fn apply_snapshot_reconciles_create_pr_repo_id_and_close_preserves_prs() {
+        let mut ui = GitForgeUiState {
+            prs: vec![sample_pr(GitProvider::Github, "open", false)],
+            ..Default::default()
+        };
+        ui.open_create_pr_from_worktree(
+            "Bridge",
+            "/tmp/repo",
+            "/tmp/wt",
+            "ad/session-9",
+            "",
+            Some("repo-deleted".to_string()),
+        );
+
+        ui.apply_snapshot(GitForgeStateSnapshot {
+            open_pr_count: 1,
+            git_accounts: vec![],
+            watched_repos: vec![sample_watched_repo("r-new", "org/new", "trunk")],
+        });
+
+        let form = ui.create_pr_form.as_ref().unwrap();
+        assert_eq!(form.repo_id.as_deref(), Some("r-new"));
+
+        ui.close_create_pr_form();
+        assert!(ui.create_pr_form.is_none());
+        assert_eq!(ui.prs.len(), 1);
     }
 }

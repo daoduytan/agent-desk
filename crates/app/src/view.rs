@@ -2103,6 +2103,9 @@ pub struct AgentDeskView {
     pub(crate) gf_comment_input: Entity<ComposerView>,
     pub(crate) gf_merge_message_input: Entity<ComposerView>,
     pub(crate) gf_branch_search_input: Entity<ComposerView>,
+    pub(crate) gf_create_pr_title_input: Entity<ComposerView>,
+    pub(crate) gf_create_pr_target_input: Entity<ComposerView>,
+    pub(crate) gf_create_pr_body_input: Entity<ComposerView>,
     pub(crate) git_commit_msg_input: Entity<ComposerView>,
     pub(crate) git_branch_input: Entity<ComposerView>,
     pub(crate) git_stash_msg_input: Entity<ComposerView>,
@@ -2962,6 +2965,11 @@ impl AgentDeskView {
             false,
             cx,
         );
+        let gf_create_pr_title_input = make_wf_modal_input("PR / MR title...", true, cx);
+        let gf_create_pr_target_input =
+            make_wf_modal_input("Target branch (e.g. main)...", true, cx);
+        let gf_create_pr_body_input =
+            make_wf_modal_input("Describe the changes in this worktree branch...", false, cx);
         let gf_merge_message_input = {
             let submit_weak = cx.entity().downgrade();
             let esc_weak = cx.entity().downgrade();
@@ -3242,6 +3250,33 @@ impl AgentDeskView {
                 let text = input.read(cx).content().to_string();
                 if this.state.gitforge.comment_draft != text {
                     this.state.gitforge.comment_draft = text;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&gf_create_pr_title_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                if let Some(form) = this.state.gitforge.create_pr_form.as_mut()
+                    && form.title_draft != text
+                {
+                    form.title_draft = text;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&gf_create_pr_target_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                if let Some(form) = this.state.gitforge.create_pr_form.as_mut()
+                    && form.target_branch != text
+                {
+                    form.target_branch = text;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&gf_create_pr_body_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                if let Some(form) = this.state.gitforge.create_pr_form.as_mut()
+                    && form.body_draft != text
+                {
+                    form.body_draft = text;
                     cx.notify();
                 }
             }),
@@ -3909,6 +3944,9 @@ impl AgentDeskView {
             gf_comment_input,
             gf_merge_message_input,
             gf_branch_search_input,
+            gf_create_pr_title_input,
+            gf_create_pr_target_input,
+            gf_create_pr_body_input,
             git_commit_msg_input,
             git_branch_input,
             git_stash_msg_input,
@@ -4991,6 +5029,9 @@ impl AgentDeskView {
             self.gf_comment_input.read(cx).focus_handle(),
             self.gf_merge_message_input.read(cx).focus_handle(),
             self.gf_branch_search_input.read(cx).focus_handle(),
+            self.gf_create_pr_title_input.read(cx).focus_handle(),
+            self.gf_create_pr_target_input.read(cx).focus_handle(),
+            self.gf_create_pr_body_input.read(cx).focus_handle(),
             self.git_commit_msg_input.read(cx).focus_handle(),
             self.git_branch_input.read(cx).focus_handle(),
             self.git_stash_msg_input.read(cx).focus_handle(),
@@ -22846,6 +22887,9 @@ impl AgentDeskView {
             &self.gf_comment_input,
             &self.gf_merge_message_input,
             &self.gf_branch_search_input,
+            &self.gf_create_pr_title_input,
+            &self.gf_create_pr_target_input,
+            &self.gf_create_pr_body_input,
             &self.git_commit_msg_input,
             &self.git_branch_input,
             &self.git_stash_msg_input,
