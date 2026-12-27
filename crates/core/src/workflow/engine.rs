@@ -11416,24 +11416,32 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         loop {
             let current = engine.get_run(&run.id).unwrap();
-            if current.current_session_id == sid {
+            // Wait until both the DB bind and the subsequent in-memory rebuild + sweep finish.
+            if current.current_session_id == sid
+                && engine.auto_approve_session_snapshot().contains(&sid)
+                && notifier.sweeps() >= 2
+            {
                 break;
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "expected new session id bound, got {current:?}"
-            );
+            if std::time::Instant::now() >= deadline {
+                assert_eq!(
+                    current.current_session_id, sid,
+                    "expected new session id bound, got {current:?}"
+                );
+                assert!(
+                    engine.auto_approve_session_snapshot().contains(&sid),
+                    "expected session {sid} in auto-approve snapshot"
+                );
+                // Sweep 1 ran inside set_run_auto_approve before `sid` was bound;
+                // Sweep 2 must run after finish_new_session_dispatch binds `sid`.
+                assert!(
+                    notifier.sweeps() >= 2,
+                    "expected a post-bind auto-approve sweep, got {}",
+                    notifier.sweeps()
+                );
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
-
-        assert!(engine.auto_approve_session_snapshot().contains(&sid));
-        // Sweep 1 ran inside set_run_auto_approve before `sid` was bound;
-        // Sweep 2 must run after finish_new_session_dispatch binds `sid`.
-        assert!(
-            notifier.sweeps() >= 2,
-            "expected a post-bind auto-approve sweep, got {}",
-            notifier.sweeps()
-        );
 
         engine.shutdown();
     }
