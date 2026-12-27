@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::CoreError;
 
+pub mod commit;
 pub(crate) mod exec;
 
 /// Branches treated as protected by default when preparing commits or pushing.
@@ -47,6 +48,10 @@ pub enum GitOpsError {
     SpawnFailed(String),
     Parse(String),
     Io(String),
+    EmptyCommitMessage(String),
+    NothingToCommit(String),
+    NoUpstream(String),
+    NonFastForward(String),
 }
 
 impl fmt::Display for GitOpsError {
@@ -59,7 +64,11 @@ impl fmt::Display for GitOpsError {
             | Self::CommandFailed(msg)
             | Self::SpawnFailed(msg)
             | Self::Parse(msg)
-            | Self::Io(msg) => f.write_str(msg),
+            | Self::Io(msg)
+            | Self::EmptyCommitMessage(msg)
+            | Self::NothingToCommit(msg)
+            | Self::NoUpstream(msg)
+            | Self::NonFastForward(msg) => f.write_str(msg),
         }
     }
 }
