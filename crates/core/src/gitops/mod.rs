@@ -5,8 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::CoreError;
 
+pub mod branches;
 pub mod commit;
 pub(crate) mod exec;
+pub mod stash;
 
 /// Branches treated as protected by default when preparing commits or pushing.
 pub const PROTECTED_BRANCHES: &[&str] = &["main", "master"];
