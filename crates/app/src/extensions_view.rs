@@ -2601,13 +2601,7 @@ impl AgentDeskView {
         }
 
         let input_box = |entity: &gpui::Entity<crate::composer::ComposerView>| {
-            div()
-                .w_full()
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(p.border_strong)
-                .bg(p.bg_session_detail)
-                .child(entity.clone())
+            div().w_full().min_w_0().child(entity.clone())
         };
         let label = |text: &'static str| {
             div()

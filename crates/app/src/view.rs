@@ -2940,6 +2940,7 @@ impl AgentDeskView {
                     cx,
                 );
                 input.set_single_line(true);
+                input.set_borderless(true);
                 input.set_allow_empty_submit(true);
                 input.set_clear_on_submit(false);
                 if !initial_repo.is_empty() {

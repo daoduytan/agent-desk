@@ -1731,16 +1731,7 @@ impl AgentDeskView {
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(
-                        div()
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .rounded(px(7.0))
-                            .border_1()
-                            .border_color(p.border_strong)
-                            .bg(p.bg_card)
-                            .child(self.pm_default_ws_input.clone()),
-                    )
+                    .child(self.pm_default_ws_input.clone())
                     .child(
                         div()
                             .flex()
@@ -4209,17 +4200,7 @@ impl AgentDeskView {
                     })),
                 );
 
-            let input_box = |el: AnyElement| {
-                div()
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(7.0))
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .bg(p.bg_deep)
-                    .child(el)
-            };
+            let input_box = |el: AnyElement| div().w_full().min_w_0().child(el);
 
             let mut form = self
                 .settings_card(p)
@@ -4502,12 +4483,6 @@ impl AgentDeskView {
                         div()
                             .flex_1()
                             .min_w(px(160.0))
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(7.0))
-                            .border_1()
-                            .border_color(p.border_strong)
-                            .bg(p.bg_card)
                             .child(self.gf_remote_query_input.clone()),
                     )
                     .child(
@@ -5439,17 +5414,7 @@ impl AgentDeskView {
                     ),
             )
             .child(if ra.show_pin {
-                div()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .bg(p.bg_deep)
-                    .text_xs()
-                    .text_color(p.text_primary)
-                    .child(self.ra_pin_input.clone())
-                    .into_any_element()
+                self.ra_pin_input.clone().into_any_element()
             } else {
                 div()
                     .px(px(8.0))
@@ -5512,18 +5477,7 @@ impl AgentDeskView {
                                         .child(format!("nodeId: {derived_node_id}")),
                                 ),
                         )
-                        .child(
-                            div()
-                                .px(px(8.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
-                                .border_1()
-                                .border_color(p.border_strong)
-                                .bg(p.bg_deep)
-                                .text_xs()
-                                .text_color(p.text_primary)
-                                .child(self.ra_name_input.clone()),
-                        ),
+                        .child(self.ra_name_input.clone()),
                 )
                 .child(
                     div()
@@ -5537,18 +5491,7 @@ impl AgentDeskView {
                                 .text_color(p.text_primary)
                                 .child("Listen Port"),
                         )
-                        .child(
-                            div()
-                                .px(px(8.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
-                                .border_1()
-                                .border_color(p.border_strong)
-                                .bg(p.bg_deep)
-                                .text_xs()
-                                .text_color(p.text_primary)
-                                .child(self.ra_port_input.clone()),
-                        )
+                        .child(self.ra_port_input.clone())
                         .child(if port_changed || ra.port_restart_pending {
                             div().text_xs().text_color(p.accent_amber_ink).child(format!(
                                 "Currently running on port {running_port} — the new port applies when you reopen the app."
@@ -5572,19 +5515,7 @@ impl AgentDeskView {
                                 .text_color(p.text_primary)
                                 .child("Allowed workspace roots"),
                         )
-                        .child(
-                            div()
-                                .px(px(8.0))
-                                .py(px(6.0))
-                                .min_h(px(58.0))
-                                .rounded(px(6.0))
-                                .border_1()
-                                .border_color(p.border_strong)
-                                .bg(p.bg_deep)
-                                .text_xs()
-                                .text_color(p.text_primary)
-                                .child(self.ra_roots_input.clone()),
-                        )
+                        .child(self.ra_roots_input.clone())
                         .child(div().text_xs().text_color(p.text_muted).child(
                             "One per line or comma-separated (empty = no restriction).",
                         )),

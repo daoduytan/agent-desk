@@ -2383,12 +2383,6 @@ impl AgentDeskView {
                     .child(
                         div()
                             .w(px(220.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(p.border_hairline)
-                            .bg(p.bg_page)
-                            .px(px(8.0))
-                            .py(px(4.0))
                             .child(self.gf_create_pr_target_input.clone()),
                     ),
             )
@@ -2403,17 +2397,7 @@ impl AgentDeskView {
                             .text_color(p.text_secondary)
                             .child("Title"),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(p.border_hairline)
-                            .bg(p.bg_page)
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .child(self.gf_create_pr_title_input.clone()),
-                    ),
+                    .child(self.gf_create_pr_title_input.clone()),
             )
             .child(
                 div()
@@ -2426,18 +2410,7 @@ impl AgentDeskView {
                             .text_color(p.text_secondary)
                             .child("Description"),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_h(px(76.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(p.border_hairline)
-                            .bg(p.bg_page)
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .child(self.gf_create_pr_body_input.clone()),
-                    ),
+                    .child(self.gf_create_pr_body_input.clone()),
             )
             .child(
                 div()
@@ -3140,15 +3113,7 @@ impl AgentDeskView {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(
-                div()
-                    .p(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(p.bg_session_detail)
-                    .border_1()
-                    .border_color(p.border_hairline)
-                    .child(self.gf_comment_input.clone()),
-            )
+            .child(self.gf_comment_input.clone())
             .child(
                 div()
                     .flex()
@@ -3672,33 +3637,9 @@ impl AgentDeskView {
                                     })),
                             ),
                     )
-                    .child(
-                        div()
-                            .p(px(6.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(p.border_strong)
-                            .bg(p.bg_session_detail)
-                            .child(self.gf_account_label_input.clone()),
-                    )
-                    .child(
-                        div()
-                            .p(px(6.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(p.border_strong)
-                            .bg(p.bg_session_detail)
-                            .child(self.gf_account_base_url_input.clone()),
-                    )
-                    .child(
-                        div()
-                            .p(px(6.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(p.border_strong)
-                            .bg(p.bg_session_detail)
-                            .child(self.gf_account_token_input.clone()),
-                    )
+                    .child(self.gf_account_label_input.clone())
+                    .child(self.gf_account_base_url_input.clone())
+                    .child(self.gf_account_token_input.clone())
                     .child(
                         div()
                             .flex()
@@ -4007,24 +3948,8 @@ impl AgentDeskView {
                                     }),
                             )
                             .child(ns_row)
-                            .child(
-                                div()
-                                    .p(px(6.0))
-                                    .rounded(px(6.0))
-                                    .border_1()
-                                    .border_color(p.border_strong)
-                                    .bg(p.bg_session_detail)
-                                    .child(self.gf_create_repo_name_input.clone()),
-                            )
-                            .child(
-                                div()
-                                    .p(px(6.0))
-                                    .rounded(px(6.0))
-                                    .border_1()
-                                    .border_color(p.border_strong)
-                                    .bg(p.bg_session_detail)
-                                    .child(self.gf_create_repo_desc_input.clone()),
-                            )
+                            .child(self.gf_create_repo_name_input.clone())
+                            .child(self.gf_create_repo_desc_input.clone())
                             .child(
                                 div()
                                     .flex()
@@ -4174,11 +4099,7 @@ impl AgentDeskView {
                         .child(
                             div()
                                 .flex_1()
-                                .p(px(6.0))
-                                .rounded(px(6.0))
-                                .border_1()
-                                .border_color(p.border_strong)
-                                .bg(p.bg_session_detail)
+                                .min_w_0()
                                 .child(self.gf_remote_query_input.clone()),
                         )
                         .child(
@@ -4465,58 +4386,48 @@ impl AgentDeskView {
             );
         }
 
-        body = body
-            .child(
-                div()
-                    .p(px(6.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .bg(p.bg_session_detail)
-                    .child(self.gf_merge_message_input.clone()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id("gf-merge-cancel")
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(p.border_strong)
-                            .text_size(px(12.0))
-                            .text_color(p.text_secondary)
-                            .cursor_pointer()
-                            .child("Cancel")
-                            .on_click(cx.listener(|this, _e, window, cx| {
-                                this.state.gitforge.merge_dialog = None;
-                                this.close_active_modal(window, cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("gf-merge-confirm")
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(p.btn_primary_bg)
-                            .text_size(px(12.0))
-                            .text_color(p.btn_primary_ink)
-                            .cursor_pointer()
-                            .child(if dialog.busy {
-                                "Merging..."
-                            } else {
-                                "Confirm Merge"
-                            })
-                            .on_click(cx.listener(|this, _e, window, cx| {
-                                this.confirm_gitforge_merge(window, cx);
-                            })),
-                    ),
-            );
+        body = body.child(self.gf_merge_message_input.clone()).child(
+            div()
+                .flex()
+                .justify_end()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("gf-merge-cancel")
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .text_size(px(12.0))
+                        .text_color(p.text_secondary)
+                        .cursor_pointer()
+                        .child("Cancel")
+                        .on_click(cx.listener(|this, _e, window, cx| {
+                            this.state.gitforge.merge_dialog = None;
+                            this.close_active_modal(window, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("gf-merge-confirm")
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(p.btn_primary_bg)
+                        .text_size(px(12.0))
+                        .text_color(p.btn_primary_ink)
+                        .cursor_pointer()
+                        .child(if dialog.busy {
+                            "Merging..."
+                        } else {
+                            "Confirm Merge"
+                        })
+                        .on_click(cx.listener(|this, _e, window, cx| {
+                            this.confirm_gitforge_merge(window, cx);
+                        })),
+                ),
+        );
 
         div()
             .id("gitforge-merge-modal-dialog")
@@ -4573,15 +4484,7 @@ impl AgentDeskView {
             );
         }
 
-        body = body.child(
-            div()
-                .p(px(6.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(p.border_strong)
-                .bg(p.bg_session_detail)
-                .child(self.gf_branch_search_input.clone()),
-        );
+        body = body.child(self.gf_branch_search_input.clone());
 
         let mut list = div().w_full().min_w_0().flex().flex_col().gap(px(4.0));
         if dialog.branches_loading {
