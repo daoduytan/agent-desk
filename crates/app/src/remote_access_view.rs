@@ -180,7 +180,7 @@ const TIER1_EVENT_GROUPS: &[Tier1EventGroupSpec] = &[
     },
 ];
 
-trait NotificationPreferencesSink {
+pub(crate) trait NotificationPreferencesSink {
     fn notification_preferences(&self) -> NotificationPreferences;
     fn update_notification_preferences(
         &self,
@@ -203,7 +203,7 @@ impl NotificationPreferencesSink for EmbeddedServerHandle {
 
 /// Hydrates Tier-1 [`NotificationPreferences`] into the Notification Center state,
 /// preferring the live server hub when online and falling back to `state.db` offline.
-fn hydrate_notification_preferences(
+pub(crate) fn hydrate_notification_preferences(
     notification_center: &mut NotificationCenterState,
     server_handle: Option<&dyn NotificationPreferencesSink>,
     settings_store: Option<&SettingsStore>,
