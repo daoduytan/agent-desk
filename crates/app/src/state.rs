@@ -6213,6 +6213,7 @@ impl WorkspaceState {
             self.workflows.cancel_attach_editor();
         }
         self.active_modal = modal;
+        self.notification_center.close();
         self.close_composer_pickers();
         self.active_header_popover = ActiveHeaderPopover::None;
         self.inline_rename = None;
@@ -14281,6 +14282,15 @@ mod tests {
 
         state.close_modal();
         assert_eq!(state.active_modal, ActiveModal::None);
+    }
+
+    #[test]
+    fn open_modal_closes_notification_center_popover() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.notification_center.open = true;
+        state.open_modal(ActiveModal::Settings);
+        assert_eq!(state.active_modal, ActiveModal::Settings);
+        assert!(!state.notification_center.open);
     }
 
     #[test]
