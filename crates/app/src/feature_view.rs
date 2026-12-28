@@ -25,12 +25,13 @@ use crate::feature_state::{
     FeatureTasksViewMode, KanbanColumn, KanbanTaskRef, MAX_CONCURRENCY, MIN_CONCURRENCY,
     SupervisorBannerView, active_checkpoint_review_task_id, autonomy_level_label,
     autonomy_level_short_label, build_evaluate_result_summary, build_supervisor_banner,
-    can_edit_task_status_row, can_run_task_row, default_template_name, effective_task_editor_agent,
-    failure_policy_label, feature_offline_banner_text, feature_pre_confirm_step,
-    feature_status_label, feature_task_status_label, format_dirty_workspace_warning,
-    format_feature_error, format_merge_outcome, format_model_label, format_policy_summary,
-    format_progress_summary, format_task_progress_of, format_wave_header, group_tasks_into_kanban,
-    group_tasks_into_waves, is_dag_mode, parallel_running_task_count, swap_task_order,
+    can_edit_task_status_row, can_run_task_row, collect_project_choices, default_template_name,
+    display_short_path, effective_task_editor_agent, failure_policy_label,
+    feature_offline_banner_text, feature_pre_confirm_step, feature_status_label,
+    feature_task_status_label, format_dirty_workspace_warning, format_feature_error,
+    format_merge_outcome, format_model_label, format_policy_summary, format_progress_summary,
+    format_task_progress_of, format_wave_header, group_tasks_into_kanban, group_tasks_into_waves,
+    is_dag_mode, parallel_running_task_count, resolve_initial_project_selection, swap_task_order,
     task_row_primary_run_label, toggle_task_dependency, top_bar_feature_indicators,
 };
 use crate::icons::{IconName, agent_logo, icon};
@@ -612,7 +613,14 @@ fn resolve_selected_model_label(model_id: &str, models: &[AgentModelInfo]) -> St
 fn active_project_context(view: &AgentDeskView) -> (Option<String>, Option<String>) {
     let active_session = view.state.active_session();
     let active_path = active_session
-        .map(|s| s.workspace_path.trim().to_string())
+        .map(|s| {
+            let raw = agent_desk_core::metadata::effective_session_project_path(s).trim();
+            if raw == "/" {
+                "/".to_string()
+            } else {
+                raw.trim_end_matches('/').to_string()
+            }
+        })
         .filter(|s| !s.is_empty());
     let active_name = view.state.selected_project.clone().or_else(|| {
         active_session
@@ -623,34 +631,52 @@ fn active_project_context(view: &AgentDeskView) -> (Option<String>, Option<Strin
 }
 
 fn project_choices(view: &AgentDeskView) -> Vec<(String, String)> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for proj in &view.state.snapshot.projects {
-        let path = proj.path.trim().trim_end_matches('/').to_string();
-        if path.is_empty() || !seen.insert(path.clone()) {
-            continue;
-        }
-        let name = if proj.name.trim().is_empty() {
-            path.rsplit('/').next().unwrap_or(&path).to_string()
+    collect_project_choices(&view.state.snapshot.projects, &view.state.snapshot.sessions)
+}
+
+fn modal_segment_option(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    p: &ThemeTokens,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(5.0))
+        .bg(if active {
+            p.bg_card
         } else {
-            proj.name.trim().to_string()
-        };
-        out.push((name, path));
-    }
-    for sess in &view.state.snapshot.sessions {
-        let path = sess.workspace_path.trim().trim_end_matches('/').to_string();
-        if path.is_empty() || !seen.insert(path.clone()) {
-            continue;
-        }
-        let name = if sess.project_name.trim().is_empty() {
-            path.rsplit('/').next().unwrap_or(&path).to_string()
+            Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }
+        })
+        .border_1()
+        .border_color(if active {
+            p.border_strong
         } else {
-            sess.project_name.trim().to_string()
-        };
-        out.push((name, path));
-    }
-    out.sort_by_key(|a| a.0.to_lowercase());
-    out
+            Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }
+        })
+        .text_size(px(11.5))
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active { p.text_primary } else { p.text_muted })
+        .cursor_pointer()
+        .hover(move |s| s.text_color(p.text_primary))
+        .child(label.into())
 }
 
 fn short_model_label(model_id: &str) -> String {
@@ -1493,16 +1519,12 @@ impl AgentDeskView {
     }
 
     pub(crate) fn open_new_feature_panel(&mut self, cx: &mut Context<Self>) {
-        let (active_path, active_name) = active_project_context(self);
         let choices = project_choices(self);
-        let (project_name, workspace_path) = match (active_name, active_path) {
-            (Some(name), Some(path)) => (name, path),
-            (_, Some(path)) => {
-                let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-                (name, path)
-            }
-            _ => choices.into_iter().next().unwrap_or_default(),
-        };
+        let (project_name, workspace_path) = resolve_initial_project_selection(
+            self.state.selected_project.as_deref(),
+            self.state.active_session(),
+            &choices,
+        );
         let default_agent = self.state.active_composer_agent_type();
         self.state.features.open_new_draft(
             workspace_path,
@@ -2522,45 +2544,198 @@ impl AgentDeskView {
         panel
     }
 
-    fn render_new_feature_panel(&self, p: &ThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
-        let draft = &self.state.features.new_draft;
-        let disabled =
-            self.state.features.action_pending || self.state.features.offline_unavailable;
-        let projects = project_choices(self);
-        let models = self.state.models_for_agent(&draft.default_agent);
-        let open_menu = &self.state.features.open_menu;
-        let agent_menu_open = *open_menu == FeatureMenuState::NewAgentPicker;
-        let model_menu_open = *open_menu == FeatureMenuState::NewModelPicker;
-
-        let mut project_row = div().flex().flex_wrap().items_center().gap(px(5.0));
-        for (idx, (name, path)) in projects.into_iter().take(8).enumerate() {
-            let selected = draft.workspace_path == path;
+    fn render_project_picker_menu(
+        &self,
+        id_prefix: &'static str,
+        projects: &[(String, String)],
+        selected_path: &str,
+        home_dir: Option<&str>,
+        p: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let selected_norm = agent_desk_core::metadata::normalize_project_path(selected_path);
+        let mut panel = picker_panel(
+            gpui::ElementId::Name(format!("{id_prefix}-panel").into()),
+            px(460.0),
+            p,
+        );
+        if projects.is_empty() {
+            return panel.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_size(px(11.5))
+                    .text_color(p.text_muted)
+                    .child("No workspaces available."),
+            );
+        }
+        for (idx, (name, path)) in projects.iter().enumerate() {
             let p_name = name.clone();
             let p_path = path.clone();
-            project_row = project_row.child(
-                segment_chip(
-                    gpui::ElementId::named_usize("feat-new-project", idx),
-                    name,
+            let selected = !selected_norm.is_empty()
+                && agent_desk_core::metadata::normalize_project_path(path) == selected_norm;
+            let short = display_short_path(path, home_dir);
+            panel = panel.child(
+                picker_option_row(
+                    gpui::ElementId::Name(format!("{id_prefix}-{idx}").into()),
+                    Some(icon(IconName::Folder, p.text_muted, px(13.0)).into_any_element()),
+                    name.clone(),
+                    Some(short),
                     selected,
                     p,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.state.features.new_draft.project_name = p_name.clone();
                     this.state.features.new_draft.workspace_path = p_path.clone();
+                    this.state.features.close_menu();
                     cx.notify();
                 })),
             );
         }
+        panel
+    }
+
+    fn render_new_feature_panel(&self, p: &ThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
+        let draft = &self.state.features.new_draft;
+        let disabled =
+            self.state.features.action_pending || self.state.features.offline_unavailable;
+        let projects = project_choices(self);
+        let home_dir = std::env::var("HOME").ok();
+        let models = self.state.models_for_agent(&draft.default_agent);
+        let open_menu = &self.state.features.open_menu;
+        let project_menu_open = *open_menu == FeatureMenuState::NewProjectPicker;
+        let agent_menu_open = *open_menu == FeatureMenuState::NewAgentPicker;
+        let model_menu_open = *open_menu == FeatureMenuState::NewModelPicker;
+
+        let selected_project_norm =
+            agent_desk_core::metadata::normalize_project_path(&draft.workspace_path);
+        let (selected_project_label, selected_project_path) = projects
+            .iter()
+            .find(|(_, path)| {
+                !selected_project_norm.is_empty()
+                    && agent_desk_core::metadata::normalize_project_path(path)
+                        == selected_project_norm
+            })
+            .map(|(name, path)| (name.clone(), path.clone()))
+            .unwrap_or_else(|| {
+                let label = if !draft.project_name.trim().is_empty() {
+                    draft.project_name.trim().to_string()
+                } else if !draft.workspace_path.trim().is_empty() {
+                    draft
+                        .workspace_path
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&draft.workspace_path)
+                        .to_string()
+                } else {
+                    "Select a workspace...".to_string()
+                };
+                (label, draft.workspace_path.clone())
+            });
+        let selected_short_path = if selected_project_path.trim().is_empty() {
+            String::new()
+        } else {
+            display_short_path(&selected_project_path, home_dir.as_deref())
+        };
+        let can_pick_project = !disabled && !projects.is_empty();
+
+        let project_trigger = div()
+            .id("feat-new-project-trigger")
+            .w_full()
+            .h(px(34.0))
+            .px(px(10.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(if project_menu_open {
+                p.accent_primary
+            } else {
+                p.border_strong
+            })
+            .bg(if project_menu_open {
+                p.bg_hover
+            } else {
+                p.bg_raised
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .when(can_pick_project, |el| {
+                el.cursor_pointer().hover(move |s| s.bg(p.bg_hover))
+            })
+            .when(!can_pick_project, |el| el.opacity(0.6))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(can_pick_project, |el| {
+                el.on_click(cx.listener(|this, _, _, cx| {
+                    this.state
+                        .features
+                        .toggle_menu(FeatureMenuState::NewProjectPicker);
+                    cx.notify();
+                }))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(icon(IconName::Folder, p.text_muted, px(13.5)).flex_shrink_0())
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if selected_project_path.trim().is_empty() {
+                                p.text_muted
+                            } else {
+                                p.text_primary
+                            })
+                            .child(selected_project_label),
+                    )
+                    .when(!selected_short_path.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(p.text_muted)
+                                .child(selected_short_path),
+                        )
+                    }),
+            )
+            .child(icon(IconName::ChevronDown, p.text_muted, px(13.0)).flex_shrink_0());
+
+        let project_anchor =
+            div()
+                .relative()
+                .w_full()
+                .child(project_trigger)
+                .when(project_menu_open, |el| {
+                    el.child(deferred(self.render_project_picker_menu(
+                        "feat-new-project-opt",
+                        &projects,
+                        &draft.workspace_path,
+                        home_dir.as_deref(),
+                        p,
+                        cx,
+                    )))
+                });
 
         let model_label = resolve_selected_model_label(&draft.default_model, models);
         let agent_trigger = dropdown_trigger(
             "feat-new-agent-trigger",
-            agent_logo(&draft.default_agent, p.text_secondary, px(13.0)).into_any_element(),
+            agent_logo(&draft.default_agent, p.text_secondary, px(13.5)).into_any_element(),
             draft.default_agent.display_name().to_string(),
             agent_menu_open,
             disabled,
             p,
         )
+        .w_full()
+        .h(px(32.0))
+        .justify_between()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .when(!disabled, |el| {
             el.on_click(cx.listener(|this, _, _, cx| {
@@ -2573,12 +2748,15 @@ impl AgentDeskView {
 
         let model_trigger = dropdown_trigger(
             "feat-new-model-trigger",
-            icon(IconName::Cpu, p.text_muted, px(13.0)).into_any_element(),
+            icon(IconName::Cpu, p.text_muted, px(13.5)).into_any_element(),
             model_label,
             model_menu_open,
             disabled,
             p,
         )
+        .w_full()
+        .h(px(32.0))
+        .justify_between()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .when(!disabled, |el| {
             el.on_click(cx.listener(|this, _, _, cx| {
@@ -2589,48 +2767,58 @@ impl AgentDeskView {
             }))
         });
 
-        let agent_anchor = div()
-            .relative()
-            .child(agent_trigger)
-            .when(agent_menu_open, |el| {
-                el.child(deferred(self.render_agent_picker_menu(
-                    "feat-new-agent-opt",
-                    false,
-                    Some(&draft.default_agent),
-                    p,
-                    |this, picked, _cx| {
-                        if let Some(agent) = picked {
-                            this.state.features.new_draft.default_agent = agent;
-                            this.state.features.new_draft.default_model.clear();
-                        }
-                    },
-                    cx,
-                )))
-            });
+        let agent_anchor =
+            div()
+                .relative()
+                .w_full()
+                .child(agent_trigger)
+                .when(agent_menu_open, |el| {
+                    el.child(deferred(self.render_agent_picker_menu(
+                        "feat-new-agent-opt",
+                        false,
+                        Some(&draft.default_agent),
+                        p,
+                        |this, picked, _cx| {
+                            if let Some(agent) = picked {
+                                this.state.features.new_draft.default_agent = agent;
+                                this.state.features.new_draft.default_model.clear();
+                            }
+                        },
+                        cx,
+                    )))
+                });
 
-        let model_anchor = div()
-            .relative()
-            .child(model_trigger)
-            .when(model_menu_open, |el| {
-                el.child(deferred(self.render_model_picker_menu(
-                    "feat-new-model-opt",
-                    &draft.default_agent,
-                    &draft.default_model,
-                    p,
-                    |this, model_id, _cx| {
-                        this.state.features.new_draft.default_model = model_id;
-                    },
-                    cx,
-                )))
-            });
+        let model_anchor =
+            div()
+                .relative()
+                .w_full()
+                .child(model_trigger)
+                .when(model_menu_open, |el| {
+                    el.child(deferred(self.render_model_picker_menu(
+                        "feat-new-model-opt",
+                        &draft.default_agent,
+                        &draft.default_model,
+                        p,
+                        |this, model_id, _cx| {
+                            this.state.features.new_draft.default_model = model_id;
+                        },
+                        cx,
+                    )))
+                });
+
+        let start_mode_hint = match draft.start_mode {
+            FeatureStartMode::Brainstorm => "Explore requirements with AI before writing a plan.",
+            FeatureStartMode::QuickPlan => "Skip brainstorm and generate a task plan right away.",
+            FeatureStartMode::Manual => "Create the feature and add tasks manually.",
+        };
 
         div()
             .id("feat-new-panel")
-            .w(px(640.0))
+            .w(px(620.0))
             .max_w_full()
-            .max_h(px(640.0))
+            .max_h(px(680.0))
             .overflow_y_scroll()
-            .p(px(18.0))
+            .p(px(20.0))
             .rounded(px(12.0))
             .border_1()
             .border_color(p.border_strong)
@@ -2638,26 +2826,39 @@ impl AgentDeskView {
             .shadow_lg()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(14.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .justify_between()
+                    .gap(px(12.0))
                     .child(
                         div()
-                            .text_size(px(14.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("New Feature"),
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child("New Feature"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_muted)
+                                    .child("Plan and run a feature on a repository workspace."),
+                            ),
                     )
                     .child(
                         ui_kit::with_tooltip(
                             ui_kit::icon_button(
                                 "feat-new-close-btn",
                                 IconName::X,
-                                px(24.0),
+                                px(26.0),
                                 px(14.0),
                                 false,
                                 p,
@@ -2676,12 +2877,25 @@ impl AgentDeskView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(5.0))
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(p.text_muted)
-                            .child("Title (optional — AI can name it during planning)"),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_secondary)
+                                    .child("Title"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_muted)
+                                    .child("Optional — AI can name it"),
+                            ),
                     )
                     .child(self.feat_title_input.clone()),
             )
@@ -2689,11 +2903,12 @@ impl AgentDeskView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(5.0))
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(p.text_muted)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
                             .child("Requirement"),
                     )
                     .child(self.feat_req_input.clone()),
@@ -2702,43 +2917,49 @@ impl AgentDeskView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(5.0))
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(p.text_muted)
-                            .child("Project Workspace"),
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child("Workspace"),
                     )
-                    .child(project_row),
+                    .child(project_anchor),
             )
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
+                    .items_start()
                     .gap(px(12.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .gap(px(6.0))
+                            .flex_col()
+                            .gap(px(5.0))
                             .child(
                                 div()
                                     .text_size(px(11.5))
-                                    .text_color(p.text_muted)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_secondary)
                                     .child("Agent"),
                             )
                             .child(agent_anchor),
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .gap(px(6.0))
+                            .flex_col()
+                            .gap(px(5.0))
                             .child(
                                 div()
                                     .text_size(px(11.5))
-                                    .text_color(p.text_muted)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_secondary)
                                     .child("Model"),
                             )
                             .child(model_anchor),
@@ -2746,128 +2967,161 @@ impl AgentDeskView {
             )
             .child(
                 div()
-                    .pt(px(4.0))
-                    .border_t_1()
+                    .p(px(12.0))
+                    .rounded(px(8.0))
+                    .border_1()
                     .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
                     .gap(px(10.0))
                     .child(
                         div()
                             .flex()
-                            .flex_wrap()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_secondary)
+                                            .child("Start mode"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(2.0))
+                                            .p(px(2.0))
+                                            .rounded(px(7.0))
+                                            .border_1()
+                                            .border_color(p.border_hairline)
+                                            .bg(p.bg_card)
+                                            .child(
+                                                modal_segment_option(
+                                                    "feat-new-start-brainstorm",
+                                                    "Brainstorm",
+                                                    draft.start_mode
+                                                        == FeatureStartMode::Brainstorm,
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state.features.new_draft.start_mode =
+                                                        FeatureStartMode::Brainstorm;
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                modal_segment_option(
+                                                    "feat-new-start-quick",
+                                                    "Quick Plan",
+                                                    draft.start_mode == FeatureStartMode::QuickPlan,
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state.features.new_draft.start_mode =
+                                                        FeatureStartMode::QuickPlan;
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                modal_segment_option(
+                                                    "feat-new-start-manual",
+                                                    "Manual",
+                                                    draft.start_mode == FeatureStartMode::Manual,
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state.features.new_draft.start_mode =
+                                                        FeatureStartMode::Manual;
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_muted)
+                                    .child(start_mode_hint),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt(px(10.0))
+                            .border_t_1()
+                            .border_color(p.border_hairline)
+                            .flex()
                             .items_center()
-                            .gap(px(14.0))
+                            .justify_between()
+                            .gap(px(12.0))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(8.0))
                                     .child(
                                         div()
                                             .text_size(px(11.5))
-                                            .text_color(p.text_muted)
-                                            .child("Start:"),
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_secondary)
+                                            .child("Advance"),
                                     )
                                     .child(
-                                        segment_chip(
-                                            "feat-new-start-brainstorm",
-                                            "Brainstorm",
-                                            draft.start_mode == FeatureStartMode::Brainstorm,
-                                            p,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.state.features.new_draft.start_mode =
-                                                    FeatureStartMode::Brainstorm;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        segment_chip(
-                                            "feat-new-start-quick",
-                                            "Quick Plan",
-                                            draft.start_mode == FeatureStartMode::QuickPlan,
-                                            p,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.state.features.new_draft.start_mode =
-                                                    FeatureStartMode::QuickPlan;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        segment_chip(
-                                            "feat-new-start-manual",
-                                            "Manual",
-                                            draft.start_mode == FeatureStartMode::Manual,
-                                            p,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.state.features.new_draft.start_mode =
-                                                    FeatureStartMode::Manual;
-                                                cx.notify();
-                                            }),
-                                        ),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(2.0))
+                                            .p(px(2.0))
+                                            .rounded(px(7.0))
+                                            .border_1()
+                                            .border_color(p.border_hairline)
+                                            .bg(p.bg_card)
+                                            .child(
+                                                modal_segment_option(
+                                                    "feat-new-mode-confirm",
+                                                    "Confirm",
+                                                    draft.advance_mode
+                                                        == FeatureAdvanceMode::Confirm,
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state.features.new_draft.advance_mode =
+                                                        FeatureAdvanceMode::Confirm;
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                modal_segment_option(
+                                                    "feat-new-mode-auto",
+                                                    "Auto",
+                                                    draft.advance_mode == FeatureAdvanceMode::Auto,
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state.features.new_draft.advance_mode =
+                                                        FeatureAdvanceMode::Auto;
+                                                    cx.notify();
+                                                })),
+                                            ),
                                     ),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(8.0))
                                     .child(
                                         div()
                                             .text_size(px(11.5))
-                                            .text_color(p.text_muted)
-                                            .child("Advance:"),
-                                    )
-                                    .child(
-                                        segment_chip(
-                                            "feat-new-mode-confirm",
-                                            "Confirm",
-                                            draft.advance_mode == FeatureAdvanceMode::Confirm,
-                                            p,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.state.features.new_draft.advance_mode =
-                                                    FeatureAdvanceMode::Confirm;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        segment_chip(
-                                            "feat-new-mode-auto",
-                                            "Auto",
-                                            draft.advance_mode == FeatureAdvanceMode::Auto,
-                                            p,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.state.features.new_draft.advance_mode =
-                                                    FeatureAdvanceMode::Auto;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(p.text_muted)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_secondary)
                                             .child("Auto-Approve"),
                                     )
                                     .child(
@@ -2885,63 +3139,58 @@ impl AgentDeskView {
                                         ),
                                     ),
                             ),
+                    ),
+            )
+            .child(
+                div()
+                    .pt(px(12.0))
+                    .border_t_1()
+                    .border_color(p.border_hairline)
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        compact_button("feat-new-cancel-btn", "Cancel", false, false, false, p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.features.new_modal_open = false;
+                                this.state.features.close_menu();
+                                cx.notify();
+                            })),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                compact_button(
-                                    "feat-new-cancel-btn",
-                                    "Cancel",
-                                    false,
-                                    false,
-                                    false,
-                                    p,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.state.features.new_modal_open = false;
-                                        this.state.features.close_menu();
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                compact_button(
-                                    "feat-new-draft-btn",
-                                    "Create Draft",
-                                    false,
-                                    false,
-                                    disabled,
-                                    p,
-                                )
-                                .when(!disabled, |btn| {
-                                    btn.on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_new_feature(false, cx);
-                                    }))
-                                }),
-                            )
-                            .child(
-                                compact_button(
-                                    "feat-new-analyze-btn",
-                                    match draft.start_mode {
-                                        FeatureStartMode::Brainstorm => "Start Brainstorm",
-                                        FeatureStartMode::QuickPlan => "Create & Analyze",
-                                        FeatureStartMode::Manual => "Create Feature",
-                                    },
-                                    true,
-                                    false,
-                                    disabled,
-                                    p,
-                                )
-                                .when(!disabled, |btn| {
-                                    btn.on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_new_feature_with_mode(cx);
-                                    }))
-                                }),
-                            ),
+                        compact_button(
+                            "feat-new-draft-btn",
+                            "Create Draft",
+                            false,
+                            false,
+                            disabled,
+                            p,
+                        )
+                        .when(!disabled, |btn| {
+                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.submit_new_feature(false, cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        compact_button(
+                            "feat-new-analyze-btn",
+                            match draft.start_mode {
+                                FeatureStartMode::Brainstorm => "Start Brainstorm",
+                                FeatureStartMode::QuickPlan => "Create & Analyze",
+                                FeatureStartMode::Manual => "Create Feature",
+                            },
+                            true,
+                            false,
+                            disabled,
+                            p,
+                        )
+                        .when(!disabled, |btn| {
+                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.submit_new_feature_with_mode(cx);
+                            }))
+                        }),
                     ),
             )
     }

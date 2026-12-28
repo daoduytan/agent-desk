@@ -924,7 +924,7 @@ pub(crate) fn infer_repo_root_from_managed_worktree(raw_path: &str) -> Option<&s
 /// Returns the path used to associate `sess` with a project: `worktree.repo_root` when isolated
 /// (and not explicitly moved via `session_projects`), otherwise the inferred repo root for a
 /// managed `.worktrees/ad-*` directory, otherwise `sess.workspace_path`.
-pub(crate) fn effective_session_project_path(sess: &Session) -> &str {
+pub fn effective_session_project_path(sess: &Session) -> &str {
     if let Some(wt) = sess.worktree.as_ref()
         && !wt.repo_root.trim().is_empty()
         && (wt.worktree_path.trim().is_empty()
@@ -2850,7 +2850,7 @@ fn resolve_target_project<'a>(
     })
 }
 
-pub(crate) fn normalize_project_path(raw: &str) -> String {
+pub fn normalize_project_path(raw: &str) -> String {
     let cleaned = clean_unix_path(raw);
     if cleaned.is_empty() {
         return String::new();

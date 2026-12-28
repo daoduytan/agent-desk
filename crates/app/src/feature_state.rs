@@ -7,7 +7,8 @@ use agent_desk_core::feature::{
     CreateFeatureInput, FeatureAdvanceMode, FeatureError, FeatureStartMode, FeatureStatus,
     FeatureTask, FeatureTaskStatus, FeatureView,
 };
-use agent_desk_core::models::AgentType;
+use agent_desk_core::metadata::{effective_session_project_path, normalize_project_path};
+use agent_desk_core::models::{AgentType, Project, Session};
 use agent_desk_core::workflow::{
     AutonomyLevel, ExecutionPolicy, FailurePolicy, SupervisorEvent, SupervisorEventKind,
     WorkflowStepKind, WorkflowStepSpec, compute_waves,
@@ -250,6 +251,7 @@ impl TaskEditDraft {
 pub enum FeatureMenuState {
     #[default]
     None,
+    NewProjectPicker,
     NewAgentPicker,
     NewModelPicker,
     DetailAgentPicker,
@@ -1662,6 +1664,117 @@ pub fn format_merge_outcome(
     }
 }
 
+/// Collects deduplicated `(project_name, repo_root_path)` choices from registered projects and
+/// sessions.
+///
+/// Sessions running inside isolated git worktrees (`<repo_root>/.worktrees/ad-*` or with
+/// `worktree.repo_root` set) are resolved back to their parent repository root so they do not
+/// appear as duplicate project entries.
+pub fn collect_project_choices(
+    projects: &[Project],
+    sessions: &[Session],
+) -> Vec<(String, String)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for proj in projects {
+        let path = normalize_path(&proj.path);
+        let key = normalize_project_path(&path);
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        let name = if proj.name.trim().is_empty() {
+            path.rsplit('/').next().unwrap_or(&path).to_string()
+        } else {
+            proj.name.trim().to_string()
+        };
+        out.push((name, path));
+    }
+    for sess in sessions {
+        let path = normalize_path(effective_session_project_path(sess));
+        let key = normalize_project_path(&path);
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        let name = if sess.project_name.trim().is_empty() {
+            path.rsplit('/').next().unwrap_or(&path).to_string()
+        } else {
+            sess.project_name.trim().to_string()
+        };
+        out.push((name, path));
+    }
+    out.sort_by(|a, b| {
+        a.0.to_lowercase()
+            .cmp(&b.0.to_lowercase())
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    out
+}
+
+/// Resolves the initial `(project_name, workspace_path)` when opening the New Feature modal.
+///
+/// Ensures an active session inside a managed worktree resolves to its parent repository root, and
+/// keeps the selected project consistent with `choices`.
+pub fn resolve_initial_project_selection(
+    selected_project: Option<&str>,
+    active_session: Option<&Session>,
+    choices: &[(String, String)],
+) -> (String, String) {
+    let active_root = active_session
+        .map(|s| normalize_path(effective_session_project_path(s)))
+        .filter(|s| !s.is_empty());
+    let active_key = active_root.as_deref().map(normalize_project_path);
+
+    if let Some(sel_name) = selected_project.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(key) = active_key.as_deref()
+            && let Some(found) = choices
+                .iter()
+                .find(|(n, p)| normalize_project_path(p) == key && n.eq_ignore_ascii_case(sel_name))
+        {
+            return found.clone();
+        }
+        if let Some(found) = choices
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(sel_name))
+        {
+            return found.clone();
+        }
+    }
+
+    if let Some(root) = active_root {
+        let key = normalize_project_path(&root);
+        if let Some(found) = choices
+            .iter()
+            .find(|(_, p)| normalize_project_path(p) == key)
+        {
+            return found.clone();
+        }
+        let name = active_session
+            .map(|s| s.project_name.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| root.rsplit('/').next().unwrap_or(&root).to_string());
+        return (name, root);
+    }
+
+    choices.first().cloned().unwrap_or_default()
+}
+
+/// Shortens a filesystem path for display by replacing the `HOME` prefix with `~`.
+pub fn display_short_path(path: &str, home_dir: Option<&str>) -> String {
+    let trimmed = path.trim();
+    if let Some(home) = home_dir.map(str::trim).filter(|h| !h.is_empty()) {
+        let home_norm = home.trim_end_matches('/');
+        if trimmed == home_norm {
+            return "~".to_string();
+        }
+        if let Some(rest) = trimmed.strip_prefix(home_norm)
+            && rest.starts_with('/')
+        {
+            return format!("~{rest}");
+        }
+    }
+    trimmed.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2733,5 +2846,147 @@ mod tests {
         assert_eq!(format_task_progress_of(0, 0), "0 of 0");
         assert_eq!(format_task_progress_of(1, 4), "1 of 4");
         assert_eq!(format_task_progress_of(4, 4), "4 of 4");
+    }
+
+    fn make_test_session(id: &str, project_name: &str, workspace_path: &str) -> Session {
+        Session {
+            id: id.to_string(),
+            project_name: project_name.to_string(),
+            workspace_path: workspace_path.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn collect_project_choices_dedupes_managed_worktrees_to_repo_root() {
+        let projects = vec![Project {
+            id: "p1".to_string(),
+            name: "agent-desk-with-rust".to_string(),
+            path: "/Users/dev/agent-desk-with-rust/".to_string(),
+            ..Default::default()
+        }];
+        let sessions = vec![
+            make_test_session(
+                "s1",
+                "agent-desk-with-rust",
+                "/Users/dev/agent-desk-with-rust/.worktrees/ad-session-111",
+            ),
+            make_test_session(
+                "s2",
+                "agent-desk-with-rust",
+                "/Users/dev/agent-desk-with-rust/.worktrees/ad-session-222",
+            ),
+            make_test_session(
+                "s3",
+                "other-repo",
+                "/Users/dev/other-repo/.worktrees/ad-session-333",
+            ),
+        ];
+
+        let choices = collect_project_choices(&projects, &sessions);
+        assert_eq!(
+            choices,
+            vec![
+                (
+                    "agent-desk-with-rust".to_string(),
+                    "/Users/dev/agent-desk-with-rust".to_string()
+                ),
+                (
+                    "other-repo".to_string(),
+                    "/Users/dev/other-repo".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_project_choices_uses_worktree_repo_root_metadata() {
+        let mut sess = make_test_session("s1", "my-app", "/tmp/custom-wt-location/my-app-feat");
+        sess.worktree = Some(agent_desk_core::models::SessionWorktreeInfo {
+            repo_root: "/Users/dev/my-app".to_string(),
+            worktree_path: "/tmp/custom-wt-location/my-app-feat".to_string(),
+            worktree_branch: "feat/x".to_string(),
+            base_branch: "main".to_string(),
+        });
+        let projects = vec![Project {
+            id: "p1".to_string(),
+            name: "My App".to_string(),
+            path: "/Users/dev/my-app".to_string(),
+            ..Default::default()
+        }];
+
+        let choices = collect_project_choices(&projects, &[sess]);
+        assert_eq!(
+            choices,
+            vec![("My App".to_string(), "/Users/dev/my-app".to_string())]
+        );
+    }
+
+    #[test]
+    fn collect_project_choices_keeps_distinct_repos_with_same_basename() {
+        let projects = vec![
+            Project {
+                id: "p1".to_string(),
+                name: "web".to_string(),
+                path: "/Users/dev/work/web".to_string(),
+                ..Default::default()
+            },
+            Project {
+                id: "p2".to_string(),
+                name: "web".to_string(),
+                path: "/Users/dev/personal/web".to_string(),
+                ..Default::default()
+            },
+        ];
+
+        let choices = collect_project_choices(&projects, &[]);
+        assert_eq!(
+            choices,
+            vec![
+                ("web".to_string(), "/Users/dev/personal/web".to_string()),
+                ("web".to_string(), "/Users/dev/work/web".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_initial_project_selection_normalizes_worktree_session_to_repo_root() {
+        let choices = vec![
+            (
+                "agent-desk-with-rust".to_string(),
+                "/Users/dev/agent-desk-with-rust".to_string(),
+            ),
+            (
+                "other-repo".to_string(),
+                "/Users/dev/other-repo".to_string(),
+            ),
+        ];
+        let sess = make_test_session(
+            "s1",
+            "agent-desk-with-rust",
+            "/Users/dev/agent-desk-with-rust/.worktrees/ad-session-999",
+        );
+
+        let selected = resolve_initial_project_selection(None, Some(&sess), &choices);
+        assert_eq!(
+            selected,
+            (
+                "agent-desk-with-rust".to_string(),
+                "/Users/dev/agent-desk-with-rust".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn display_short_path_replaces_home_prefix() {
+        assert_eq!(
+            display_short_path("/Users/dev/agent-desk-with-rust", Some("/Users/dev")),
+            "~/agent-desk-with-rust"
+        );
+        assert_eq!(
+            display_short_path("/Users/developer/repo", Some("/Users/dev")),
+            "/Users/developer/repo"
+        );
+        assert_eq!(display_short_path("/Users/dev", Some("/Users/dev")), "~");
     }
 }
