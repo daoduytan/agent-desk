@@ -1616,6 +1616,35 @@ impl Element for InlineLinkSelectableText {
     }
 }
 
+/// Tracks an active left-button press on a rendered Markdown block containing
+/// inline links so click detection survives GPUI re-renders between
+/// `mouse_down` and `mouse_up` (for example, when `begin_chat_text_selection_with_click`
+/// calls `cx.notify()`).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct PendingInlineLinkPress {
+    block_id: Option<String>,
+    position: Option<Point<Pixels>>,
+}
+
+impl PendingInlineLinkPress {
+    pub fn record(&mut self, block_id: String, position: Point<Pixels>) {
+        self.block_id = Some(block_id);
+        self.position = Some(position);
+    }
+
+    pub fn take_if_matches(&mut self, block_id: &str) -> Option<Point<Pixels>> {
+        let matches = self.block_id.as_deref() == Some(block_id);
+        let pos = self.position.take();
+        self.block_id = None;
+        if matches { pos } else { None }
+    }
+
+    pub fn clear(&mut self) {
+        self.block_id = None;
+        self.position = None;
+    }
+}
+
 fn is_link_click(press_pos: Point<Pixels>, release_pos: Point<Pixels>) -> bool {
     let dx = f32::from(release_pos.x) - f32::from(press_pos.x);
     let dy = f32::from(release_pos.y) - f32::from(press_pos.y);
@@ -1720,14 +1749,19 @@ fn wrap_selectable_text_sized(
         let layout_slot: Rc<RefCell<Option<TextLayout>>> = Rc::new(RefCell::new(None));
         let hovered_link: Rc<Cell<bool>> = Rc::new(Cell::new(false));
         let links_rc: Rc<[InlineLinkSpan]> = Rc::from(links);
-        let press_pos: Rc<Cell<Option<Point<Pixels>>>> = Rc::new(Cell::new(None));
-        let press_down = press_pos.clone();
-        let press_up = press_pos;
         let layout_up = layout_slot.clone();
         let layout_move = layout_slot.clone();
         let hovered_move = hovered_link.clone();
         let links_up = links_rc.clone();
         let links_move = links_rc.clone();
+        let view_for_press = file_link_ctx.map(|c| c.view_entity.clone());
+        let fallback_press: Rc<Cell<Option<Point<Pixels>>>> = Rc::new(Cell::new(None));
+        let view_down = view_for_press.clone();
+        let view_up = view_for_press;
+        let fallback_down = fallback_press.clone();
+        let fallback_up = fallback_press;
+        let bid_down = block_id.to_string();
+        let bid_up = block_id.to_string();
         return div()
             .id(SharedString::from(format!("link-block-{block_id}")))
             .when(full_width, |d| d.w_full().min_w(px(0.0)))
@@ -1742,10 +1776,19 @@ fn wrap_selectable_text_sized(
             .on_mouse_down(
                 MouseButton::Left,
                 move |event: &MouseDownEvent, _window, cx| {
-                    if event.click_count == 1 && !event.modifiers.shift {
-                        press_down.set(Some(event.position));
+                    let pos = if event.click_count == 1 && !event.modifiers.shift {
+                        Some(event.position)
                     } else {
-                        press_down.set(None);
+                        None
+                    };
+                    if let Some(view) = &view_down {
+                        let bid = bid_down.clone();
+                        view.update(cx, |this, _cx| match pos {
+                            Some(p) => this.pending_link_press.record(bid, p),
+                            None => this.pending_link_press.clear(),
+                        });
+                    } else {
+                        fallback_down.set(pos);
                     }
                     cx.stop_propagation();
                 },
@@ -1753,7 +1796,14 @@ fn wrap_selectable_text_sized(
             .on_mouse_up(
                 MouseButton::Left,
                 move |event: &MouseUpEvent, _window, cx| {
-                    let Some(start) = press_up.take() else {
+                    let start = if let Some(view) = &view_up {
+                        view.update(cx, |this, _cx| {
+                            this.pending_link_press.take_if_matches(&bid_up)
+                        })
+                    } else {
+                        fallback_up.take()
+                    };
+                    let Some(start) = start else {
                         return;
                     };
                     if event.click_count == 1
@@ -1820,14 +1870,13 @@ fn wrap_selectable_text_sized(
         let layout_slot: Rc<RefCell<Option<TextLayout>>> = Rc::new(RefCell::new(None));
         let hovered_link: Rc<Cell<bool>> = Rc::new(Cell::new(false));
         let links_rc: Rc<[InlineLinkSpan]> = Rc::from(links);
-        let press_pos: Rc<Cell<Option<Point<Pixels>>>> = Rc::new(Cell::new(None));
-        let press_down = press_pos.clone();
-        let press_up = press_pos;
         let layout_up = layout_slot.clone();
         let layout_move = layout_slot.clone();
         let hovered_move = hovered_link.clone();
         let links_up = links_rc.clone();
         let links_move = links_rc.clone();
+        let view_up = ctx.view_entity.clone();
+        let bid_up = bid.clone();
         container = container
             .on_mouse_move(move |event: &MouseMoveEvent, window, _cx| {
                 let over = is_point_over_inline_link(&layout_move, &links_move, event.position);
@@ -1839,12 +1888,8 @@ fn wrap_selectable_text_sized(
                 MouseButton::Left,
                 move |event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    if event.click_count == 1 && !event.modifiers.shift {
-                        press_down.set(Some(event.position));
-                    } else {
-                        press_down.set(None);
-                    }
                     let bid = bid.clone();
+                    let bid_press = bid.clone();
                     let sid = sid.clone();
                     let mid = mid.clone();
                     let author = author.clone();
@@ -1853,6 +1898,11 @@ fn wrap_selectable_text_sized(
                     let click_count = event.click_count;
                     let shift = event.modifiers.shift;
                     view_down.update(cx, |this, cx| {
+                        if click_count == 1 && !shift {
+                            this.pending_link_press.record(bid_press, pos);
+                        } else {
+                            this.pending_link_press.clear();
+                        }
                         this.begin_chat_text_selection_with_click(
                             SelectionTarget {
                                 block_id: bid,
@@ -1873,7 +1923,10 @@ fn wrap_selectable_text_sized(
             .on_mouse_up(
                 MouseButton::Left,
                 move |event: &MouseUpEvent, _window, cx| {
-                    let Some(start) = press_up.take() else {
+                    let start = view_up.update(cx, |this, _cx| {
+                        this.pending_link_press.take_if_matches(&bid_up)
+                    });
+                    let Some(start) = start else {
                         return;
                     };
                     if event.click_count == 1
@@ -1887,6 +1940,12 @@ fn wrap_selectable_text_sized(
                             cx,
                         )
                     {
+                        view_up.update(cx, |this, cx| {
+                            if this.chat_selection.as_ref().is_some_and(|s| s.dragging) {
+                                this.chat_selection = None;
+                                cx.notify();
+                            }
+                        });
                         cx.stop_propagation();
                     }
                 },
@@ -3594,5 +3653,27 @@ mod tests {
             serialize_blockquote_text(inner),
             "Line one\nBold two\n\n- Item 1\n- Item 2"
         );
+    }
+
+    #[test]
+    fn pending_inline_link_press_matches_clears_and_ignores_other_blocks() {
+        let mut press = PendingInlineLinkPress::default();
+        let pos = gpui::point(px(42.0), px(18.0));
+
+        assert_eq!(press.take_if_matches("block-a"), None);
+
+        press.record("block-a".to_string(), pos);
+        // Releasing over a different block clears the stale press and returns None.
+        assert_eq!(press.take_if_matches("block-b"), None);
+        assert_eq!(press.take_if_matches("block-a"), None);
+
+        press.record("block-a".to_string(), pos);
+        assert_eq!(press.take_if_matches("block-a"), Some(pos));
+        // Consumed once.
+        assert_eq!(press.take_if_matches("block-a"), None);
+
+        press.record("block-a".to_string(), pos);
+        press.clear();
+        assert_eq!(press.take_if_matches("block-a"), None);
     }
 }

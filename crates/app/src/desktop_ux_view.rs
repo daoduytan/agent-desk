@@ -1801,6 +1801,7 @@ impl AgentDeskView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_link_press.clear();
         // Column resize drags finalize before split-pane drags (spec §4.5).
         if self.column_drag.is_some() {
             self.finish_column_drag(cx);
