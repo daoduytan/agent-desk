@@ -1188,3 +1188,305 @@ async fn notification_preferences_update_persists_broadcasts_and_suppresses_disa
     assert_eq!(ws_resumed["notification"]["id"], resumed.id);
     assert_eq!(ws_resumed["unreadCount"], 2);
 }
+
+#[tokio::test]
+async fn event_sources_route_through_hub_and_respect_preference_gating_across_all_4_groups() {
+    use agent_desk_core::gitforge::{GitForgeNotifier, GitForgePushAlert};
+    use agent_desk_core::notifications::NotificationCategory;
+    use agent_desk_server::gitforge_bridge::ServerGitForgeNotifier;
+
+    let harness = TestHarness::start("event-groups-gating", Some("evt-pin"));
+    let auth = "Bearer evt-pin";
+    let mut ws = RawWsClient::connect(harness.handle.local_addr(), "/ws?token=evt-pin")
+        .await
+        .expect("ws connect should succeed");
+    let _hello = read_ws_until(&mut ws, |v| v["type"] == "hello").await;
+
+    // Seed an active Antigravity session in hub.db for LS poller permission + transition tests.
+    let hub_store =
+        SettingsStore::open(WorkspacePaths::from_home(&harness._root.path.join("home")).hub_db)
+            .unwrap();
+    let put_session = |sid: &str, status: &str, updated_at: &str| {
+        hub_store
+            .set_kv(
+                "session",
+                sid,
+                &json!({
+                    "id": sid,
+                    "nodeId": "local",
+                    "agentType": "antigravity",
+                    "workspacePath": harness._root.path.display().to_string(),
+                    "projectName": "GroupDemo",
+                    "title": "Demo task",
+                    "status": status,
+                    "summary": "All done",
+                    "updatedAt": updated_at,
+                })
+                .to_string(),
+            )
+            .unwrap();
+    };
+    put_session("s-group-1", "running", "2026-12-23T10:00:00Z");
+
+    // Prime LS poller baseline.
+    harness
+        .handle
+        .set_ls_permission_hooks(agent_desk_server::LsPermissionHooks {
+            inspect: Arc::new(|_| (None, true)),
+            resolve: Arc::new(|_, _, _, _, _| Ok(())),
+        });
+    assert_eq!(
+        harness.handle.poll_ls_permissions_once().status_transitions,
+        0
+    );
+
+    // 1. Session event (LS poller transition Running -> Idle)
+    put_session("s-group-1", "idle", "2026-12-23T10:00:02Z");
+    assert_eq!(
+        harness.handle.poll_ls_permissions_once().status_transitions,
+        1
+    );
+    let ws_sess = read_ws_until(&mut ws, |v| v["type"] == "notificationCreated").await;
+    assert_eq!(ws_sess["notification"]["category"], "session");
+    assert_eq!(ws_sess["notification"]["kind"], "session_done");
+    assert_eq!(
+        ws_sess["notification"]["dedupeKey"],
+        "session-done:s-group-1"
+    );
+
+    // 1b. Session permission event (POST /hook/PreToolUse with remoteIntercept enabled)
+    let ri_resp = harness
+        .client
+        .post(harness.url("/api/settings/remote-intercept"))
+        .header("authorization", auth)
+        .header("content-type", "application/json")
+        .body(json!({ "enabled": true }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ri_resp.status(), StatusCode::OK);
+    let hook_url = harness.url("/hook/PreToolUse");
+    let hook_client = harness.client.clone();
+    let hook_task = tokio::spawn(async move {
+        hook_client
+            .post(hook_url)
+            .header("content-type", "application/json")
+            .body(
+                json!({
+                    "conversationId": "conv-group-hook",
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": { "BypassSandbox": true, "CommandLine": "git status" }
+                    }
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+    });
+    let ws_perm = read_ws_until(&mut ws, |v| v["type"] == "notificationCreated").await;
+    assert_eq!(ws_perm["notification"]["category"], "session");
+    assert_eq!(ws_perm["notification"]["kind"], "session_permission");
+    let perm_dedupe = ws_perm["notification"]["dedupeKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let perm_id = perm_dedupe
+        .strip_prefix("perm:")
+        .expect("perm dedupe key should start with perm:");
+    harness
+        .handle
+        .decide_hook_permission(perm_id, true, None, None)
+        .expect("decide hook permission");
+    let _ = tokio::time::timeout(EVENT_WAIT_TIMEOUT, hook_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // 2. Git event (ServerGitForgeNotifier publishes through the server's real hub)
+    let (notifier_ws_tx, _) = tokio::sync::broadcast::channel(8);
+    let git_notifier = ServerGitForgeNotifier {
+        ws_tx: notifier_ws_tx,
+        ui_event_tx: Arc::new(std::sync::Mutex::new(Vec::new())),
+        notifications: harness.handle.notifications(),
+    };
+    git_notifier.on_push(GitForgePushAlert {
+        title: "PR #7 · org/repo".to_string(),
+        body: "bob: Wire hub".to_string(),
+        tag: "git-pr-repo7-7".to_string(),
+        url: "/#/prs/repo7/7".to_string(),
+        kind: "git_pr".to_string(),
+        repo_id: "repo7".to_string(),
+        repo_full_name: "org/repo".to_string(),
+        pr_number: 7,
+        pr_title: "Wire hub".to_string(),
+        author: "bob".to_string(),
+    });
+    let ws_git = read_ws_until(&mut ws, |v| v["type"] == "notificationCreated").await;
+    assert_eq!(ws_git["notification"]["category"], "git");
+    assert_eq!(ws_git["notification"]["kind"], "git_new_pr");
+    assert_eq!(ws_git["notification"]["dedupeKey"], "git-pr:repo7:7");
+
+    // 3. Workflow event (real checkpoint run through POST /api/workflows/runs)
+    let wf_resp = harness
+        .client
+        .post(harness.url("/api/workflows/runs"))
+        .header("authorization", auth)
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "name": "Ship check",
+                "workspacePath": harness._root.path.display().to_string(),
+                "steps": [
+                    { "id": "cp-1", "title": "Confirm deploy", "kind": "checkpoint" }
+                ]
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wf_resp.status(), StatusCode::CREATED);
+    let ws_wf = read_ws_until(&mut ws, |v| v["type"] == "notificationCreated").await;
+    assert_eq!(ws_wf["notification"]["category"], "workflow");
+    assert_eq!(ws_wf["notification"]["kind"], "workflow_checkpoint");
+    assert!(
+        ws_wf["notification"]["dedupeKey"]
+            .as_str()
+            .is_some_and(|k| k.starts_with("wf-cp:")),
+        "unexpected workflow dedupeKey: {ws_wf}"
+    );
+
+    // 4. Update event
+    let upd_rec = harness
+        .handle
+        .publish_app_update_notification("v2.0.0", Some("Release 2.0"))
+        .expect("app update should publish");
+    assert_eq!(upd_rec.category, NotificationCategory::Update);
+    let _ws_upd = read_ws_until(&mut ws, |v| v["type"] == "notificationCreated").await;
+
+    let list_all = harness
+        .client
+        .get(harness.url("/api/notifications"))
+        .header("authorization", auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list_all.status(), StatusCode::OK);
+    let list_json = read_json(list_all).await;
+    assert_eq!(list_json["unreadCount"], 5);
+
+    // Gate all 4 event groups off via PUT /api/settings/notifications.
+    let gate_resp = harness
+        .client
+        .put(harness.url("/api/settings/notifications"))
+        .header("authorization", auth)
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "sessionDone": false,
+                "sessionError": false,
+                "sessionPermission": false,
+                "gitNewPr": false,
+                "workflowCheckpoint": false,
+                "workflowStatus": false,
+                "automationStatus": false,
+                "appUpdate": false
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gate_resp.status(), StatusCode::OK);
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "notificationPreferencesUpdated").await;
+    let _ = recv_ui_until(&harness.ui_rx, |ev| {
+        matches!(ev, ServerUiEvent::NotificationPreferencesUpdated { .. })
+    });
+
+    // Trigger events across all 4 groups; all must be suppressed from DB, WS, and UI.
+    put_session("s-group-muted", "running", "2026-12-23T10:00:05Z");
+    assert_eq!(
+        harness.handle.poll_ls_permissions_once().status_transitions,
+        0
+    );
+    put_session("s-group-muted", "idle", "2026-12-23T10:00:06Z");
+    assert_eq!(
+        harness.handle.poll_ls_permissions_once().status_transitions,
+        1
+    );
+
+    git_notifier.on_push(GitForgePushAlert {
+        title: String::new(),
+        body: String::new(),
+        tag: String::new(),
+        url: String::new(),
+        kind: String::new(),
+        repo_id: "repo7".to_string(),
+        repo_full_name: "org/repo".to_string(),
+        pr_number: 8,
+        pr_title: "Muted PR".to_string(),
+        author: "bob".to_string(),
+    });
+    let wf_muted = harness
+        .client
+        .post(harness.url("/api/workflows/runs"))
+        .header("authorization", auth)
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "name": "Muted ship",
+                "workspacePath": harness._root.path.display().to_string(),
+                "steps": [
+                    { "id": "cp-muted", "title": "Confirm muted", "kind": "checkpoint" }
+                ]
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wf_muted.status(), StatusCode::CREATED);
+    assert!(
+        harness
+            .handle
+            .publish_app_update_notification("v2.1.0", Some("Muted update"))
+            .is_none()
+    );
+    let list_after = harness
+        .client
+        .get(harness.url("/api/notifications"))
+        .header("authorization", auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read_json(list_after).await["unreadCount"], 5);
+
+    // Status transitions and workflow state changes still emit `resync`,
+    // but zero `notificationCreated` events may be broadcast over WS or UI.
+    let drain_deadline = Instant::now() + NO_EVENT_TIMEOUT;
+    loop {
+        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match ws.read_text_frame(remaining).await {
+            Ok(raw) => {
+                let frame: Value = serde_json::from_str(&raw).expect("ws frame JSON");
+                assert_ne!(
+                    frame["type"], "notificationCreated",
+                    "muted event leaked over WS: {frame}"
+                );
+            }
+            Err(()) => break,
+        }
+    }
+    while let Ok(ev) = harness.ui_rx.try_recv() {
+        assert!(
+            !matches!(ev, ServerUiEvent::NotificationCreated { .. }),
+            "muted event leaked over UI: {ev:?}"
+        );
+    }
+}

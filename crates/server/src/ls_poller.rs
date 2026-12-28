@@ -15,17 +15,19 @@ use agent_desk_core::auto_approve::{
 };
 use agent_desk_core::handoff::{load_all_session_agent_meta, load_effective_session_agent_meta};
 use agent_desk_core::models::{AgentType, SessionStatus};
+use agent_desk_core::notifications::{NewNotificationInput, NotificationKind};
 use agent_desk_core::questions::AskQuestionAnswer;
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::workspace::WorkspacePaths;
-use tokio::sync::{broadcast, mpsc as tokio_mpsc};
+use tokio::sync::broadcast;
 
 use crate::hook_bridge::{HOOK_PERM_ID_PREFIX, HookBridge};
 use crate::live::{ServerLiveState, WsServerMessage};
-use crate::push::PushPayload;
+use crate::notifications::{
+    ServerNotificationHub, build_permission_notification_input, build_session_notification_input,
+};
 use crate::routes::{
-    ServerUiEvent, SessionPushKind, build_permission_push_payload, build_session_push_payload,
-    emit_metadata_resync_parts, emit_ui_event_to, load_merged_snapshot_blocking,
+    ServerUiEvent, emit_metadata_resync_parts, emit_ui_event_to, load_merged_snapshot_blocking,
 };
 
 /// Default interval between background LS permission polls (2 seconds).
@@ -274,7 +276,7 @@ impl LsPermissionManager {
         auto_approve: &AutoApproveManager,
         ws_tx: &broadcast::Sender<WsServerMessage>,
         ui_event_tx: &std::sync::Mutex<Vec<std::sync::mpsc::Sender<ServerUiEvent>>>,
-        push_tx: Option<&tokio_mpsc::UnboundedSender<PushPayload>>,
+        notifications: Option<&ServerNotificationHub>,
         now_ms: i64,
     ) -> LsPollStats {
         let mut stats = LsPollStats::default();
@@ -316,8 +318,8 @@ impl LsPermissionManager {
         };
 
         // Detect external session status transitions (e.g. Antigravity IDE Running -> Idle/Error)
-        // so connected PWAs resync live and subscribed devices receive Web Push notifications.
-        let mut status_pushes: Vec<PushPayload> = Vec::new();
+        // so connected PWAs resync live and notifications flow through ServerNotificationHub.
+        let mut status_notifications: Vec<NewNotificationInput> = Vec::new();
         let mut completed_sids: Vec<String> = Vec::new();
         let mut restarted_sids: Vec<String> = Vec::new();
         {
@@ -353,24 +355,26 @@ impl LsPermissionManager {
                             completed_sids.push(sess.id.clone());
                             let summary =
                                 (!sess.summary.trim().is_empty()).then_some(sess.summary.as_str());
-                            status_pushes.push(build_session_push_payload(
-                                SessionPushKind::Done,
+                            status_notifications.push(build_session_notification_input(
+                                NotificationKind::SessionDone,
                                 &sess.id,
-                                &sess.project_name,
-                                &sess.title,
+                                Some(&sess.project_name),
+                                Some(&sess.title),
                                 summary,
+                                now_ms,
                             ));
                         }
                     } else if was_active && sess.status == SessionStatus::Error {
                         if !recent_acp_ids.contains(&sess.id) {
                             let summary =
                                 (!sess.summary.trim().is_empty()).then_some(sess.summary.as_str());
-                            status_pushes.push(build_session_push_payload(
-                                SessionPushKind::Error,
+                            status_notifications.push(build_session_notification_input(
+                                NotificationKind::SessionError,
                                 &sess.id,
-                                &sess.project_name,
-                                &sess.title,
+                                Some(&sess.project_name),
+                                Some(&sess.title),
                                 summary,
+                                now_ms,
                             ));
                         }
                     } else if !was_active && is_active {
@@ -404,9 +408,9 @@ impl LsPermissionManager {
                 }
             }
         }
-        if let Some(tx) = push_tx {
-            for payload in status_pushes {
-                let _ = tx.send(payload);
+        if let Some(hub) = notifications {
+            for input in status_notifications {
+                hub.publish(input, now_ms);
             }
         }
         if stats.status_transitions > 0 {
@@ -600,8 +604,15 @@ impl LsPermissionManager {
                 if info.parent_session_id.is_some() {
                     emit_metadata_resync_parts(ws_tx, ui_event_tx);
                 }
-                if let Some(tx) = push_tx {
-                    let _ = tx.send(build_permission_push_payload(&info));
+                if let Some(hub) = notifications {
+                    hub.publish(
+                        build_permission_notification_input(
+                            &info,
+                            Some(&cand.project_name),
+                            now_ms,
+                        ),
+                        now_ms,
+                    );
                 }
             }
         }
@@ -904,6 +915,9 @@ mod tests {
 
     #[test]
     fn poll_once_detects_session_completion_and_error_transitions_without_startup_spam() {
+        use agent_desk_core::notifications::{
+            NotificationListFilter, NotificationPreferencesPatch,
+        };
         use std::sync::atomic::{AtomicU64, Ordering};
 
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -917,13 +931,20 @@ mod tests {
 
         let paths = WorkspacePaths::from_home(&temp_dir);
         let hub_store = SettingsStore::open(paths.hub_db.clone()).unwrap();
-        let store = SettingsStore::open(temp_dir.join("state.db")).unwrap();
+        let store = Arc::new(SettingsStore::open(temp_dir.join("state.db")).unwrap());
         let live = RwLock::new(ServerLiveState::default());
         let hooks = HookBridge::new(false);
         let auto_approve = AutoApproveManager::new(AutoApproveConfig::default());
         let (ws_tx, mut ws_rx) = broadcast::channel(32);
-        let ui_event_tx = Mutex::new(Vec::new());
-        let (push_tx, mut push_rx) = tokio_mpsc::unbounded_channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let ui_event_tx = Arc::new(Mutex::new(vec![ui_tx]));
+        let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel();
+        let notifications = ServerNotificationHub::new(
+            Some(Arc::clone(&store)),
+            ws_tx.clone(),
+            Arc::clone(&ui_event_tx),
+            Some(push_tx),
+        );
 
         let mgr = LsPermissionManager::new();
         mgr.set_hooks(LsPermissionHooks {
@@ -948,9 +969,10 @@ mod tests {
                 .unwrap();
         };
 
-        // 1. Seed initial hub.db state with three Running sessions.
+        // 1. Seed initial hub.db state with four Running sessions (one stopped subagent/session).
         put_hub_session("s-run", "running", "Working...", "2026-12-23T10:00:00Z");
         put_hub_session("s-acp", "running", "Managed turn", "2026-12-23T10:00:00Z");
+        put_hub_session("s-stop", "running", "Stopping", "2026-12-23T10:00:00Z");
         put_hub_session("s-err", "running", "Deploying", "2026-12-23T10:00:00Z");
 
         let stats1 = mgr.poll_once(
@@ -961,20 +983,23 @@ mod tests {
             &auto_approve,
             &ws_tx,
             &ui_event_tx,
-            Some(&push_tx),
+            Some(&notifications),
             10_000,
         );
         assert_eq!(stats1.status_transitions, 0);
         assert!(push_rx.try_recv().is_err(), "first poll must not emit push");
         assert!(ws_rx.try_recv().is_err(), "first poll must not emit resync");
+        assert_eq!(notifications.unread_count().unwrap(), 0);
 
-        // 2. Transition s-run -> Idle, s-acp -> Idle (marked recent ACP), s-err -> Error.
+        // 2. Transition s-run -> Idle, s-acp -> Idle (recent ACP), s-stop -> Idle (stopped), s-err -> Error.
         put_hub_session("s-run", "idle", "All tests green", "2026-12-23T10:00:02Z");
         put_hub_session("s-acp", "idle", "Managed turn", "2026-12-23T10:00:02Z");
+        put_hub_session("s-stop", "idle", "Stopped", "2026-12-23T10:00:02Z");
         put_hub_session("s-err", "error", "Build failed", "2026-12-23T10:00:02Z");
         {
             let mut g = live.write().unwrap();
             g.record_recent_acp_completion("s-acp", 11_500);
+            g.record_subagent_stopped("s-stop", 11_500);
         }
 
         let stats2 = mgr.poll_once(
@@ -985,11 +1010,19 @@ mod tests {
             &auto_approve,
             &ws_tx,
             &ui_event_tx,
-            Some(&push_tx),
+            Some(&notifications),
             12_000,
         );
-        assert_eq!(stats2.status_transitions, 3);
+        assert_eq!(stats2.status_transitions, 4);
 
+        let rows = notifications
+            .list(&NotificationListFilter::default())
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            2,
+            "expected done for s-run and error for s-err, skipping s-acp and s-stop"
+        );
         let mut pushes = Vec::new();
         while let Ok(p) = push_rx.try_recv() {
             pushes.push(p);
@@ -997,15 +1030,15 @@ mod tests {
         assert_eq!(
             pushes.len(),
             2,
-            "expected done push for s-run and error push for s-err, skipping s-acp"
+            "expected done push for s-run and error push for s-err, skipping s-acp and s-stop"
         );
         let done_push = pushes
             .iter()
             .find(|p| p.session_id == "s-run")
             .expect("missing done push for s-run");
         assert_eq!(done_push.kind, "done");
-        assert_eq!(done_push.tag, "done-s-run");
-        assert_eq!(done_push.title, "✅ Hoàn tất • 📁 DemoProj");
+        assert_eq!(done_push.tag, "session-done:s-run");
+        assert_eq!(done_push.title, "Agent completed • DemoProj");
         assert_eq!(done_push.body, "Build feature — All tests green");
 
         let err_push = pushes
@@ -1013,13 +1046,27 @@ mod tests {
             .find(|p| p.session_id == "s-err")
             .expect("missing error push for s-err");
         assert_eq!(err_push.kind, "error");
-        assert_eq!(err_push.tag, "err-s-err");
-        assert_eq!(err_push.title, "❌ Lỗi • 📁 DemoProj");
+        assert_eq!(err_push.tag, "session-err:s-err");
+        assert_eq!(err_push.title, "Agent error • DemoProj");
 
-        assert!(
-            matches!(ws_rx.try_recv(), Ok(WsServerMessage::Resync)),
-            "status transition must broadcast WS Resync"
-        );
+        let mut saw_resync = false;
+        let mut notif_ws = 0usize;
+        while let Ok(msg) = ws_rx.try_recv() {
+            match msg {
+                WsServerMessage::Resync => saw_resync = true,
+                WsServerMessage::NotificationCreated { .. } => notif_ws += 1,
+                _ => {}
+            }
+        }
+        assert!(saw_resync, "status transition must broadcast WS Resync");
+        assert_eq!(notif_ws, 2);
+        let mut notif_ui = 0usize;
+        while let Ok(ev) = ui_rx.try_recv() {
+            if matches!(ev, ServerUiEvent::NotificationCreated { .. }) {
+                notif_ui += 1;
+            }
+        }
+        assert_eq!(notif_ui, 2);
 
         let (overrides, _) = agent_desk_core::metadata::read_state_overrides(&store).unwrap();
         assert_eq!(
@@ -1040,7 +1087,7 @@ mod tests {
             &auto_approve,
             &ws_tx,
             &ui_event_tx,
-            Some(&push_tx),
+            Some(&notifications),
             15_000,
         );
         assert_eq!(stats3.status_transitions, 1);
@@ -1054,6 +1101,180 @@ mod tests {
                 .and_then(|e| e.completed_at_ms),
             None
         );
+
+        // 4. Disabling session_done suppresses DB/WS/UI/Push on external completion.
+        notifications
+            .update_preferences(&NotificationPreferencesPatch {
+                session_done: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        while ws_rx.try_recv().is_ok() {}
+        while ui_rx.try_recv().is_ok() {}
+
+        put_hub_session("s-run", "idle", "Done while muted", "2026-12-23T10:00:10Z");
+        let stats4 = mgr.poll_once(
+            &paths,
+            Some(&store),
+            &live,
+            &hooks,
+            &auto_approve,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&notifications),
+            20_000,
+        );
+        assert_eq!(stats4.status_transitions, 1);
+        assert_eq!(notifications.unread_count().unwrap(), 2);
+        assert!(push_rx.try_recv().is_err());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn poll_once_routes_ls_permission_through_hub_dedupes_and_gates_preference() {
+        use agent_desk_core::notifications::{
+            NotificationListFilter, NotificationPreferencesPatch,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-ls-poller-perm-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let paths = WorkspacePaths::from_home(&temp_dir);
+        let hub_store = SettingsStore::open(paths.hub_db.clone()).unwrap();
+        let store = Arc::new(SettingsStore::open(temp_dir.join("state.db")).unwrap());
+        let live = RwLock::new(ServerLiveState::default());
+        let hooks = HookBridge::new(false);
+        let auto_approve = AutoApproveManager::new(AutoApproveConfig::default());
+        let (ws_tx, mut ws_rx) = broadcast::channel(32);
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let ui_event_tx = Arc::new(Mutex::new(vec![ui_tx]));
+        let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel();
+        let notifications = ServerNotificationHub::new(
+            Some(Arc::clone(&store)),
+            ws_tx.clone(),
+            Arc::clone(&ui_event_tx),
+            Some(push_tx),
+        );
+
+        let waiting = WaitingInteraction {
+            trajectory_id: "traj-ls-1".to_string(),
+            step_index: 3,
+            interaction_kind: "runCommand".to_string(),
+            tool_name: "run_command".to_string(),
+            summary: "cargo test".to_string(),
+            options: Vec::new(),
+            questions: Vec::new(),
+            args_json: "{}".to_string(),
+        };
+        let waiting_slot = Arc::new(Mutex::new(Some(waiting.clone())));
+        let waiting_ref = Arc::clone(&waiting_slot);
+
+        let mgr = LsPermissionManager::new();
+        mgr.set_hooks(LsPermissionHooks {
+            inspect: Arc::new(move |_| (waiting_ref.lock().unwrap().clone(), true)),
+            resolve: Arc::new(|_, _, _, _, _| Ok(())),
+        });
+
+        hub_store
+            .set_kv(
+                "session",
+                "conv-ls-notif",
+                &serde_json::json!({
+                    "id": "conv-ls-notif",
+                    "nodeId": "local",
+                    "agentType": "antigravity",
+                    "workspacePath": "/tmp/demo",
+                    "projectName": "DemoProj",
+                    "title": "Fix bug",
+                    "status": "running",
+                    "summary": "Running tests",
+                    "updatedAt": "2026-12-23T10:00:00Z",
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        let expected_perm_id = format_ls_permission_id("conv-ls-notif", &waiting);
+        let expected_dedupe = format!("perm:{expected_perm_id}");
+
+        let stats1 = mgr.poll_once(
+            &paths,
+            Some(&store),
+            &live,
+            &hooks,
+            &auto_approve,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&notifications),
+            10_000,
+        );
+        assert_eq!(stats1.surfaced, 1);
+
+        let rows = notifications
+            .list(&NotificationListFilter::default())
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, NotificationKind::SessionPermission);
+        assert_eq!(
+            rows[0].dedupe_key.as_deref(),
+            Some(expected_dedupe.as_str())
+        );
+        let push = push_rx.try_recv().expect("expected LS permission push");
+        assert_eq!(push.tag, expected_dedupe);
+        assert_eq!(push.url, "/#/session/conv-ls-notif");
+
+        // Re-poll with same interaction produces zero duplicates.
+        let stats2 = mgr.poll_once(
+            &paths,
+            Some(&store),
+            &live,
+            &hooks,
+            &auto_approve,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&notifications),
+            12_000,
+        );
+        assert_eq!(stats2.surfaced, 0);
+        assert_eq!(notifications.unread_count().unwrap(), 1);
+        assert!(push_rx.try_recv().is_err());
+
+        // Disabling session_permission suppresses new LS permission notifications while card still surfaces.
+        notifications
+            .update_preferences(&NotificationPreferencesPatch {
+                session_permission: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        while ws_rx.try_recv().is_ok() {}
+        while ui_rx.try_recv().is_ok() {}
+
+        *waiting_slot.lock().unwrap() = Some(WaitingInteraction {
+            step_index: 4,
+            ..waiting
+        });
+        let stats3 = mgr.poll_once(
+            &paths,
+            Some(&store),
+            &live,
+            &hooks,
+            &auto_approve,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&notifications),
+            14_000,
+        );
+        assert_eq!(stats3.surfaced, 1);
+        assert_eq!(notifications.unread_count().unwrap(), 1);
+        assert!(push_rx.try_recv().is_err());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
