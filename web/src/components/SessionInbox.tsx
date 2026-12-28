@@ -2,11 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { setSessionLifecycle } from "../api";
 import { matchesSearchQuery } from "../lib/search";
 import {
+  formatNotificationBadge,
   isRecentlyFinishedSession,
   stripMarkdownPreview,
 } from "../lib/notifications";
 import { CodingAgentIcon } from "./CodingAgentIcon";
 import {
+  BellIcon,
   CloseIcon,
   MenuIcon,
   MoreHorizontalIcon,
@@ -94,6 +96,8 @@ interface SessionInboxProps {
   onOpenWorkflows: () => void;
   onOpenFeatures?: () => void;
   onOpenSettings: () => void;
+  unreadNotificationsCount?: number;
+  onOpenNotifications?: () => void;
 }
 
 function wsLabel(status: WsConnectionStatus): string {
@@ -202,6 +206,8 @@ export function SessionInbox({
   onOpenWorkflows,
   onOpenFeatures,
   onOpenSettings,
+  unreadNotificationsCount = 0,
+  onOpenNotifications,
 }: SessionInboxProps) {
   const [search, setSearch] = useState("");
   const [quickFilter, setQuickFilter] = useState<QuickFilter>("all");
@@ -480,6 +486,17 @@ export function SessionInbox({
         waitingFeatureConfirmCount > 0
       ? "warn"
       : null;
+
+  const normalizedUnreadNotifications = Number.isFinite(
+    unreadNotificationsCount
+  )
+    ? Math.max(0, Math.floor(unreadNotificationsCount))
+    : unreadNotificationsCount === Number.POSITIVE_INFINITY
+      ? Number.MAX_SAFE_INTEGER
+      : 0;
+  const notificationBadge = formatNotificationBadge(
+    normalizedUnreadNotifications
+  );
 
   const headerTitle =
     selectedProject !== "all" ? selectedProject : "Tất cả phiên";
@@ -1449,6 +1466,29 @@ export function SessionInbox({
               </div>
             )}
           </div>
+
+          <button
+            type="button"
+            className="home-topbar-icon-btn home-topbar-bell-btn"
+            aria-label={
+              normalizedUnreadNotifications > 0
+                ? `Thông báo (${normalizedUnreadNotifications} chưa đọc)`
+                : "Thông báo"
+            }
+            aria-haspopup="dialog"
+            title="Thông báo"
+            onClick={() => onOpenNotifications?.()}
+          >
+            <BellIcon size={17} />
+            {notificationBadge && (
+              <span
+                className="home-bell-badge tabular"
+                aria-hidden="true"
+              >
+                {notificationBadge}
+              </span>
+            )}
+          </button>
 
           <button
             type="button"
