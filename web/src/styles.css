@@ -515,6 +515,27 @@ button:disabled {
   flex-shrink: 0;
 }
 
+.app-update-banner-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.app-update-banner-title {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.app-update-banner-desc {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
 /* Sticky Top Header */
 .top-header {
   display: flex;
@@ -1905,6 +1926,52 @@ button:disabled {
   font-size: 12.5px;
   line-height: 1.4;
   color: var(--text-secondary);
+}
+
+.notif-pref-card {
+  gap: 12px;
+}
+
+.notif-pref-master {
+  background: var(--bg-raised);
+  border-color: var(--border-strong);
+}
+
+.notif-pref-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.notif-pref-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.notif-pref-group-title {
+  padding-left: 2px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.notif-pref-sublist {
+  gap: 6px;
+  padding-top: 0;
+  border-top: none;
+}
+
+.notif-pref-row--disabled .option-main {
+  opacity: 0.55;
+}
+
+.notif-pref-error {
+  margin: 0;
 }
 
 .toggle-switch {
