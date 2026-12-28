@@ -187,6 +187,15 @@ pub(crate) fn session_card_palette(
     }
 }
 
+fn format_uncommitted_badge_label(count: usize) -> String {
+    format!("{count} uncommitted")
+}
+
+fn format_uncommitted_badge_tooltip(count: usize) -> String {
+    let noun = if count == 1 { "file" } else { "files" };
+    format!("{count} {noun} modified/generated in this session not yet committed")
+}
+
 fn render_themed_label_chip(label: &SessionLabel, mode: theme::ThemeMode) -> Div {
     let tok = label_color_tokens(&label.color, mode);
     div()
@@ -2124,6 +2133,7 @@ impl AgentDeskView {
 
         let mut card = div()
             .id("session-context-menu-card")
+            .occlude()
             .absolute()
             .left(x)
             .top(y)
@@ -2221,6 +2231,7 @@ impl AgentDeskView {
 
         div()
             .id("session-context-menu-overlay")
+            .occlude()
             .absolute()
             .inset_0()
             .on_mouse_down(
@@ -2428,31 +2439,46 @@ impl AgentDeskView {
             })
             .child(icon(IconName::MoreHorizontal, p.text_muted, px(14.0)));
 
-        let mut top_trailing = div()
+        let top_trailing = div()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(4.0))
             .flex_shrink_0()
             .child(menu_btn);
-        if !rel_time.is_empty() {
-            top_trailing = top_trailing.child(
+
+        // Row 1 (optional): project label without border — hidden when filtered to a single project.
+        let proj = sess.project_name.trim();
+        let project_row = if self.state.selected_project.is_none() && !proj.is_empty() {
+            let proj_icon = project_icon_name(&self.state.project_appearance, proj);
+            let p_dot = match project_color_name(&self.state.project_appearance, proj) {
+                Some(c) => label_color_tokens(c, mode).dot,
+                None => p.text_muted,
+            };
+            Some(
                 div()
-                    .text_size(px(11.5))
-                    .line_height(px(16.0))
-                    .text_color(if is_selected {
-                        p.text_secondary
-                    } else {
-                        p.text_muted
-                    })
-                    .child(rel_time),
-            );
-        }
+                    .flex()
+                    .items_center()
+                    .gap(px(4.5))
+                    .min_w(px(0.0))
+                    .child(icon(proj_icon, p_dot, px(11.0)).flex_shrink_0())
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.0))
+                            .line_height(px(14.0))
+                            .text_color(p.text_muted)
+                            .child(proj.to_string()),
+                    ),
+            )
+        } else {
+            None
+        };
 
         let top_row = div()
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .w_full()
             .child(top_left)
             .child(top_trailing);
@@ -2470,22 +2496,56 @@ impl AgentDeskView {
             None
         };
 
+        // Row 3: Time · Status · optional pin/worktree/group/labels on left; sub count + agent logo on right.
         let mut meta_left = div()
             .flex_1()
             .min_w(px(0.0))
             .overflow_hidden()
             .flex()
             .items_center()
-            .gap(px(5.0));
+            .gap(px(6.0));
 
-        // Real coding agent logo matching Go `<CodingAgentIcon size="xs" bare />`.
-        meta_left = meta_left.child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .child(agent_logo(&sess.agent_type, p.text_secondary, px(13.0))),
-        );
+        if !rel_time.is_empty() {
+            meta_left = meta_left.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.0))
+                    .line_height(px(14.0))
+                    .text_color(if is_selected {
+                        p.text_secondary
+                    } else {
+                        p.text_muted
+                    })
+                    .child(rel_time),
+            );
+        }
+
+        let indicator =
+            ui_kit::resolve_session_status_indicator(effective_status, waiting_subagents);
+        if let Some(el) = ui_kit::session_status_indicator(
+            ElementId::Name(format!("inbox-spin-{section_prefix}-{idx}-{}", sess.id).into()),
+            indicator,
+            px(13.0),
+            false,
+            p,
+        ) {
+            meta_left = meta_left.child(el);
+        } else if is_unread {
+            meta_left = meta_left.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(p.status_positive_border)
+                    .bg(p.status_positive_surface)
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.status_positive_ink)
+                    .child("Just now"),
+            );
+        }
 
         if sess.pinned_at_ms.is_some() {
             let unpin_sid = sess.id.clone();
@@ -2514,46 +2574,6 @@ impl AgentDeskView {
                         });
                     })
                     .child(icon(IconName::Pin, p.accent_amber_ink, px(11.0))),
-            );
-        }
-
-        let proj = sess.project_name.trim();
-        if self.state.selected_project.is_none() && !proj.is_empty() {
-            let proj_icon = project_icon_name(&self.state.project_appearance, proj);
-            let (p_bg, p_border, p_ink, p_dot) =
-                match project_color_name(&self.state.project_appearance, proj) {
-                    Some(c) => {
-                        let tok = label_color_tokens(c, mode);
-                        (tok.bg, tok.border, tok.ink, tok.dot)
-                    }
-                    None => (
-                        p.bg_raised,
-                        p.border_hairline,
-                        p.text_secondary,
-                        p.text_muted,
-                    ),
-                };
-            meta_left = meta_left.child(
-                div()
-                    .flex_shrink_0()
-                    .max_w(px(140.0))
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(p_border)
-                    .bg(p_bg)
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(icon(proj_icon, p_dot, px(11.0)).flex_shrink_0())
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(10.0))
-                            .text_color(p_ink)
-                            .child(proj.to_string()),
-                    ),
             );
         }
 
@@ -2591,6 +2611,38 @@ impl AgentDeskView {
                         .child(wt.worktree_branch.clone()),
                 );
             meta_left = meta_left.child(crate::ui_kit::with_tooltip(badge, tooltip, p));
+        }
+
+        let uncommitted_count = self.state.uncommitted_file_count(&sess.id);
+        if uncommitted_count > 0 {
+            let badge = div()
+                .id(SharedString::from(format!(
+                    "inbox-uncommitted-badge-{section_prefix}-{idx}-{}",
+                    sess.id
+                )))
+                .flex_shrink_0()
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(p.accent_amber_border)
+                .bg(p.accent_amber_surface)
+                .flex()
+                .items_center()
+                .gap(px(3.0))
+                .child(icon(IconName::FileDiff, p.accent_amber_ink, px(10.0)).flex_shrink_0())
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.accent_amber_ink)
+                        .child(format_uncommitted_badge_label(uncommitted_count)),
+                );
+            meta_left = meta_left.child(crate::ui_kit::with_tooltip(
+                badge,
+                format_uncommitted_badge_tooltip(uncommitted_count),
+                p,
+            ));
         }
 
         if let Some(grp) = (!sess.group_id.trim().is_empty())
@@ -2640,31 +2692,6 @@ impl AgentDeskView {
         }
 
         let mut meta_trailing = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
-        let indicator =
-            ui_kit::resolve_session_status_indicator(effective_status, waiting_subagents);
-        if let Some(el) = ui_kit::session_status_indicator(
-            ElementId::Name(format!("inbox-spin-{section_prefix}-{idx}-{}", sess.id).into()),
-            indicator,
-            px(14.0),
-            false,
-            p,
-        ) {
-            meta_trailing = meta_trailing.child(el);
-        } else if is_unread {
-            meta_trailing = meta_trailing.child(
-                div()
-                    .px(px(6.0))
-                    .py(px(1.5))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(p.status_positive_border)
-                    .bg(p.status_positive_surface)
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.status_positive_ink)
-                    .child("Just now"),
-            );
-        }
 
         if child_count > 0 {
             let collapse_sid = sess.id.clone();
@@ -2735,6 +2762,14 @@ impl AgentDeskView {
             );
         }
 
+        meta_trailing = meta_trailing.child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .child(agent_logo(&sess.agent_type, p.text_secondary, px(12.5))),
+        );
+
         let meta_row = div()
             .flex()
             .items_center()
@@ -2758,8 +2793,8 @@ impl AgentDeskView {
             .relative()
             .overflow_hidden()
             .w_full()
-            .px(px(14.0))
-            .py(px(12.0))
+            .px(px(12.0))
+            .py(px(10.0))
             .border_b_1()
             .border_color(p.border_hairline)
             .bg(card_bg)
@@ -2808,7 +2843,9 @@ impl AgentDeskView {
                     });
                 });
             })
-            .child(top_row);
+            .when_some(project_row, |el, row| el.child(row))
+            .child(top_row)
+            .child(meta_row);
 
         if !activity_text.is_empty() {
             card = card.child(
@@ -2922,7 +2959,7 @@ impl AgentDeskView {
         };
         let hover_agent = sess.agent_type.clone();
 
-        card.child(meta_row).tooltip(move |_window, cx| {
+        card.tooltip(move |_window, cx| {
             let detail = hover_detail.clone();
             let agent = hover_agent.clone();
             cx.new(move |_| SessionHoverPopover {
@@ -3410,6 +3447,20 @@ impl AgentDeskView {
 mod tests {
     use super::*;
     use crate::theme::{ColorSchemeId, ThemeMode, palette};
+
+    #[test]
+    fn format_uncommitted_badge_text_singular_and_plural() {
+        assert_eq!(format_uncommitted_badge_label(1), "1 uncommitted");
+        assert_eq!(format_uncommitted_badge_label(3), "3 uncommitted");
+        assert_eq!(
+            format_uncommitted_badge_tooltip(1),
+            "1 file modified/generated in this session not yet committed"
+        );
+        assert_eq!(
+            format_uncommitted_badge_tooltip(3),
+            "3 files modified/generated in this session not yet committed"
+        );
+    }
 
     #[test]
     fn inbox_title_typography_hierarchy() {
