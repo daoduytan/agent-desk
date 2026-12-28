@@ -64,6 +64,7 @@ use crate::ls_poller::{
     is_external_permission_id,
 };
 use crate::push::{DEFAULT_VAPID_SUBJECT, PushPayload, PushService};
+use crate::quota_refresher::{QuotaRefreshCoordinator, spawn_quota_refresh_loop};
 use crate::routes::{
     AppServerState, ServerUiEvent, SessionPushKind, StopSubagentOutcome,
     build_permission_push_payload, build_router, build_session_push_payload,
@@ -147,6 +148,7 @@ pub struct EmbeddedServerHandle {
     editors: Arc<EditorManager>,
     git_forge: Option<Arc<GitForgeManager>>,
     extensions: Option<Arc<ExtensionsManager>>,
+    quota_refresher: Arc<QuotaRefreshCoordinator>,
     http_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -804,6 +806,7 @@ impl EmbeddedServerHandle {
         self.project_cloner.close();
         self.tunnel.stop();
         self.bridge_sync.mark_closed();
+        self.quota_refresher.shutdown();
         self.automation_engine.close();
         self.workflow_engine.shutdown();
         let thread_handle = match self.http_thread.lock() {
@@ -1423,6 +1426,7 @@ fn start_inner(
     });
     let handle_extensions = extensions.clone();
 
+    let quota_refresher = Arc::new(QuotaRefreshCoordinator::with_defaults());
     let state = Arc::new(AppServerState {
         config,
         live_settings: Arc::clone(&live_settings),
@@ -1545,38 +1549,37 @@ fn start_inner(
             }));
         }
 
-        let startup_quota_state = Arc::clone(&state);
-        let _ = thread::Builder::new()
-            .name("agent-desk-startup-quota-refresh".to_string())
-            .spawn(move || {
-                if *startup_quota_state.shutdown_rx.borrow() {
-                    return;
+        let quota_loop_state = Arc::clone(&state);
+        if let Err(err) = spawn_quota_refresh_loop(Arc::clone(&quota_refresher), move || {
+            if *quota_loop_state.shutdown_rx.borrow() {
+                return;
+            }
+            let path_env = std::env::var_os("PATH");
+            let probed = probe_coding_agent_quotas(
+                quota_loop_state.config.home_dir.as_deref(),
+                path_env.as_deref(),
+                None,
+                current_time_ms(),
+            );
+            if *quota_loop_state.shutdown_rx.borrow() || probed.is_empty() {
+                return;
+            }
+            let all_quotas = {
+                let mut live = write_unpoisoned(&quota_loop_state.live);
+                for (key, quota) in probed {
+                    live.coding_agent_quotas.insert(key, quota);
                 }
-                let path_env = std::env::var_os("PATH");
-                let probed = probe_coding_agent_quotas(
-                    startup_quota_state.config.home_dir.as_deref(),
-                    path_env.as_deref(),
-                    None,
-                    current_time_ms(),
-                );
-                if *startup_quota_state.shutdown_rx.borrow() || probed.is_empty() {
-                    return;
-                }
-                let all_quotas = {
-                    let mut live = write_unpoisoned(&startup_quota_state.live);
-                    for (key, quota) in probed {
-                        live.coding_agent_quotas.insert(key, quota);
-                    }
-                    live.coding_agent_quotas.clone()
-                };
-                let _ = startup_quota_state
-                    .ws_tx
-                    .send(WsServerMessage::CodingAgentQuotasUpdated {
-                        coding_agent_quotas: all_quotas.clone(),
-                    });
-                startup_quota_state
-                    .emit_ui_event(ServerUiEvent::CodingAgentQuotasUpdated(all_quotas));
-            });
+                live.coding_agent_quotas.clone()
+            };
+            let _ = quota_loop_state
+                .ws_tx
+                .send(WsServerMessage::CodingAgentQuotasUpdated {
+                    coding_agent_quotas: all_quotas.clone(),
+                });
+            quota_loop_state.emit_ui_event(ServerUiEvent::CodingAgentQuotasUpdated(all_quotas));
+        }) {
+            eprintln!("[agent-desk-server] warning: {err}");
+        }
     }
 
     let bridge_live = Arc::clone(&live);
@@ -1588,6 +1591,7 @@ fn start_inner(
     let bridge_automation_engine = Arc::clone(&automation_engine);
     let bridge_sync_thread = Arc::clone(&bridge_sync);
     let bridge_settings_store = handle_settings_store.clone();
+    let bridge_quota_refresher = Arc::clone(&quota_refresher);
     thread::Builder::new()
         .name("agent-desk-acp-bridge".to_string())
         .spawn(move || {
@@ -1595,6 +1599,7 @@ fn start_inner(
                 if *bridge_shutdown_rx.borrow() {
                     break;
                 }
+                let is_turn_completed = matches!(event, AcpEvent::TurnCompleted { .. });
                 let now_ms = now_epoch_ms();
                 handle_acp_bridge_event(
                     &bridge_live,
@@ -1608,6 +1613,9 @@ fn start_inner(
                     event,
                     now_ms,
                 );
+                if is_turn_completed {
+                    bridge_quota_refresher.request_refresh();
+                }
             }
             bridge_sync_thread.mark_closed();
         })
@@ -1884,6 +1892,7 @@ fn start_inner(
                 editors,
                 git_forge: handle_git_forge,
                 extensions: handle_extensions,
+                quota_refresher,
                 http_thread: Mutex::new(Some(http_thread)),
             })
         }
@@ -1891,6 +1900,7 @@ fn start_inner(
             let _ = shutdown_tx.send(true);
             project_cloner.close();
             bridge_sync.mark_closed();
+            quota_refresher.shutdown();
             automation_engine.close();
             workflow_engine.shutdown();
             let _ = http_thread.join();
@@ -1898,6 +1908,7 @@ fn start_inner(
         }
         Err(_) => {
             let _ = shutdown_tx.send(true);
+            quota_refresher.shutdown();
             project_cloner.close();
             bridge_sync.mark_closed();
             automation_engine.close();
