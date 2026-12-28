@@ -1085,6 +1085,105 @@ impl FeatureManager {
         Ok(outcome)
     }
 
+    /// Launches a new interactive agent session attached to this feature's workspace and group
+    /// to resolve merge conflicts by merging `base_branch` into `feature_branch`.
+    ///
+    /// Leaves `brainstorm_session_id` and `spec_approved` untouched.
+    pub fn start_merge_conflict_resolution(
+        &self,
+        id: &str,
+        conflict_files: &[String],
+        has_binary: bool,
+        has_delete_modify: bool,
+        now_ms: i64,
+    ) -> Result<String, FeatureError> {
+        let fid = id.trim().to_string();
+        let (feature, guard) = self.ensure_not_busy_and_reserve(&fid)?;
+        let ws = feature.workspace_path.trim().to_string();
+        let ws_path = Path::new(&ws);
+        if ws.is_empty() || !ws_path.is_dir() {
+            drop(guard);
+            return Err(FeatureError::InvalidInput {
+                code: "invalid_workspace",
+                message: "Workspace directory does not exist".to_string(),
+            });
+        }
+        let base_branch = feature.base_branch.trim().to_string();
+        let feature_branch = feature.feature_branch.trim().to_string();
+        if base_branch.is_empty() || feature_branch.is_empty() {
+            drop(guard);
+            return Err(FeatureError::InvalidTransition {
+                code: "missing_branch_info",
+                message: "Feature has no recorded base or feature branch to resolve".to_string(),
+            });
+        }
+        if base_branch == feature_branch {
+            drop(guard);
+            return Err(FeatureError::InvalidInput {
+                code: "same_branch",
+                message: "Feature branch and base branch must be different".to_string(),
+            });
+        }
+
+        let Some(launcher) = self.brainstorm_launcher() else {
+            drop(guard);
+            return Err(FeatureError::Conflict {
+                code: "resolver_unavailable",
+                message: "Conflict resolution session launcher is not configured".to_string(),
+            });
+        };
+
+        let group_id = self
+            .ensure_feature_group(&feature, now_ms)
+            .unwrap_or_else(|| feature.group_id.clone());
+        let prompt = build_merge_conflict_prompt(
+            &feature.title,
+            &base_branch,
+            &feature_branch,
+            conflict_files,
+            has_binary,
+            has_delete_modify,
+        );
+        let session_title = truncate_chars(
+            &format!("Resolve Conflict: {}", feature.title.trim()),
+            MAX_WORKFLOW_NAME_CHARS,
+        )
+        .trim_end()
+        .to_string();
+
+        let session_id = match launcher.start_brainstorm_session(
+            &feature.workspace_path,
+            &session_title,
+            &group_id,
+            feature.default_agent.clone(),
+            &feature.default_model,
+            feature.auto_approve,
+            &prompt,
+            now_ms,
+        ) {
+            Ok(sid) if !sid.trim().is_empty() => sid.trim().to_string(),
+            Ok(_) => {
+                drop(guard);
+                return Err(FeatureError::Conflict {
+                    code: "resolver_failed",
+                    message: "Conflict resolution launcher returned an empty session ID"
+                        .to_string(),
+                });
+            }
+            Err(err) => {
+                drop(guard);
+                return Err(FeatureError::Conflict {
+                    code: "resolver_failed",
+                    message: err,
+                });
+            }
+        };
+
+        drop(guard);
+        self.notify_changed();
+        Ok(session_id)
+    }
+
     /// Deletes an idle [`Feature`] record from `state.db` while leaving all linked sessions
     /// and transcripts intact. Rejects with `Conflict("feature_busy")` while a planning or
     /// execution run is active.
@@ -3237,6 +3336,76 @@ fn feature_err_to_workflow(err: FeatureError) -> WorkflowError {
             WorkflowError::InvalidTransition { code, message }
         }
     }
+}
+
+/// Builds the kickoff prompt for an interactive agent session resolving merge conflicts
+/// between a feature branch and its base branch.
+pub fn build_merge_conflict_prompt(
+    feature_title: &str,
+    base_branch: &str,
+    feature_branch: &str,
+    files: &[String],
+    has_binary: bool,
+    has_delete_modify: bool,
+) -> String {
+    let title = feature_title.trim();
+    let mut lines = vec![
+        format!(
+            "Help resolve git merge conflicts before merging feature branch `{feature_branch}` into `{base_branch}`{}.",
+            if title.is_empty() {
+                String::new()
+            } else {
+                format!(" for feature \"{title}\"")
+            }
+        ),
+        String::new(),
+        "Please work on the feature branch (do NOT modify or leave conflicts on the base branch):"
+            .to_string(),
+        format!("1. Run `git status` and check out `{feature_branch}`."),
+        format!(
+            "2. Run `git merge {base_branch}` to reproduce the conflict locally on `{feature_branch}`."
+        ),
+        "3. Resolve every conflict cleanly while preserving the intent of both branches."
+            .to_string(),
+        "4. Run relevant tests/checks to verify the resolution.".to_string(),
+        format!(
+            "5. Commit the merge commit on `{feature_branch}` so the feature can be merged cleanly into `{base_branch}`."
+        ),
+    ];
+
+    let cleaned_files: Vec<&str> = files
+        .iter()
+        .map(|f| f.trim())
+        .filter(|f| !f.is_empty())
+        .collect();
+    if !cleaned_files.is_empty() {
+        lines.push(String::new());
+        lines.push("Conflicting files reported during the merge attempt:".to_string());
+        for file in cleaned_files {
+            lines.push(format!("- `{file}`"));
+        }
+    }
+
+    if has_binary || has_delete_modify {
+        lines.push(String::new());
+        lines.push("Notes:".to_string());
+        if has_binary {
+            lines.push(
+                "- Binary file conflict(s) detected; confirm which version should be kept before committing."
+                    .to_string(),
+            );
+        }
+        if has_delete_modify {
+            lines.push(
+                "- Delete/modify conflict(s) detected; confirm whether the affected file(s) should be kept or removed."
+                    .to_string(),
+            );
+        }
+    }
+
+    lines.push(String::new());
+    lines.push("Do not force-push or modify unrelated files.".to_string());
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -5422,6 +5591,110 @@ mod tests {
             git_ok(&ws, &["branch", "--list", feature_branch]),
             feature_branch
         );
+    }
+
+    #[test]
+    fn start_merge_conflict_resolution_launches_session_without_overwriting_brainstorm() {
+        let env = TestEnv::new("merge-conflict-resolve");
+        let ws = env.dir.join("repo");
+        init_git_repo(&ws);
+        let created = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: ws.to_string_lossy().to_string(),
+                    title: "Conflict Feature".to_string(),
+                    requirement: "Resolve conflicts".to_string(),
+                    start_mode: Some(FeatureStartMode::Manual),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = created.feature.id.clone();
+        let mut feature = created.feature;
+        feature.base_branch = "main".to_string();
+        feature.feature_branch = "feat/conflict-demo".to_string();
+        feature.brainstorm_session_id = "existing-bs".to_string();
+        upsert_feature(&env.store, &feature).unwrap();
+
+        let launcher = MockBrainstormLauncher::ok("sess-resolve-1");
+        env.manager.set_brainstorm_launcher(launcher.clone());
+
+        let sid = env
+            .manager
+            .start_merge_conflict_resolution(
+                &fid,
+                &["src/main.rs".to_string(), "README.md".to_string()],
+                true,
+                true,
+                BASE_TS + 10,
+            )
+            .unwrap();
+        assert_eq!(sid, "sess-resolve-1");
+
+        let prompts = launcher.prompts();
+        assert_eq!(prompts.len(), 1);
+        let prompt = &prompts[0];
+        assert!(prompt.contains("feat/conflict-demo"));
+        assert!(prompt.contains("main"));
+        assert!(prompt.contains("src/main.rs"));
+        assert!(prompt.contains("README.md"));
+        assert!(prompt.to_ascii_lowercase().contains("binary"));
+        assert!(prompt.to_ascii_lowercase().contains("delete/modify"));
+
+        let reloaded = env.manager.get_view(&fid).unwrap();
+        assert_eq!(reloaded.feature.brainstorm_session_id, "existing-bs");
+    }
+
+    #[test]
+    fn start_merge_conflict_resolution_validates_launcher_and_branches() {
+        let env = TestEnv::new("merge-conflict-resolve-err");
+        let ws = env.dir.join("repo");
+        init_git_repo(&ws);
+        let created = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: ws.to_string_lossy().to_string(),
+                    title: "Missing Branches".to_string(),
+                    requirement: "Req".to_string(),
+                    start_mode: Some(FeatureStartMode::Manual),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = created.feature.id.clone();
+
+        let err = env
+            .manager
+            .start_merge_conflict_resolution(&fid, &[], false, false, BASE_TS + 1)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FeatureError::InvalidTransition {
+                code: "missing_branch_info",
+                ..
+            }
+        ));
+
+        let mut feature = created.feature;
+        feature.base_branch = "main".to_string();
+        feature.feature_branch = "feat/demo".to_string();
+        upsert_feature(&env.store, &feature).unwrap();
+
+        let err = env
+            .manager
+            .start_merge_conflict_resolution(&fid, &[], false, false, BASE_TS + 2)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FeatureError::Conflict {
+                code: "resolver_unavailable",
+                ..
+            }
+        ));
     }
 
     #[test]

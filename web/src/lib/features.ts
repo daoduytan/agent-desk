@@ -998,3 +998,43 @@ export async function mergeFeatureBranch(
 
   return (await res.json()) as MergeFeatureResponse;
 }
+
+export async function resolveFeatureMergeConflict(
+  featureId: string,
+  conflict: MergeConflictSummary
+): Promise<{ sessionId: string }> {
+  const res = await fetch(
+    `/api/features/${encodeURIComponent(featureId)}/merge/resolve`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        files: conflict.files,
+        hasBinary: conflict.hasBinary,
+        hasDeleteModify: conflict.hasDeleteModify,
+      }),
+    }
+  );
+
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    let code: string | undefined;
+    try {
+      const parsed = (await res.json()) as {
+        error?: unknown;
+        code?: unknown;
+      };
+      if (typeof parsed.error === "string" && parsed.error.trim().length > 0) {
+        message = parsed.error.trim();
+      }
+      if (typeof parsed.code === "string" && parsed.code.trim().length > 0) {
+        code = parsed.code.trim();
+      }
+    } catch {
+      // Ignore non-JSON error bodies.
+    }
+    throw new ApiRequestError(res.status, message, code);
+  }
+
+  return (await res.json()) as { sessionId: string };
+}

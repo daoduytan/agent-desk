@@ -97,6 +97,10 @@ pub(crate) fn build_feature_router() -> Router<Arc<AppServerState>> {
         )
         .route("/api/features/{id}/diff", get(get_feature_diff_handler))
         .route("/api/features/{id}/merge", post(merge_feature_handler))
+        .route(
+            "/api/features/{id}/merge/resolve",
+            post(resolve_merge_conflict_handler),
+        )
         .layer(DefaultBodyLimit::max(MAX_WORKFLOW_BODY_BYTES))
 }
 
@@ -309,6 +313,20 @@ struct FeatureDetailResponse {
 struct MergeFeatureResponse {
     merged: bool,
     feature: FeatureDetailResponse,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ResolveMergeConflictRequest {
+    files: Vec<String>,
+    has_binary: bool,
+    has_delete_modify: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolveMergeConflictResponse {
+    session_id: String,
 }
 
 fn compute_feature_waves(tasks: &[FeatureTask]) -> Vec<Vec<usize>> {
@@ -863,6 +881,34 @@ async fn merge_feature_handler(
                 .into_response())
         }
     }
+}
+
+async fn resolve_merge_conflict_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Response, ApiError> {
+    let fm = require_feature_manager(&state)?;
+    let req: ResolveMergeConflictRequest = parse_optional_workflow_json(body)?;
+    let now_ms = now_epoch_ms();
+    let session_id = tokio::task::spawn_blocking(move || {
+        fm.start_merge_conflict_resolution(
+            &id,
+            &req.files,
+            req.has_binary,
+            req.has_delete_modify,
+            now_ms,
+        )
+        .map_err(map_feature_error)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("resolve merge conflict task failed: {err}")))??;
+
+    Ok((
+        StatusCode::OK,
+        Json(ResolveMergeConflictResponse { session_id }),
+    )
+        .into_response())
 }
 
 #[cfg(test)]
@@ -2594,8 +2640,25 @@ mod tests {
         run_git_test(&ws, &["commit", "-m", "clean change"]);
         run_git_test(&ws, &["checkout", "main"]);
 
-        let (base, store, engine, _fm, server_task) =
+        let (base, store, engine, fm, server_task) =
             start_custom_feature_server("dag-merge", &ws, &root, &home).await;
+        struct MockResolveLauncher;
+        impl agent_desk_core::feature::FeatureBrainstormLauncher for MockResolveLauncher {
+            fn start_brainstorm_session(
+                &self,
+                _workspace_path: &str,
+                _title: &str,
+                _group_id: &str,
+                _agent_type: agent_desk_core::models::AgentType,
+                _model: &str,
+                _auto_approve: bool,
+                _prompt: &str,
+                _now_ms: i64,
+            ) -> Result<String, String> {
+                Ok("sess-resolve-http".to_string())
+            }
+        }
+        fm.set_brainstorm_launcher(Arc::new(MockResolveLauncher));
         let client = http_client();
         let auth = "Bearer dag-pin";
 
@@ -2655,6 +2718,22 @@ mod tests {
         assert_eq!(conflict_res["conflict"]["hasBinary"], false);
         assert_eq!(conflict_res["conflict"]["hasDeleteModify"], false);
         assert_eq!(conflict_res["conflict"]["isMinor"], true);
+
+        // 2b. Resolve merge conflict -> 200 OK with launched sessionId.
+        let (st, resolve_res) = req_json(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/api/features/{fid}/merge/resolve"),
+            auth,
+            Some(json!({
+                "files": ["file.txt"],
+                "hasBinary": false,
+                "hasDeleteModify": false
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(resolve_res["sessionId"], "sess-resolve-http");
 
         // 3. Clean merge -> 200 OK with merged: true and featureBranch cleared.
         let mut feat = agent_desk_core::feature::get_feature(&store, &fid)

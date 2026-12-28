@@ -13,7 +13,7 @@ use agent_desk_core::workflow::{
     AutonomyLevel, ExecutionPolicy, FailurePolicy, SupervisorEvent, SupervisorEventKind,
     WorkflowStepKind, WorkflowStepSpec, compute_waves,
 };
-use agent_desk_core::worktree::MergeOutcome;
+use agent_desk_core::worktree::{ConflictSummary, MergeOutcome};
 
 /// Minimum parallel task concurrency allowed by [`ExecutionPolicy`].
 pub const MIN_CONCURRENCY: usize = 1;
@@ -558,6 +558,16 @@ pub fn build_feature_pr_body(
     lines.join("\n").trim().to_string()
 }
 
+/// Metadata retained from the most recent merge conflict so the user can launch
+/// an agent session to resolve it on the feature branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureMergeConflictState {
+    pub feature_id: String,
+    pub feature_branch: String,
+    pub base_branch: String,
+    pub summary: ConflictSummary,
+}
+
 /// Pure UI state for the Desktop Features screen.
 #[derive(Debug, Clone)]
 pub struct FeatureUiState {
@@ -567,6 +577,7 @@ pub struct FeatureUiState {
     pub action_pending: bool,
     pub action_error: Option<String>,
     pub action_notice: Option<String>,
+    pub merge_conflict: Option<FeatureMergeConflictState>,
     pub selected_feature_id: Option<String>,
     pub project_filter: FeatureProjectFilter,
     pub selected_project_name: Option<String>,
@@ -604,6 +615,7 @@ impl Default for FeatureUiState {
             action_pending: false,
             action_error: None,
             action_notice: None,
+            merge_conflict: None,
             selected_feature_id: None,
             project_filter: FeatureProjectFilter::AllProjects,
             selected_project_name: None,
@@ -676,6 +688,7 @@ impl FeatureUiState {
         if prev_selected != self.selected_feature_id {
             self.supervisor_expanded = false;
             self.action_notice = None;
+            self.merge_conflict = None;
             self.aggregate_diff = None;
             self.aggregate_diff_feature_id = None;
             self.aggregate_diff_open = false;
@@ -699,6 +712,7 @@ impl FeatureUiState {
             self.selected_feature_id = Some(feature_id);
             self.supervisor_expanded = false;
             self.action_notice = None;
+            self.merge_conflict = None;
             self.aggregate_diff = None;
             self.aggregate_diff_feature_id = None;
             self.aggregate_diff_open = false;

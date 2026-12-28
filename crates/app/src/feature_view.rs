@@ -1123,8 +1123,13 @@ impl AgentDeskView {
         self.state.features.action_pending = true;
         self.state.features.action_error = None;
         self.state.features.action_notice = None;
+        self.state.features.merge_conflict = None;
         self.feature_refresh_generation = self.feature_refresh_generation.saturating_add(1);
         cx.notify();
+
+        let fid_for_conflict = feature_id.clone();
+        let fbranch_for_conflict = feature_branch.clone();
+        let bbranch_for_conflict = base_branch.clone();
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1151,8 +1156,24 @@ impl AgentDeskView {
                             view.state.features.set_detail_meta(fid, detail);
                         }
                         match format_merge_outcome(&outcome, &feature_branch, &base_branch) {
-                            Ok(notice) => view.state.features.action_notice = Some(notice),
-                            Err(conflict) => view.state.features.action_error = Some(conflict),
+                            Ok(notice) => {
+                                view.state.features.merge_conflict = None;
+                                view.state.features.action_notice = Some(notice);
+                            }
+                            Err(conflict) => {
+                                if let agent_desk_core::worktree::MergeOutcome::Conflict(summary) =
+                                    outcome
+                                {
+                                    view.state.features.merge_conflict =
+                                        Some(crate::feature_state::FeatureMergeConflictState {
+                                            feature_id: fid_for_conflict,
+                                            feature_branch: fbranch_for_conflict,
+                                            base_branch: bbranch_for_conflict,
+                                            summary,
+                                        });
+                                }
+                                view.state.features.action_error = Some(conflict);
+                            }
                         }
                         view.sync_feature_checkpoint_note_input(cx);
                         view.refresh_spotlight_if_open();
@@ -1160,6 +1181,62 @@ impl AgentDeskView {
                     Err(err) => {
                         view.state.features.action_error = Some(format_feature_error(&err));
                         view.refresh_features_from_manager(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_resolve_merge_conflict(
+        &mut self,
+        conflict: crate::feature_state::FeatureMergeConflictState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = self.server_handle.as_ref() else {
+            self.state.features.set_offline_unavailable(true);
+            self.state.features.action_error = Some(feature_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        };
+        let Some(fm) = handle.feature_manager() else {
+            self.state.features.set_offline_unavailable(true);
+            self.state.features.action_error = Some(feature_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        };
+        let now_ms = now_epoch_ms();
+        self.state.features.action_pending = true;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    fm.start_merge_conflict_resolution(
+                        &conflict.feature_id,
+                        &conflict.summary.files,
+                        conflict.summary.has_binary,
+                        conflict.summary.has_delete_modify,
+                        now_ms,
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.state.features.action_pending = false;
+                match result {
+                    Ok(session_id) => {
+                        view.state.features.merge_conflict = None;
+                        view.state.features.action_error = None;
+                        view.state.features.action_notice = Some(format!(
+                            "Started conflict resolution session ({session_id})."
+                        ));
+                        view.handle_open_feature_session(&session_id, false, window, cx);
+                    }
+                    Err(err) => {
+                        view.state.features.action_error = Some(format_feature_error(&err));
                     }
                 }
                 cx.notify();
@@ -1842,6 +1919,11 @@ impl AgentDeskView {
         }
 
         if let Some(ref err) = ui.action_error {
+            let active_conflict = ui
+                .merge_conflict
+                .clone()
+                .filter(|c| ui.selected_feature_id.as_deref() == Some(c.feature_id.as_str()));
+            let resolve_pending = ui.action_pending;
             col3 = col3.child(
                 div()
                     .mx(px(16.0))
@@ -1859,6 +1941,27 @@ impl AgentDeskView {
                     .text_size(px(12.0))
                     .text_color(p.status_negative_ink)
                     .child(div().flex_1().min_w(px(0.0)).child(err.clone()))
+                    .when_some(active_conflict, |banner, conflict| {
+                        banner.child(
+                            compact_button(
+                                "feat-resolve-conflict-btn",
+                                "Resolve with Agent",
+                                true,
+                                false,
+                                resolve_pending,
+                                p,
+                            )
+                            .when(!resolve_pending, |btn| {
+                                btn.on_click(cx.listener(move |this, _, window, cx| {
+                                    this.handle_resolve_merge_conflict(
+                                        conflict.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                            }),
+                        )
+                    })
                     .child(
                         ui_kit::with_tooltip(
                             ui_kit::icon_button(
@@ -1874,6 +1977,7 @@ impl AgentDeskView {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.features.action_error = None;
+                            this.state.features.merge_conflict = None;
                             cx.notify();
                         })),
                     ),

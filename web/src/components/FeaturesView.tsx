@@ -46,6 +46,7 @@ import {
   getFeatureDiff,
   mergeFeatureBranch,
   normalizeExecutionPolicy,
+  resolveFeatureMergeConflict,
   resolveFeatureWaves,
   supervisorEventKindLabel,
   updateFeaturePolicy,
@@ -439,6 +440,28 @@ export function FeaturesView({
       } else {
         setMergeError(formatApiError(err, "Failed to merge feature branch."));
       }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResolveMergeConflict = async (feature: FeatureView) => {
+    if (busy || !mergeConflict) return;
+    setBusy(true);
+    setMergeError(null);
+    try {
+      const result = await resolveFeatureMergeConflict(
+        feature.id,
+        mergeConflict
+      );
+      setMergeConflict(null);
+      setMergeMessage("Started conflict resolution session.");
+      void onRefresh();
+      onOpenSession(result.sessionId);
+    } catch (err) {
+      setMergeError(
+        formatApiError(err, "Failed to start conflict resolution session.")
+      );
     } finally {
       setBusy(false);
     }
@@ -2046,6 +2069,16 @@ export function FeaturesView({
                         Files: {mergeConflict.files.join(", ")}
                       </span>
                     )}
+                    <div style={{ marginTop: 4 }}>
+                      <button
+                        type="button"
+                        className="btn btn--sm btn--primary feat-touch-btn"
+                        disabled={busy}
+                        onClick={() => void handleResolveMergeConflict(feature)}
+                      >
+                        Resolve with Agent
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
