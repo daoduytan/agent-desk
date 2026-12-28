@@ -28,6 +28,7 @@ pub mod metadata;
 pub mod model_catalog;
 pub mod models;
 pub mod network;
+pub mod notifications;
 pub mod projectfs;
 pub mod projects;
 pub mod qr;

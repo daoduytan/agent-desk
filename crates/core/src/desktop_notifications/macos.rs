@@ -512,6 +512,24 @@ mod tests {
                 session_id: "sess-123".into()
             })
         );
+        assert_eq!(
+            decode_callback_event(NOTIF_EVENT_CLICKED, 0, "sess-123")
+                .and_then(|action| action.click_target()),
+            Some(
+                crate::desktop_notifications::DesktopNotificationClickTarget::LegacySession {
+                    session_id: "sess-123".into(),
+                }
+            )
+        );
+        assert_eq!(
+            decode_callback_event(NOTIF_EVENT_CLICKED, 0, "notif:rec-42")
+                .and_then(|action| action.click_target()),
+            Some(
+                crate::desktop_notifications::DesktopNotificationClickTarget::NotificationRecord {
+                    notification_id: "rec-42".into(),
+                }
+            )
+        );
         assert_eq!(decode_callback_event(NOTIF_EVENT_CLICKED, 0, "   "), None);
         assert_eq!(
             decode_callback_event(NOTIF_EVENT_PERMISSION, 2, ""),

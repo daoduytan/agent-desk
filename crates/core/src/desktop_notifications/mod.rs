@@ -6,11 +6,57 @@ use std::sync::{Arc, mpsc};
 pub use macos::default_desktop_notification_backend;
 pub use settings::{DesktopNotificationSettings, DesktopNotificationSettingsPatch};
 
+use crate::notifications::NotificationRecord;
+
+/// Maximum Unicode character length for notification title text (including ellipsis).
+pub const MAX_TITLE_CHARS: usize = 80;
+
 /// Maximum Unicode character length for notification body text (including ellipsis).
 pub const MAX_BODY_CHARS: usize = 160;
 
 /// Maximum Unicode character length for notification subtitle text (including ellipsis).
 pub const MAX_SUBTITLE_CHARS: usize = 80;
+
+/// Prefix encoded into the Objective-C `userInfo["session_id"]` click payload for notification records.
+pub const NOTIFICATION_CLICK_TARGET_PREFIX: &str = "notif:";
+
+/// Decoded destination carried in a desktop notification click callback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesktopNotificationClickTarget {
+    NotificationRecord { notification_id: String },
+    LegacySession { session_id: String },
+}
+
+/// Encodes a notification record ID as `notif:<id>` for `ad_notif_deliver`, rejecting blank or NUL IDs.
+pub fn encode_notification_click_target(notification_id: &str) -> Option<String> {
+    let trimmed = notification_id.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    Some(format!("{NOTIFICATION_CLICK_TARGET_PREFIX}{trimmed}"))
+}
+
+/// Decodes a `notif:<id>` payload or falls back to a legacy raw `session_id`.
+pub fn decode_notification_click_target(raw: &str) -> Option<DesktopNotificationClickTarget> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix(NOTIFICATION_CLICK_TARGET_PREFIX) {
+        let notif_id = rest.trim();
+        if notif_id.is_empty() {
+            None
+        } else {
+            Some(DesktopNotificationClickTarget::NotificationRecord {
+                notification_id: notif_id.to_string(),
+            })
+        }
+    } else {
+        Some(DesktopNotificationClickTarget::LegacySession {
+            session_id: trimmed.to_string(),
+        })
+    }
+}
 
 /// Coding-agent or test events that may produce a native desktop notification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +97,15 @@ pub struct DesktopNotificationPayload {
     pub session_id: Option<String>,
 }
 
+impl DesktopNotificationPayload {
+    /// Decodes the click target stored in `session_id`, if present and valid.
+    pub fn click_target(&self) -> Option<DesktopNotificationClickTarget> {
+        self.session_id
+            .as_deref()
+            .and_then(decode_notification_click_target)
+    }
+}
+
 /// Effective macOS Notification Center authorization / delivery mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesktopNotificationPermission {
@@ -68,6 +123,16 @@ pub enum DesktopNotificationAction {
     PermissionUpdated(DesktopNotificationPermission),
     Clicked { session_id: String },
     DeliveryFailed { message: String },
+}
+
+impl DesktopNotificationAction {
+    /// Decodes the click target carried by [`Self::Clicked`], if present and valid.
+    pub fn click_target(&self) -> Option<DesktopNotificationClickTarget> {
+        match self {
+            Self::Clicked { session_id } => decode_notification_click_target(session_id),
+            Self::PermissionUpdated(_) | Self::DeliveryFailed { .. } => None,
+        }
+    }
 }
 
 /// Callback sink installed on a [`DesktopNotificationBackend`].
@@ -157,6 +222,80 @@ fn format_subtitle(project_name: &str, session_title: &str) -> String {
         (false, false) => format!("{project} · {title}"),
     };
     truncate_chars(&joined, MAX_SUBTITLE_CHARS)
+}
+
+fn strip_nul(raw: &str) -> String {
+    if raw.contains('\0') {
+        raw.replace('\0', "")
+    } else {
+        raw.to_string()
+    }
+}
+
+fn format_record_subtitle(project_name: Option<&str>, subtitle: Option<&str>) -> String {
+    let project = project_name
+        .map(|s| collapse_whitespace(&strip_nul(s)))
+        .unwrap_or_default();
+    let sub = subtitle
+        .map(|s| collapse_whitespace(&strip_nul(s)))
+        .unwrap_or_default();
+    let joined = match (project.is_empty(), sub.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => project,
+        (true, false) => sub,
+        (false, false) if sub == project || sub.starts_with(&format!("{project} · ")) => sub,
+        (false, false) => format!("{project} · {sub}"),
+    };
+    truncate_chars(&joined, MAX_SUBTITLE_CHARS)
+}
+
+/// Builds a macOS banner payload from a persisted [`NotificationRecord`].
+///
+/// Only checks Tier-2 channel gating (`settings.enabled` and `app_focused`); Tier-1 event
+/// filtering is owned by [`crate::notifications::NotificationPreferences`].
+pub fn plan_desktop_notification_from_record(
+    settings: &DesktopNotificationSettings,
+    record: &NotificationRecord,
+    app_focused: bool,
+) -> Option<DesktopNotificationPayload> {
+    if !settings.enabled || app_focused {
+        return None;
+    }
+
+    let raw_id = strip_nul(record.id.trim());
+    let identifier = if raw_id.is_empty() {
+        format!("notif-{}", record.kind.as_str())
+    } else if raw_id.starts_with("notif-") {
+        raw_id
+    } else {
+        format!("notif-{raw_id}")
+    };
+
+    let formatted_title = format_text(&strip_nul(&record.title), MAX_TITLE_CHARS);
+    let title = if formatted_title.is_empty() {
+        record.kind.default_title().to_string()
+    } else {
+        formatted_title
+    };
+
+    let subtitle =
+        format_record_subtitle(record.project_name.as_deref(), record.subtitle.as_deref());
+
+    let formatted_body = format_text(&strip_nul(&record.body), MAX_BODY_CHARS);
+    let body = if formatted_body.is_empty() {
+        record.kind.default_body().to_string()
+    } else {
+        formatted_body
+    };
+
+    Some(DesktopNotificationPayload {
+        identifier,
+        title,
+        subtitle,
+        body,
+        sound: settings.sound,
+        session_id: encode_notification_click_target(&record.id),
+    })
 }
 
 /// Evaluates settings, window focus, and event type to build a notification payload, or `None` if suppressed.
@@ -458,5 +597,206 @@ mod tests {
         .unwrap();
         service.deliver(payload.clone());
         assert_eq!(backend.delivered.lock().unwrap().as_slice(), &[payload]);
+    }
+
+    #[test]
+    fn click_target_encoding_and_decoding_supports_notif_prefix_and_legacy_sessions() {
+        assert_eq!(
+            encode_notification_click_target("  rec-42  "),
+            Some("notif:rec-42".into())
+        );
+        assert_eq!(encode_notification_click_target("   "), None);
+        assert_eq!(encode_notification_click_target("bad\0id"), None);
+
+        assert_eq!(
+            decode_notification_click_target("notif:rec-42"),
+            Some(DesktopNotificationClickTarget::NotificationRecord {
+                notification_id: "rec-42".into(),
+            })
+        );
+        assert_eq!(
+            decode_notification_click_target("  notif:  rec-99  "),
+            Some(DesktopNotificationClickTarget::NotificationRecord {
+                notification_id: "rec-99".into(),
+            })
+        );
+        assert_eq!(decode_notification_click_target("notif:   "), None);
+        assert_eq!(decode_notification_click_target("   "), None);
+        assert_eq!(
+            decode_notification_click_target("  sess-legacy-1 "),
+            Some(DesktopNotificationClickTarget::LegacySession {
+                session_id: "sess-legacy-1".into(),
+            })
+        );
+
+        let clicked = DesktopNotificationAction::Clicked {
+            session_id: "notif:abc".into(),
+        };
+        assert_eq!(
+            clicked.click_target(),
+            Some(DesktopNotificationClickTarget::NotificationRecord {
+                notification_id: "abc".into(),
+            })
+        );
+        assert_eq!(
+            DesktopNotificationAction::PermissionUpdated(DesktopNotificationPermission::Authorized)
+                .click_target(),
+            None
+        );
+        assert_eq!(
+            DesktopNotificationAction::DeliveryFailed {
+                message: "err".into(),
+            }
+            .click_target(),
+            None
+        );
+    }
+
+    #[test]
+    fn plan_desktop_notification_from_record_filters_tier2_only_and_formats_utf8_safely() {
+        use crate::notifications::{
+            NotificationCategory, NotificationKind, NotificationSeverity, NotificationTarget,
+        };
+
+        let make_record = |id: &str| NotificationRecord {
+            id: id.into(),
+            category: NotificationCategory::Session,
+            kind: NotificationKind::SessionDone,
+            severity: NotificationSeverity::Success,
+            title: "Đã hoàn tất ".repeat(12),
+            subtitle: Some("Fix login\nflow".into()),
+            body: format!("Line 1\t{}", "Thông báo chi tiết 🚀 ".repeat(15)),
+            project_name: Some("agent-desk".into()),
+            target: Some(NotificationTarget::Session {
+                session_id: "s-1".into(),
+                subagent_id: None,
+            }),
+            dedupe_key: None,
+            created_at_ms: 1_700_000_000_000,
+            read_at_ms: None,
+        };
+
+        // Suppressed when app is focused or Tier-2 enabled is false.
+        let rec = make_record("rec-1");
+        let default_settings = DesktopNotificationSettings::default();
+        assert!(plan_desktop_notification_from_record(&default_settings, &rec, true).is_none());
+
+        let disabled = DesktopNotificationSettings {
+            enabled: false,
+            ..Default::default()
+        };
+        assert!(plan_desktop_notification_from_record(&disabled, &rec, false).is_none());
+
+        // Legacy notify_done = false must NOT suppress record-based planning.
+        let legacy_off = DesktopNotificationSettings {
+            enabled: true,
+            sound: false,
+            notify_done: false,
+            notify_error: false,
+            notify_permission: false,
+        };
+        let payload = plan_desktop_notification_from_record(&legacy_off, &rec, false).unwrap();
+        assert_eq!(payload.identifier, "notif-rec-1");
+        assert!(!payload.sound);
+        assert!(payload.title.ends_with('…'));
+        assert!(payload.title.chars().count() <= MAX_TITLE_CHARS);
+        assert_eq!(payload.subtitle, "agent-desk · Fix login flow");
+        assert!(!payload.body.contains('\t'));
+        assert!(payload.body.ends_with('…'));
+        assert!(payload.body.chars().count() <= MAX_BODY_CHARS);
+        assert_eq!(payload.session_id.as_deref(), Some("notif:rec-1"));
+        assert_eq!(
+            payload.click_target(),
+            Some(DesktopNotificationClickTarget::NotificationRecord {
+                notification_id: "rec-1".into(),
+            })
+        );
+
+        // Identifier already prefixed with `notif-` is reused; `test-` IDs are prefixed safely.
+        let already_prefixed = make_record("notif-xyz");
+        let p_prefixed =
+            plan_desktop_notification_from_record(&default_settings, &already_prefixed, false)
+                .unwrap();
+        assert_eq!(p_prefixed.identifier, "notif-xyz");
+        assert!(p_prefixed.sound);
+        assert_eq!(p_prefixed.session_id.as_deref(), Some("notif:notif-xyz"));
+
+        let test_like = make_record("test-123");
+        let p_test_like =
+            plan_desktop_notification_from_record(&default_settings, &test_like, false).unwrap();
+        assert_eq!(p_test_like.identifier, "notif-test-123");
+        assert!(!p_test_like.identifier.starts_with("test-"));
+
+        // Empty/NUL fields fall back cleanly and subtitles deduplicate.
+        let fallback_rec = NotificationRecord {
+            id: "bad\0id".into(),
+            category: NotificationCategory::Update,
+            kind: NotificationKind::AppUpdate,
+            severity: NotificationSeverity::Info,
+            title: " \0 ".into(),
+            subtitle: Some("agent-desk · v0.7.0".into()),
+            body: "\n\0\t".into(),
+            project_name: Some("agent-desk".into()),
+            target: None,
+            dedupe_key: None,
+            created_at_ms: 1_000,
+            read_at_ms: None,
+        };
+        let p_fallback =
+            plan_desktop_notification_from_record(&default_settings, &fallback_rec, false).unwrap();
+        assert_eq!(p_fallback.identifier, "notif-badid");
+        assert_eq!(p_fallback.title, "Update available");
+        assert_eq!(p_fallback.subtitle, "agent-desk · v0.7.0");
+        assert_eq!(p_fallback.body, "A new version of Agent Desk is available.");
+        assert_eq!(p_fallback.session_id, None);
+        assert_eq!(p_fallback.click_target(), None);
+
+        let eq_sub = NotificationRecord {
+            id: "  ".into(),
+            subtitle: Some("agent-desk".into()),
+            project_name: Some("agent-desk".into()),
+            ..fallback_rec.clone()
+        };
+        let p_eq =
+            plan_desktop_notification_from_record(&default_settings, &eq_sub, false).unwrap();
+        assert_eq!(p_eq.identifier, "notif-app_update");
+        assert_eq!(p_eq.subtitle, "agent-desk");
+        assert_eq!(p_eq.session_id, None);
+
+        let proj_only = NotificationRecord {
+            subtitle: None,
+            project_name: Some("repo".into()),
+            ..eq_sub.clone()
+        };
+        assert_eq!(
+            plan_desktop_notification_from_record(&default_settings, &proj_only, false)
+                .unwrap()
+                .subtitle,
+            "repo"
+        );
+
+        let sub_only = NotificationRecord {
+            subtitle: Some("PR #42".into()),
+            project_name: None,
+            ..eq_sub.clone()
+        };
+        assert_eq!(
+            plan_desktop_notification_from_record(&default_settings, &sub_only, false)
+                .unwrap()
+                .subtitle,
+            "PR #42"
+        );
+
+        let no_sub = NotificationRecord {
+            subtitle: None,
+            project_name: None,
+            ..eq_sub
+        };
+        assert_eq!(
+            plan_desktop_notification_from_record(&default_settings, &no_sub, false)
+                .unwrap()
+                .subtitle,
+            ""
+        );
     }
 }
