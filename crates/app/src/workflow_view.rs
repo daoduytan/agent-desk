@@ -6095,38 +6095,45 @@ impl AgentDeskView {
             div()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(16.0))
+                .px(px(20.0))
                 .py(px(7.0))
                 .border_t_1()
                 .border_color(p.accent_amber_border)
                 .bg(p.accent_amber_surface)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_xs()
-                        .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
-                        .child("Workflow is running a step on this session — click Pause to send manual messages."),
-                )
-                .child(
-                    workflow_action_button(
-                        "composer-wf-quick-pause",
-                        "Pause Workflow",
-                        0x78350f,
-                        0x92400e,
-                        0xfef3c7,
-                        disabled,
-                     p,)
-                    .when(!disabled, |btn| {
-                        btn.on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.handle_wf_pause_run(run_id.clone(), cx);
-                        }))
-                    }),
+                        .w_full()
+                        .max_w(px(860.0))
+                        .mx_auto()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_xs()
+                                .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
+                                .child("Workflow is running a step on this session — click Pause to send manual messages."),
+                        )
+                        .child(
+                            workflow_action_button(
+                                "composer-wf-quick-pause",
+                                "Pause Workflow",
+                                0x78350f,
+                                0x92400e,
+                                0xfef3c7,
+                                disabled,
+                                p,
+                            )
+                            .when(!disabled, |btn| {
+                                btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                                    this.handle_wf_pause_run(run_id.clone(), cx);
+                                }))
+                            }),
+                        ),
                 ),
         )
     }

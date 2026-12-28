@@ -10286,10 +10286,8 @@ impl AgentDeskView {
             if self.settings_store.is_none() {
                 unprotect_upload_ids_for_create(self.server_handle.as_deref(), &protected_ids);
                 self.state.clear_draft_submitting();
-                self.state.load_error = Some(
-                    "Không thể mở cơ sở dữ liệu state.db để lưu thông tin git worktree."
-                        .to_string(),
-                );
+                self.state.load_error =
+                    Some("Unable to open state.db to save git worktree information.".to_string());
                 self.composer.update(cx, |composer, cx| {
                     composer.restore_text(prompt, cx);
                 });
@@ -10316,7 +10314,7 @@ impl AgentDeskView {
                 Err(err) => {
                     unprotect_upload_ids_for_create(self.server_handle.as_deref(), &protected_ids);
                     self.state.clear_draft_submitting();
-                    self.state.load_error = Some(format!("Không thể tạo git worktree: {err}"));
+                    self.state.load_error = Some(format!("Unable to create git worktree: {err}"));
                     self.composer.update(cx, |composer, cx| {
                         composer.restore_text(prompt, cx);
                     });
@@ -16195,7 +16193,7 @@ impl AgentDeskView {
             div()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(16.0))
+                .px(px(20.0))
                 .pt(px(8.0))
                 .pb(px(4.0))
                 .border_t_1()
@@ -16204,6 +16202,8 @@ impl AgentDeskView {
                 .child(
                     div()
                         .w_full()
+                        .max_w(px(860.0))
+                        .mx_auto()
                         .rounded(px(8.0))
                         .border_1()
                         .border_color(p.border_hairline)
@@ -17937,8 +17937,7 @@ impl AgentDeskView {
 
         let mut box_el = div()
             .id("prompt-mention-popup")
-            .mx(px(16.0))
-            .mb(px(4.0))
+            .w_full()
             .max_h(px(280.0))
             .overflow_y_scroll()
             .rounded(px(10.0))
@@ -19093,6 +19092,8 @@ impl AgentDeskView {
             bar = bar.child(
                 div()
                     .w_full()
+                    .max_w(px(860.0))
+                    .mx_auto()
                     .px(px(10.0))
                     .py(px(6.0))
                     .rounded(px(8.0))
@@ -19139,10 +19140,17 @@ impl AgentDeskView {
         }
 
         if let Some(quote_bar) = self.render_quote_reply_bar(cx) {
-            bar = bar.child(quote_bar);
+            bar = bar.child(div().w_full().max_w(px(860.0)).mx_auto().child(quote_bar));
         }
         if let Some(ext_pills) = self.render_ext_composer_pills(cx) {
-            bar = bar.child(div().w_full().text_color(p.text_primary).child(ext_pills));
+            bar = bar.child(
+                div()
+                    .w_full()
+                    .max_w(px(860.0))
+                    .mx_auto()
+                    .text_color(p.text_primary)
+                    .child(ext_pills),
+            );
         }
 
         // Unified Go-style composer card: borderless textarea on top, tools + send footer inside.
@@ -19462,12 +19470,14 @@ impl AgentDeskView {
                 && !draft.submitting
             {
                 let isolate = draft.isolate_worktree;
-                let nudge_msg = if isolate {
+                let nudge = if isolate {
                     None
                 } else {
-                    self.state.worktree_nudge_for_draft().message()
+                    Some(self.state.worktree_nudge_for_draft())
                 };
-                let has_nudge = !isolate && nudge_msg.is_some();
+                let nudge_full = nudge.as_ref().and_then(|n| n.message());
+                let nudge_short = nudge.as_ref().and_then(|n| n.short_message());
+                let has_nudge = !isolate && nudge_short.is_some();
                 let (bg, border, fg) = if isolate {
                     (
                         p.status_positive_surface,
@@ -19479,67 +19489,94 @@ impl AgentDeskView {
                 } else {
                     (p.bg_raised, p.border_hairline, p.text_secondary)
                 };
-                let pill = div()
-                    .id("draft-isolate-worktree-toggle")
-                    .flex_shrink_0()
-                    .h(px(24.0))
-                    .px(px(8.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(border)
-                    .bg(bg)
-                    .when(!isolate && !has_nudge, |el| {
-                        el.hover(move |s| s.bg(chip_hover))
-                    })
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(fg)
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        if let Some(draft) = this.state.new_session_draft.as_mut() {
-                            draft.isolate_worktree = !draft.isolate_worktree;
-                        }
-                        cx.notify();
-                    }))
-                    .child(crate::icons::icon(
-                        crate::icons::IconName::GitBranch,
-                        fg,
-                        px(12.0),
-                    ))
-                    .child(if isolate {
-                        "Tách worktree: Bật"
-                    } else {
-                        "Tách worktree"
-                    })
-                    .when(has_nudge, |el| {
-                        el.child(
-                            div()
-                                .w(px(5.0))
-                                .h(px(5.0))
-                                .rounded_full()
-                                .bg(p.accent_amber),
-                        )
-                    });
+                let pill_tooltip = if isolate {
+                    "Runs this session in an isolated git worktree (.worktrees/ad/session-…)"
+                        .to_string()
+                } else if let Some(full) = nudge_full.clone() {
+                    full
+                } else {
+                    "Isolate this session into its own git worktree and branch".to_string()
+                };
+                let pill = crate::ui_kit::with_tooltip(
+                    div()
+                        .id("draft-isolate-worktree-toggle")
+                        .flex_shrink_0()
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(border)
+                        .bg(bg)
+                        .when(!isolate && !has_nudge, |el| {
+                            el.hover(move |s| s.bg(chip_hover))
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            if let Some(draft) = this.state.new_session_draft.as_mut() {
+                                draft.isolate_worktree = !draft.isolate_worktree;
+                            }
+                            cx.notify();
+                        }))
+                        .child(crate::icons::icon(
+                            crate::icons::IconName::GitBranch,
+                            fg,
+                            px(12.0),
+                        ))
+                        .child(if isolate {
+                            "Isolate worktree: On"
+                        } else {
+                            "Isolate worktree"
+                        })
+                        .when(has_nudge, |el| {
+                            el.child(
+                                div()
+                                    .w(px(5.0))
+                                    .h(px(5.0))
+                                    .rounded_full()
+                                    .bg(p.accent_amber),
+                            )
+                        }),
+                    pill_tooltip,
+                    p,
+                );
                 let hint = if isolate {
-                    Some(
+                    Some(crate::ui_kit::with_tooltip(
                         div()
+                            .id("draft-worktree-hint")
                             .min_w(px(0.0))
+                            .max_w_full()
                             .truncate()
                             .text_size(px(11.0))
                             .text_color(p.text_muted)
-                            .child("ad/session-… trong .worktrees/"),
-                    )
+                            .child(".worktrees/ad/session-…"),
+                        "Runs this session in an isolated git worktree under .worktrees/",
+                        p,
+                    ))
                 } else {
-                    nudge_msg.map(|msg| {
-                        div()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_size(px(11.0))
-                            .text_color(p.accent_amber_ink)
-                            .child(msg)
+                    nudge_short.map(|short| {
+                        let full = nudge_full.unwrap_or_else(|| short.clone());
+                        crate::ui_kit::with_tooltip(
+                            div()
+                                .id("draft-worktree-hint")
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .bg(p.accent_amber_surface)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.accent_amber_ink)
+                                .whitespace_nowrap()
+                                .child(short),
+                            full,
+                            p,
+                        )
                     })
                 };
                 (Some(pill), hint)
@@ -19553,6 +19590,7 @@ impl AgentDeskView {
                     .max_w(px(860.0))
                     .mx_auto()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(6.0))
                     .child(pill_wrap)

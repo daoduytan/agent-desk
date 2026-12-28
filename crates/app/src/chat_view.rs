@@ -888,15 +888,13 @@ impl AgentDeskView {
     ) -> Div {
         let mut row = div()
             .w_full()
-            .flex_shrink_0()
+            .max_w(px(CHAT_COLUMN_MAX_WIDTH))
+            .mx_auto()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
-            .px(px(16.0))
-            .pt(px(6.0))
-            .pb(px(2.0));
+            .gap(px(8.0));
 
         let mut chips = div()
             .flex()
@@ -960,7 +958,13 @@ impl AgentDeskView {
         );
 
         row = row.child(chips).child(dismiss_btn);
-        row
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(20.0))
+            .pt(px(6.0))
+            .pb(px(2.0))
+            .child(row)
     }
 
     pub(crate) fn render_chat(
@@ -1635,13 +1639,19 @@ impl AgentDeskView {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(16.0))
+                    .px(px(20.0))
                     .pt(px(8.0))
                     .pb(px(4.0))
                     .border_t_1()
                     .border_color(p.border_hairline)
                     .bg(p.bg_card)
-                    .child(self.render_workflow_checkpoint_card(wf_run, true, cx)),
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(CHAT_COLUMN_MAX_WIDTH))
+                            .mx_auto()
+                            .child(self.render_workflow_checkpoint_card(wf_run, true, cx)),
+                    ),
             );
         }
 
@@ -1654,7 +1664,20 @@ impl AgentDeskView {
                 col = col.child(queue_strip);
             }
             if let Some(popup) = self.render_prompt_mention_popup(cx) {
-                col = col.child(popup);
+                col = col.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(20.0))
+                        .pb(px(4.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(CHAT_COLUMN_MAX_WIDTH))
+                                .mx_auto()
+                                .child(popup),
+                        ),
+                );
             }
             if draft.is_none()
                 && self.state.composer_eligibility() == ComposerEligibility::DisabledWorkflowLocked
@@ -1709,6 +1732,7 @@ impl AgentDeskView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
                     if event.click_count >= 2 {
                         this.state.shell_layout.diff_split_pct = DIFF_SPLIT_DEFAULT_PCT;
                         this.diff_split_drag = None;
@@ -2396,76 +2420,82 @@ impl AgentDeskView {
         div()
             .w_full()
             .flex_shrink_0()
-            .px(px(16.0))
+            .px(px(20.0))
             .py(px(10.0))
             .border_t_1()
             .border_color(p.border_hairline)
             .bg(p.bg_card)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
             .child(
                 div()
+                    .w_full()
+                    .max_w(px(CHAT_COLUMN_MAX_WIDTH))
+                    .mx_auto()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .min_w(px(0.0))
+                    .justify_between()
+                    .gap(px(12.0))
                     .child(
                         div()
-                            .w(px(7.0))
-                            .h(px(7.0))
-                            .rounded_full()
-                            .flex_shrink_0()
-                            .bg(p.diff_renamed_ink),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(p.diff_renamed_ink),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(p.text_secondary)
+                                    .child("Viewing subagent progress (read-only)"),
+                            ),
                     )
                     .child(
                         div()
-                            .truncate()
-                            .text_size(px(12.0))
-                            .text_color(p.text_secondary)
-                            .child("Viewing subagent progress (read-only)"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .flex_shrink_0()
-                    .when(show_mic, |el| {
-                        el.child(self.render_voice_mic_button(
-                            "subagent-voice-mic-btn",
-                            crate::voice_state::VoiceSttOrigin::Subagent,
-                            None,
-                            28.0,
-                            p,
-                            cx,
-                        ))
-                    })
-                    .child(
-                        div()
-                            .id("subagent-footer-back-btn")
-                            .flex_shrink_0()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(p.border_hairline)
-                            .bg(p.bg_raised)
-                            .hover(move |style| style.bg(hover_bg))
-                            .cursor_pointer()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_primary)
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.handle_close_subagent(cx);
-                            }))
-                            .child(icon(IconName::ArrowLeft, p.text_muted, px(13.0)))
-                            .child("Back to parent"),
+                            .gap(px(8.0))
+                            .flex_shrink_0()
+                            .when(show_mic, |el| {
+                                el.child(self.render_voice_mic_button(
+                                    "subagent-voice-mic-btn",
+                                    crate::voice_state::VoiceSttOrigin::Subagent,
+                                    None,
+                                    28.0,
+                                    p,
+                                    cx,
+                                ))
+                            })
+                            .child(
+                                div()
+                                    .id("subagent-footer-back-btn")
+                                    .flex_shrink_0()
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(p.border_hairline)
+                                    .bg(p.bg_raised)
+                                    .hover(move |style| style.bg(hover_bg))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.handle_close_subagent(cx);
+                                    }))
+                                    .child(icon(IconName::ArrowLeft, p.text_muted, px(13.0)))
+                                    .child("Back to parent"),
+                            ),
                     ),
             )
     }

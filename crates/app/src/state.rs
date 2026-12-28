@@ -505,21 +505,42 @@ impl SessionWorktreeNudge {
         self.active_sibling_count > 0 || self.workspace_dirty
     }
 
-    /// Returns a concise single-line Vietnamese nudge message when isolation is suggested.
+    /// Returns a concise single-line English nudge message when isolation is suggested.
     pub fn message(&self) -> Option<String> {
         if !self.should_suggest() {
             return None;
         }
         match (self.active_sibling_count, self.workspace_dirty) {
-            (n, true) if n > 0 => Some(format!(
-                "Đang có {n} session khác chạy và có thay đổi chưa commit — nên tách worktree"
+            (1, true) => Some(
+                "1 other session is running with uncommitted changes — consider isolating worktree"
+                    .to_string(),
+            ),
+            (n, true) if n > 1 => Some(format!(
+                "{n} other sessions are running with uncommitted changes — consider isolating worktree"
             )),
-            (n, false) if n > 0 => Some(format!(
-                "Đang có {n} session khác chạy trên project này — nên tách worktree"
+            (1, false) => Some(
+                "1 other session is running on this project — consider isolating worktree"
+                    .to_string(),
+            ),
+            (n, false) if n > 1 => Some(format!(
+                "{n} other sessions are running on this project — consider isolating worktree"
             )),
             (0, true) => {
-                Some("Project đang có thay đổi chưa commit — nên tách worktree".to_string())
+                Some("Project has uncommitted changes — consider isolating worktree".to_string())
             }
+            _ => None,
+        }
+    }
+
+    /// Returns a compact badge-friendly nudge label that fits alongside composer pills.
+    pub fn short_message(&self) -> Option<String> {
+        if !self.should_suggest() {
+            return None;
+        }
+        match (self.active_sibling_count, self.workspace_dirty) {
+            (n, true) if n > 0 => Some(format!("{n} active · dirty")),
+            (n, false) if n > 0 => Some(format!("{n} active")),
+            (0, true) => Some("Uncommitted changes".to_string()),
             _ => None,
         }
     }
@@ -20273,7 +20294,8 @@ mod tests {
         assert_eq!(nudge.active_sibling_count, 1);
         assert!(nudge.should_suggest());
         let msg = nudge.message().expect("expected nudge message");
-        assert!(msg.contains("session khác"));
+        assert!(msg.contains("other session"));
+        assert_eq!(nudge.short_message().as_deref(), Some("1 active"));
     }
 
     #[test]
@@ -20289,7 +20311,11 @@ mod tests {
         assert!(nudge.workspace_dirty);
         assert!(nudge.should_suggest());
         let msg = nudge.message().expect("expected nudge message");
-        assert!(msg.contains("thay đổi chưa commit"));
+        assert!(msg.contains("uncommitted changes"));
+        assert_eq!(
+            nudge.short_message().as_deref(),
+            Some("Uncommitted changes")
+        );
     }
 
     #[test]
