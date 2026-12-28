@@ -29,7 +29,7 @@ static NOTIFICATION_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Generates a process-unique monotonic notification ID keyed by epoch milliseconds.
 pub fn generate_notification_id(now_ms: i64) -> String {
     let seq = NOTIFICATION_ID_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("notif-{:x}-{seq}", now_ms.max(0))
+    format!("notif-{:x}-{seq:016x}", now_ms.max(0))
 }
 
 /// Top-level grouping for notifications displayed in the Notification Center and settings.
@@ -664,6 +664,7 @@ mod tests {
         let b = generate_notification_id(1_700_000_000_000);
         let c = generate_notification_id(-5);
         assert_ne!(a, b);
+        assert!(a < b, "expected {a} < {b}");
         assert!(a.starts_with("notif-"));
         assert!(c.starts_with("notif-0-"));
     }
