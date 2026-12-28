@@ -815,6 +815,21 @@ export type WsServerMessage =
       keepAwake?: boolean;
       remoteIntercept: boolean;
       autoApprove: AutoApproveConfig;
+      unreadNotificationsCount: number;
+      notificationPreferences: NotificationPreferences;
+    }
+  | {
+      type: "notificationCreated";
+      notification: NotificationRecord;
+      unreadCount: number;
+    }
+  | {
+      type: "notificationsChanged";
+      unreadCount: number;
+    }
+  | {
+      type: "notificationPreferencesUpdated";
+      preferences: NotificationPreferences;
     }
   | {
       type: "modelsCatalogUpdated";
@@ -909,6 +924,8 @@ export interface StateResponse {
   gitAccounts?: GitAccountPublic[];
   watchedRepos?: WatchedRepo[];
   extensions?: ExtensionsSummary;
+  unreadNotificationsCount: number;
+  notificationPreferences: NotificationPreferences;
 }
 
 export type GitProvider = "github" | "gitlab";
@@ -1638,6 +1655,109 @@ export interface AcceptedResponse {
 
 export interface OkResponse {
   ok: boolean;
+}
+
+// --- Notification Center (Tier-1 preferences + stored records) ---
+
+export type NotificationCategory = "session" | "git" | "workflow" | "update";
+
+export type NotificationKind =
+  | "session_done"
+  | "session_error"
+  | "session_permission"
+  | "git_new_pr"
+  | "workflow_checkpoint"
+  | "workflow_status"
+  | "automation_status"
+  | "app_update";
+
+export type NotificationSeverity = "info" | "success" | "warning" | "error";
+
+export type NotificationTarget =
+  | {
+      type: "session";
+      sessionId: string;
+      subagentId?: string;
+    }
+  | {
+      type: "pull_request";
+      repoId: string;
+      number: number;
+    }
+  | {
+      type: "workflow_run";
+      runId: string;
+      featureId?: string;
+      sessionId?: string;
+    }
+  | {
+      type: "automation_job";
+      jobId: string;
+      runId?: string;
+      sessionId?: string;
+    }
+  | {
+      type: "app_update";
+      version: string;
+    };
+
+export interface NotificationRecord {
+  id: string;
+  category: NotificationCategory;
+  kind: NotificationKind;
+  severity: NotificationSeverity;
+  title: string;
+  subtitle?: string;
+  body: string;
+  projectName?: string;
+  target?: NotificationTarget;
+  dedupeKey?: string;
+  createdAtMs: number;
+  readAtMs?: number;
+}
+
+export interface NotificationPreferences {
+  enabled: boolean;
+  sessionDone: boolean;
+  sessionError: boolean;
+  sessionPermission: boolean;
+  gitNewPr: boolean;
+  workflowCheckpoint: boolean;
+  workflowStatus: boolean;
+  automationStatus: boolean;
+  appUpdate: boolean;
+}
+
+export type NotificationPreferencesPatch = Partial<NotificationPreferences>;
+
+export interface NotificationsListResponse {
+  notifications: NotificationRecord[];
+  unreadCount: number;
+}
+
+export interface NotificationPreferencesResponse {
+  preferences: NotificationPreferences;
+}
+
+export interface MarkNotificationReadResponse {
+  ok: boolean;
+  notification?: NotificationRecord;
+  unreadCount: number;
+}
+
+export interface MarkAllNotificationsReadResponse {
+  updated: number;
+  unreadCount: number;
+}
+
+export interface DeleteNotificationResponse {
+  ok: boolean;
+  unreadCount: number;
+}
+
+export interface ClearNotificationsResponse {
+  deleted: number;
+  unreadCount: number;
 }
 
 export type WsConnectionStatus =
