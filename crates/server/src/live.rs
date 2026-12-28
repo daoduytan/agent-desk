@@ -15,6 +15,7 @@ use agent_desk_core::models::{
     AgentType, ProjectCloneJob, PromptAttachment, Session, SessionStatus,
 };
 use agent_desk_core::network::AccessEndpoint;
+use agent_desk_core::notifications::{NotificationPreferences, NotificationRecord};
 use agent_desk_core::streaming::{StreamingBlock, apply_streaming_update};
 use agent_desk_core::workflow::{
     MAX_PLANNING_OUTPUT_CHARS, MAX_PREV_OUTPUT_CHARS, is_tool_only_message_content, tail_chars,
@@ -71,6 +72,18 @@ pub enum WsServerMessage {
         keep_awake: bool,
         remote_intercept: bool,
         auto_approve: AutoApproveConfig,
+        unread_notifications_count: usize,
+        notification_preferences: NotificationPreferences,
+    },
+    NotificationCreated {
+        notification: NotificationRecord,
+        unread_count: usize,
+    },
+    NotificationsChanged {
+        unread_count: usize,
+    },
+    NotificationPreferencesUpdated {
+        preferences: NotificationPreferences,
     },
     ModelsCatalogUpdated {
         models_catalog: AgentModelCatalog,
@@ -593,6 +606,8 @@ impl ServerLiveState {
         keep_awake: bool,
         remote_intercept: bool,
         auto_approve: AutoApproveConfig,
+        unread_notifications_count: usize,
+        notification_preferences: NotificationPreferences,
     ) -> WsServerMessage {
         WsServerMessage::Hello {
             app: app_info.clone(),
@@ -608,6 +623,8 @@ impl ServerLiveState {
             keep_awake,
             remote_intercept,
             auto_approve,
+            unread_notifications_count,
+            notification_preferences,
         }
     }
 
@@ -1209,7 +1226,19 @@ mod tests {
         };
         auto_cfg.projects.insert("agent-desk".to_string(), true);
 
-        let hello = live.hello_message(&AppInfo::default(), true, true, auto_cfg.clone());
+        let notif_prefs = NotificationPreferences {
+            git_new_pr: false,
+            app_update: false,
+            ..NotificationPreferences::default()
+        };
+        let hello = live.hello_message(
+            &AppInfo::default(),
+            true,
+            true,
+            auto_cfg.clone(),
+            7,
+            notif_prefs.clone(),
+        );
         let hello_json: Value = serde_json::to_value(&hello).expect("hello should serialize");
         assert_eq!(hello_json["type"], "hello");
         assert_eq!(hello_json["app"]["name"], "Agent Desk");
@@ -1225,6 +1254,58 @@ mod tests {
         assert_eq!(hello_json["remoteIntercept"], true);
         assert_eq!(hello_json["autoApprove"]["global"], true);
         assert_eq!(hello_json["autoApprove"]["projects"]["agent-desk"], true);
+        assert_eq!(hello_json["unreadNotificationsCount"], 7);
+        assert_eq!(hello_json["notificationPreferences"]["enabled"], true);
+        assert_eq!(hello_json["notificationPreferences"]["gitNewPr"], false);
+        assert_eq!(hello_json["notificationPreferences"]["appUpdate"], false);
+
+        let sample_notif = NotificationRecord {
+            id: "notif-1".to_string(),
+            category: agent_desk_core::notifications::NotificationCategory::Git,
+            kind: agent_desk_core::notifications::NotificationKind::GitNewPr,
+            severity: agent_desk_core::notifications::NotificationSeverity::Info,
+            title: "PR #12".to_string(),
+            subtitle: Some("org/repo".to_string()),
+            body: "Add feature".to_string(),
+            project_name: Some("repo".to_string()),
+            target: Some(
+                agent_desk_core::notifications::NotificationTarget::PullRequest {
+                    repo_id: "repo-1".to_string(),
+                    number: 12,
+                },
+            ),
+            dedupe_key: Some("git-pr:repo-1:12".to_string()),
+            created_at_ms: 12347,
+            read_at_ms: None,
+        };
+        let notif_created_json: Value =
+            serde_json::to_value(&WsServerMessage::NotificationCreated {
+                notification: sample_notif,
+                unread_count: 3,
+            })
+            .expect("notificationCreated should serialize");
+        assert_eq!(notif_created_json["type"], "notificationCreated");
+        assert_eq!(notif_created_json["unreadCount"], 3);
+        assert_eq!(notif_created_json["notification"]["id"], "notif-1");
+        assert_eq!(notif_created_json["notification"]["kind"], "git_new_pr");
+
+        let notif_changed_json: Value =
+            serde_json::to_value(&WsServerMessage::NotificationsChanged { unread_count: 2 })
+                .expect("notificationsChanged should serialize");
+        assert_eq!(
+            notif_changed_json,
+            serde_json::json!({ "type": "notificationsChanged", "unreadCount": 2 })
+        );
+
+        let notif_prefs_json: Value =
+            serde_json::to_value(&WsServerMessage::NotificationPreferencesUpdated {
+                preferences: notif_prefs,
+            })
+            .expect("notificationPreferencesUpdated should serialize");
+        assert_eq!(notif_prefs_json["type"], "notificationPreferencesUpdated");
+        assert_eq!(notif_prefs_json["preferences"]["enabled"], true);
+        assert_eq!(notif_prefs_json["preferences"]["gitNewPr"], false);
+        assert_eq!(notif_prefs_json["preferences"]["appUpdate"], false);
 
         let auto_approve_json: Value = serde_json::to_value(&WsServerMessage::AutoApproveChanged {
             auto_approve: auto_cfg.clone(),
@@ -1769,6 +1850,8 @@ mod tests {
             false,
             false,
             AutoApproveConfig::default(),
+            0,
+            NotificationPreferences::default(),
         );
         let hello_json = serde_json::to_value(hello).expect("hello json");
         let first_turn = &hello_json["streamingTurns"][0];

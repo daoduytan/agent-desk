@@ -4579,6 +4579,9 @@ impl AgentDeskView {
                 );
                 self.maybe_deliver_desktop_notification(&notif_event, cx);
             }
+            ServerUiEvent::NotificationCreated { .. }
+            | ServerUiEvent::NotificationsChanged { .. }
+            | ServerUiEvent::NotificationPreferencesUpdated { .. } => {}
         }
     }
 
