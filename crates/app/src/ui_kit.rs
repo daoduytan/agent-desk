@@ -592,6 +592,9 @@ pub fn toggle_switch(id: impl Into<ElementId>, checked: bool, p: &ThemeTokens) -
         )
 }
 
+/// Width of the symmetric overlay resize hit target (±5px around the 1px line).
+pub const COLUMN_RESIZE_HIT_WIDTH: f32 = 10.0;
+
 /// 1px-wide full-height column divider with a 6px resize hit target. Renders
 /// `border_hairline` at rest and `focus_ring` on hover or while `active`
 /// (dragging). The 6px outer handle uses `ml(-5px)` and `justify_end()` so its
@@ -611,6 +614,7 @@ pub fn column_resize_handle(
     div()
         .id(element_id)
         .group(group.clone())
+        .occlude()
         .relative()
         .flex_shrink_0()
         .w(px(6.0))
@@ -618,6 +622,43 @@ pub fn column_resize_handle(
         .h_full()
         .flex()
         .justify_end()
+        .cursor(CursorStyle::ResizeLeftRight)
+        .child(
+            div()
+                .w(px(1.0))
+                .h_full()
+                .bg(if active { line_hot } else { line_idle })
+                .group_hover(group, move |style| style.bg(line_hot)),
+        )
+}
+
+/// Overlay resize handle centered over a 1px column boundary so the full
+/// [`COLUMN_RESIZE_HIT_WIDTH`] hit target spans both sides equally without
+/// being occluded by either adjacent column. Mount after the columns inside a
+/// `.relative()` flex-row container.
+pub fn column_resize_overlay_handle(
+    id: impl Into<ElementId>,
+    line_x: f32,
+    active: bool,
+    p: &ThemeTokens,
+) -> Stateful<Div> {
+    let element_id: ElementId = id.into();
+    let group = ui_group(&element_id);
+    let line_idle = p.border_hairline;
+    let line_hot = p.focus_ring;
+    let left = line_x + 0.5 - COLUMN_RESIZE_HIT_WIDTH / 2.0;
+
+    div()
+        .id(element_id)
+        .group(group.clone())
+        .occlude()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(left))
+        .w(px(COLUMN_RESIZE_HIT_WIDTH))
+        .flex()
+        .justify_center()
         .cursor(CursorStyle::ResizeLeftRight)
         .child(
             div()

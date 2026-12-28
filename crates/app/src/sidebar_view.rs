@@ -1261,6 +1261,7 @@ impl AgentDeskView {
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
+        cx.stop_propagation();
         if self.column_drag.is_some() {
             return;
         }
@@ -2721,6 +2722,7 @@ impl AgentDeskView {
 
                 let mut card = div()
                     .id("sidebar-project-menu-card")
+                    .occlude()
                     .absolute()
                     .left(x)
                     .top(y)
@@ -2768,6 +2770,7 @@ impl AgentDeskView {
 
                 let mut card = div()
                     .id("sidebar-group-menu-card")
+                    .occlude()
                     .absolute()
                     .left(x)
                     .top(y)
@@ -2838,6 +2841,7 @@ impl AgentDeskView {
 
         div()
             .id("sidebar-popover-overlay")
+            .occlude()
             .absolute()
             .inset_0()
             .on_mouse_down(
