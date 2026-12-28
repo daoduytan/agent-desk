@@ -5,15 +5,21 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use agent_desk_core::settings_store::default_state_db_path;
+use agent_desk_core::notifications::NotificationRecord;
+use agent_desk_core::settings_store::{SettingsStore, default_state_db_path};
 use agent_desk_core::updater::{
     InstallCapability, StagingProgress, UpdateCheckResult, UpdateReleaseInfo, check_for_update,
     prepare_staged_update, spawn_apply_and_relaunch_helper, validate_release_url,
     validate_repo_slug,
 };
+use agent_desk_server::{EmbeddedServerHandle, ServerRuntimeStatus};
 use gpui::{Context, Div, FontWeight, Rgba, SharedString, div, prelude::*, px, relative};
 
 use crate::icons::{IconName, icon};
+use crate::notification_center_state::NotificationCenterState;
+use crate::notification_center_view::{
+    build_app_update_notification_input, publish_notification_offline,
+};
 use crate::remote_access_state::SettingsTab;
 use crate::theme::ThemeTokens;
 use crate::ui_kit;
@@ -177,6 +183,57 @@ pub(crate) fn format_checked_time_ago(checked_at_ms: i64, now_ms: i64) -> String
     }
 }
 
+/// Server sink abstraction for publishing deduplicated `app_update` notifications.
+pub(crate) trait AppUpdateNotificationSink {
+    fn publish_app_update_notification(
+        &self,
+        version: &str,
+        notes: Option<&str>,
+    ) -> Option<NotificationRecord>;
+}
+
+impl AppUpdateNotificationSink for EmbeddedServerHandle {
+    fn publish_app_update_notification(
+        &self,
+        version: &str,
+        notes: Option<&str>,
+    ) -> Option<NotificationRecord> {
+        EmbeddedServerHandle::publish_app_update_notification(self, version, notes)
+    }
+}
+
+/// Outcome returned when publishing an available app update notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AppUpdatePublishOutcome {
+    Online,
+    Offline(Box<NotificationRecord>),
+    SuppressedOrDuplicate,
+}
+
+/// Publishes an `app_update` notification through the live embedded server hub when online
+/// (so both Desktop and Mobile PWA receive it), or directly via `SettingsStore` when offline.
+pub(crate) fn publish_app_update_notification_with_fallback(
+    release: &UpdateReleaseInfo,
+    checked_at_ms: i64,
+    notification_center: &mut NotificationCenterState,
+    server_sink: Option<&dyn AppUpdateNotificationSink>,
+    settings_store: Option<&SettingsStore>,
+) -> AppUpdatePublishOutcome {
+    let notes = (!release.notes.trim().is_empty()).then_some(release.notes.as_str());
+    if let Some(sink) = server_sink {
+        let _ = sink.publish_app_update_notification(&release.version, notes);
+        return AppUpdatePublishOutcome::Online;
+    }
+    let Some(input) = build_app_update_notification_input(&release.version, notes, checked_at_ms)
+    else {
+        return AppUpdatePublishOutcome::SuppressedOrDuplicate;
+    };
+    match publish_notification_offline(notification_center, input, checked_at_ms, settings_store) {
+        Some(record) => AppUpdatePublishOutcome::Offline(Box::new(record)),
+        None => AppUpdatePublishOutcome::SuppressedOrDuplicate,
+    }
+}
+
 impl AgentDeskView {
     fn persist_update_settings(&self) -> Result<(), String> {
         let Some(store) = self.settings_store.as_deref() else {
@@ -320,8 +377,32 @@ impl AgentDeskView {
                 if !manual && let Err(ref err) = result {
                     eprintln!("agent-desk: background update check failed: {err}");
                 }
+                let available_release = match &result {
+                    Ok(UpdateCheckResult::UpdateAvailable(release)) => Some(release.clone()),
+                    _ => None,
+                };
                 self.update_state
                     .apply_check_result(manual, checked_at_ms, result);
+                if let Some(release) = available_release {
+                    let server_sink: Option<&dyn AppUpdateNotificationSink> =
+                        if matches!(self.server_status, ServerRuntimeStatus::Running { .. }) {
+                            self.server_handle
+                                .as_deref()
+                                .map(|h| h as &dyn AppUpdateNotificationSink)
+                        } else {
+                            None
+                        };
+                    let outcome = publish_app_update_notification_with_fallback(
+                        &release,
+                        checked_at_ms,
+                        &mut self.state.notification_center,
+                        server_sink,
+                        self.settings_store.as_deref(),
+                    );
+                    if let AppUpdatePublishOutcome::Offline(record) = outcome {
+                        self.maybe_deliver_desktop_notification_for_record(&record, cx);
+                    }
+                }
             }
             UpdateBackgroundEvent::DownloadProgress {
                 downloaded_bytes,
@@ -1283,5 +1364,143 @@ mod tests {
         ));
         assert_eq!(draft, "acme/desk-2");
         assert_eq!(error, None);
+    }
+
+    struct MockUpdateSink {
+        calls: std::sync::Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    impl AppUpdateNotificationSink for MockUpdateSink {
+        fn publish_app_update_notification(
+            &self,
+            version: &str,
+            notes: Option<&str>,
+        ) -> Option<NotificationRecord> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((version.to_string(), notes.map(ToString::to_string)));
+            None
+        }
+    }
+
+    #[test]
+    fn publish_app_update_uses_server_sink_online_and_deduped_store_offline() {
+        use agent_desk_core::notifications::{
+            NotificationKind, NotificationListFilter, NotificationPreferences, NotificationTarget,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "agent-desk-update-notif-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SettingsStore::open(dir.join("state.db")).expect("open test state.db");
+
+        let release = sample_release(None);
+        let sink = MockUpdateSink {
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut nc = NotificationCenterState::default();
+
+        // Online path routes exclusively through server sink without writing directly to store.
+        let online_outcome = publish_app_update_notification_with_fallback(
+            &release,
+            10_000,
+            &mut nc,
+            Some(&sink),
+            Some(&store),
+        );
+        assert_eq!(online_outcome, AppUpdatePublishOutcome::Online);
+        assert_eq!(
+            *sink.calls.lock().unwrap(),
+            vec![(
+                "0.2.0".to_string(),
+                Some("Improved updater reliability".to_string())
+            )]
+        );
+        assert_eq!(store.unread_notification_count().unwrap(), 0);
+
+        // Offline path persists to SettingsStore, normalizes version dedupe key, and updates state.
+        let offline_outcome = publish_app_update_notification_with_fallback(
+            &release,
+            20_000,
+            &mut nc,
+            None,
+            Some(&store),
+        );
+        let record = match offline_outcome {
+            AppUpdatePublishOutcome::Offline(rec) => *rec,
+            other => panic!("expected Offline outcome, got {other:?}"),
+        };
+        assert_eq!(record.kind, NotificationKind::AppUpdate);
+        assert_eq!(record.dedupe_key.as_deref(), Some("app-update:0.2.0"));
+        assert_eq!(
+            record.target,
+            Some(NotificationTarget::AppUpdate {
+                version: "0.2.0".to_string()
+            })
+        );
+        assert_eq!(nc.unread_count, 1);
+
+        // Repeating check with leading 'v' is deduplicated permanently.
+        let mut release_v = release.clone();
+        release_v.version = "v0.2.0".to_string();
+        assert_eq!(
+            publish_app_update_notification_with_fallback(
+                &release_v,
+                999_999,
+                &mut nc,
+                None,
+                Some(&store)
+            ),
+            AppUpdatePublishOutcome::SuppressedOrDuplicate
+        );
+        assert_eq!(
+            store
+                .list_notifications(&NotificationListFilter::default())
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Preference gating suppresses app_update notifications when disabled.
+        let mut newer = release;
+        newer.version = "0.3.0".to_string();
+        nc.apply_preferences(NotificationPreferences {
+            app_update: false,
+            ..NotificationPreferences::default()
+        });
+        assert_eq!(
+            publish_app_update_notification_with_fallback(
+                &newer,
+                30_000,
+                &mut nc,
+                None,
+                Some(&store)
+            ),
+            AppUpdatePublishOutcome::SuppressedOrDuplicate
+        );
+        nc.apply_preferences(NotificationPreferences {
+            enabled: false,
+            app_update: true,
+            ..NotificationPreferences::default()
+        });
+        assert_eq!(
+            publish_app_update_notification_with_fallback(
+                &newer,
+                31_000,
+                &mut nc,
+                None,
+                Some(&store)
+            ),
+            AppUpdatePublishOutcome::SuppressedOrDuplicate
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

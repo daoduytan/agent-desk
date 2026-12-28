@@ -36,6 +36,7 @@ pub struct DesktopNotificationState {
     pub last_error: Option<String>,
     pub last_notice: Option<String>,
     suppressed_queued_done: HashMap<String, i32>,
+    paired_turn_notify_consumed: HashMap<String, usize>,
 }
 
 impl Default for DesktopNotificationState {
@@ -59,6 +60,7 @@ impl DesktopNotificationState {
             last_error: None,
             last_notice: None,
             suppressed_queued_done: HashMap::new(),
+            paired_turn_notify_consumed: HashMap::new(),
         }
     }
 
@@ -245,10 +247,56 @@ impl DesktopNotificationState {
             false
         }
     }
+
+    /// Consumes queued-done suppression when `ServerUiEvent::NotificationCreated`
+    /// arrives for a `SessionDone` notification, recording a pairing token so the
+    /// following `ServerUiEvent::AgentTurnNotify` does not double-decrement.
+    pub fn consume_queued_done_suppression_for_notification(
+        &mut self,
+        session_id: &str,
+        has_unprocessed_queued_followup: bool,
+    ) -> bool {
+        if !self.consume_queued_done_suppression(session_id, has_unprocessed_queued_followup) {
+            return false;
+        }
+        let sid = session_id.trim();
+        if !sid.is_empty() {
+            let entry = self
+                .paired_turn_notify_consumed
+                .entry(sid.to_string())
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+        true
+    }
+
+    /// Reconciles `suppressed_queued_done` when `ServerUiEvent::AgentTurnNotify`
+    /// arrives. If `NotificationCreated` already consumed suppression for this
+    /// turn, consumes only the pairing token; otherwise consumes from
+    /// `suppressed_queued_done` so server-suppressed queued turns settle back to `0`.
+    pub fn reconcile_agent_turn_notify_suppression(
+        &mut self,
+        session_id: &str,
+        has_unprocessed_queued_followup: bool,
+    ) {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        if let Some(count) = self.paired_turn_notify_consumed.get_mut(sid)
+            && *count > 0
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.paired_turn_notify_consumed.remove(sid);
+            }
+            return;
+        }
+        let _ = self.consume_queued_done_suppression(sid, has_unprocessed_queued_followup);
+    }
 }
 
 /// Decodes a desktop notification click payload (`notif:<id>` or legacy raw `<session_id>`).
-#[allow(dead_code)]
 pub fn decode_desktop_notification_click_target(
     raw: &str,
 ) -> Option<DesktopNotificationClickTarget> {
@@ -256,6 +304,7 @@ pub fn decode_desktop_notification_click_target(
 }
 
 /// Builds a done or error notification event for a coding agent turn completion.
+#[allow(dead_code)]
 pub fn build_turn_notification_event(
     session_id: &str,
     session_title: &str,
@@ -281,6 +330,7 @@ pub fn build_turn_notification_event(
 }
 
 /// Builds a permission-request notification event, routing subagents to their root session.
+#[allow(dead_code)]
 pub fn build_permission_notification_event(
     perm: &PendingPermissionInfo,
     session_title: &str,
@@ -667,5 +717,69 @@ mod tests {
             ws.session_title_and_project("s-missing"),
             (String::new(), String::new())
         );
+    }
+
+    #[test]
+    fn unified_queued_done_reconciliation_covers_all_interleavings() {
+        // 1. Server suppressed NotificationCreated; acp_rx recorded before AgentTurnNotify.
+        let mut st = DesktopNotificationState::default();
+        st.record_queued_done_suppression("s-1");
+        st.reconcile_agent_turn_notify_suppression("s-1", false);
+        assert!(st.suppressed_queued_done.is_empty());
+        assert!(st.paired_turn_notify_consumed.is_empty());
+        assert!(!st.consume_queued_done_suppression_for_notification("s-1", false));
+
+        // 2. Server suppressed NotificationCreated; AgentTurnNotify arrived before acp_rx.
+        let mut st = DesktopNotificationState::default();
+        st.reconcile_agent_turn_notify_suppression("s-1", true);
+        assert_eq!(st.suppressed_queued_done.get("s-1"), Some(&-1));
+        st.record_queued_done_suppression("s-1");
+        assert!(st.suppressed_queued_done.is_empty());
+        assert!(st.paired_turn_notify_consumed.is_empty());
+        assert!(!st.consume_queued_done_suppression_for_notification("s-1", false));
+
+        // 3. Race: server emitted BOTH NotificationCreated and AgentTurnNotify; acp_rx first.
+        let mut st = DesktopNotificationState::default();
+        st.record_queued_done_suppression("s-1");
+        assert!(st.consume_queued_done_suppression_for_notification("s-1", false));
+        assert!(st.suppressed_queued_done.is_empty());
+        assert_eq!(st.paired_turn_notify_consumed.get("s-1"), Some(&1));
+        st.reconcile_agent_turn_notify_suppression("s-1", false);
+        assert!(st.suppressed_queued_done.is_empty());
+        assert!(st.paired_turn_notify_consumed.is_empty());
+        // Next clean turn notifies normally.
+        assert!(!st.consume_queued_done_suppression_for_notification("s-1", false));
+
+        // 4. Race: server emitted BOTH NotificationCreated and AgentTurnNotify; server_ui_rx first.
+        let mut st = DesktopNotificationState::default();
+        assert!(st.consume_queued_done_suppression_for_notification("s-1", true));
+        assert_eq!(st.suppressed_queued_done.get("s-1"), Some(&-1));
+        assert_eq!(st.paired_turn_notify_consumed.get("s-1"), Some(&1));
+        st.reconcile_agent_turn_notify_suppression("s-1", true);
+        assert_eq!(st.suppressed_queued_done.get("s-1"), Some(&-1));
+        assert!(st.paired_turn_notify_consumed.is_empty());
+        st.record_queued_done_suppression("s-1");
+        assert!(st.suppressed_queued_done.is_empty());
+        assert!(!st.consume_queued_done_suppression_for_notification("s-1", false));
+
+        // 5. Normal clean turn (no queue): banner fires, no leftover tokens.
+        let mut st = DesktopNotificationState::default();
+        assert!(!st.consume_queued_done_suppression_for_notification("s-1", false));
+        assert!(st.paired_turn_notify_consumed.is_empty());
+        st.reconcile_agent_turn_notify_suppression("s-1", false);
+        assert!(st.suppressed_queued_done.is_empty());
+        assert!(st.paired_turn_notify_consumed.is_empty());
+
+        // 6. External LS poller clean completion (no AgentTurnNotify follows).
+        let mut st = DesktopNotificationState::default();
+        assert!(!st.consume_queued_done_suppression_for_notification("s-ext", false));
+        assert!(st.suppressed_queued_done.is_empty());
+        assert!(st.paired_turn_notify_consumed.is_empty());
+
+        // Blank session ID is ignored safely.
+        st.reconcile_agent_turn_notify_suppression("   ", true);
+        assert!(!st.consume_queued_done_suppression_for_notification("   ", true));
+        assert!(st.suppressed_queued_done.is_empty());
+        assert!(st.paired_turn_notify_consumed.is_empty());
     }
 }
