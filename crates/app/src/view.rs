@@ -3873,6 +3873,13 @@ impl AgentDeskView {
             .seed_from_snapshot(&state.snapshot.sessions, &[]);
         state.desktop_notifications =
             DesktopNotificationState::new(initial_notif_settings, initial_notif_permission);
+        crate::remote_access_view::hydrate_notification_preferences(
+            &mut state.notification_center,
+            server_handle
+                .as_deref()
+                .map(|h| h as &dyn crate::remote_access_view::NotificationPreferencesSink),
+            settings_store.as_deref(),
+        );
         let last_voice_target = resolve_active_voice_target(&state);
 
         let mut view = Self {
@@ -4580,8 +4587,12 @@ impl AgentDeskView {
                 self.maybe_deliver_desktop_notification(&notif_event, cx);
             }
             ServerUiEvent::NotificationCreated { .. }
-            | ServerUiEvent::NotificationsChanged { .. }
-            | ServerUiEvent::NotificationPreferencesUpdated { .. } => {}
+            | ServerUiEvent::NotificationsChanged { .. } => {}
+            ServerUiEvent::NotificationPreferencesUpdated { preferences } => {
+                self.state
+                    .notification_center
+                    .apply_preferences(preferences);
+            }
         }
     }
 
