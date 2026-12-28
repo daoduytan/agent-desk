@@ -445,6 +445,7 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
         .merge(crate::gitforge_routes::build_gitforge_router())
         .merge(crate::gitops_routes::build_gitops_router())
         .merge(crate::extensions_routes::build_extensions_router())
+        .merge(crate::notification_routes::build_notification_router())
         .route("/ws", get(ws_upgrade))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),

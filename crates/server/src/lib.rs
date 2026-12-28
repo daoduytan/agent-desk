@@ -10,6 +10,7 @@ mod gitops_routes;
 pub mod hook_bridge;
 pub mod live;
 pub mod ls_poller;
+mod notification_routes;
 pub mod notifications;
 pub mod push;
 pub mod routes;
