@@ -386,7 +386,114 @@ use crate::dag_canvas_state::DagCanvasState;
 pub enum FeatureTasksViewMode {
     #[default]
     WaveList,
+    Board,
     Graph,
+}
+
+/// Logical Kanban columns grouping the 7 [`FeatureTaskStatus`] states into a compact 4-column board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KanbanColumn {
+    Todo,
+    Doing,
+    Review,
+    Done,
+}
+
+impl KanbanColumn {
+    pub const ALL: [KanbanColumn; 4] = [
+        KanbanColumn::Todo,
+        KanbanColumn::Doing,
+        KanbanColumn::Review,
+        KanbanColumn::Done,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            KanbanColumn::Todo => "To do",
+            KanbanColumn::Doing => "Doing",
+            KanbanColumn::Review => "Review",
+            KanbanColumn::Done => "Done",
+        }
+    }
+}
+
+/// Maps every [`FeatureTaskStatus`] into one of the 4 [`KanbanColumn`] buckets.
+pub fn kanban_column_for_status(status: FeatureTaskStatus) -> KanbanColumn {
+    match status {
+        FeatureTaskStatus::Draft | FeatureTaskStatus::Todo | FeatureTaskStatus::Reopen => {
+            KanbanColumn::Todo
+        }
+        FeatureTaskStatus::Doing => KanbanColumn::Doing,
+        FeatureTaskStatus::Review | FeatureTaskStatus::Failed => KanbanColumn::Review,
+        FeatureTaskStatus::Done => KanbanColumn::Done,
+    }
+}
+
+/// One task card reference placed inside a [`KanbanColumnGroup`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KanbanTaskRef {
+    pub task_index: usize,
+    pub task_id: String,
+    pub wave_number: usize,
+    pub dependency_labels: Vec<String>,
+}
+
+/// One column bucket returned by [`group_tasks_into_kanban`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KanbanColumnGroup {
+    pub column: KanbanColumn,
+    pub tasks: Vec<KanbanTaskRef>,
+}
+
+/// Groups tasks into the 4 canonical Kanban columns while preserving wave metadata.
+/// Failed tasks are surfaced at the top of the `Review` column for quick triage.
+pub fn group_tasks_into_kanban(
+    tasks: &[FeatureTask],
+    waves: &[FeatureWaveGroup],
+) -> Vec<KanbanColumnGroup> {
+    let mut wave_lookup: HashMap<usize, (usize, Vec<String>)> = HashMap::new();
+    for wave in waves {
+        for wt in &wave.tasks {
+            wave_lookup.insert(
+                wt.task_index,
+                (wave.wave_number, wt.dependency_labels.clone()),
+            );
+        }
+    }
+
+    let mut groups: Vec<KanbanColumnGroup> = KanbanColumn::ALL
+        .into_iter()
+        .map(|column| KanbanColumnGroup {
+            column,
+            tasks: Vec::new(),
+        })
+        .collect();
+
+    for (idx, task) in tasks.iter().enumerate() {
+        let col = kanban_column_for_status(task.status);
+        let (wave_number, dependency_labels) = wave_lookup
+            .remove(&idx)
+            .unwrap_or_else(|| (idx.saturating_add(1), Vec::new()));
+        let task_ref = KanbanTaskRef {
+            task_index: idx,
+            task_id: task.id.clone(),
+            wave_number,
+            dependency_labels,
+        };
+        if let Some(group) = groups.iter_mut().find(|g| g.column == col) {
+            group.tasks.push(task_ref);
+        }
+    }
+
+    // Surface Failed tasks before Review tasks inside the Review column.
+    if let Some(review_group) = groups.iter_mut().find(|g| g.column == KanbanColumn::Review) {
+        review_group.tasks.sort_by_key(|t| {
+            let status = tasks.get(t.task_index).map(|task| task.status);
+            (status != Some(FeatureTaskStatus::Failed), t.task_index)
+        });
+    }
+
+    groups
 }
 
 /// Extracts a normalized `owner/repo` (or nested GitLab `group/sub/repo`) path from an HTTPS
@@ -475,6 +582,7 @@ pub struct FeatureUiState {
     pub aggregate_diff_loading: bool,
     pub aggregate_diff_error: Option<String>,
     pub tasks_view_mode: FeatureTasksViewMode,
+    pub expanded_kanban_task_ids: HashSet<String>,
     pub dag_canvas: DagCanvasState,
     pub new_modal_open: bool,
     pub new_draft: NewFeatureDraft,
@@ -511,6 +619,7 @@ impl Default for FeatureUiState {
             aggregate_diff_loading: false,
             aggregate_diff_error: None,
             tasks_view_mode: FeatureTasksViewMode::WaveList,
+            expanded_kanban_task_ids: HashSet::new(),
             dag_canvas: DagCanvasState::default(),
             new_modal_open: false,
             new_draft: NewFeatureDraft::default(),
@@ -524,6 +633,16 @@ impl Default for FeatureUiState {
 }
 
 impl FeatureUiState {
+    pub fn toggle_kanban_task_expanded(&mut self, task_id: &str) {
+        if !self.expanded_kanban_task_ids.remove(task_id) {
+            self.expanded_kanban_task_ids.insert(task_id.to_string());
+        }
+    }
+
+    pub fn is_kanban_task_expanded(&self, task_id: &str) -> bool {
+        self.expanded_kanban_task_ids.contains(task_id)
+    }
+
     /// Replaces cached feature views and reconciles selection and pending delete state.
     pub fn set_features(&mut self, views: Vec<FeatureView>) {
         let prev_selected = self.selected_feature_id.clone();
@@ -2330,9 +2449,105 @@ mod tests {
     }
 
     #[test]
+    fn test_kanban_column_mapping_and_grouping_prioritizes_failed_in_review() {
+        assert_eq!(
+            kanban_column_for_status(FeatureTaskStatus::Draft),
+            KanbanColumn::Todo
+        );
+        assert_eq!(
+            kanban_column_for_status(FeatureTaskStatus::Todo),
+            KanbanColumn::Todo
+        );
+        assert_eq!(
+            kanban_column_for_status(FeatureTaskStatus::Reopen),
+            KanbanColumn::Todo
+        );
+        assert_eq!(
+            kanban_column_for_status(FeatureTaskStatus::Doing),
+            KanbanColumn::Doing
+        );
+        assert_eq!(
+            kanban_column_for_status(FeatureTaskStatus::Review),
+            KanbanColumn::Review
+        );
+        assert_eq!(
+            kanban_column_for_status(FeatureTaskStatus::Failed),
+            KanbanColumn::Review
+        );
+        assert_eq!(
+            kanban_column_for_status(FeatureTaskStatus::Done),
+            KanbanColumn::Done
+        );
+
+        let tasks = vec![
+            FeatureTask {
+                id: "t1".to_string(),
+                title: "Done task".to_string(),
+                status: FeatureTaskStatus::Done,
+                ..Default::default()
+            },
+            FeatureTask {
+                id: "t2".to_string(),
+                title: "Review task".to_string(),
+                status: FeatureTaskStatus::Review,
+                depends_on: vec!["t1".to_string()],
+                ..Default::default()
+            },
+            FeatureTask {
+                id: "t3".to_string(),
+                title: "Failed task".to_string(),
+                status: FeatureTaskStatus::Failed,
+                depends_on: vec!["t1".to_string()],
+                ..Default::default()
+            },
+            FeatureTask {
+                id: "t4".to_string(),
+                title: "Doing task".to_string(),
+                status: FeatureTaskStatus::Doing,
+                ..Default::default()
+            },
+            FeatureTask {
+                id: "t5".to_string(),
+                title: "Reopen task".to_string(),
+                status: FeatureTaskStatus::Reopen,
+                ..Default::default()
+            },
+        ];
+        let waves = group_tasks_into_waves(&tasks);
+        let groups = group_tasks_into_kanban(&tasks, &waves);
+        assert_eq!(groups.len(), 4);
+        assert_eq!(groups[0].column, KanbanColumn::Todo);
+        assert_eq!(groups[0].tasks.len(), 1);
+        assert_eq!(groups[0].tasks[0].task_id, "t5");
+
+        assert_eq!(groups[1].column, KanbanColumn::Doing);
+        assert_eq!(groups[1].tasks[0].task_id, "t4");
+
+        assert_eq!(groups[2].column, KanbanColumn::Review);
+        assert_eq!(groups[2].tasks.len(), 2);
+        // Failed task should be surfaced ahead of Review task.
+        assert_eq!(groups[2].tasks[0].task_id, "t3");
+        assert_eq!(groups[2].tasks[1].task_id, "t2");
+        assert_eq!(groups[2].tasks[0].wave_number, 2);
+        assert_eq!(groups[2].tasks[0].dependency_labels, vec!["#01 Done task"]);
+
+        assert_eq!(groups[3].column, KanbanColumn::Done);
+        assert_eq!(groups[3].tasks[0].task_id, "t1");
+
+        let mut ui = FeatureUiState::default();
+        assert!(!ui.is_kanban_task_expanded("t3"));
+        ui.toggle_kanban_task_expanded("t3");
+        assert!(ui.is_kanban_task_expanded("t3"));
+        ui.toggle_kanban_task_expanded("t3");
+        assert!(!ui.is_kanban_task_expanded("t3"));
+    }
+
+    #[test]
     fn test_tasks_view_mode_toggle_and_canvas_resync_guard_while_dragging() {
         let mut ui = FeatureUiState::default();
         assert_eq!(ui.tasks_view_mode, FeatureTasksViewMode::WaveList);
+        ui.tasks_view_mode = FeatureTasksViewMode::Board;
+        assert_eq!(ui.tasks_view_mode, FeatureTasksViewMode::Board);
         ui.tasks_view_mode = FeatureTasksViewMode::Graph;
         assert_eq!(ui.tasks_view_mode, FeatureTasksViewMode::Graph);
 

@@ -22,16 +22,16 @@ use gpui::{
 use crate::feature_state::{
     EVALUATE_COMMAND_PRESETS, EvaluateResultSummary, ExecutionPolicyDraft, FeatureBannerEntry,
     FeatureDetailMeta, FeatureMenuState, FeatureProjectFilter, FeatureStatusFilter,
-    FeatureTasksViewMode, MAX_CONCURRENCY, MIN_CONCURRENCY, SupervisorBannerView,
-    active_checkpoint_review_task_id, autonomy_level_label, autonomy_level_short_label,
-    build_evaluate_result_summary, build_supervisor_banner, can_edit_task_status_row,
-    can_run_task_row, default_template_name, effective_task_editor_agent, failure_policy_label,
-    feature_offline_banner_text, feature_pre_confirm_step, feature_status_label,
-    feature_task_status_label, format_dirty_workspace_warning, format_feature_error,
-    format_merge_outcome, format_model_label, format_policy_summary, format_progress_summary,
-    format_task_progress_of, format_wave_header, group_tasks_into_waves, is_dag_mode,
-    parallel_running_task_count, swap_task_order, task_row_primary_run_label,
-    toggle_task_dependency, top_bar_feature_indicators,
+    FeatureTasksViewMode, KanbanColumn, KanbanTaskRef, MAX_CONCURRENCY, MIN_CONCURRENCY,
+    SupervisorBannerView, active_checkpoint_review_task_id, autonomy_level_label,
+    autonomy_level_short_label, build_evaluate_result_summary, build_supervisor_banner,
+    can_edit_task_status_row, can_run_task_row, default_template_name, effective_task_editor_agent,
+    failure_policy_label, feature_offline_banner_text, feature_pre_confirm_step,
+    feature_status_label, feature_task_status_label, format_dirty_workspace_warning,
+    format_feature_error, format_merge_outcome, format_model_label, format_policy_summary,
+    format_progress_summary, format_task_progress_of, format_wave_header, group_tasks_into_kanban,
+    group_tasks_into_waves, is_dag_mode, parallel_running_task_count, swap_task_order,
+    task_row_primary_run_label, toggle_task_dependency, top_bar_feature_indicators,
 };
 use crate::icons::{IconName, agent_logo, icon};
 use crate::markdown::render_markdown_compact;
@@ -320,22 +320,25 @@ fn task_progress_indicator(
     p: &ThemeTokens,
 ) -> Div {
     let pct = f32::from(percent.min(100)) / 100.0;
+    let fill = if total_tasks > 0 && done_tasks >= total_tasks {
+        p.status_positive_ink
+    } else {
+        p.text_muted
+    };
     div()
         .flex()
         .items_center()
-        .gap(px(5.0))
+        .gap(px(4.0))
         .flex_shrink_0()
-        .child(icon(IconName::ClipboardCheck, p.text_muted, px(13.0)).flex_shrink_0())
+        .child(icon(IconName::ClipboardCheck, p.text_muted, px(12.0)).flex_shrink_0())
         .child(
             div()
-                .w(px(44.0))
-                .h(px(6.0))
+                .w(px(34.0))
+                .h(px(5.0))
                 .rounded_full()
-                .border_1()
-                .border_color(p.border_strong)
                 .bg(p.bg_hover)
                 .overflow_hidden()
-                .child(div().h_full().w(gpui::relative(pct)).bg(p.text_muted)),
+                .child(div().h_full().w(gpui::relative(pct)).bg(fill)),
         )
         .child(
             div()
@@ -381,6 +384,76 @@ fn dropdown_trigger(
         .child(leading_icon)
         .child(div().max_w(px(190.0)).truncate().child(label.into()))
         .child(icon(IconName::ChevronDown, p.text_muted, px(12.0)))
+}
+
+fn policy_toggle_badge(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    leading_icon: Option<gpui::AnyElement>,
+    monospace: bool,
+    active: bool,
+    disabled: bool,
+    p: &ThemeTokens,
+) -> Stateful<Div> {
+    let hover_bg = if active {
+        Rgba {
+            a: 0.2,
+            ..p.accent_primary
+        }
+    } else {
+        p.bg_hover
+    };
+    let hover_border = if active {
+        p.accent_primary
+    } else {
+        p.border_strong
+    };
+    let text_color = if active {
+        p.accent_primary
+    } else {
+        p.text_secondary
+    };
+    div()
+        .id(id)
+        .h(px(26.0))
+        .px(px(9.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(if active {
+            p.accent_primary
+        } else {
+            p.border_hairline
+        })
+        .bg(if active {
+            Rgba {
+                a: 0.12,
+                ..p.accent_primary
+            }
+        } else {
+            p.bg_raised
+        })
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .text_size(px(if monospace { 10.5 } else { 11.0 }))
+        .when(monospace, |el| el.font_family("Menlo"))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(text_color)
+        .whitespace_nowrap()
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        })
+        .when(disabled, |el| el.opacity(0.45))
+        .when_some(leading_icon, |el, ic| el.child(ic))
+        .when(active, |el| {
+            el.child(icon(IconName::Check, p.accent_primary, px(11.0)))
+        })
+        .child(label.into())
 }
 
 fn picker_panel(id: impl Into<ElementId>, width: gpui::Pixels, p: &ThemeTokens) -> Stateful<Div> {
@@ -3025,34 +3098,64 @@ impl AgentDeskView {
             let rel_time = format_relative_time(view.feature.updated_at_ms, now_ms);
             let emphasize_title = selected || view.progress.status.is_active();
 
-            // Row 1: title (left, truncated) + relative time (right, matching session cards).
-            let mut top_row = div()
+            // Row 1 (optional): project label — hidden when filtered to a single project.
+            let proj = view.feature.project_name.trim();
+            let project_row = if ui.selected_project_name.is_none() && !proj.is_empty() {
+                let proj_icon = project_icon_name(&self.state.project_appearance, proj);
+                let p_dot = match project_color_name(&self.state.project_appearance, proj) {
+                    Some(c) => label_color_tokens(c, mode).dot,
+                    None => p.text_muted,
+                };
+                Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.5))
+                        .min_w(px(0.0))
+                        .child(icon(proj_icon, p_dot, px(11.0)).flex_shrink_0())
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .line_height(px(14.0))
+                                .text_color(p.text_muted)
+                                .child(proj.to_string()),
+                        ),
+                )
+            } else {
+                None
+            };
+
+            // Row 2: title.
+            let title_row = div()
+                .w_full()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(13.0))
+                .line_height(px(18.0))
+                .font_weight(if emphasize_title {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(p.text_primary)
+                .child(view.feature.title.clone());
+
+            // Row 3: Time · Status · Progress (+ agent logo on the right).
+            let mut meta_left = div()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .w_full()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(13.0))
-                        .line_height(px(18.0))
-                        .font_weight(if emphasize_title {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(p.text_primary)
-                        .child(view.feature.title.clone()),
-                );
+                .gap(px(6.0));
+
             if !rel_time.is_empty() {
-                top_row = top_row.child(
+                meta_left = meta_left.child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(11.5))
-                        .line_height(px(16.0))
+                        .text_size(px(11.0))
+                        .line_height(px(14.0))
                         .text_color(if selected {
                             p.text_secondary
                         } else {
@@ -3062,7 +3165,41 @@ impl AgentDeskView {
                 );
             }
 
-            // Row 2 (optional): active task summary line matching session activity row.
+            meta_left = meta_left.child(compact_status_pill(
+                feature_status_label(view.progress.status),
+                tone,
+                p,
+            ));
+
+            if view.progress.total_tasks > 0 {
+                meta_left = meta_left.child(task_progress_indicator(
+                    view.progress.done_tasks,
+                    view.progress.total_tasks,
+                    view.progress.percent,
+                    p,
+                ));
+            }
+
+            let meta_row = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .w_full()
+                .child(meta_left)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .child(agent_logo(
+                            &view.feature.default_agent,
+                            p.text_secondary,
+                            px(12.5),
+                        )),
+                );
+
+            // Row 4 (optional): active task summary line when running.
             let current_task_line = view
                 .progress
                 .current_task_title
@@ -3101,93 +3238,13 @@ impl AgentDeskView {
                         )
                 });
 
-            // Row 3: meta row matching session card (agent logo + project chip on left; progress + status pill on right).
-            let mut meta_left = div()
-                .flex_1()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .child(agent_logo(
-                            &view.feature.default_agent,
-                            p.text_secondary,
-                            px(13.0),
-                        )),
-                );
-
-            let proj = view.feature.project_name.trim();
-            if ui.selected_project_name.is_none() && !proj.is_empty() {
-                let proj_icon = project_icon_name(&self.state.project_appearance, proj);
-                let (p_bg, p_border, p_ink, p_dot) =
-                    match project_color_name(&self.state.project_appearance, proj) {
-                        Some(c) => {
-                            let tok = label_color_tokens(c, mode);
-                            (tok.bg, tok.border, tok.ink, tok.dot)
-                        }
-                        None => (
-                            p.bg_raised,
-                            p.border_hairline,
-                            p.text_secondary,
-                            p.text_muted,
-                        ),
-                    };
-                meta_left = meta_left.child(
-                    div()
-                        .flex_shrink_0()
-                        .max_w(px(132.0))
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(p_border)
-                        .bg(p_bg)
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(icon(proj_icon, p_dot, px(11.0)).flex_shrink_0())
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(10.0))
-                                .text_color(p_ink)
-                                .child(proj.to_string()),
-                        ),
-                );
-            }
-
-            let meta_trailing = div()
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .flex_shrink_0()
-                .child(compact_status_pill(
-                    feature_status_label(view.progress.status),
-                    tone,
-                    p,
-                ));
-
-            let meta_row = div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .w_full()
-                .child(meta_left)
-                .child(meta_trailing);
-
-            let mut card = div()
+            let card = div()
                 .id(gpui::ElementId::Name(format!("feat-card-{fid}").into()))
                 .relative()
                 .overflow_hidden()
                 .w_full()
-                .px(px(14.0))
-                .py(px(12.0))
+                .px(px(12.0))
+                .py(px(10.0))
                 .border_b_1()
                 .border_color(p.border_hairline)
                 .bg(card_bg)
@@ -3216,20 +3273,10 @@ impl AgentDeskView {
                     this.refresh_selected_feature_meta(cx);
                     cx.notify();
                 }))
-                .child(top_row)
-                .when_some(current_task_line, |el, line| el.child(line))
-                .child(meta_row);
-
-            if view.progress.total_tasks > 0 {
-                card = card.child(div().pt(px(2.0)).w_full().flex().items_center().child(
-                    task_progress_indicator(
-                        view.progress.done_tasks,
-                        view.progress.total_tasks,
-                        view.progress.percent,
-                        p,
-                    ),
-                ));
-            }
+                .when_some(project_row, |el, row| el.child(row))
+                .child(title_row)
+                .child(meta_row)
+                .when_some(current_task_line, |el, line| el.child(line));
 
             list = list.child(card);
         }
@@ -3782,57 +3829,61 @@ impl AgentDeskView {
                     .border_b_1()
                     .border_color(p.border_hairline)
                     .flex()
-                    .flex_col()
-                    .gap(px(8.0))
+                    .flex_wrap()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(10.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.0))
                             .flex()
-                            .flex_wrap()
-                            .items_start()
-                            .justify_between()
-                            .gap(px(10.0))
+                            .flex_col()
+                            .gap(px(5.0))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
+                                    .items_center()
+                                    .gap(px(8.0))
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(16.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(p.text_primary)
-                                                    .child(feature.title.clone()),
-                                            )
-                                            .child(status_badge(
-                                                feature_status_label(progress.status),
-                                                tone,
-                                                p,
-                                            )),
+                                            .text_size(px(16.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child(feature.title.clone()),
                                     )
-                                    .child(
-                                        div().text_size(px(11.5)).text_color(p.text_muted).child(
-                                            format!(
-                                                "{} · {} tasks",
-                                                feature.project_name,
-                                                format_progress_summary(
-                                                    progress.done_tasks,
-                                                    progress.total_tasks,
-                                                    progress.percent
-                                                )
-                                            ),
-                                        ),
-                                    ),
+                                    .child(status_badge(
+                                        feature_status_label(progress.status),
+                                        tone,
+                                        p,
+                                    )),
                             )
-                            .child(header_actions),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_muted)
+                                    .child(feature.project_name.clone())
+                                    .child("·")
+                                    .child(div().w(px(110.0)).flex_shrink_0().child(progress_bar(
+                                        progress.percent,
+                                        tone,
+                                        p,
+                                    )))
+                                    .child(format!(
+                                        "{} tasks",
+                                        format_progress_summary(
+                                            progress.done_tasks,
+                                            progress.total_tasks,
+                                            progress.percent
+                                        )
+                                    )),
+                            ),
                     )
-                    .child(progress_bar(progress.percent, tone, p)),
+                    .child(header_actions),
             )
             .when(!feature.plan_error.trim().is_empty(), |el| {
                 el.child(
@@ -4353,21 +4404,25 @@ impl AgentDeskView {
                     ),
             );
 
-        // Row 3: Fallback agents chips
-        let mut fallback_row = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
-            div()
-                .text_size(px(11.0))
-                .text_color(p.text_muted)
-                .child("Fallback agents:"),
-        );
+        // Row 2: Fallback agents badges (with agent logos)
+        let fallback_count = policy.fallback_agents.len();
+        let mut fallback_chips = div().flex().flex_wrap().items_center().gap(px(6.0));
         for (idx, agent) in INTEGRATED_CODING_AGENTS.iter().enumerate() {
             let active = policy.fallback_agents.contains(agent);
             let next_agent = agent.clone();
-            fallback_row = fallback_row.child(
-                segment_chip(
+            let logo_color = if active {
+                p.accent_primary
+            } else {
+                p.text_secondary
+            };
+            fallback_chips = fallback_chips.child(
+                policy_toggle_badge(
                     gpui::ElementId::named_usize("feat-policy-fallback", idx),
                     agent.display_name(),
+                    Some(agent_logo(agent, logo_color, px(11.5)).into_any_element()),
+                    false,
                     active,
+                    busy,
                     p,
                 )
                 .when(!busy, |el| {
@@ -4381,16 +4436,40 @@ impl AgentDeskView {
                 }),
             );
         }
+        let fallback_label = if fallback_count > 0 {
+            format!("Fallback agents ({fallback_count})")
+        } else {
+            "Fallback agents".to_string()
+        };
+        let fallback_row = div()
+            .pt(px(8.0))
+            .border_t_1()
+            .border_color(p.border_hairline)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_muted)
+                    .child(fallback_label),
+            )
+            .child(fallback_chips);
 
-        // Row 4: Evaluate commands (presets + any custom persisted commands)
-        let mut cmd_list = div().flex().flex_wrap().items_center().gap(px(5.0));
+        // Row 3: Evaluate commands badges (presets + custom persisted commands)
+        let eval_count = policy.evaluate_commands.len();
+        let mut cmd_list = div().flex().flex_wrap().items_center().gap(px(6.0));
         for (idx, preset) in EVALUATE_COMMAND_PRESETS.iter().enumerate() {
             let active = policy.evaluate_commands.iter().any(|c| c.trim() == *preset);
             cmd_list = cmd_list.child(
-                segment_chip(
+                policy_toggle_badge(
                     gpui::ElementId::named_usize("feat-policy-eval-preset", idx),
                     *preset,
+                    None,
+                    true,
                     active,
+                    busy,
                     p,
                 )
                 .when(!busy, |el| {
@@ -4413,11 +4492,12 @@ impl AgentDeskView {
             }
             let cmd_remove = custom.clone();
             cmd_list = cmd_list.child(
-                compact_button(
+                policy_toggle_badge(
                     gpui::ElementId::named_usize("feat-policy-eval-custom", idx),
                     format!("{custom} ×"),
-                    false,
-                    false,
+                    None,
+                    true,
+                    true,
                     busy,
                     p,
                 )
@@ -4432,11 +4512,16 @@ impl AgentDeskView {
                 }),
             );
         }
+        let eval_label = if eval_count > 0 {
+            format!("Evaluate commands ({eval_count})")
+        } else {
+            "Evaluate commands".to_string()
+        };
 
         panel = panel
             .child(
                 div()
-                    .pt(px(6.0))
+                    .pt(px(8.0))
                     .border_t_1()
                     .border_color(p.border_hairline)
                     .flex()
@@ -4445,20 +4530,24 @@ impl AgentDeskView {
                     .gap(px(10.0))
                     .child(autonomy_group)
                     .child(failure_group)
-                    .child(concurrency_ctrl),
+                    .child(concurrency_ctrl)
+                    .child(toggles_row),
             )
-            .child(toggles_row)
             .child(fallback_row)
             .child(
                 div()
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(p.border_hairline)
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .child(
                         div()
                             .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_muted)
-                            .child("Evaluate commands (click to toggle):"),
+                            .child(eval_label),
                     )
                     .child(cmd_list),
             );
@@ -5206,6 +5295,22 @@ impl AgentDeskView {
                                 )
                                 .child(
                                     segment_chip(
+                                        "feat-tasks-mode-board",
+                                        "Board",
+                                        self.state.features.tasks_view_mode
+                                            == FeatureTasksViewMode::Board,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.state.features.tasks_view_mode =
+                                                FeatureTasksViewMode::Board;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    segment_chip(
                                         "feat-tasks-mode-graph",
                                         "Graph",
                                         self.state.features.tasks_view_mode
@@ -5284,8 +5389,22 @@ impl AgentDeskView {
             return section;
         }
 
+        let is_board_view = !feature.tasks.is_empty()
+            && self.state.features.tasks_view_mode == FeatureTasksViewMode::Board;
         let checkpoint_task_id = active_checkpoint_review_task_id(view);
         let waves = group_tasks_into_waves(&feature.tasks);
+
+        if is_board_view {
+            return section.child(self.render_kanban_board(
+                feature,
+                &waves,
+                checkpoint_task_id,
+                busy,
+                is_run_busy,
+                p,
+                cx,
+            ));
+        }
 
         for wave in waves {
             let header_tone = if wave.is_parallel_running {
@@ -5598,6 +5717,803 @@ impl AgentDeskView {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn render_task_action_menu(
+        &self,
+        feature: &agent_desk_core::feature::Feature,
+        task: &FeatureTask,
+        locked: bool,
+        is_run_busy: bool,
+        is_checkpoint_task: bool,
+        has_session: bool,
+        p: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let fid = feature.id.clone();
+        let tid = task.id.clone();
+        let mut menu = div()
+            .id(gpui::ElementId::Name(
+                format!("feat-task-menu-popover-{tid}").into(),
+            ))
+            .occlude()
+            .absolute()
+            .top(px(30.0))
+            .right(px(0.0))
+            .w(px(216.0))
+            .p(px(4.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(ui_kit::popover_menu_bg(p))
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation());
+
+        let edit_fid = fid.clone();
+        let edit_task = task.clone();
+        menu = menu.child(
+            task_menu_item(
+                gpui::ElementId::Name(format!("feat-task-menu-edit-{tid}").into()),
+                "Edit task",
+                IconName::Pencil,
+                false,
+                locked,
+                p,
+            )
+            .when(!locked, |el| {
+                el.on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_task_editor_for_edit(edit_fid.clone(), &edit_task, cx);
+                }))
+            }),
+        );
+
+        if feature.tasks.len() > 1 {
+            let deps_tid = tid.clone();
+            menu = menu.child(
+                task_menu_item(
+                    gpui::ElementId::Name(format!("feat-task-menu-deps-{tid}").into()),
+                    "Edit dependencies (DAG)",
+                    IconName::GitBranch,
+                    false,
+                    locked,
+                    p,
+                )
+                .when(!locked, |el| {
+                    el.on_click(cx.listener(move |this, _, _, cx| {
+                        this.state
+                            .features
+                            .toggle_menu(FeatureMenuState::TaskDepsPicker(deps_tid.clone()));
+                        cx.notify();
+                    }))
+                }),
+            );
+        }
+
+        if feature.confirmed {
+            let run_disabled = !can_run_task_row(locked, is_run_busy, task.status);
+            let run_fid = fid.clone();
+            let run_tid = tid.clone();
+            let run_label = if has_session {
+                "Retry in same session"
+            } else {
+                "Run task"
+            };
+            menu = menu.child(
+                task_menu_item(
+                    gpui::ElementId::Name(format!("feat-task-menu-run-{tid}").into()),
+                    run_label,
+                    IconName::RotateCcw,
+                    false,
+                    run_disabled,
+                    p,
+                )
+                .when(!run_disabled, |el| {
+                    el.on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.features.close_menu();
+                        let id = run_fid.clone();
+                        let t = run_tid.clone();
+                        this.run_feature_manager_action(
+                            move |fm, now_ms| {
+                                fm.run_task(&id, &t, None, now_ms)
+                                    .map(|v| Some(v.feature.id))
+                            },
+                            |_, _, _| {},
+                            cx,
+                        );
+                    }))
+                }),
+            );
+
+            if has_session {
+                let sid_diff = task.latest_session_id.clone();
+                menu = menu.child(
+                    task_menu_item(
+                        gpui::ElementId::Name(format!("feat-task-menu-diff-{tid}").into()),
+                        "View diff",
+                        IconName::FileDiff,
+                        false,
+                        false,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.state.features.close_menu();
+                        this.handle_open_feature_session(&sid_diff, true, window, cx);
+                    })),
+                );
+            }
+
+            let status_disabled = !can_edit_task_status_row(locked, is_checkpoint_task);
+            menu = menu.child(ui_kit::menu_divider(p));
+            for (label, target, ic) in [
+                ("Mark done", FeatureTaskStatus::Done, IconName::CheckCircle),
+                ("Reopen", FeatureTaskStatus::Reopen, IconName::RotateCcw),
+                ("Move to todo", FeatureTaskStatus::Todo, IconName::CircleDot),
+            ] {
+                if task.status == target {
+                    continue;
+                }
+                let st_fid = fid.clone();
+                let st_tid = tid.clone();
+                menu = menu.child(
+                    task_menu_item(
+                        gpui::ElementId::Name(
+                            format!("feat-task-menu-status-{label}-{tid}").into(),
+                        ),
+                        label,
+                        ic,
+                        false,
+                        status_disabled,
+                        p,
+                    )
+                    .when(!status_disabled, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.features.close_menu();
+                            let id = st_fid.clone();
+                            let t = st_tid.clone();
+                            this.run_feature_manager_action(
+                                move |fm, now_ms| {
+                                    fm.update_task(
+                                        &id,
+                                        &t,
+                                        UpdateTaskInput {
+                                            status: Some(target),
+                                            ..Default::default()
+                                        },
+                                        now_ms,
+                                    )
+                                    .map(|v| Some(v.feature.id))
+                                },
+                                |_, _, _| {},
+                                cx,
+                            );
+                        }))
+                    }),
+                );
+            }
+        }
+
+        let del_fid = fid;
+        let del_tid = tid.clone();
+        menu.child(ui_kit::menu_divider(p)).child(
+            task_menu_item(
+                gpui::ElementId::Name(format!("feat-task-menu-del-{tid}").into()),
+                "Delete task",
+                IconName::Trash,
+                true,
+                locked,
+                p,
+            )
+            .when(!locked, |el| {
+                el.on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.features.close_menu();
+                    let id = del_fid.clone();
+                    let t = del_tid.clone();
+                    this.run_feature_manager_action(
+                        move |fm, now_ms| {
+                            fm.delete_task(&id, &t, now_ms).map(|v| Some(v.feature.id))
+                        },
+                        |_, _, _| {},
+                        cx,
+                    );
+                }))
+            }),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_kanban_board(
+        &self,
+        feature: &agent_desk_core::feature::Feature,
+        waves: &[crate::feature_state::FeatureWaveGroup],
+        checkpoint_task_id: Option<&str>,
+        busy: bool,
+        is_run_busy: bool,
+        p: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let groups = group_tasks_into_kanban(&feature.tasks, waves);
+        let mut board = div()
+            .id("feat-kanban-board")
+            .w_full()
+            .overflow_x_scroll()
+            .flex()
+            .items_start()
+            .gap(px(10.0))
+            .pb(px(4.0));
+
+        for group in groups {
+            let dot_color = match group.column {
+                KanbanColumn::Todo => p.text_muted,
+                KanbanColumn::Doing => p.accent_primary,
+                KanbanColumn::Review => p.accent_amber,
+                KanbanColumn::Done => p.status_positive_ink,
+            };
+            let failed_in_col = group
+                .tasks
+                .iter()
+                .filter(|t| {
+                    feature
+                        .tasks
+                        .get(t.task_index)
+                        .is_some_and(|task| task.status == FeatureTaskStatus::Failed)
+                })
+                .count();
+
+            let mut col = div()
+                .flex_1()
+                .min_w(px(210.0))
+                .p(px(8.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(match group.column {
+                    KanbanColumn::Review if failed_in_col > 0 => p.status_negative_border,
+                    KanbanColumn::Doing if !group.tasks.is_empty() => p.accent_primary,
+                    _ => p.border_hairline,
+                })
+                .bg(p.bg_raised)
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .px(px(2.0))
+                        .pb(px(2.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .rounded_full()
+                                        .bg(dot_color)
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(group.column.label()),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .h(px(17.0))
+                                        .rounded_full()
+                                        .bg(p.bg_card)
+                                        .border_1()
+                                        .border_color(p.border_hairline)
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(10.0))
+                                        .font_family("Menlo")
+                                        .text_color(p.text_secondary)
+                                        .child(group.tasks.len().to_string()),
+                                ),
+                        )
+                        .when(failed_in_col > 0, |el| {
+                            el.child(status_badge(
+                                format!("{failed_in_col} failed"),
+                                FeatureTone::Negative,
+                                p,
+                            ))
+                        }),
+                );
+
+            if group.tasks.is_empty() {
+                col = col.child(
+                    div()
+                        .py(px(16.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(p.border_hairline)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .text_color(p.text_muted)
+                        .child("Empty"),
+                );
+            } else {
+                for task_ref in &group.tasks {
+                    let Some(task) = feature.tasks.get(task_ref.task_index) else {
+                        continue;
+                    };
+                    let is_checkpoint_task = checkpoint_task_id == Some(task.id.as_str());
+                    col = col.child(self.render_kanban_card(
+                        feature,
+                        task,
+                        task_ref,
+                        busy,
+                        is_run_busy,
+                        is_checkpoint_task,
+                        p,
+                        cx,
+                    ));
+                }
+            }
+
+            board = board.child(col);
+        }
+
+        div().w_full().child(board)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_kanban_card(
+        &self,
+        feature: &agent_desk_core::feature::Feature,
+        task: &FeatureTask,
+        task_ref: &KanbanTaskRef,
+        busy: bool,
+        is_run_busy: bool,
+        is_checkpoint_task: bool,
+        p: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let fid = feature.id.clone();
+        let tid = task.id.clone();
+        let is_doing = task.status == FeatureTaskStatus::Doing;
+        let is_done = task.status == FeatureTaskStatus::Done;
+        let is_failed = task.status == FeatureTaskStatus::Failed;
+        let locked = busy || is_doing;
+        let has_session = !task.latest_session_id.trim().is_empty();
+        let menu_open = self.state.features.open_menu == FeatureMenuState::TaskActions(tid.clone());
+        let deps_menu_open =
+            self.state.features.open_menu == FeatureMenuState::TaskDepsPicker(tid.clone());
+        let expanded = self.state.features.is_kanban_task_expanded(&tid);
+        let effective_agent = task.agent_type.as_ref().unwrap_or(&feature.default_agent);
+        let worktree_branch = task.worktree_branch.trim();
+        let has_details = !task.description.trim().is_empty()
+            || !task.last_error.trim().is_empty()
+            || !task_ref.dependency_labels.is_empty()
+            || !worktree_branch.is_empty();
+
+        // Compact header: #01 · W1 · deps count · optional sub-status tag · `⋯` popover.
+        let mut header_left = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .min_w(px(0.0))
+            .child(
+                div()
+                    .px(px(5.0))
+                    .h(px(17.0))
+                    .rounded(px(4.0))
+                    .bg(p.bg_raised)
+                    .flex()
+                    .items_center()
+                    .text_size(px(9.5))
+                    .font_family("Menlo")
+                    .text_color(p.text_muted)
+                    .child(format!("{:02}", task_ref.task_index.saturating_add(1))),
+            )
+            .child(
+                div()
+                    .px(px(5.0))
+                    .h(px(17.0))
+                    .rounded(px(4.0))
+                    .bg(p.bg_raised)
+                    .flex()
+                    .items_center()
+                    .text_size(px(9.5))
+                    .font_family("Menlo")
+                    .text_color(p.text_secondary)
+                    .child(format!("W{}", task_ref.wave_number)),
+            );
+
+        if !task_ref.dependency_labels.is_empty() {
+            header_left = header_left.child(
+                div()
+                    .text_size(px(9.5))
+                    .font_family("Menlo")
+                    .text_color(p.text_muted)
+                    .child(format!("↳{}", task_ref.dependency_labels.len())),
+            );
+        }
+
+        match task.status {
+            FeatureTaskStatus::Failed => {
+                header_left = header_left.child(status_badge("Failed", FeatureTone::Negative, p));
+            }
+            FeatureTaskStatus::Reopen => {
+                header_left = header_left.child(status_badge("Reopen", FeatureTone::Amber, p));
+            }
+            FeatureTaskStatus::Draft => {
+                header_left = header_left.child(status_badge("Draft", FeatureTone::Neutral, p));
+            }
+            _ => {}
+        }
+
+        let menu_tid = tid.clone();
+        let mut more_anchor = div().relative().flex_shrink_0().child(
+            ui_kit::icon_button(
+                gpui::ElementId::Name(format!("feat-kb-more-{tid}").into()),
+                IconName::MoreHorizontal,
+                px(22.0),
+                px(13.0),
+                menu_open,
+                p,
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.state
+                    .features
+                    .toggle_menu(FeatureMenuState::TaskActions(menu_tid.clone()));
+                cx.notify();
+            })),
+        );
+        if menu_open {
+            let menu = self.render_task_action_menu(
+                feature,
+                task,
+                locked,
+                is_run_busy,
+                is_checkpoint_task,
+                has_session,
+                p,
+                cx,
+            );
+            more_anchor = more_anchor.child(deferred(menu));
+        }
+
+        // Primary contextual footer action.
+        let mut footer_action = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+        if feature.confirmed {
+            match task.status {
+                FeatureTaskStatus::Failed | FeatureTaskStatus::Reopen | FeatureTaskStatus::Todo => {
+                    let run_disabled = !can_run_task_row(locked, is_run_busy, task.status);
+                    let run_fid = fid.clone();
+                    let run_tid = tid.clone();
+                    let run_label = if is_failed || task.status == FeatureTaskStatus::Reopen {
+                        "Retry"
+                    } else {
+                        "Run"
+                    };
+                    footer_action = footer_action.child(
+                        compact_button(
+                            gpui::ElementId::Name(format!("feat-kb-run-{tid}").into()),
+                            run_label,
+                            true,
+                            false,
+                            run_disabled,
+                            p,
+                        )
+                        .when(!run_disabled, |btn| {
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                let id = run_fid.clone();
+                                let t = run_tid.clone();
+                                this.run_feature_manager_action(
+                                    move |fm, now_ms| {
+                                        fm.run_task(&id, &t, None, now_ms)
+                                            .map(|v| Some(v.feature.id))
+                                    },
+                                    |_, _, _| {},
+                                    cx,
+                                );
+                            }))
+                        }),
+                    );
+                }
+                FeatureTaskStatus::Review if !is_checkpoint_task => {
+                    let done_disabled = !can_edit_task_status_row(locked, is_checkpoint_task);
+                    let done_fid = fid.clone();
+                    let done_tid = tid.clone();
+                    footer_action = footer_action.child(
+                        compact_button(
+                            gpui::ElementId::Name(format!("feat-kb-done-{tid}").into()),
+                            "Done",
+                            true,
+                            false,
+                            done_disabled,
+                            p,
+                        )
+                        .when(!done_disabled, |btn| {
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                let id = done_fid.clone();
+                                let t = done_tid.clone();
+                                this.run_feature_manager_action(
+                                    move |fm, now_ms| {
+                                        fm.update_task(
+                                            &id,
+                                            &t,
+                                            UpdateTaskInput {
+                                                status: Some(FeatureTaskStatus::Done),
+                                                ..Default::default()
+                                            },
+                                            now_ms,
+                                        )
+                                        .map(|v| Some(v.feature.id))
+                                    },
+                                    |_, _, _| {},
+                                    cx,
+                                );
+                            }))
+                        }),
+                    );
+                }
+                _ => {}
+            }
+            if has_session {
+                let sid_chat = task.latest_session_id.clone();
+                footer_action = footer_action.child(
+                    compact_button(
+                        gpui::ElementId::Name(format!("feat-kb-chat-{tid}").into()),
+                        "Chat",
+                        false,
+                        false,
+                        false,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.handle_open_feature_session(&sid_chat, false, window, cx);
+                    })),
+                );
+            }
+        }
+
+        let toggle_tid = tid.clone();
+        let title_el = div()
+            .id(gpui::ElementId::Name(format!("feat-kb-title-{tid}").into()))
+            .text_size(px(12.0))
+            .line_height(px(16.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if is_done {
+                p.text_secondary
+            } else {
+                p.text_primary
+            })
+            .when(has_details, |el| el.cursor_pointer())
+            .when(has_details, |el| {
+                el.on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.features.toggle_kanban_task_expanded(&toggle_tid);
+                    cx.notify();
+                }))
+            })
+            .child(task.title.clone());
+
+        let mut card = div()
+            .p(px(9.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(if menu_open {
+                p.accent_primary
+            } else if is_failed {
+                p.status_negative_border
+            } else if task.status == FeatureTaskStatus::Review {
+                p.accent_amber_border
+            } else if is_doing {
+                p.accent_primary
+            } else {
+                p.border_hairline
+            })
+            .bg(p.bg_card)
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.0))
+                    .child(header_left)
+                    .child(more_anchor),
+            )
+            .child(title_el);
+
+        if is_failed && !expanded && !task.last_error.trim().is_empty() {
+            card = card.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .bg(p.status_negative_surface)
+                    .border_1()
+                    .border_color(p.status_negative_border)
+                    .text_size(px(10.5))
+                    .text_color(p.status_negative_ink)
+                    .truncate()
+                    .child(task.last_error.clone()),
+            );
+        }
+
+        if expanded {
+            let mut details = div()
+                .pt(px(6.0))
+                .border_t_1()
+                .border_color(p.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(px(6.0));
+            if !task_ref.dependency_labels.is_empty() {
+                let mut dep_row = div().flex().flex_wrap().items_center().gap(px(4.0)).child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(p.text_muted)
+                        .child("depends_on:"),
+                );
+                for lbl in &task_ref.dependency_labels {
+                    dep_row = dep_row.child(status_badge(lbl.clone(), FeatureTone::Neutral, p));
+                }
+                details = details.child(dep_row);
+            }
+            if !worktree_branch.is_empty() {
+                details = details.child(status_badge(
+                    worktree_branch.to_string(),
+                    if is_doing {
+                        FeatureTone::Positive
+                    } else {
+                        FeatureTone::Neutral
+                    },
+                    p,
+                ));
+            }
+            if !task.description.trim().is_empty() {
+                details = details.child(render_markdown_compact(
+                    &task.description,
+                    &format!("feat-kb-desc-{tid}"),
+                    p,
+                    p.text_secondary,
+                ));
+            }
+            if !task.last_error.trim().is_empty() {
+                details = details.child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(5.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(p.status_negative_border)
+                        .bg(p.status_negative_surface)
+                        .text_size(px(10.5))
+                        .text_color(p.status_negative_ink)
+                        .child(task.last_error.clone()),
+                );
+            }
+            card = card.child(details);
+        }
+
+        if deps_menu_open {
+            let deps_panel = div()
+                .w_full()
+                .p(px(7.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(p.border_strong)
+                .bg(ui_kit::popover_menu_bg(p))
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child("Dependencies"),
+                        )
+                        .child(
+                            compact_button(
+                                gpui::ElementId::Name(format!("feat-kb-deps-close-{tid}").into()),
+                                "Done",
+                                false,
+                                false,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.features.close_menu();
+                                cx.notify();
+                            })),
+                        ),
+                );
+            let mut chips = div().flex().flex_wrap().items_center().gap(px(4.0));
+            for (other_idx, other) in feature.tasks.iter().enumerate() {
+                if other.id == task.id {
+                    continue;
+                }
+                let is_dep = task.depends_on.iter().any(|d| d.trim() == other.id.trim());
+                let next_deps = toggle_task_dependency(&task.depends_on, &task.id, &other.id);
+                let upd_fid = fid.clone();
+                let upd_tid = tid.clone();
+                let upd_fallbacks = task.fallback_agents.clone();
+                chips = chips.child(
+                    segment_chip(
+                        gpui::ElementId::Name(format!("feat-kb-dep-{tid}-{}", other.id).into()),
+                        format!("#{:02}", other_idx.saturating_add(1)),
+                        is_dep,
+                        p,
+                    )
+                    .when(!locked, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.handle_update_task_dag(
+                                upd_fid.clone(),
+                                upd_tid.clone(),
+                                next_deps.clone(),
+                                upd_fallbacks.clone(),
+                                cx,
+                            );
+                        }))
+                    }),
+                );
+            }
+            card = card.child(deps_panel.child(chips));
+        }
+
+        card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .min_w(px(0.0))
+                        .text_size(px(10.5))
+                        .text_color(if task.agent_type.is_some() {
+                            p.accent_primary
+                        } else {
+                            p.text_muted
+                        })
+                        .child(agent_logo(
+                            effective_agent,
+                            if task.agent_type.is_some() {
+                                p.accent_primary
+                            } else {
+                                p.text_muted
+                            },
+                            px(11.0),
+                        ))
+                        .child(
+                            div()
+                                .truncate()
+                                .child(effective_agent.display_name().to_string()),
+                        ),
+                )
+                .child(footer_action),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_task_row(
         &self,
         feature: &agent_desk_core::feature::Feature,
@@ -5808,199 +6724,16 @@ impl AgentDeskView {
         );
 
         if menu_open {
-            let mut menu = div()
-                .id(gpui::ElementId::Name(
-                    format!("feat-task-menu-popover-{tid}").into(),
-                ))
-                .occlude()
-                .absolute()
-                .top(px(30.0))
-                .right(px(0.0))
-                .w(px(216.0))
-                .p(px(4.0))
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(p.border_strong)
-                .bg(ui_kit::popover_menu_bg(p))
-                .shadow_md()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(|_, _, cx| cx.stop_propagation());
-
-            let edit_fid = fid.clone();
-            let edit_task = task.clone();
-            menu = menu.child(
-                task_menu_item(
-                    gpui::ElementId::Name(format!("feat-task-menu-edit-{tid}").into()),
-                    "Edit task",
-                    IconName::Pencil,
-                    false,
-                    locked,
-                    p,
-                )
-                .when(!locked, |el| {
-                    el.on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_task_editor_for_edit(edit_fid.clone(), &edit_task, cx);
-                    }))
-                }),
+            let menu = self.render_task_action_menu(
+                feature,
+                task,
+                locked,
+                is_run_busy,
+                is_checkpoint_task,
+                has_session,
+                p,
+                cx,
             );
-
-            if feature.tasks.len() > 1 {
-                let deps_tid = tid.clone();
-                menu = menu.child(
-                    task_menu_item(
-                        gpui::ElementId::Name(format!("feat-task-menu-deps-{tid}").into()),
-                        "Edit dependencies (DAG)",
-                        IconName::GitBranch,
-                        false,
-                        locked,
-                        p,
-                    )
-                    .when(!locked, |el| {
-                        el.on_click(cx.listener(move |this, _, _, cx| {
-                            this.state
-                                .features
-                                .toggle_menu(FeatureMenuState::TaskDepsPicker(deps_tid.clone()));
-                            cx.notify();
-                        }))
-                    }),
-                );
-            }
-
-            if feature.confirmed {
-                let run_disabled = !can_run_task_row(locked, is_run_busy, task.status);
-                let run_fid = fid.clone();
-                let run_tid = tid.clone();
-                let run_label = if has_session {
-                    "Retry in same session"
-                } else {
-                    "Run task"
-                };
-                menu = menu.child(
-                    task_menu_item(
-                        gpui::ElementId::Name(format!("feat-task-menu-run-{tid}").into()),
-                        run_label,
-                        IconName::RotateCcw,
-                        false,
-                        run_disabled,
-                        p,
-                    )
-                    .when(!run_disabled, |el| {
-                        el.on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.features.close_menu();
-                            let id = run_fid.clone();
-                            let t = run_tid.clone();
-                            this.run_feature_manager_action(
-                                move |fm, now_ms| {
-                                    fm.run_task(&id, &t, None, now_ms)
-                                        .map(|v| Some(v.feature.id))
-                                },
-                                |_, _, _| {},
-                                cx,
-                            );
-                        }))
-                    }),
-                );
-
-                if has_session {
-                    let sid_diff = task.latest_session_id.clone();
-                    menu = menu.child(
-                        task_menu_item(
-                            gpui::ElementId::Name(format!("feat-task-menu-diff-{tid}").into()),
-                            "View diff",
-                            IconName::FileDiff,
-                            false,
-                            false,
-                            p,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.state.features.close_menu();
-                                this.handle_open_feature_session(&sid_diff, true, window, cx);
-                            },
-                        )),
-                    );
-                }
-
-                let status_disabled = !can_edit_task_status_row(locked, is_checkpoint_task);
-                menu = menu.child(ui_kit::menu_divider(p));
-                for (label, target, ic) in [
-                    ("Mark done", FeatureTaskStatus::Done, IconName::CheckCircle),
-                    ("Reopen", FeatureTaskStatus::Reopen, IconName::RotateCcw),
-                    ("Move to todo", FeatureTaskStatus::Todo, IconName::CircleDot),
-                ] {
-                    if task.status == target {
-                        continue;
-                    }
-                    let st_fid = fid.clone();
-                    let st_tid = tid.clone();
-                    menu = menu.child(
-                        task_menu_item(
-                            gpui::ElementId::Name(
-                                format!("feat-task-menu-status-{label}-{tid}").into(),
-                            ),
-                            label,
-                            ic,
-                            false,
-                            status_disabled,
-                            p,
-                        )
-                        .when(!status_disabled, |el| {
-                            el.on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.features.close_menu();
-                                let id = st_fid.clone();
-                                let t = st_tid.clone();
-                                this.run_feature_manager_action(
-                                    move |fm, now_ms| {
-                                        fm.update_task(
-                                            &id,
-                                            &t,
-                                            UpdateTaskInput {
-                                                status: Some(target),
-                                                ..Default::default()
-                                            },
-                                            now_ms,
-                                        )
-                                        .map(|v| Some(v.feature.id))
-                                    },
-                                    |_, _, _| {},
-                                    cx,
-                                );
-                            }))
-                        }),
-                    );
-                }
-            }
-
-            let del_fid = fid.clone();
-            let del_tid = tid.clone();
-            menu = menu.child(ui_kit::menu_divider(p)).child(
-                task_menu_item(
-                    gpui::ElementId::Name(format!("feat-task-menu-del-{tid}").into()),
-                    "Delete task",
-                    IconName::Trash,
-                    true,
-                    locked,
-                    p,
-                )
-                .when(!locked, |el| {
-                    el.on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.features.close_menu();
-                        let id = del_fid.clone();
-                        let t = del_tid.clone();
-                        this.run_feature_manager_action(
-                            move |fm, now_ms| {
-                                fm.delete_task(&id, &t, now_ms).map(|v| Some(v.feature.id))
-                            },
-                            |_, _, _| {},
-                            cx,
-                        );
-                    }))
-                }),
-            );
-
             more_anchor = more_anchor.child(deferred(menu));
         }
 
