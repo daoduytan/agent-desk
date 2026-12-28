@@ -51,7 +51,16 @@ import {
   type MCPTestResult,
   type MCPTransport,
   type ManagedSkillOverlay,
+  type MarkAllNotificationsReadResponse,
+  type MarkNotificationReadResponse,
   type MessagesResponse,
+  type ClearNotificationsResponse,
+  type DeleteNotificationResponse,
+  type NotificationCategory,
+  type NotificationKind,
+  type NotificationPreferencesPatch,
+  type NotificationPreferencesResponse,
+  type NotificationsListResponse,
   type OkResponse,
   type PRCherryPickInput,
   type PRCherryPickResult,
@@ -2173,6 +2182,98 @@ export function decideFeatureCheckpoint(
     {
       method: "POST",
       body: JSON.stringify(input),
+    }
+  );
+}
+
+// --- Notification Center REST API ---
+
+export interface GetNotificationsParams {
+  unread?: boolean;
+  category?: NotificationCategory | "all";
+  kind?: NotificationKind;
+  limit?: number;
+  beforeCreatedAtMs?: number;
+  beforeId?: string;
+}
+
+export function getNotifications(
+  params: GetNotificationsParams = {}
+): Promise<NotificationsListResponse> {
+  const qs = new URLSearchParams();
+  if (params.unread !== undefined) {
+    qs.set("unread", params.unread ? "true" : "false");
+  }
+  if (params.category && params.category !== "all") {
+    qs.set("category", params.category);
+  }
+  if (params.kind) {
+    qs.set("kind", params.kind);
+  }
+  if (params.limit !== undefined && Number.isFinite(params.limit)) {
+    qs.set("limit", String(params.limit));
+  }
+  if (
+    params.beforeCreatedAtMs !== undefined &&
+    Number.isFinite(params.beforeCreatedAtMs)
+  ) {
+    qs.set("beforeCreatedAtMs", String(params.beforeCreatedAtMs));
+  }
+  const beforeId = params.beforeId?.trim();
+  if (beforeId) {
+    qs.set("beforeId", beforeId);
+  }
+  const query = qs.toString();
+  return requestJson<NotificationsListResponse>(
+    query ? `/api/notifications?${query}` : "/api/notifications"
+  );
+}
+
+export function markNotificationRead(
+  id: string
+): Promise<MarkNotificationReadResponse> {
+  return requestJson<MarkNotificationReadResponse>(
+    `/api/notifications/${encodeURIComponent(id)}/read`,
+    { method: "POST" }
+  );
+}
+
+export function markAllNotificationsRead(): Promise<MarkAllNotificationsReadResponse> {
+  return requestJson<MarkAllNotificationsReadResponse>(
+    "/api/notifications/read-all",
+    { method: "POST" }
+  );
+}
+
+export function deleteNotification(
+  id: string
+): Promise<DeleteNotificationResponse> {
+  return requestJson<DeleteNotificationResponse>(
+    `/api/notifications/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function clearNotifications(): Promise<ClearNotificationsResponse> {
+  return requestJson<ClearNotificationsResponse>("/api/notifications", {
+    method: "DELETE",
+  });
+}
+
+export function getNotificationPreferences(): Promise<NotificationPreferencesResponse> {
+  return requestJson<NotificationPreferencesResponse>(
+    "/api/settings/notifications"
+  );
+}
+
+export function updateNotificationPreferences(
+  patch: NotificationPreferencesPatch
+): Promise<NotificationPreferencesResponse> {
+  return requestJson<NotificationPreferencesResponse>(
+    "/api/settings/notifications",
+    {
+      method: "PUT",
+      body: JSON.stringify(patch),
     }
   );
 }

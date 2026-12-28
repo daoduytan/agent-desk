@@ -5,6 +5,8 @@ import {
 } from "../types.ts";
 import type { VoiceEvent } from "./voiceEvents.ts";
 
+export * from "./notificationCenter.ts";
+
 export type ToastKind = "done" | "warn" | "error";
 
 export interface ToastNotice {
