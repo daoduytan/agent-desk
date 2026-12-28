@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor, Read};
 use std::path::{Component, Path, PathBuf};
@@ -153,6 +153,67 @@ pub fn validate_repo_file_path(
     }
 
     Ok((clean_rel, joined))
+}
+
+/// Input item for [`count_uncommitted_session_files`].
+#[derive(Debug, Clone)]
+pub struct SessionUncommittedInput {
+    pub session_id: String,
+    pub workspace_path: PathBuf,
+    pub scope: TaskDiffScope,
+}
+
+/// Counts uncommitted working-tree files intersecting each session's `TaskDiffScope`,
+/// running `git status` at most once per unique resolved `repo_root`.
+pub fn count_uncommitted_session_files(
+    inputs: &[SessionUncommittedInput],
+    allowed_roots: Option<&[PathBuf]>,
+) -> HashMap<String, usize> {
+    let mut results = HashMap::with_capacity(inputs.len());
+    let mut by_repo: HashMap<PathBuf, Vec<&SessionUncommittedInput>> = HashMap::new();
+
+    for input in inputs {
+        results.insert(input.session_id.clone(), 0);
+        if input.scope.paths.is_empty() {
+            continue;
+        }
+        let Ok(Some(repo_root)) = resolve_git_repo_root(&input.workspace_path, allowed_roots)
+        else {
+            continue;
+        };
+        by_repo.entry(repo_root).or_default().push(input);
+    }
+
+    for (repo_root, repo_inputs) in by_repo {
+        let Ok(status_out) = run_git_with_timeout(
+            &repo_root,
+            &["status", "--porcelain=v1", "-z", "-uall"],
+            GIT_COMMAND_TIMEOUT,
+        ) else {
+            continue;
+        };
+        let entries = parse_git_status_z(&status_out);
+        if entries.is_empty() {
+            continue;
+        }
+
+        for input in repo_inputs {
+            let touched = normalize_touched_paths(&repo_root, &input.scope.paths);
+            if touched.is_empty() {
+                continue;
+            }
+            let count = entries
+                .iter()
+                .filter(|entry| {
+                    touched.contains(&entry.path)
+                        || (!entry.old_path.is_empty() && touched.contains(&entry.old_path))
+                })
+                .count();
+            results.insert(input.session_id.clone(), count);
+        }
+    }
+
+    results
 }
 
 /// Computes a read-only Git diff summary for `workspace_path`, marking task-touched files
@@ -2558,5 +2619,113 @@ mod tests {
                 .expect("diverged summary");
         assert_eq!(diverged_summary.ahead, 1);
         assert_eq!(diverged_summary.behind, 2);
+    }
+
+    #[test]
+    fn count_uncommitted_session_files_distinguishes_sessions_sharing_one_repo() {
+        let dir = TempDirGuard::new("uncommitted-shared");
+        init_repo(dir.path());
+        write_file_rel(dir.path(), "a.txt", b"v1\n");
+        write_file_rel(dir.path(), "b.txt", b"v1\n");
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "initial"]);
+
+        write_file_rel(dir.path(), "a.txt", b"v2\n");
+
+        let inputs = vec![
+            SessionUncommittedInput {
+                session_id: "sess-a".to_string(),
+                workspace_path: dir.path().to_path_buf(),
+                scope: TaskDiffScope {
+                    paths: vec![dir.path().join("a.txt").to_string_lossy().into_owned()],
+                    ..TaskDiffScope::default()
+                },
+            },
+            SessionUncommittedInput {
+                session_id: "sess-b".to_string(),
+                workspace_path: dir.path().to_path_buf(),
+                scope: TaskDiffScope {
+                    paths: vec![dir.path().join("b.txt").to_string_lossy().into_owned()],
+                    ..TaskDiffScope::default()
+                },
+            },
+            SessionUncommittedInput {
+                session_id: "sess-c".to_string(),
+                workspace_path: dir.path().to_path_buf(),
+                scope: TaskDiffScope::default(),
+            },
+        ];
+
+        let counts = count_uncommitted_session_files(&inputs, None);
+        assert_eq!(counts.get("sess-a"), Some(&1));
+        assert_eq!(counts.get("sess-b"), Some(&0));
+        assert_eq!(counts.get("sess-c"), Some(&0));
+    }
+
+    #[test]
+    fn count_uncommitted_session_files_matches_renamed_old_and_new_paths() {
+        let dir = TempDirGuard::new("uncommitted-rename");
+        init_repo(dir.path());
+        write_file_rel(dir.path(), "old.txt", b"hello\n");
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "initial"]);
+
+        git_in(dir.path(), &["mv", "old.txt", "new.txt"]);
+
+        let inputs = vec![SessionUncommittedInput {
+            session_id: "sess-old".to_string(),
+            workspace_path: dir.path().to_path_buf(),
+            scope: TaskDiffScope {
+                paths: vec!["old.txt".to_string()],
+                ..TaskDiffScope::default()
+            },
+        }];
+
+        let counts = count_uncommitted_session_files(&inputs, None);
+        assert_eq!(counts.get("sess-old"), Some(&1));
+    }
+
+    #[test]
+    fn count_uncommitted_session_files_skips_non_git_and_missing_dirs_and_clears_when_clean() {
+        let repo = TempDirGuard::new("uncommitted-clean");
+        init_repo(repo.path());
+        write_file_rel(repo.path(), "file.txt", b"clean\n");
+        git_in(repo.path(), &["add", "."]);
+        git_in(repo.path(), &["commit", "-m", "initial"]);
+
+        let non_git = TempDirGuard::new("uncommitted-nongit");
+        let missing = non_git.path().join("does-not-exist");
+
+        let inputs = vec![
+            SessionUncommittedInput {
+                session_id: "sess-clean".to_string(),
+                workspace_path: repo.path().to_path_buf(),
+                scope: TaskDiffScope {
+                    paths: vec!["file.txt".to_string()],
+                    ..TaskDiffScope::default()
+                },
+            },
+            SessionUncommittedInput {
+                session_id: "sess-nongit".to_string(),
+                workspace_path: non_git.path().to_path_buf(),
+                scope: TaskDiffScope {
+                    paths: vec!["x.txt".to_string()],
+                    ..TaskDiffScope::default()
+                },
+            },
+            SessionUncommittedInput {
+                session_id: "sess-missing".to_string(),
+                workspace_path: missing,
+                scope: TaskDiffScope {
+                    paths: vec!["y.txt".to_string()],
+                    ..TaskDiffScope::default()
+                },
+            },
+        ];
+
+        let counts = count_uncommitted_session_files(&inputs, None);
+        assert_eq!(counts.get("sess-clean"), Some(&0));
+        assert_eq!(counts.get("sess-nongit"), Some(&0));
+        assert_eq!(counts.get("sess-missing"), Some(&0));
     }
 }

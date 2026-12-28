@@ -30,7 +30,8 @@ use agent_desk_core::desktop_notifications::{
     plan_desktop_notification,
 };
 use agent_desk_core::gitdiff::{
-    collect_session_diff_scope, compute_workspace_diff_summary, compute_workspace_file_diff,
+    SessionUncommittedInput, collect_session_diff_scope, compute_workspace_diff_summary,
+    compute_workspace_file_diff, count_uncommitted_session_files,
 };
 use agent_desk_core::handoff::{
     HandoffDispatchRequest, delete_multi_agent_session_data, dispatch_session_prompt,
@@ -4109,6 +4110,7 @@ impl AgentDeskView {
         view.sync_wizard_input_to_active_step(cx);
         view.sync_queued_sessions_to_server();
         view.request_skills_discovery(cx);
+        view.request_uncommitted_files_refresh(cx);
         view.sync_extensions_summary(cx);
         view.sync_subagent_polling(cx);
         view.refresh_workflows_from_engine(cx);
@@ -4389,6 +4391,7 @@ impl AgentDeskView {
         self.sync_queued_sessions_to_server();
         if refresh_skills_and_diff {
             self.request_skills_discovery(cx);
+            self.request_uncommitted_files_refresh(cx);
         }
         self.sync_subagent_polling(cx);
         self.refresh_automations_from_engine(cx);
@@ -7187,6 +7190,68 @@ impl AgentDeskView {
         }
     }
 
+    pub(crate) fn request_uncommitted_files_refresh(&mut self, cx: &mut Context<Self>) {
+        const MAX_UNCOMMITTED_SCAN_SESSIONS: usize = 50;
+
+        let mut candidates: Vec<&Session> = self
+            .state
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|s| !s.workspace_path.trim().is_empty())
+            .collect();
+        candidates.sort_by_key(|s| std::cmp::Reverse(s.updated_at_ms));
+        candidates.truncate(MAX_UNCOMMITTED_SCAN_SESSIONS);
+
+        let work: Vec<(Session, Option<Vec<ChatMessage>>)> = candidates
+            .into_iter()
+            .map(|s| {
+                let cached = self.state.messages_by_session.get(&s.id).cloned();
+                (s.clone(), cached)
+            })
+            .collect();
+
+        let generation = self.state.begin_uncommitted_files_scan();
+        if work.is_empty() {
+            let _ = self
+                .state
+                .apply_uncommitted_files_scan(generation, HashMap::new());
+            return;
+        }
+        let paths = self.paths.clone();
+
+        cx.spawn(async move |this, cx| {
+            let counts = cx
+                .background_executor()
+                .spawn(async move {
+                    let inputs: Vec<SessionUncommittedInput> = work
+                        .into_iter()
+                        .map(|(session, cached_messages)| {
+                            let scope = collect_session_diff_scope(
+                                &paths,
+                                &session,
+                                cached_messages.as_deref(),
+                            );
+                            SessionUncommittedInput {
+                                session_id: session.id,
+                                workspace_path: PathBuf::from(session.workspace_path),
+                                scope,
+                            }
+                        })
+                        .collect();
+                    count_uncommitted_session_files(&inputs, None)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if view.state.apply_uncommitted_files_scan(generation, counts) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn request_diff_summary_load(
         &mut self,
         session_id: String,
@@ -7485,6 +7550,7 @@ impl AgentDeskView {
             let _ = this.update(cx, |view, cx| match result {
                 Ok(()) => {
                     view.request_diff_summary_load(session_id, true, cx);
+                    view.request_uncommitted_files_refresh(cx);
                 }
                 Err(err) => {
                     if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
@@ -7948,6 +8014,7 @@ impl AgentDeskView {
                             });
                         }
                         view.request_diff_summary_load(session_id.clone(), true, cx);
+                        view.request_uncommitted_files_refresh(cx);
                         if view
                             .state
                             .diff_by_session
@@ -8397,6 +8464,7 @@ impl AgentDeskView {
                         }
                         view.handle_refresh_stashes(cx);
                         view.request_diff_summary_load(session_id, true, cx);
+                        view.request_uncommitted_files_refresh(cx);
                     }
                     Ok(None) => {
                         if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {
@@ -8459,6 +8527,7 @@ impl AgentDeskView {
                         }
                         view.handle_refresh_stashes(cx);
                         view.request_diff_summary_load(session_id, true, cx);
+                        view.request_uncommitted_files_refresh(cx);
                     }
                     Err(err) => {
                         if let Some(diff) = view.state.diff_by_session.get_mut(&session_id) {

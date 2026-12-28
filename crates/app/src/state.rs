@@ -1303,6 +1303,10 @@ pub struct WorkspaceState {
     pub local_completed_at: HashMap<String, i64>,
     pub stopped_sessions: HashMap<String, i64>,
     pub diff_by_session: HashMap<String, SessionDiffState>,
+    /// Per-session count of uncommitted working-tree files intersecting `TaskDiffScope`.
+    pub session_uncommitted_files: HashMap<String, usize>,
+    pub session_uncommitted_scan_generation: u64,
+    pub session_uncommitted_scan_in_flight: bool,
     pub queued_prompts: HashMap<String, VecDeque<QueuedPrompt>>,
     /// Session ids with a queued prompt currently being dispatched to ACP
     /// (guards against double-dispatch while resolution is in flight).
@@ -1450,6 +1454,9 @@ impl WorkspaceState {
             local_completed_at: HashMap::new(),
             stopped_sessions: HashMap::new(),
             diff_by_session: HashMap::new(),
+            session_uncommitted_files: HashMap::new(),
+            session_uncommitted_scan_generation: 0,
+            session_uncommitted_scan_in_flight: false,
             queued_prompts: HashMap::new(),
             dispatching_queued_sessions: HashSet::new(),
             dispatching_manual_sessions: HashSet::new(),
@@ -5082,6 +5089,42 @@ impl WorkspaceState {
         diff.summary_generation
     }
 
+    /// Starts a new background uncommitted-files scan and returns its generation token.
+    pub fn begin_uncommitted_files_scan(&mut self) -> u64 {
+        self.session_uncommitted_scan_generation =
+            self.session_uncommitted_scan_generation.saturating_add(1);
+        self.session_uncommitted_scan_in_flight = true;
+        self.session_uncommitted_scan_generation
+    }
+
+    /// Applies an async uncommitted-files scan result if `generation` matches; returns `false` if stale.
+    pub fn apply_uncommitted_files_scan(
+        &mut self,
+        generation: u64,
+        counts: HashMap<String, usize>,
+    ) -> bool {
+        if self.session_uncommitted_scan_generation != generation {
+            return false;
+        }
+        self.session_uncommitted_scan_in_flight = false;
+        for (session_id, count) in counts {
+            if count > 0 {
+                self.session_uncommitted_files.insert(session_id, count);
+            } else {
+                self.session_uncommitted_files.remove(&session_id);
+            }
+        }
+        true
+    }
+
+    /// Returns the cached uncommitted-file count for `session_id` (0 if clean or unknown).
+    pub fn uncommitted_file_count(&self, session_id: &str) -> usize {
+        self.session_uncommitted_files
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Applies an async diff summary result if `generation` still matches; returns `false` if stale.
     pub fn apply_diff_summary_result(
         &mut self,
@@ -5118,8 +5161,19 @@ impl WorkspaceState {
                     } else {
                         Some(summary.branch.clone())
                     });
+                let uncommitted_count = if summary.source == DiffSource::WorkingTree {
+                    summary.files.iter().filter(|f| f.touched_by_task).count()
+                } else {
+                    0
+                };
                 diff.summary = Some(summary);
                 diff.error = None;
+                if uncommitted_count > 0 {
+                    self.session_uncommitted_files
+                        .insert(session_id.to_string(), uncommitted_count);
+                } else {
+                    self.session_uncommitted_files.remove(session_id);
+                }
             }
             Err(err) => {
                 diff.error = Some(err);
@@ -20391,5 +20445,84 @@ mod tests {
         let draft = state.new_session_draft.as_ref().unwrap();
         assert_eq!(draft.workspace_path, "/tmp/proj-b");
         assert!(!draft.workspace_git_dirty);
+    }
+
+    #[test]
+    fn uncommitted_files_scan_rejects_stale_generation_and_clears_zero_entries() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        let gen1 = state.begin_uncommitted_files_scan();
+        assert!(state.session_uncommitted_scan_in_flight);
+        let gen2 = state.begin_uncommitted_files_scan();
+        assert!(gen2 > gen1);
+
+        let mut stale = HashMap::new();
+        stale.insert("s-1".to_string(), 5);
+        assert!(!state.apply_uncommitted_files_scan(gen1, stale));
+        assert!(state.session_uncommitted_scan_in_flight);
+        assert_eq!(state.uncommitted_file_count("s-1"), 0);
+
+        let mut fresh = HashMap::new();
+        fresh.insert("s-1".to_string(), 2);
+        fresh.insert("s-2".to_string(), 0);
+        assert!(state.apply_uncommitted_files_scan(gen2, fresh));
+        assert!(!state.session_uncommitted_scan_in_flight);
+        assert_eq!(state.uncommitted_file_count("s-1"), 2);
+        assert_eq!(state.uncommitted_file_count("s-2"), 0);
+        assert!(!state.session_uncommitted_files.contains_key("s-2"));
+
+        let mut cleared = HashMap::new();
+        cleared.insert("s-1".to_string(), 0);
+        let gen3 = state.begin_uncommitted_files_scan();
+        assert!(state.apply_uncommitted_files_scan(gen3, cleared));
+        assert_eq!(state.uncommitted_file_count("s-1"), 0);
+        assert!(!state.session_uncommitted_files.contains_key("s-1"));
+    }
+
+    #[test]
+    fn apply_diff_summary_result_syncs_uncommitted_file_count() {
+        use agent_desk_core::gitdiff::{DiffFileSummary, DiffSource, SessionDiffSummary};
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        let gen1 = state.begin_diff_summary_load("s-1");
+        let summary = SessionDiffSummary {
+            session_id: "s-1".to_string(),
+            is_git_repo: true,
+            source: DiffSource::WorkingTree,
+            files: vec![
+                DiffFileSummary {
+                    path: "a.rs".to_string(),
+                    touched_by_task: true,
+                    ..DiffFileSummary::default()
+                },
+                DiffFileSummary {
+                    path: "b.rs".to_string(),
+                    touched_by_task: true,
+                    ..DiffFileSummary::default()
+                },
+                DiffFileSummary {
+                    path: "other.rs".to_string(),
+                    touched_by_task: false,
+                    ..DiffFileSummary::default()
+                },
+            ],
+            ..SessionDiffSummary::default()
+        };
+        assert!(state.apply_diff_summary_result("s-1", gen1, Ok(summary)));
+        assert_eq!(state.uncommitted_file_count("s-1"), 2);
+
+        let gen2 = state.begin_diff_summary_load("s-1");
+        let clean_summary = SessionDiffSummary {
+            session_id: "s-1".to_string(),
+            is_git_repo: true,
+            source: DiffSource::Committed,
+            files: vec![DiffFileSummary {
+                path: "a.rs".to_string(),
+                touched_by_task: true,
+                ..DiffFileSummary::default()
+            }],
+            ..SessionDiffSummary::default()
+        };
+        assert!(state.apply_diff_summary_result("s-1", gen2, Ok(clean_summary)));
+        assert_eq!(state.uncommitted_file_count("s-1"), 0);
     }
 }
