@@ -74,6 +74,16 @@ pub struct WorkflowSessionRef {
     pub group_id: String,
 }
 
+/// Typed category of a [`WorkflowPushAlert`] for notification routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkflowPushAlertKind {
+    #[default]
+    Checkpoint,
+    Completed,
+    Error,
+    Paused,
+}
+
 /// Push notification payload emitted by [`WorkflowEngine`] for checkpoints, completions, pauses, and errors.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkflowPushAlert {
@@ -83,6 +93,11 @@ pub struct WorkflowPushAlert {
     pub body: String,
     pub url: String,
     pub session_id: String,
+    pub alert_kind: WorkflowPushAlertKind,
+    pub run_id: String,
+    pub feature_id: String,
+    pub project_name: String,
+    pub workflow_name: String,
 }
 
 /// Parameters for starting a new ACP-backed workflow session.
@@ -5857,7 +5872,7 @@ impl WorkflowEngine {
             DagFailureAction::Pause {
                 stop_sessions,
                 hook_events: vec![failed_ev],
-                alert,
+                alert: Box::new(alert),
                 abort_integration_path,
             }
         } else {
@@ -5931,7 +5946,7 @@ impl WorkflowEngine {
                 self.abort_integration_merge_if_needed(run_id, abort_integration_path);
                 self.notify_state_changed();
                 self.emit_hook_events(hook_events);
-                self.send_push(alert);
+                self.send_push(*alert);
             }
         }
     }
@@ -6538,7 +6553,7 @@ enum DagFailureAction {
     Pause {
         stop_sessions: Vec<String>,
         hook_events: Vec<TaskHookEvent>,
-        alert: WorkflowPushAlert,
+        alert: Box<WorkflowPushAlert>,
         abort_integration_path: Option<PathBuf>,
     },
     ContinueAfterPauseDecision {
@@ -7872,6 +7887,11 @@ fn build_checkpoint_push_alert(run: &WorkflowRun, step_idx: usize) -> WorkflowPu
         body: format!("{} — {}", run.name, step_label),
         url: workflow_target_url_for_run(run),
         session_id: run.current_session_id.clone(),
+        alert_kind: WorkflowPushAlertKind::Checkpoint,
+        run_id: run.id.clone(),
+        feature_id: run.feature_id.clone(),
+        project_name: run.project_name.clone(),
+        workflow_name: run.name.clone(),
     }
 }
 
@@ -7886,6 +7906,11 @@ fn build_completed_push_alert(run: &WorkflowRun) -> WorkflowPushAlert {
         body: run.name.clone(),
         url: workflow_target_url_for_run(run),
         session_id: run.current_session_id.clone(),
+        alert_kind: WorkflowPushAlertKind::Completed,
+        run_id: run.id.clone(),
+        feature_id: run.feature_id.clone(),
+        project_name: run.project_name.clone(),
+        workflow_name: run.name.clone(),
     }
 }
 
@@ -7908,6 +7933,11 @@ fn build_error_push_alert(run: &WorkflowRun, err_msg: &str) -> WorkflowPushAlert
         body,
         url: workflow_target_url_for_run(run),
         session_id: run.current_session_id.clone(),
+        alert_kind: WorkflowPushAlertKind::Error,
+        run_id: run.id.clone(),
+        feature_id: run.feature_id.clone(),
+        project_name: run.project_name.clone(),
+        workflow_name: run.name.clone(),
     }
 }
 
@@ -7930,6 +7960,11 @@ pub(crate) fn build_pause_push_alert(run: &WorkflowRun) -> WorkflowPushAlert {
         body,
         url: workflow_target_url_for_run(run),
         session_id: run.current_session_id.clone(),
+        alert_kind: WorkflowPushAlertKind::Paused,
+        run_id: run.id.clone(),
+        feature_id: run.feature_id.clone(),
+        project_name: run.project_name.clone(),
+        workflow_name: run.name.clone(),
     }
 }
 
@@ -12267,6 +12302,50 @@ mod tests {
         assert_eq!(build_completed_push_alert(&run).url, expected_run_url);
         assert_eq!(build_error_push_alert(&run, "boom").url, expected_run_url);
         assert_eq!(build_pause_push_alert(&run).url, expected_run_url);
+    }
+
+    #[test]
+    fn workflow_push_alerts_carry_typed_kind_and_target_fields() {
+        let run = WorkflowRun {
+            id: "wfr-alert-7".into(),
+            name: "Ship notifications".into(),
+            project_name: "agent-desk".into(),
+            feature_id: "feat-alert".into(),
+            current_session_id: "sess-alert".into(),
+            pause_reason: "Paused".into(),
+            steps: vec![WorkflowStepRun {
+                spec: WorkflowStepSpec {
+                    id: "cp-1".into(),
+                    title: "Approve".into(),
+                    kind: WorkflowStepKind::Checkpoint,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let checkpoint = build_checkpoint_push_alert(&run, 0);
+        let completed = build_completed_push_alert(&run);
+        let error = build_error_push_alert(&run, "boom");
+        let paused = build_pause_push_alert(&run);
+
+        for (alert, expected_kind) in [
+            (&checkpoint, WorkflowPushAlertKind::Checkpoint),
+            (&completed, WorkflowPushAlertKind::Completed),
+            (&error, WorkflowPushAlertKind::Error),
+            (&paused, WorkflowPushAlertKind::Paused),
+        ] {
+            assert_eq!(alert.alert_kind, expected_kind);
+            assert_eq!(alert.run_id, "wfr-alert-7");
+            assert_eq!(alert.feature_id, "feat-alert");
+            assert_eq!(alert.project_name, "agent-desk");
+            assert_eq!(alert.workflow_name, "Ship notifications");
+        }
+        assert_eq!(checkpoint.kind, "warn");
+        assert_eq!(completed.kind, "done");
+        assert_eq!(error.kind, "error");
+        assert_eq!(paused.kind, "warn");
     }
 
     #[test]

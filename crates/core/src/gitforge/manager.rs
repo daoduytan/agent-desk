@@ -1500,6 +1500,11 @@ fn build_new_pr_push_alert(repo: &WatchedRepo, pr: &PullRequestSummary) -> GitFo
         tag: format!("git-pr-{}-{}", repo.id, pr.number),
         url: format!("/#/prs/{}/{}", repo.id, pr.number),
         kind: "git_pr".to_string(),
+        repo_id: repo.id.clone(),
+        repo_full_name: repo.full_name.clone(),
+        pr_number: pr.number,
+        pr_title: pr.title.clone(),
+        author: pr.author.clone(),
     }
 }
 
@@ -1679,6 +1684,35 @@ mod tests {
             headers: HashMap::new(),
             body: body.as_bytes().to_vec(),
         }
+    }
+
+    #[test]
+    fn new_pr_push_alert_carries_typed_target_fields_and_preserves_payload() {
+        let repo = WatchedRepo {
+            id: "repo-1".to_string(),
+            provider: GitProvider::Github,
+            full_name: "acme/app".to_string(),
+            ..Default::default()
+        };
+        let pr = PullRequestSummary {
+            number: 42,
+            title: "Add notifications".to_string(),
+            author: "alice".to_string(),
+            ..Default::default()
+        };
+
+        let alert = build_new_pr_push_alert(&repo, &pr);
+
+        assert_eq!(alert.repo_id, "repo-1");
+        assert_eq!(alert.repo_full_name, "acme/app");
+        assert_eq!(alert.pr_number, 42);
+        assert_eq!(alert.pr_title, "Add notifications");
+        assert_eq!(alert.author, "alice");
+        assert_eq!(alert.title, "PR mới #42 · acme/app");
+        assert_eq!(alert.body, "alice: Add notifications");
+        assert_eq!(alert.tag, "git-pr-repo-1-42");
+        assert_eq!(alert.url, "/#/prs/repo-1/42");
+        assert_eq!(alert.kind, "git_pr");
     }
 
     #[test]

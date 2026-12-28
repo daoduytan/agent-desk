@@ -51,7 +51,7 @@ const SKIP_SESSION_ACTIVE: &str = "Skipped because the previous session is still
 
 const MAX_PUSH_DETAIL_CHARS: usize = 160;
 
-/// Push notification payload emitted by the automation engine for failure alerts.
+/// Push notification payload emitted by the automation engine for completion and failure alerts.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AutomationPushAlert {
     pub title: String,
@@ -60,6 +60,11 @@ pub struct AutomationPushAlert {
     pub url: String,
     pub kind: String,
     pub session_id: String,
+    pub job_id: String,
+    pub run_id: String,
+    pub job_name: String,
+    pub project_name: String,
+    pub is_error: bool,
 }
 
 /// Session operations needed by the automation engine.
@@ -2003,9 +2008,7 @@ impl EngineShared {
         if !outcome.workflow_run_id.is_empty() {
             run.workflow_run_id = outcome.workflow_run_id.clone();
         }
-        let mut push_alert: Option<AutomationPushAlert> = None;
-
-        if let Some(err_msg) = outcome.error.as_ref() {
+        let push_alert = if let Some(err_msg) = outcome.error.as_ref() {
             let trimmed = err_msg.trim();
             let truncated = truncate_ellipsis(trimmed, MAX_AUTOMATION_RUN_MESSAGE_CHARS);
             let message = if truncated.is_empty() {
@@ -2041,14 +2044,19 @@ impl EngineShared {
             } else {
                 format!("{} — {}", fresh_job.name, detail)
             };
-            push_alert = Some(AutomationPushAlert {
+            AutomationPushAlert {
                 title: format!("❌ Automation failed • 📁 {project_label}"),
                 body,
                 tag: format!("aut-err-{}", run.id),
                 url: "/#/workflows?tab=schedules".to_string(),
                 kind: "error".to_string(),
                 session_id: run.session_id.clone(),
-            });
+                job_id: fresh_job.id.clone(),
+                run_id: run.id.clone(),
+                job_name: fresh_job.name.clone(),
+                project_name: fresh_job.action.project_name.clone(),
+                is_error: true,
+            }
         } else {
             run.status = AutomationRunStatus::Triggered;
             let msg = outcome.message.unwrap_or_default();
@@ -2066,16 +2074,42 @@ impl EngineShared {
                 fresh_job.last_session_id = outcome.session_id.clone();
             }
             fresh_job.updated_at_ms = finished_at;
-        }
+
+            let project_label = {
+                let trimmed = fresh_job.action.project_name.trim();
+                if trimmed.is_empty() {
+                    "Workspace".to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            };
+            let detail = truncate_ellipsis(run.message.trim(), MAX_PUSH_DETAIL_CHARS);
+            let body = if detail.is_empty() {
+                fresh_job.name.clone()
+            } else {
+                format!("{} — {}", fresh_job.name, detail)
+            };
+            AutomationPushAlert {
+                title: format!("✅ Automation completed • 📁 {project_label}"),
+                body,
+                tag: format!("aut-done-{}", run.id),
+                url: "/#/workflows?tab=schedules".to_string(),
+                kind: "done".to_string(),
+                session_id: run.session_id.clone(),
+                job_id: fresh_job.id.clone(),
+                run_id: run.id.clone(),
+                job_name: fresh_job.name.clone(),
+                project_name: fresh_job.action.project_name.clone(),
+                is_error: false,
+            }
+        };
 
         let _ = upsert_automation_job(store, &fresh_job);
         let _ = upsert_automation_run(store, &run);
         drop(guard);
 
         self.notify_state_changed();
-        if let Some(alert) = push_alert {
-            self.notify_push(alert);
-        }
+        self.notify_push(push_alert);
     }
 }
 
@@ -3256,7 +3290,10 @@ mod tests {
                 .expect("legacy runs")
                 .is_empty()
         );
-        assert!(h.notifier.pushes().is_empty());
+        let pushes_after_legacy = h.notifier.pushes();
+        assert_eq!(pushes_after_legacy.len(), 1);
+        assert!(!pushes_after_legacy[0].is_error);
+        assert_eq!(pushes_after_legacy[0].job_id, "aut-disabled");
         assert!(
             h.env
                 .store
@@ -3469,11 +3506,17 @@ mod tests {
                 .auto_approve_calls()
                 .contains(&("sess-new".to_string(), true, true))
         );
-        assert!(h.notifier.pushes().is_empty());
         let runs = h.engine.list_runs(Some("aut-new"), None).expect("new runs");
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].status, AutomationRunStatus::Triggered);
         assert_eq!(runs[0].session_id, "sess-new");
+        let success_pushes = h.notifier.pushes();
+        assert_eq!(success_pushes.len(), 1);
+        assert!(!success_pushes[0].is_error);
+        assert_eq!(success_pushes[0].job_id, "aut-new");
+        assert_eq!(success_pushes[0].run_id, runs[0].id);
+        assert_eq!(success_pushes[0].job_name, "New session job");
+        assert_eq!(success_pushes[0].project_name, "agent-desk");
         let after = h
             .engine
             .get_job("aut-new")
@@ -3500,12 +3543,17 @@ mod tests {
         assert!(failed_runs[0].message.contains("boom failure detail"));
         assert!(failed_runs[0].message.chars().count() <= MAX_AUTOMATION_RUN_MESSAGE_CHARS);
         let pushes = h.notifier.pushes();
-        assert_eq!(pushes.len(), 1);
-        assert_eq!(pushes[0].kind, "error");
-        assert!(pushes[0].tag.starts_with("aut-err-"));
-        assert_eq!(pushes[0].url, "/#/workflows?tab=schedules");
-        assert_eq!(pushes[0].title, "❌ Automation failed • 📁 agent-desk");
-        assert!(pushes[0].body.contains("Failing job"));
+        assert_eq!(pushes.len(), 2);
+        let fail_push = pushes.iter().find(|p| p.is_error).expect("failure push");
+        assert_eq!(fail_push.job_id, "aut-fail");
+        assert_eq!(fail_push.run_id, failed_runs[0].id);
+        assert_eq!(fail_push.job_name, "Failing job");
+        assert_eq!(fail_push.project_name, "agent-desk");
+        assert_eq!(fail_push.kind, "error");
+        assert!(fail_push.tag.starts_with("aut-err-"));
+        assert_eq!(fail_push.url, "/#/workflows?tab=schedules");
+        assert_eq!(fail_push.title, "❌ Automation failed • 📁 agent-desk");
+        assert!(fail_push.body.contains("Failing job"));
         let fail_after = h
             .engine
             .get_job("aut-fail")
@@ -3516,6 +3564,59 @@ mod tests {
             Some(AutomationRunStatus::Failed)
         );
         assert_eq!(fail_after.last_run_message, failed_runs[0].message);
+    }
+
+    #[test]
+    fn automation_push_alerts_carry_typed_targets_for_success_and_failure() {
+        let h = harness("typed-alerts");
+        h.runner.set_start_new_result(Ok("sess-ok".to_string()));
+
+        let mut ok_job = base_job("aut-ok", "Nightly check", false, None);
+        ok_job.action.project_name = "agent-desk".to_string();
+        upsert_automation_job(&h.env.store, &ok_job).expect("seed ok job");
+        h.engine.run_now("aut-ok").expect("run ok");
+        wait_for_dispatches(&h.engine);
+
+        let ok_runs = h.engine.list_runs(Some("aut-ok"), None).expect("ok runs");
+        assert_eq!(ok_runs.len(), 1);
+        assert_eq!(ok_runs[0].status, AutomationRunStatus::Triggered);
+        let ok_push = h.notifier.pushes().into_iter().next().expect("ok push");
+        assert!(!ok_push.is_error);
+        assert_eq!(ok_push.job_id, "aut-ok");
+        assert_eq!(ok_push.run_id, ok_runs[0].id);
+        assert_eq!(ok_push.job_name, "Nightly check");
+        assert_eq!(ok_push.project_name, "agent-desk");
+        assert_eq!(ok_push.kind, "done");
+        assert!(ok_push.tag.starts_with("aut-done-"));
+        assert_eq!(ok_push.url, "/#/workflows?tab=schedules");
+        assert_eq!(ok_push.session_id, "sess-ok");
+
+        h.runner
+            .set_start_new_result(Err("boom failure detail".to_string()));
+        let mut fail_job = base_job("aut-bad", "Nightly broken", false, None);
+        fail_job.action.project_name = "agent-desk".to_string();
+        upsert_automation_job(&h.env.store, &fail_job).expect("seed fail job");
+        h.engine.run_now("aut-bad").expect("run fail");
+        wait_for_dispatches(&h.engine);
+
+        let fail_runs = h
+            .engine
+            .list_runs(Some("aut-bad"), None)
+            .expect("fail runs");
+        assert_eq!(fail_runs.len(), 1);
+        assert_eq!(fail_runs[0].status, AutomationRunStatus::Failed);
+        let fail_push = h
+            .notifier
+            .pushes()
+            .into_iter()
+            .find(|p| p.is_error)
+            .expect("failure push");
+        assert_eq!(fail_push.job_id, "aut-bad");
+        assert_eq!(fail_push.run_id, fail_runs[0].id);
+        assert_eq!(fail_push.job_name, "Nightly broken");
+        assert_eq!(fail_push.project_name, "agent-desk");
+        assert_eq!(fail_push.kind, "error");
+        assert!(fail_push.tag.starts_with("aut-err-"));
     }
 
     #[test]

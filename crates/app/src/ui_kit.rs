@@ -628,6 +628,39 @@ pub fn column_resize_handle(
         )
 }
 
+/// Absolutely positioned 1px column divider centered on `x` with a 6px resize
+/// hit target, used when the divider is rendered above the adjacent columns.
+pub fn column_resize_overlay_handle(
+    id: impl Into<ElementId>,
+    x: f32,
+    active: bool,
+    p: &ThemeTokens,
+) -> Stateful<Div> {
+    let element_id: ElementId = id.into();
+    let group = ui_group(&element_id);
+    let line_idle = p.border_hairline;
+    let line_hot = p.focus_ring;
+
+    div()
+        .id(element_id)
+        .group(group.clone())
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(x - 2.5))
+        .w(px(6.0))
+        .flex()
+        .justify_center()
+        .cursor(CursorStyle::ResizeLeftRight)
+        .child(
+            div()
+                .w(px(1.0))
+                .h_full()
+                .bg(if active { line_hot } else { line_idle })
+                .group_hover(group, move |style| style.bg(line_hot)),
+        )
+}
+
 /// Popover menu row: 30px tall, `px(8)`, 8px gap, `rounded(6px)`. Optional
 /// 15px leading icon in `text_muted`, 12.5px label in `text_secondary`
 /// (truncating), hover wash `menu_hover_bg` + `text_primary` label. `danger`
