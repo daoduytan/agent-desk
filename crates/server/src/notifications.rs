@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 
+use agent_desk_core::acp::PendingPermissionInfo;
 use agent_desk_core::models::CoreError;
 use agent_desk_core::notifications::{
     NewNotificationInput, NotificationKind, NotificationListFilter, NotificationPreferences,
@@ -350,6 +351,144 @@ pub fn build_push_payload_for_notification(record: &NotificationRecord) -> PushP
 
 fn collapse_whitespace(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(crate) fn trimmed_non_empty(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Builds a normalized [`NewNotificationInput`] for an ACP, Hook, or LS permission request.
+pub(crate) fn build_permission_notification_input(
+    info: &PendingPermissionInfo,
+    project_name: Option<&str>,
+    now_ms: i64,
+) -> NewNotificationInput {
+    let parent_id = info
+        .parent_session_id
+        .as_deref()
+        .and_then(trimmed_non_empty);
+    let title = if parent_id.is_some() {
+        let sub_label = info
+            .subagent_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Subagent");
+        format!("Approval needed · {sub_label}")
+    } else {
+        NotificationKind::SessionPermission
+            .default_title()
+            .to_string()
+    };
+
+    let summary = info.summary.trim();
+    let tool = info.tool_name.trim();
+    let subtitle = (!tool.is_empty() && !summary.is_empty() && !tool.eq_ignore_ascii_case(summary))
+        .then(|| tool.to_string());
+    let body = if !summary.is_empty() {
+        summary.to_string()
+    } else if !tool.is_empty() {
+        tool.to_string()
+    } else {
+        NotificationKind::SessionPermission
+            .default_body()
+            .to_string()
+    };
+
+    let target = if let Some(pid) = parent_id {
+        Some(NotificationTarget::Session {
+            session_id: pid,
+            subagent_id: trimmed_non_empty(&info.session_id),
+        })
+    } else {
+        trimmed_non_empty(&info.session_id).map(|sid| NotificationTarget::Session {
+            session_id: sid,
+            subagent_id: None,
+        })
+    };
+
+    let dedupe_key = trimmed_non_empty(&info.id).map(|id| format!("perm:{id}"));
+
+    NewNotificationInput {
+        kind: NotificationKind::SessionPermission,
+        severity: Some(NotificationSeverity::Warning),
+        title,
+        subtitle,
+        body,
+        project_name: project_name.and_then(trimmed_non_empty),
+        target,
+        dedupe_key,
+        created_at_ms: Some(now_ms),
+    }
+}
+
+/// Builds a normalized [`NewNotificationInput`] for session completion or error events.
+pub(crate) fn build_session_notification_input(
+    kind: NotificationKind,
+    session_id: &str,
+    project_name: Option<&str>,
+    session_title: Option<&str>,
+    detail: Option<&str>,
+    now_ms: i64,
+) -> NewNotificationInput {
+    let subtitle = session_title.and_then(trimmed_non_empty);
+    let detail_text = detail.map(str::trim).unwrap_or("");
+    let body = if !detail_text.is_empty()
+        && !subtitle
+            .as_deref()
+            .is_some_and(|s| detail_text.eq_ignore_ascii_case(s))
+    {
+        detail_text.to_string()
+    } else if subtitle.is_some() {
+        String::new()
+    } else {
+        kind.default_body().to_string()
+    };
+
+    let sid = session_id.trim();
+    let target = (!sid.is_empty()).then(|| NotificationTarget::Session {
+        session_id: sid.to_string(),
+        subagent_id: None,
+    });
+    let dedupe_key = if !sid.is_empty() {
+        match kind {
+            NotificationKind::SessionDone => Some(format!("session-done:{sid}")),
+            NotificationKind::SessionError => Some(format!("session-err:{sid}")),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    NewNotificationInput {
+        kind,
+        severity: Some(kind.default_severity()),
+        title: kind.default_title().to_string(),
+        subtitle,
+        body,
+        project_name: project_name.and_then(trimmed_non_empty),
+        target,
+        dedupe_key,
+        created_at_ms: Some(now_ms),
+    }
+}
+
+/// Splits `"{prefix} — {detail}"` alert bodies into `(subtitle, body)` without duplicating prefix.
+pub(crate) fn split_prefixed_body(prefix: &str, raw_body: &str) -> (Option<String>, String) {
+    let clean_prefix = prefix.trim();
+    let clean_body = raw_body.trim();
+    if clean_prefix.is_empty() {
+        return (None, clean_body.to_string());
+    }
+    let sep = format!("{clean_prefix} — ");
+    if let Some(rest) = clean_body.strip_prefix(&sep) {
+        return (Some(clean_prefix.to_string()), rest.trim().to_string());
+    }
+    if clean_body.is_empty() || clean_body.eq_ignore_ascii_case(clean_prefix) {
+        return (Some(clean_prefix.to_string()), String::new());
+    }
+    (Some(clean_prefix.to_string()), clean_body.to_string())
 }
 
 #[cfg(test)]
@@ -1114,5 +1253,155 @@ mod tests {
             }
         );
         assert!(h.push_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn build_permission_notification_input_and_push_deep_link_subagent_and_direct() {
+        let direct = PendingPermissionInfo {
+            id: "hook-perm-1".to_string(),
+            session_id: "root-1".to_string(),
+            tool_name: "run_command".to_string(),
+            summary: "ls -la".to_string(),
+            args_json: "{}".to_string(),
+            created_at_ms: 100,
+            questions: Vec::new(),
+            parent_session_id: None,
+            subagent_name: None,
+        };
+        let direct_input = build_permission_notification_input(&direct, Some("agent-desk"), 100);
+        assert_eq!(direct_input.kind, NotificationKind::SessionPermission);
+        assert_eq!(direct_input.severity, Some(NotificationSeverity::Warning));
+        assert_eq!(direct_input.title, "Approval needed");
+        assert_eq!(direct_input.subtitle.as_deref(), Some("run_command"));
+        assert_eq!(direct_input.body, "ls -la");
+        assert_eq!(direct_input.project_name.as_deref(), Some("agent-desk"));
+        assert_eq!(direct_input.dedupe_key.as_deref(), Some("perm:hook-perm-1"));
+        assert_eq!(
+            direct_input.target,
+            Some(NotificationTarget::Session {
+                session_id: "root-1".to_string(),
+                subagent_id: None,
+            })
+        );
+        let direct_rec = direct_input.into_record("n-1".to_string(), 100);
+        let direct_push = build_push_payload_for_notification(&direct_rec);
+        assert_eq!(direct_push.title, "Approval needed • agent-desk");
+        assert_eq!(direct_push.body, "run_command — ls -la");
+        assert_eq!(direct_push.tag, "perm:hook-perm-1");
+        assert_eq!(direct_push.url, "/#/session/root-1");
+        assert_eq!(direct_push.kind, "warn");
+        assert_eq!(direct_push.session_id, "root-1");
+
+        let sub = PendingPermissionInfo {
+            id: "hook-perm-2".to_string(),
+            session_id: "sub-1".to_string(),
+            tool_name: "run_command".to_string(),
+            summary: "run_command".to_string(),
+            args_json: "{}".to_string(),
+            created_at_ms: 200,
+            questions: Vec::new(),
+            parent_session_id: Some("root-1".to_string()),
+            subagent_name: Some("Code Auditor".to_string()),
+        };
+        let sub_input = build_permission_notification_input(&sub, Some("ProjHook"), 200);
+        assert_eq!(sub_input.title, "Approval needed · Code Auditor");
+        assert_eq!(sub_input.subtitle, None);
+        assert_eq!(sub_input.body, "run_command");
+        assert_eq!(
+            sub_input.target,
+            Some(NotificationTarget::Session {
+                session_id: "root-1".to_string(),
+                subagent_id: Some("sub-1".to_string()),
+            })
+        );
+        let sub_push =
+            build_push_payload_for_notification(&sub_input.into_record("n-2".to_string(), 200));
+        assert_eq!(sub_push.title, "Approval needed · Code Auditor • ProjHook");
+        assert_eq!(sub_push.tag, "perm:hook-perm-2");
+        assert_eq!(sub_push.url, "/#/session/root-1/subagent/sub-1");
+        assert_eq!(sub_push.session_id, "root-1");
+    }
+
+    #[test]
+    fn build_session_notification_input_and_push_format_done_and_error_copy() {
+        let done = build_session_notification_input(
+            NotificationKind::SessionDone,
+            "s-42",
+            Some("agent-desk"),
+            Some("Fix PWA push"),
+            Some("Added toast banner and transition poller."),
+            500,
+        );
+        assert_eq!(done.kind, NotificationKind::SessionDone);
+        assert_eq!(done.severity, Some(NotificationSeverity::Success));
+        assert_eq!(done.title, "Agent completed");
+        assert_eq!(done.subtitle.as_deref(), Some("Fix PWA push"));
+        assert_eq!(done.body, "Added toast banner and transition poller.");
+        assert_eq!(done.dedupe_key.as_deref(), Some("session-done:s-42"));
+        let done_push =
+            build_push_payload_for_notification(&done.into_record("n-done".to_string(), 500));
+        assert_eq!(done_push.title, "Agent completed • agent-desk");
+        assert_eq!(
+            done_push.body,
+            "Fix PWA push — Added toast banner and transition poller."
+        );
+        assert_eq!(done_push.tag, "session-done:s-42");
+        assert_eq!(done_push.url, "/#/session/s-42");
+        assert_eq!(done_push.kind, "done");
+        assert_eq!(done_push.session_id, "s-42");
+
+        let done_fallback = build_session_notification_input(
+            NotificationKind::SessionDone,
+            "s-empty",
+            Some(" "),
+            Some(""),
+            None,
+            600,
+        );
+        assert_eq!(done_fallback.project_name, None);
+        assert_eq!(done_fallback.subtitle, None);
+        assert_eq!(
+            done_fallback.body,
+            NotificationKind::SessionDone.default_body()
+        );
+
+        let err = build_session_notification_input(
+            NotificationKind::SessionError,
+            "s-err",
+            Some("agent-desk"),
+            Some("Run deploy"),
+            Some("run deploy"),
+            700,
+        );
+        assert_eq!(err.severity, Some(NotificationSeverity::Error));
+        assert_eq!(err.dedupe_key.as_deref(), Some("session-err:s-err"));
+        assert_eq!(err.body, "");
+        let err_push =
+            build_push_payload_for_notification(&err.into_record("n-err".to_string(), 700));
+        assert_eq!(err_push.title, "Agent error • agent-desk");
+        assert_eq!(err_push.body, "Run deploy");
+        assert_eq!(err_push.tag, "session-err:s-err");
+        assert_eq!(err_push.kind, "error");
+        assert_eq!(err_push.session_id, "s-err");
+    }
+
+    #[test]
+    fn split_prefixed_body_handles_separator_exact_match_and_blank_prefix() {
+        assert_eq!(
+            split_prefixed_body("Release", "Release — Step 2"),
+            (Some("Release".to_string()), "Step 2".to_string())
+        );
+        assert_eq!(
+            split_prefixed_body("Release", "release"),
+            (Some("Release".to_string()), String::new())
+        );
+        assert_eq!(
+            split_prefixed_body("Release", "Custom message"),
+            (Some("Release".to_string()), "Custom message".to_string())
+        );
+        assert_eq!(
+            split_prefixed_body("  ", "  Raw body  "),
+            (None, "Raw body".to_string())
+        );
     }
 }

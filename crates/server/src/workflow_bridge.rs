@@ -19,11 +19,14 @@ use agent_desk_core::metadata::{
     set_session_worktree,
 };
 use agent_desk_core::models::{AgentType, Session, SessionStatus};
+use agent_desk_core::notifications::{
+    NewNotificationInput, NotificationKind, NotificationSeverity, NotificationTarget,
+};
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::workflow::{
     MAX_PLANNING_OUTPUT_CHARS, MAX_PREV_OUTPUT_CHARS, WorkflowError, WorkflowNotifier,
-    WorkflowPushAlert, WorkflowSendPromptParams, WorkflowSessionRef, WorkflowSessionRunner,
-    WorkflowStartSessionParams, build_dispatched_prompt,
+    WorkflowPushAlert, WorkflowPushAlertKind, WorkflowSendPromptParams, WorkflowSessionRef,
+    WorkflowSessionRunner, WorkflowStartSessionParams, build_dispatched_prompt,
     extract_latest_assistant_output_with_limit, is_tool_only_message_content,
     map_attachment_error_to_workflow, tail_chars,
 };
@@ -31,11 +34,11 @@ use agent_desk_core::workspace::{
     WorkspacePaths, load_session_messages_with_store, load_workspace_snapshot_with_store,
 };
 use agent_desk_core::workspace_files::resolve_prompt_attachments;
-use tokio::sync::{broadcast, mpsc as tokio_mpsc, watch};
+use tokio::sync::{broadcast, watch};
 
 use crate::hook_bridge::HookBridge;
 use crate::live::{ServerLiveState, WsServerMessage};
-use crate::push::PushPayload;
+use crate::notifications::{ServerNotificationHub, split_prefixed_body, trimmed_non_empty};
 use crate::routes::{
     ServerUiEvent, canonical_workspace_matches_project, collect_session_projects_for_auto_approve,
     emit_metadata_resync_parts, extract_project_name_from_path, load_merged_snapshot_blocking,
@@ -987,6 +990,91 @@ impl FeatureBrainstormLauncher for ServerWorkflowRunner {
     }
 }
 
+/// Builds a normalized [`NewNotificationInput`] for a workflow checkpoint or status alert.
+pub(crate) fn build_workflow_notification_input(
+    alert: &WorkflowPushAlert,
+    now_ms: i64,
+) -> NewNotificationInput {
+    let (kind, severity) = match alert.alert_kind {
+        WorkflowPushAlertKind::Checkpoint => (
+            NotificationKind::WorkflowCheckpoint,
+            NotificationSeverity::Warning,
+        ),
+        WorkflowPushAlertKind::Completed => (
+            NotificationKind::WorkflowStatus,
+            NotificationSeverity::Success,
+        ),
+        WorkflowPushAlertKind::Error => (
+            NotificationKind::WorkflowStatus,
+            NotificationSeverity::Error,
+        ),
+        WorkflowPushAlertKind::Paused => (
+            NotificationKind::WorkflowStatus,
+            NotificationSeverity::Warning,
+        ),
+    };
+    let title = trimmed_non_empty(&alert.title).unwrap_or_else(|| kind.default_title().to_string());
+    let (subtitle, mut body) = split_prefixed_body(&alert.workflow_name, &alert.body);
+    if subtitle.is_none() && body.is_empty() {
+        body = kind.default_body().to_string();
+    }
+
+    let run_id = alert.run_id.trim();
+    let feature_id = trimmed_non_empty(&alert.feature_id);
+    let session_id = trimmed_non_empty(&alert.session_id);
+    let target = (!run_id.is_empty() || feature_id.is_some() || session_id.is_some()).then(|| {
+        NotificationTarget::WorkflowRun {
+            run_id: run_id.to_string(),
+            feature_id,
+            session_id,
+        }
+    });
+
+    let tag = alert.tag.trim();
+    let dedupe_key = match alert.alert_kind {
+        WorkflowPushAlertKind::Checkpoint => {
+            let legacy_prefix = format!("wf-cp-{run_id}-");
+            if !run_id.is_empty()
+                && let Some(step_id) = tag.strip_prefix(&legacy_prefix)
+                && !step_id.trim().is_empty()
+            {
+                Some(format!("wf-cp:{run_id}:{}", step_id.trim()))
+            } else if tag.starts_with("wf-cp:") {
+                Some(tag.to_string())
+            } else if let Some(rest) = tag.strip_prefix("wf-cp-")
+                && !rest.trim().is_empty()
+            {
+                Some(format!("wf-cp:{}", rest.trim()))
+            } else if !run_id.is_empty() {
+                Some(format!("wf-cp:{run_id}"))
+            } else {
+                trimmed_non_empty(tag)
+            }
+        }
+        WorkflowPushAlertKind::Completed => (!run_id.is_empty())
+            .then(|| format!("wf-done:{run_id}"))
+            .or_else(|| trimmed_non_empty(tag)),
+        WorkflowPushAlertKind::Error => (!run_id.is_empty())
+            .then(|| format!("wf-err:{run_id}"))
+            .or_else(|| trimmed_non_empty(tag)),
+        WorkflowPushAlertKind::Paused => (!run_id.is_empty())
+            .then(|| format!("wf-pause:{run_id}"))
+            .or_else(|| trimmed_non_empty(tag)),
+    };
+
+    NewNotificationInput {
+        kind,
+        severity: Some(severity),
+        title,
+        subtitle,
+        body,
+        project_name: trimmed_non_empty(&alert.project_name),
+        target,
+        dedupe_key,
+        created_at_ms: Some(now_ms),
+    }
+}
+
 pub(crate) struct ServerWorkflowNotifier {
     pub(crate) paths: WorkspacePaths,
     pub(crate) settings_store: Option<Arc<SettingsStore>>,
@@ -996,7 +1084,7 @@ pub(crate) struct ServerWorkflowNotifier {
     pub(crate) live: Arc<RwLock<ServerLiveState>>,
     pub(crate) ws_tx: broadcast::Sender<WsServerMessage>,
     pub(crate) ui_event_tx: Arc<Mutex<Vec<mpsc::Sender<ServerUiEvent>>>>,
-    pub(crate) push_tx: Option<tokio_mpsc::UnboundedSender<PushPayload>>,
+    pub(crate) notifications: Arc<ServerNotificationHub>,
 }
 
 impl WorkflowNotifier for ServerWorkflowNotifier {
@@ -1005,16 +1093,9 @@ impl WorkflowNotifier for ServerWorkflowNotifier {
     }
 
     fn on_push(&self, alert: WorkflowPushAlert) {
-        if let Some(ref tx) = self.push_tx {
-            let _ = tx.send(PushPayload {
-                title: alert.title,
-                body: alert.body,
-                tag: alert.tag,
-                url: alert.url,
-                kind: alert.kind,
-                session_id: alert.session_id,
-            });
-        }
+        let now_ms = now_epoch_ms();
+        self.notifications
+            .publish(build_workflow_notification_input(&alert, now_ms), now_ms);
     }
 
     fn sweep_auto_approve_for_run(&self) {
@@ -1380,7 +1461,14 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
 
         let (runner, store) = make_test_runner(&temp_dir);
-        let (push_tx, mut push_rx) = tokio_mpsc::unbounded_channel::<PushPayload>();
+        let (push_tx, mut push_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::push::PushPayload>();
+        let notifications = Arc::new(ServerNotificationHub::new(
+            Some(Arc::clone(&store)),
+            runner.ws_tx.clone(),
+            Arc::clone(&runner.ui_event_tx),
+            Some(push_tx),
+        ));
         let notifier = Arc::new(ServerWorkflowNotifier {
             paths: runner.paths.clone(),
             settings_store: Some(Arc::clone(&store)),
@@ -1392,7 +1480,7 @@ mod tests {
             live: Arc::clone(&runner.live),
             ws_tx: runner.ws_tx.clone(),
             ui_event_tx: Arc::clone(&runner.ui_event_tx),
-            push_tx: Some(push_tx),
+            notifications: Arc::clone(&notifications),
         });
         let engine = WorkflowEngine::new(WorkflowEngineConfig {
             paths: runner.paths.clone(),
@@ -1452,8 +1540,189 @@ mod tests {
 
         let payload = push_rx.try_recv().expect("expected workflow push alert");
         assert_eq!(payload.url, "/#/features?feature=feat-1");
+        assert!(payload.tag.starts_with(&format!("wf-cp:{}:", run.id)));
+        let rows = notifications
+            .list(&agent_desk_core::notifications::NotificationListFilter::default())
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, NotificationKind::WorkflowCheckpoint);
+        assert_eq!(
+            rows[0].target,
+            Some(NotificationTarget::WorkflowRun {
+                run_id: run.id.clone(),
+                feature_id: Some("feat-1".to_string()),
+                session_id: Some("s-feat-push-1".to_string()),
+            })
+        );
 
         engine.shutdown();
+        runner.acp.shutdown();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn workflow_on_push_routes_all_alert_kinds_dedupes_and_gates_preferences() {
+        use agent_desk_core::notifications::{
+            NotificationListFilter, NotificationPreferencesPatch,
+        };
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-wf-bridge-kinds-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let (runner, store) = make_test_runner(&temp_dir);
+        let (push_tx, mut push_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::push::PushPayload>();
+        let notifications = Arc::new(ServerNotificationHub::new(
+            Some(Arc::clone(&store)),
+            runner.ws_tx.clone(),
+            Arc::clone(&runner.ui_event_tx),
+            Some(push_tx),
+        ));
+        let notifier = ServerWorkflowNotifier {
+            paths: runner.paths.clone(),
+            settings_store: Some(Arc::clone(&store)),
+            acp: Arc::clone(&runner.acp),
+            auto_approve: Arc::new(AutoApproveManager::new(
+                agent_desk_core::auto_approve::AutoApproveConfig::default(),
+            )),
+            hook_bridge: Arc::clone(&runner.hook_bridge),
+            live: Arc::clone(&runner.live),
+            ws_tx: runner.ws_tx.clone(),
+            ui_event_tx: Arc::clone(&runner.ui_event_tx),
+            notifications: Arc::clone(&notifications),
+        };
+
+        let cp_s1 = WorkflowPushAlert {
+            kind: "warn".to_string(),
+            tag: "wf-cp-run-1-step-1".to_string(),
+            title: "Workflow checkpoint".to_string(),
+            body: "Ship v1 — Review diff".to_string(),
+            url: "/#/workflows?tab=runs&run=run-1".to_string(),
+            session_id: "sess-1".to_string(),
+            alert_kind: WorkflowPushAlertKind::Checkpoint,
+            run_id: "run-1".to_string(),
+            feature_id: String::new(),
+            project_name: "Demo".to_string(),
+            workflow_name: "Ship v1".to_string(),
+        };
+        let mut cp_s2 = cp_s1.clone();
+        cp_s2.tag = "wf-cp-run-1-step-2".to_string();
+
+        notifier.on_push(cp_s1.clone());
+        // Repeating same checkpoint step is exact-deduped.
+        notifier.on_push(cp_s1);
+        // Different step produces a distinct notification.
+        notifier.on_push(cp_s2);
+        notifier.on_push(WorkflowPushAlert {
+            alert_kind: WorkflowPushAlertKind::Completed,
+            tag: "wf-done-run-1".to_string(),
+            title: "Workflow completed".to_string(),
+            body: "Ship v1".to_string(),
+            run_id: "run-1".to_string(),
+            workflow_name: "Ship v1".to_string(),
+            project_name: "Demo".to_string(),
+            ..Default::default()
+        });
+        notifier.on_push(WorkflowPushAlert {
+            alert_kind: WorkflowPushAlertKind::Error,
+            tag: "wf-err-run-1".to_string(),
+            title: "Workflow error".to_string(),
+            body: "Ship v1 — Tests failed".to_string(),
+            run_id: "run-1".to_string(),
+            workflow_name: "Ship v1".to_string(),
+            project_name: "Demo".to_string(),
+            ..Default::default()
+        });
+        notifier.on_push(WorkflowPushAlert {
+            alert_kind: WorkflowPushAlertKind::Paused,
+            tag: "wf-pause-run-1".to_string(),
+            title: "Workflow paused".to_string(),
+            body: "Ship v1 — Waiting".to_string(),
+            run_id: "run-1".to_string(),
+            workflow_name: "Ship v1".to_string(),
+            project_name: "Demo".to_string(),
+            ..Default::default()
+        });
+
+        let rows = notifications
+            .list(&NotificationListFilter::default())
+            .unwrap();
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().any(|r| {
+            r.kind == NotificationKind::WorkflowCheckpoint
+                && r.dedupe_key.as_deref() == Some("wf-cp:run-1:step-1")
+                && r.subtitle.as_deref() == Some("Ship v1")
+                && r.body == "Review diff"
+        }));
+        assert!(
+            rows.iter()
+                .any(|r| r.dedupe_key.as_deref() == Some("wf-cp:run-1:step-2"))
+        );
+        assert!(rows.iter().any(|r| {
+            r.kind == NotificationKind::WorkflowStatus
+                && r.severity == NotificationSeverity::Success
+                && r.dedupe_key.as_deref() == Some("wf-done:run-1")
+        }));
+        assert!(rows.iter().any(|r| {
+            r.kind == NotificationKind::WorkflowStatus
+                && r.severity == NotificationSeverity::Error
+                && r.dedupe_key.as_deref() == Some("wf-err:run-1")
+        }));
+        assert!(rows.iter().any(|r| {
+            r.kind == NotificationKind::WorkflowStatus
+                && r.severity == NotificationSeverity::Warning
+                && r.dedupe_key.as_deref() == Some("wf-pause:run-1")
+        }));
+        while push_rx.try_recv().is_ok() {}
+
+        // Independent preference gating: disable workflow_checkpoint only.
+        notifications
+            .update_preferences(&NotificationPreferencesPatch {
+                workflow_checkpoint: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        notifier.on_push(WorkflowPushAlert {
+            alert_kind: WorkflowPushAlertKind::Checkpoint,
+            tag: "wf-cp-run-2-step-1".to_string(),
+            run_id: "run-2".to_string(),
+            workflow_name: "Ship v2".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(notifications.unread_count().unwrap(), 5);
+        assert!(push_rx.try_recv().is_err());
+        // workflow_status still allowed.
+        notifier.on_push(WorkflowPushAlert {
+            alert_kind: WorkflowPushAlertKind::Completed,
+            tag: "wf-done-run-2".to_string(),
+            run_id: "run-2".to_string(),
+            workflow_name: "Ship v2".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(notifications.unread_count().unwrap(), 6);
+        assert!(push_rx.try_recv().is_ok());
+
+        // Disable workflow_status -> suppresses workflow_status while checkpoint stays off.
+        notifications
+            .update_preferences(&NotificationPreferencesPatch {
+                workflow_status: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        notifier.on_push(WorkflowPushAlert {
+            alert_kind: WorkflowPushAlertKind::Error,
+            tag: "wf-err-run-3".to_string(),
+            run_id: "run-3".to_string(),
+            workflow_name: "Ship v3".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(notifications.unread_count().unwrap(), 6);
+        assert!(push_rx.try_recv().is_err());
+
         runner.acp.shutdown();
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
