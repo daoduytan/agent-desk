@@ -1220,6 +1220,13 @@ mod tests {
             on_change: None,
         }));
         let editors = Arc::new(EditorManager::new(Arc::new(EmptyEditorEnv)));
+        let ui_event_tx = Arc::new(Mutex::new(Vec::new()));
+        let notifications = Arc::new(crate::notifications::ServerNotificationHub::new(
+            Some(Arc::clone(&store)),
+            ws_tx.clone(),
+            Arc::clone(&ui_event_tx),
+            None,
+        ));
         let state = Arc::new(AppServerState {
             live_settings: Arc::new(RwLock::new(LiveServerSettings::from_config(&cfg, None))),
             config: cfg,
@@ -1232,9 +1239,8 @@ mod tests {
             keep_awake,
             settings_store: Some(store),
             access_urls: Arc::new(RwLock::new(Vec::new())),
-            ui_event_tx: Arc::new(Mutex::new(Vec::new())),
+            ui_event_tx,
             push: None,
-            push_tx: None,
             hook_bridge: Arc::new(HookBridge::new(false)),
             auto_approve,
             queued_sessions: Arc::new(RwLock::new(HashSet::new())),
@@ -1249,6 +1255,7 @@ mod tests {
             editors,
             git_forge: None,
             extensions: None,
+            notifications,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1727,6 +1734,13 @@ mod tests {
             on_change: None,
         }));
         let editors = Arc::new(EditorManager::new(Arc::new(EmptyEditorEnv)));
+        let ui_event_tx = Arc::new(Mutex::new(Vec::new()));
+        let notifications = Arc::new(crate::notifications::ServerNotificationHub::new(
+            Some(Arc::clone(&store)),
+            ws_tx.clone(),
+            Arc::clone(&ui_event_tx),
+            None,
+        ));
         let state = Arc::new(AppServerState {
             live_settings: Arc::new(RwLock::new(LiveServerSettings::from_config(&cfg, None))),
             config: cfg,
@@ -1739,9 +1753,8 @@ mod tests {
             keep_awake,
             settings_store: Some(Arc::clone(&store)),
             access_urls: Arc::new(RwLock::new(Vec::new())),
-            ui_event_tx: Arc::new(Mutex::new(Vec::new())),
+            ui_event_tx,
             push: None,
-            push_tx: None,
             hook_bridge: Arc::new(HookBridge::new(false)),
             auto_approve,
             queued_sessions: Arc::new(RwLock::new(HashSet::new())),
@@ -1756,6 +1769,7 @@ mod tests {
             editors,
             git_forge: None,
             extensions: None,
+            notifications,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2052,6 +2066,13 @@ mod tests {
             on_change: None,
         }));
         let editors = Arc::new(EditorManager::new(Arc::new(EmptyEditorEnv)));
+        let ui_event_tx = Arc::new(Mutex::new(Vec::new()));
+        let notifications = Arc::new(crate::notifications::ServerNotificationHub::new(
+            Some(Arc::clone(&store)),
+            ws_tx.clone(),
+            Arc::clone(&ui_event_tx),
+            None,
+        ));
         let state = Arc::new(AppServerState {
             live_settings: Arc::new(RwLock::new(LiveServerSettings::from_config(&cfg, None))),
             config: cfg,
@@ -2064,9 +2085,8 @@ mod tests {
             keep_awake,
             settings_store: Some(Arc::clone(&store)),
             access_urls: Arc::new(RwLock::new(Vec::new())),
-            ui_event_tx: Arc::new(Mutex::new(Vec::new())),
+            ui_event_tx,
             push: None,
-            push_tx: None,
             hook_bridge: Arc::new(HookBridge::new(false)),
             auto_approve,
             queued_sessions: Arc::new(RwLock::new(HashSet::new())),
@@ -2081,6 +2101,7 @@ mod tests {
             editors,
             git_forge: None,
             extensions: None,
+            notifications,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2249,6 +2270,13 @@ mod tests {
             on_change: None,
         }));
         let editors = Arc::new(EditorManager::new(Arc::new(EmptyEditorEnv)));
+        let ui_event_tx = Arc::new(Mutex::new(Vec::new()));
+        let notifications = Arc::new(crate::notifications::ServerNotificationHub::new(
+            Some(Arc::clone(&store)),
+            ws_tx.clone(),
+            Arc::clone(&ui_event_tx),
+            None,
+        ));
         let state = Arc::new(AppServerState {
             live_settings: Arc::new(RwLock::new(LiveServerSettings::from_config(&cfg, None))),
             config: cfg,
@@ -2261,9 +2289,8 @@ mod tests {
             keep_awake,
             settings_store: Some(Arc::clone(&store)),
             access_urls: Arc::new(RwLock::new(Vec::new())),
-            ui_event_tx: Arc::new(Mutex::new(Vec::new())),
+            ui_event_tx,
             push: None,
-            push_tx: None,
             hook_bridge: Arc::new(HookBridge::new(false)),
             auto_approve,
             queued_sessions: Arc::new(RwLock::new(HashSet::new())),
@@ -2278,6 +2305,7 @@ mod tests {
             editors,
             git_forge: None,
             extensions: None,
+            notifications,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

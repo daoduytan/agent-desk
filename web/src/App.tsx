@@ -1,11 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import {
   ApiError,
+  clearNotifications,
   connectWebSocket,
+  deleteNotification,
+  formatApiError,
   getHealth,
+  getNotificationPreferences,
+  getNotifications,
   getState,
   getVapidPublicKey,
   logoutAuth,
+  markAllNotificationsRead,
+  markNotificationRead,
   refreshCodingAgentQuotas,
   refreshModels,
   reportPushPresence,
@@ -14,10 +21,12 @@ import {
   setRemoteIntercept as setRemoteInterceptApi,
   subscribePush,
   unsubscribePush,
+  updateNotificationPreferences,
   verifyAuth,
 } from "./api";
 import { AutomationJobSheet } from "./components/AutomationJobSheet";
 import { NewSessionSheet } from "./components/NewSessionSheet";
+import { NotificationCenterSheet } from "./components/NotificationCenterSheet";
 import { PinGate } from "./components/PinGate";
 import { ProjectsSheet } from "./components/ProjectsSheet";
 import { ExtensionsView } from "./components/ExtensionsView";
@@ -31,8 +40,15 @@ import { ToastBanner } from "./components/ToastBanner";
 import { VoiceSettingsModal } from "./components/VoiceSettingsModal";
 import { VoiceStatusStrip } from "./components/VoiceStatusStrip";
 import {
+  applyNotificationPreferencesPatch,
+  defaultNotificationPreferences,
+  isVoiceToastAllowed,
+  MAX_NOTIFICATION_RECORDS,
+  normalizeNotificationRecords,
+  notificationTargetToHash,
   toastDurationMs,
   toastFromVoiceEvent,
+  upsertNotificationRecord,
   type ToastNotice,
 } from "./lib/notifications";
 import {
@@ -102,6 +118,9 @@ import {
   type ExtensionsSummary,
   type FeatureView,
   type GitAccountPublic,
+  type NotificationPreferences,
+  type NotificationPreferencesPatch,
+  type NotificationRecord,
   type PendingPermissionInfo,
   type Project,
   type ProjectCloneJob,
@@ -149,6 +168,26 @@ function navigateToHash(hash: string) {
   if (window.location.hash !== hash) {
     window.location.hash = hash;
   }
+}
+
+function normalizeUnreadCount(count: number | null | undefined): number {
+  if (typeof count !== "number" || !Number.isFinite(count)) return 0;
+  return Math.max(0, Math.floor(count));
+}
+
+function countUnreadRecords(records: readonly NotificationRecord[]): number {
+  let count = 0;
+  for (const record of records) {
+    if (record.readAtMs == null) count += 1;
+  }
+  return count;
+}
+
+function normalizeNotificationHash(rawHash: string): string {
+  const trimmed = rawHash.trim();
+  if (trimmed.startsWith("/#")) return trimmed.slice(1);
+  if (trimmed.startsWith("#")) return trimmed;
+  return `#${trimmed}`;
 }
 
 function turnsArrayToMap(
@@ -281,6 +320,19 @@ export function App() {
   const [unreadCompletedIds, setUnreadCompletedIds] = useState<Set<string>>(
     () => new Set()
   );
+  const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
+  const [unreadNotificationsCount, setUnreadNotificationsCount] = useState(0);
+  const [notificationPreferences, setNotificationPreferences] =
+    useState<NotificationPreferences>(() => defaultNotificationPreferences());
+  const [notificationsSheetOpen, setNotificationsSheetOpen] = useState(false);
+  const [notificationsLoading, setNotificationsLoading] = useState(false);
+  const [notificationsError, setNotificationsError] = useState<string | null>(
+    null
+  );
+  const [appUpdateNotice, setAppUpdateNotice] = useState<{
+    title: string;
+    message: string;
+  } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const [route, setRoute] = useState<ParsedHashRoute>(() =>
@@ -344,6 +396,13 @@ export function App() {
   const voiceEmitRef = useRef<
     ((events: VoiceEvent[], permissions: PendingPermissionInfo[]) => void) | null
   >(null);
+  const notificationsRef = useRef<NotificationRecord[]>([]);
+  const unreadNotificationsRef = useRef(0);
+  const notificationsFetchGenRef = useRef(0);
+  const notificationsHydratedRef = useRef(false);
+  const notificationPreferencesRef = useRef<NotificationPreferences>(
+    notificationPreferences
+  );
   const loadGenRef = useRef(0);
   activeSessionIdRef.current = activeSessionId;
   activeSubagentIdRef.current = activeSubagentId;
@@ -352,6 +411,61 @@ export function App() {
   pendingPermissionsRef.current = pendingPermissions;
   streamingTurnsRef.current = streamingTurns;
   sessionErrorsRef.current = sessionErrors;
+
+  const applyNotificationPreferences = useCallback(
+    (preferences?: NotificationPreferences | null) => {
+      const normalized = applyNotificationPreferencesPatch(
+        defaultNotificationPreferences(),
+        preferences
+      );
+      notificationPreferencesRef.current = normalized;
+      setNotificationPreferences(normalized);
+    },
+    []
+  );
+
+  const applyNotificationsSnapshot = useCallback(
+    (items: readonly NotificationRecord[], unreadCount: number) => {
+      const normalizedItems = normalizeNotificationRecords(items);
+      const normalizedUnread = normalizeUnreadCount(unreadCount);
+      notificationsRef.current = normalizedItems;
+      unreadNotificationsRef.current = normalizedUnread;
+      setNotifications(normalizedItems);
+      setUnreadNotificationsCount(normalizedUnread);
+    },
+    []
+  );
+
+  const refreshNotificationsList = useCallback(async () => {
+    const fetchGen = ++notificationsFetchGenRef.current;
+    setNotificationsLoading(true);
+    try {
+      const res = await getNotifications({
+        limit: MAX_NOTIFICATION_RECORDS,
+      });
+      if (fetchGen !== notificationsFetchGenRef.current) return;
+      applyNotificationsSnapshot(
+        res.notifications ?? [],
+        res.unreadCount ?? 0
+      );
+      notificationsHydratedRef.current = true;
+      setNotificationsError(null);
+    } catch (err) {
+      if (fetchGen !== notificationsFetchGenRef.current) return;
+      const message = formatApiError(err, "Không thể tải thông báo.");
+      setNotificationsError(message);
+      throw new Error(message);
+    } finally {
+      if (fetchGen === notificationsFetchGenRef.current) {
+        setNotificationsLoading(false);
+      }
+    }
+  }, [applyNotificationsSnapshot]);
+
+  const invalidateNotificationsFetch = useCallback(() => {
+    notificationsFetchGenRef.current += 1;
+    setNotificationsLoading(false);
+  }, []);
 
   const dismissToast = useCallback(() => {
     if (toastTimerRef.current !== null) {
@@ -402,11 +516,18 @@ export function App() {
         });
       }
 
-      // Surface the highest-priority / latest notification as an in-app toast.
-      const prioritized =
-        events.find((e) => e.kind === "permission") ??
-        events.find((e) => e.kind === "error") ??
-        events[events.length - 1];
+      // Surface the highest-priority / latest allowed notification as an in-app toast.
+      const toastCandidates = [
+        ...events.filter((e) => e.kind === "permission"),
+        ...events.filter((e) => e.kind === "error"),
+        ...[...events].reverse(),
+      ];
+      const prioritized = toastCandidates.find((e) =>
+        isVoiceToastAllowed(e.kind, notificationPreferencesRef.current)
+      );
+      if (!prioritized) {
+        return;
+      }
       const notice = toastFromVoiceEvent(
         prioritized,
         nextSessions,
@@ -486,6 +607,10 @@ export function App() {
       }
       setSessionErrors(state.sessionErrors);
       sessionErrorsRef.current = state.sessionErrors;
+      applyNotificationPreferences(state.notificationPreferences);
+      const stateUnread = normalizeUnreadCount(state.unreadNotificationsCount);
+      unreadNotificationsRef.current = stateUnread;
+      setUnreadNotificationsCount(stateUnread);
       if (!voiceInitializedRef.current) {
         voiceInitializedRef.current = true;
         voiceTrackerRef.current.seedFromSnapshot(
@@ -522,6 +647,42 @@ export function App() {
       if (state.extensions) {
         setExtensionsSummary(state.extensions);
       }
+
+      if (!notificationsHydratedRef.current) {
+        setNotificationsLoading(true);
+        const [notificationsOutcome, prefsOutcome] = await Promise.allSettled([
+          getNotifications({ limit: MAX_NOTIFICATION_RECORDS }),
+          getNotificationPreferences(),
+        ]);
+        if (gen !== loadGenRef.current) {
+          return false;
+        }
+        notificationsFetchGenRef.current += 1;
+        setNotificationsLoading(false);
+        let notificationHydrationError: string | null = null;
+        if (notificationsOutcome.status === "fulfilled") {
+          applyNotificationsSnapshot(
+            notificationsOutcome.value.notifications ?? [],
+            notificationsOutcome.value.unreadCount ?? 0
+          );
+          notificationsHydratedRef.current = true;
+        } else {
+          notificationHydrationError = formatApiError(
+            notificationsOutcome.reason,
+            "Không thể tải thông báo."
+          );
+        }
+        if (prefsOutcome.status === "fulfilled") {
+          applyNotificationPreferences(prefsOutcome.value.preferences);
+        } else if (!notificationHydrationError) {
+          notificationHydrationError = formatApiError(
+            prefsOutcome.reason,
+            "Không thể tải cài đặt thông báo."
+          );
+        }
+        setNotificationsError(notificationHydrationError);
+      }
+
       setAuthenticated(true);
       setAuthError(null);
       setGlobalError(null);
@@ -531,6 +692,7 @@ export function App() {
         return false;
       }
       if (err instanceof ApiError && err.status === 401) {
+        notificationsHydratedRef.current = false;
         setAuthRequired(true);
         setAuthenticated(false);
         return false;
@@ -544,7 +706,11 @@ export function App() {
         setLoadingState(false);
       }
     }
-  }, [dispatchNotificationEvents]);
+  }, [
+    applyNotificationPreferences,
+    applyNotificationsSnapshot,
+    dispatchNotificationEvents,
+  ]);
 
   // Boot: handle ?token= auto-verify + strip from URL, check health, load initial state
   useEffect(() => {
@@ -1078,8 +1244,39 @@ export function App() {
             if (msg.autoApprove) {
               setAutoApprove(normalizeAutoApprove(msg.autoApprove));
             }
+            applyNotificationPreferences(msg.notificationPreferences);
+            const helloUnread = normalizeUnreadCount(
+              msg.unreadNotificationsCount
+            );
+            unreadNotificationsRef.current = helloUnread;
+            setUnreadNotificationsCount(helloUnread);
+            void refreshNotificationsList().catch(() => {});
             break;
           }
+          case "notificationCreated": {
+            invalidateNotificationsFetch();
+            const nextNotifications = upsertNotificationRecord(
+              notificationsRef.current,
+              msg.notification
+            );
+            notificationsRef.current = nextNotifications;
+            setNotifications(nextNotifications);
+            notificationsHydratedRef.current = true;
+            const nextUnread = normalizeUnreadCount(msg.unreadCount);
+            unreadNotificationsRef.current = nextUnread;
+            setUnreadNotificationsCount(nextUnread);
+            break;
+          }
+          case "notificationsChanged": {
+            const nextUnread = normalizeUnreadCount(msg.unreadCount);
+            unreadNotificationsRef.current = nextUnread;
+            setUnreadNotificationsCount(nextUnread);
+            void refreshNotificationsList().catch(() => {});
+            break;
+          }
+          case "notificationPreferencesUpdated":
+            applyNotificationPreferences(msg.preferences);
+            break;
           case "modelsCatalogUpdated":
             setModelsCatalog(msg.modelsCatalog ?? {});
             if (msg.agentDiscoveryStatuses) {
@@ -1134,7 +1331,14 @@ export function App() {
     return () => {
       conn.close();
     };
-  }, [authenticated, applyAcpEvent, loadState]);
+  }, [
+    authenticated,
+    applyAcpEvent,
+    applyNotificationPreferences,
+    invalidateNotificationsFetch,
+    loadState,
+    refreshNotificationsList,
+  ]);
 
   const handleRefreshQuotas = useCallback(
     async (agentType?: string) => {
@@ -1365,6 +1569,279 @@ export function App() {
       }
     },
     [dismissToast, handleSelectSession, handleSelectSubagent]
+  );
+
+  const handleMarkNotificationRead = useCallback(async (id: string) => {
+    const trimmed = id.trim();
+    if (!trimmed) return;
+    const previousNotifications = notificationsRef.current;
+    const target = previousNotifications.find((item) => item.id === trimmed);
+    if (!target || target.readAtMs != null) return;
+    invalidateNotificationsFetch();
+    const optimisticReadAtMs = Date.now();
+    const optimisticNotifications = previousNotifications.map((item) =>
+      item.id === trimmed
+        ? { ...item, readAtMs: optimisticReadAtMs }
+        : item
+    );
+    const optimisticUnread = Math.max(
+      0,
+      unreadNotificationsRef.current - 1
+    );
+    notificationsRef.current = optimisticNotifications;
+    unreadNotificationsRef.current = optimisticUnread;
+    setNotifications(optimisticNotifications);
+    setUnreadNotificationsCount(optimisticUnread);
+    setNotificationsError(null);
+    try {
+      const res = await markNotificationRead(trimmed);
+      const serverUnread = normalizeUnreadCount(res.unreadCount);
+      unreadNotificationsRef.current = serverUnread;
+      setUnreadNotificationsCount(serverUnread);
+      if (res.notification) {
+        const updated = res.notification;
+        const latest = notificationsRef.current;
+        const exists = latest.some((item) => item.id === updated.id);
+        const next = exists
+          ? latest.map((item) => (item.id === updated.id ? updated : item))
+          : upsertNotificationRecord(latest, updated);
+        notificationsRef.current = next;
+        setNotifications(next);
+      }
+    } catch (err) {
+      const latest = notificationsRef.current;
+      const rolledBack = latest.map((item) =>
+        item.id === trimmed && item.readAtMs === optimisticReadAtMs
+          ? { ...item, readAtMs: target.readAtMs }
+          : item
+      );
+      const rolledBackUnread = countUnreadRecords(rolledBack);
+      notificationsRef.current = rolledBack;
+      unreadNotificationsRef.current = rolledBackUnread;
+      setNotifications(rolledBack);
+      setUnreadNotificationsCount(rolledBackUnread);
+      const message = formatApiError(
+        err,
+        "Không thể đánh dấu thông báo đã đọc."
+      );
+      setNotificationsError(message);
+      throw new Error(message);
+    }
+  }, [invalidateNotificationsFetch]);
+
+  const handleMarkAllNotificationsRead = useCallback(async () => {
+    const previousNotifications = notificationsRef.current;
+    if (
+      unreadNotificationsRef.current === 0 &&
+      !previousNotifications.some((item) => item.readAtMs == null)
+    ) {
+      return;
+    }
+    invalidateNotificationsFetch();
+    const optimisticReadAtMs = Date.now();
+    const previousById = new Map(
+      previousNotifications.map((item) => [item.id, item])
+    );
+    const optimisticNotifications = previousNotifications.map((item) =>
+      item.readAtMs == null
+        ? { ...item, readAtMs: optimisticReadAtMs }
+        : item
+    );
+    notificationsRef.current = optimisticNotifications;
+    unreadNotificationsRef.current = 0;
+    setNotifications(optimisticNotifications);
+    setUnreadNotificationsCount(0);
+    setNotificationsError(null);
+    try {
+      const res = await markAllNotificationsRead();
+      const serverUnread = normalizeUnreadCount(res.unreadCount);
+      unreadNotificationsRef.current = serverUnread;
+      setUnreadNotificationsCount(serverUnread);
+    } catch (err) {
+      const latest = notificationsRef.current;
+      const rolledBack = latest.map((item) => {
+        if (item.readAtMs !== optimisticReadAtMs) return item;
+        const previous = previousById.get(item.id);
+        if (previous && previous.readAtMs == null) {
+          return { ...item, readAtMs: previous.readAtMs };
+        }
+        return item;
+      });
+      const rolledBackUnread = countUnreadRecords(rolledBack);
+      notificationsRef.current = rolledBack;
+      unreadNotificationsRef.current = rolledBackUnread;
+      setNotifications(rolledBack);
+      setUnreadNotificationsCount(rolledBackUnread);
+      const message = formatApiError(
+        err,
+        "Không thể đánh dấu tất cả thông báo đã đọc."
+      );
+      setNotificationsError(message);
+      throw new Error(message);
+    }
+  }, [invalidateNotificationsFetch]);
+
+  const handleDeleteNotification = useCallback(async (id: string) => {
+    const trimmed = id.trim();
+    if (!trimmed) return;
+    const previousNotifications = notificationsRef.current;
+    const target = previousNotifications.find((item) => item.id === trimmed);
+    if (!target) return;
+    invalidateNotificationsFetch();
+    const optimisticNotifications = previousNotifications.filter(
+      (item) => item.id !== trimmed
+    );
+    const optimisticUnread =
+      target.readAtMs == null
+        ? Math.max(0, unreadNotificationsRef.current - 1)
+        : unreadNotificationsRef.current;
+    notificationsRef.current = optimisticNotifications;
+    unreadNotificationsRef.current = optimisticUnread;
+    setNotifications(optimisticNotifications);
+    setUnreadNotificationsCount(optimisticUnread);
+    setNotificationsError(null);
+    try {
+      const res = await deleteNotification(trimmed);
+      const serverUnread = normalizeUnreadCount(res.unreadCount);
+      unreadNotificationsRef.current = serverUnread;
+      setUnreadNotificationsCount(serverUnread);
+    } catch (err) {
+      const latest = notificationsRef.current;
+      const previousIds = new Set(
+        previousNotifications.map((item) => item.id)
+      );
+      const newNotifications = latest.filter(
+        (item) => !previousIds.has(item.id)
+      );
+      const rolledBack = normalizeNotificationRecords([
+        ...newNotifications,
+        ...previousNotifications,
+      ]);
+      const rolledBackUnread = countUnreadRecords(rolledBack);
+      notificationsRef.current = rolledBack;
+      unreadNotificationsRef.current = rolledBackUnread;
+      setNotifications(rolledBack);
+      setUnreadNotificationsCount(rolledBackUnread);
+      const message = formatApiError(err, "Không thể xoá thông báo.");
+      setNotificationsError(message);
+      throw new Error(message);
+    }
+  }, [invalidateNotificationsFetch]);
+
+  const handleClearNotifications = useCallback(async () => {
+    const previousNotifications = notificationsRef.current;
+    if (previousNotifications.length === 0) return;
+    invalidateNotificationsFetch();
+    notificationsRef.current = [];
+    unreadNotificationsRef.current = 0;
+    setNotifications([]);
+    setUnreadNotificationsCount(0);
+    setNotificationsError(null);
+    try {
+      const res = await clearNotifications();
+      const serverUnread = normalizeUnreadCount(res.unreadCount);
+      unreadNotificationsRef.current = serverUnread;
+      setUnreadNotificationsCount(serverUnread);
+    } catch (err) {
+      const latest = notificationsRef.current;
+      const previousIds = new Set(
+        previousNotifications.map((item) => item.id)
+      );
+      const newNotifications = latest.filter(
+        (item) => !previousIds.has(item.id)
+      );
+      const rolledBack = normalizeNotificationRecords([
+        ...newNotifications,
+        ...previousNotifications,
+      ]);
+      const rolledBackUnread = countUnreadRecords(rolledBack);
+      notificationsRef.current = rolledBack;
+      unreadNotificationsRef.current = rolledBackUnread;
+      setNotifications(rolledBack);
+      setUnreadNotificationsCount(rolledBackUnread);
+      const message = formatApiError(
+        err,
+        "Không thể xoá tất cả thông báo."
+      );
+      setNotificationsError(message);
+      throw new Error(message);
+    }
+  }, [invalidateNotificationsFetch]);
+
+  const handleUpdateNotificationPreferences = useCallback(
+    async (patch: NotificationPreferencesPatch) => {
+      const previousPreferences = notificationPreferencesRef.current;
+      const optimisticPreferences = applyNotificationPreferencesPatch(
+        previousPreferences,
+        patch
+      );
+      notificationPreferencesRef.current = optimisticPreferences;
+      setNotificationPreferences(optimisticPreferences);
+      try {
+        const res = await updateNotificationPreferences(patch);
+        applyNotificationPreferences(res.preferences);
+      } catch (err) {
+        if (notificationPreferencesRef.current === optimisticPreferences) {
+          notificationPreferencesRef.current = previousPreferences;
+          setNotificationPreferences(previousPreferences);
+        }
+        const message = formatApiError(
+          err,
+          "Không thể lưu cài đặt thông báo."
+        );
+        throw new Error(message);
+      }
+    },
+    [applyNotificationPreferences]
+  );
+
+  const handleOpenNotifications = useCallback(() => {
+    setNotificationsSheetOpen(true);
+    void refreshNotificationsList().catch(() => {});
+  }, [refreshNotificationsList]);
+
+  const handleOpenNotification = useCallback(
+    (record: NotificationRecord) => {
+      if (record.readAtMs == null) {
+        void handleMarkNotificationRead(record.id).catch(() => {});
+      }
+      const target = record.target;
+      if (record.kind === "app_update" || target?.type === "app_update") {
+        const version =
+          target?.type === "app_update" ? target.version.trim() : "";
+        const title =
+          record.title.trim() ||
+          (version
+            ? `Đã có bản cập nhật Agent Desk v${version}`
+            : "Đã có bản cập nhật Agent Desk");
+        const body = record.body.trim();
+        setAppUpdateNotice({
+          title,
+          message:
+            body ||
+            `Mở Agent Desk trên máy Mac để tải và cài đặt bản cập nhật${
+              version ? ` v${version}` : ""
+            }. Trang Mobile PWA sẽ tự cập nhật sau khi kết nối lại máy chủ.`,
+        });
+        return;
+      }
+      setAppUpdateNotice(null);
+      const hash = normalizeNotificationHash(
+        notificationTargetToHash(target)
+      );
+      awaitingCreateKindRef.current = null;
+      navigateToHash(hash);
+      const nextRoute = parseRouteFromHash(hash);
+      setRoute(nextRoute);
+      setWorkflowRoute(parseWorkflowRouteFromHash(hash));
+      setPrRoute(parsePrRouteFromHash(hash));
+      setExtRoute(parseExtensionsRouteFromHash(hash));
+      setFeatureRoute(parseFeatureRouteFromHash(hash));
+      if (nextRoute.sessionId) {
+        clearUnreadCompleted(nextRoute.sessionId);
+      }
+    },
+    [clearUnreadCompleted, handleMarkNotificationRead]
   );
 
   const handleBackToInbox = useCallback(() => {
@@ -1675,6 +2152,13 @@ export function App() {
     setAuthError(null);
     setAuthenticated(false);
     setAuthRequired(true);
+    notificationsHydratedRef.current = false;
+    invalidateNotificationsFetch();
+    applyNotificationsSnapshot([], 0);
+    applyNotificationPreferences(null);
+    setNotificationsError(null);
+    setNotificationsSheetOpen(false);
+    setAppUpdateNotice(null);
     setRoute({ sessionId: null, subagentId: null });
     setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
     setPrRoute({ open: false, repoId: null, number: null });
@@ -1774,6 +2258,26 @@ export function App() {
           onOpen={handleOpenToast}
           onDismiss={dismissToast}
         />
+        {appUpdateNotice && (
+          <div className="banner banner--info app-update-banner" role="status">
+            <div className="app-update-banner-copy">
+              <span className="app-update-banner-title">
+                {appUpdateNotice.title}
+              </span>
+              <span className="app-update-banner-desc">
+                {appUpdateNotice.message}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="banner-dismiss"
+              aria-label="Đóng thông báo cập nhật"
+              onClick={() => setAppUpdateNotice(null)}
+            >
+              ×
+            </button>
+          </div>
+        )}
         {!activeSession && <VoiceStatusStrip compact />}
         {activeSession && activeSubagentId ? (
         <SubagentDetail
@@ -1986,8 +2490,27 @@ export function App() {
           onOpenWorkflows={() => handleNavigateWorkflows({ tab: "runs" })}
           onOpenFeatures={() => handleNavigateFeatures(null)}
           onOpenSettings={() => setSettingsOpen(true)}
+          unreadNotificationsCount={unreadNotificationsCount}
+          onOpenNotifications={handleOpenNotifications}
         />
       )}
+
+      <NotificationCenterSheet
+        open={notificationsSheetOpen}
+        notifications={notifications}
+        unreadCount={unreadNotificationsCount}
+        preferences={notificationPreferences}
+        loading={notificationsLoading}
+        error={notificationsError}
+        onClose={() => setNotificationsSheetOpen(false)}
+        onMarkRead={handleMarkNotificationRead}
+        onMarkAllRead={handleMarkAllNotificationsRead}
+        onDelete={handleDeleteNotification}
+        onClearAll={handleClearNotifications}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenNotification={handleOpenNotification}
+        onRefresh={refreshNotificationsList}
+      />
 
       <NewSessionSheet
         open={newSessionOpen}
@@ -2026,6 +2549,7 @@ export function App() {
         groups={groups}
         gitAccounts={gitAccounts}
         watchedRepos={watchedRepos}
+        notificationPreferences={notificationPreferences}
         pushSupported={pushSupported}
         pushSubscribed={pushSubscribed}
         pushBusy={pushBusy}
@@ -2048,6 +2572,7 @@ export function App() {
           const agyDef = modelsCatalog.antigravity?.find((m) => m.isDefault);
           setDefaultModelId(userAgy || agyDef?.id || null);
         }}
+        onNotificationPreferencesUpdated={handleUpdateNotificationPreferences}
         onKeepAwakeUpdated={setKeepAwake}
         onAutoApproveUpdated={(next) =>
           setAutoApprove(normalizeAutoApprove(next))

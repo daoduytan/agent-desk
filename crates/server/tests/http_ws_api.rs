@@ -2065,10 +2065,10 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
         .await
     });
 
-    let perm_req_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
-        .await
-        .expect("timed out waiting for hook permissionRequested");
-    let perm_req: Value = serde_json::from_str(&perm_req_raw).unwrap();
+    let perm_req = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent" && v["event"]["kind"] == "permissionRequested"
+    })
+    .await;
     assert_eq!(perm_req["type"], "acpEvent");
     assert_eq!(perm_req["event"]["kind"], "permissionRequested");
     let perm_id = perm_req["event"]["data"]["id"]
@@ -2083,7 +2083,10 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
     assert_eq!(perm_req["event"]["data"]["toolName"], "run_command");
     assert_eq!(perm_req["event"]["data"]["summary"], "git push origin main");
     assert!(matches!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::HookPermissionRequested(ref info) if info.id == perm_id
     ));
 
@@ -2107,16 +2110,16 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
     assert_eq!(hook_json["decision"], "allow");
     assert_eq!(hook_json["reason"], "Approved via Agent Desk");
 
-    let perm_resolved_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
-        .await
-        .expect("timed out waiting for permissionResolved");
-    let perm_resolved: Value = serde_json::from_str(&perm_resolved_raw).unwrap();
+    let perm_resolved = read_ws_until(&mut ws, |v| v["type"] != "notificationCreated").await;
     assert_eq!(perm_resolved["type"], "acpEvent");
     assert_eq!(perm_resolved["event"]["kind"], "permissionResolved");
     assert_eq!(perm_resolved["event"]["data"]["permId"], perm_id);
     assert_eq!(perm_resolved["event"]["data"]["sessionId"], "conv-hook-1");
     assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::HookPermissionResolved {
             perm_id: perm_id.clone(),
             session_id: "conv-hook-1".to_string(),
@@ -2145,10 +2148,7 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
     raw_stream.write_all(raw_req.as_bytes()).await.unwrap();
     raw_stream.flush().await.unwrap();
 
-    let drop_perm_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
-        .await
-        .expect("timed out waiting for second hook permissionRequested");
-    let drop_perm: Value = serde_json::from_str(&drop_perm_raw).unwrap();
+    let drop_perm = read_ws_until(&mut ws, |v| v["type"] != "notificationCreated").await;
     assert_eq!(drop_perm["event"]["kind"], "permissionRequested");
     let drop_perm_id = drop_perm["event"]["data"]["id"]
         .as_str()
@@ -2157,7 +2157,10 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
     assert!(drop_perm_id.starts_with("hook-perm-"));
     assert_eq!(drop_perm["event"]["data"]["sessionId"], "conv-hook-drop");
     assert!(matches!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::HookPermissionRequested(ref info) if info.id == drop_perm_id
     ));
 
@@ -2165,10 +2168,7 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
     drop(raw_stream);
 
     // RAII PendingHookGuard must emit permissionResolved and remove the permission from /api/state.
-    let drop_resolved_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
-        .await
-        .expect("timed out waiting for disconnect permissionResolved");
-    let drop_resolved: Value = serde_json::from_str(&drop_resolved_raw).unwrap();
+    let drop_resolved = read_ws_until(&mut ws, |v| v["type"] != "notificationCreated").await;
     assert_eq!(drop_resolved["type"], "acpEvent");
     assert_eq!(drop_resolved["event"]["kind"], "permissionResolved");
     assert_eq!(drop_resolved["event"]["data"]["permId"], drop_perm_id);
@@ -2177,7 +2177,10 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
         "conv-hook-drop"
     );
     assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::HookPermissionResolved {
             perm_id: drop_perm_id,
             session_id: "conv-hook-drop".to_string(),
@@ -2236,6 +2239,13 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
     let bare_editors = Arc::new(agent_desk_core::editors::EditorManager::new(Arc::new(
         EmptyTestEditorEnv,
     )));
+    let bare_ui_event_tx = Arc::new(Mutex::new(Vec::new()));
+    let bare_notifications = Arc::new(agent_desk_server::ServerNotificationHub::new(
+        None,
+        ws_tx.clone(),
+        Arc::clone(&bare_ui_event_tx),
+        None,
+    ));
     let bare_state = Arc::new(AppServerState {
         live_settings: Arc::new(RwLock::new(
             agent_desk_server::LiveServerSettings::from_config(&cfg, None),
@@ -2250,9 +2260,8 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
         keep_awake: Arc::clone(&keep_awake),
         settings_store: None,
         access_urls: Arc::new(RwLock::new(Vec::new())),
-        ui_event_tx: Arc::new(Mutex::new(Vec::new())),
+        ui_event_tx: bare_ui_event_tx,
         push: None,
-        push_tx: None,
         hook_bridge: Arc::new(HookBridge::new(true)),
         auto_approve: make_default_auto_approve(),
         queued_sessions: Arc::new(RwLock::new(HashSet::new())),
@@ -2267,6 +2276,7 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
         editors: bare_editors,
         git_forge: None,
         extensions: None,
+        notifications: bare_notifications,
     });
     let bare_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bare_addr = bare_listener.local_addr().unwrap();
@@ -2395,10 +2405,7 @@ async fn hook_ask_question_submits_answers_and_skips_with_formatted_reason() {
         .await
     });
 
-    let perm_req_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
-        .await
-        .expect("timed out waiting for ask permissionRequested");
-    let perm_req: Value = serde_json::from_str(&perm_req_raw).unwrap();
+    let perm_req = read_ws_until(&mut ws, |v| v["type"] != "notificationCreated").await;
     assert_eq!(perm_req["type"], "acpEvent");
     assert_eq!(perm_req["event"]["kind"], "permissionRequested");
     let perm_data = &perm_req["event"]["data"];
@@ -2411,7 +2418,9 @@ async fn hook_ask_question_submits_answers_and_skips_with_formatted_reason() {
     assert_eq!(perm_data["questions"][0]["question"], "Which DB?");
     assert_eq!(perm_data["questions"][1]["isMultiSelect"], true);
 
-    let ui_req = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let ui_req = recv_ui_until(&ui_rx, |ev| {
+        !matches!(ev, ServerUiEvent::NotificationCreated { .. })
+    });
     match ui_req {
         ServerUiEvent::HookPermissionRequested(info) => {
             assert_eq!(info.id, perm_id);
@@ -2472,14 +2481,14 @@ async fn hook_ask_question_submits_answers_and_skips_with_formatted_reason() {
         "User answered via Agent Desk (do not ask again):\n- Which DB?: SQLite (with WAL)\n- Extra modules?: Push, Metrics"
     );
 
-    let ws_resolved_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
-        .await
-        .expect("timed out waiting for permissionResolved");
-    let ws_resolved: Value = serde_json::from_str(&ws_resolved_raw).unwrap();
+    let ws_resolved = read_ws_until(&mut ws, |v| v["type"] != "notificationCreated").await;
     assert_eq!(ws_resolved["event"]["kind"], "permissionResolved");
     assert_eq!(ws_resolved["event"]["data"]["permId"], perm_id);
     assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::HookPermissionResolved {
             perm_id: perm_id.clone(),
             session_id: "conv-ask-1".to_string(),
@@ -2512,16 +2521,16 @@ async fn hook_ask_question_submits_answers_and_skips_with_formatted_reason() {
         .await
     });
 
-    let skip_req_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
-        .await
-        .expect("timed out waiting for skip permissionRequested");
-    let skip_req: Value = serde_json::from_str(&skip_req_raw).unwrap();
+    let skip_req = read_ws_until(&mut ws, |v| v["type"] != "notificationCreated").await;
     let skip_perm_id = skip_req["event"]["data"]["id"]
         .as_str()
         .expect("skip perm id")
         .to_string();
     assert!(matches!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::HookPermissionRequested(ref info) if info.id == skip_perm_id
     ));
 
@@ -2547,7 +2556,10 @@ async fn hook_ask_question_submits_answers_and_skips_with_formatted_reason() {
         "User skipped the question via Agent Desk."
     );
     assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::HookPermissionResolved {
             perm_id: skip_perm_id,
             session_id: "conv-ask-2".to_string(),
@@ -2767,17 +2779,14 @@ async fn auto_approve_api_persists_handles_recommended_ask_and_sweeps_pending() 
         )
         .await
     });
-    let ws_m_req: Value = serde_json::from_str(
-        &tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let ws_m_req = read_ws_until(&mut ws, |v| v["type"] != "notificationCreated").await;
     let manual_perm_id = ws_m_req["event"]["data"]["id"]
         .as_str()
         .unwrap()
         .to_string();
-    let _ = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let _ = recv_ui_until(&ui_rx, |ev| {
+        !matches!(ev, ServerUiEvent::NotificationCreated { .. })
+    });
 
     // Queue run_command on Demo-Proj
     let sweep_cmd_payload = json!({
@@ -2800,17 +2809,14 @@ async fn auto_approve_api_persists_handles_recommended_ask_and_sweeps_pending() 
         )
         .await
     });
-    let ws_c_req: Value = serde_json::from_str(
-        &tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let ws_c_req = read_ws_until(&mut ws, |v| v["type"] != "notificationCreated").await;
     let sweep_cmd_perm_id = ws_c_req["event"]["data"]["id"]
         .as_str()
         .unwrap()
         .to_string();
-    let _ = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let _ = recv_ui_until(&ui_rx, |ev| {
+        !matches!(ev, ServerUiEvent::NotificationCreated { .. })
+    });
 
     // Queue ask_question WITH (Recommended) via cwd fallback
     let sweep_rec_payload = json!({
@@ -2835,17 +2841,14 @@ async fn auto_approve_api_persists_handles_recommended_ask_and_sweeps_pending() 
         )
         .await
     });
-    let ws_r_req: Value = serde_json::from_str(
-        &tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let ws_r_req = read_ws_until(&mut ws, |v| v["type"] != "notificationCreated").await;
     let sweep_rec_perm_id = ws_r_req["event"]["data"]["id"]
         .as_str()
         .unwrap()
         .to_string();
-    let _ = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let _ = recv_ui_until(&ui_rx, |ev| {
+        !matches!(ev, ServerUiEvent::NotificationCreated { .. })
+    });
 
     // Enable project auto-approve for "Demo-Proj" -> sweeps cmd + rec_ask, leaves manual_ask!
     let enable_proj = send_http(
@@ -2888,12 +2891,7 @@ async fn auto_approve_api_persists_handles_recommended_ask_and_sweeps_pending() 
     let mut resolved_ws_ids = Vec::new();
     let mut saw_proj_changed_ws = false;
     for _ in 0..3 {
-        let frame: Value = serde_json::from_str(
-            &tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let frame = read_ws_until(&mut ws, |v| v["type"] != "notificationCreated").await;
         match frame["type"].as_str() {
             Some("acpEvent") if frame["event"]["kind"] == "permissionResolved" => {
                 resolved_ws_ids.push(
@@ -2918,7 +2916,9 @@ async fn auto_approve_api_persists_handles_recommended_ask_and_sweeps_pending() 
     let mut resolved_ui_ids = Vec::new();
     let mut saw_proj_changed_ui = false;
     for _ in 0..3 {
-        match ui_rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+        match recv_ui_until(&ui_rx, |ev| {
+            !matches!(ev, ServerUiEvent::NotificationCreated { .. })
+        }) {
             ServerUiEvent::HookPermissionResolved { perm_id, .. } => {
                 resolved_ui_ids.push(perm_id);
             }
@@ -2960,11 +2960,12 @@ async fn auto_approve_api_persists_handles_recommended_ask_and_sweeps_pending() 
         manual_resp.json()["reason"],
         "User skipped the question via Agent Desk."
     );
-    let _ = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
-        .await
-        .unwrap();
+    let _ = read_ws_until(&mut ws, |v| v["type"] != "notificationCreated").await;
     assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::HookPermissionResolved {
             perm_id: manual_perm_id,
             session_id: "conv-sweep-1".to_string(),
@@ -3257,7 +3258,11 @@ where
                 if pred(&ev) {
                     return ev;
                 }
-                if matches!(ev, ServerUiEvent::AgentTurnNotify { .. }) {
+                if matches!(
+                    ev,
+                    ServerUiEvent::AgentTurnNotify { .. }
+                        | ServerUiEvent::NotificationCreated { .. }
+                ) {
                     last_seen = Some(ev);
                     continue;
                 }
@@ -3423,7 +3428,10 @@ async fn labels_crud_api_seeds_defaults_enforces_validation_and_cascades_delete(
     assert_eq!(updated_resp.json()["color"], "pink");
     let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
     assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::WorkspaceMetadataChanged
     );
 
@@ -3451,7 +3459,10 @@ async fn labels_crud_api_seeds_defaults_enforces_validation_and_cascades_delete(
     assert_eq!(assign_resp.json()["labelIds"], json!([created_id]));
     let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
     assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::WorkspaceMetadataChanged
     );
 
@@ -3467,7 +3478,10 @@ async fn labels_crud_api_seeds_defaults_enforces_validation_and_cascades_delete(
     assert_eq!(delete_resp.json()["ok"], true);
     let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
     assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::WorkspaceMetadataChanged
     );
 
@@ -4956,7 +4970,10 @@ async fn groups_and_parent_routes_enforce_auth_503_validation_and_emit_resync() 
     assert_eq!(rename_hub_grp.json()["name"], "Renamed Hub Group");
     let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
     assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::WorkspaceMetadataChanged
     );
 
@@ -4984,7 +5001,10 @@ async fn groups_and_parent_routes_enforce_auth_503_validation_and_emit_resync() 
     assert_eq!(set_members.json()["group"]["id"], gid);
     let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
     assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::WorkspaceMetadataChanged
     );
 
@@ -5002,7 +5022,10 @@ async fn groups_and_parent_routes_enforce_auth_503_validation_and_emit_resync() 
     assert_eq!(clear_via_child.json()["groupId"], "");
     let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
     assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::WorkspaceMetadataChanged
     );
 
@@ -5019,7 +5042,10 @@ async fn groups_and_parent_routes_enforce_auth_503_validation_and_emit_resync() 
     assert_eq!(assign_synth.json()["groupId"], gid);
     let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
     assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::WorkspaceMetadataChanged
     );
 
@@ -5088,7 +5114,10 @@ async fn groups_and_parent_routes_enforce_auth_503_validation_and_emit_resync() 
     assert_eq!(attach_synth.json()["groupId"], "");
     let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
     assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::WorkspaceMetadataChanged
     );
 
@@ -5105,7 +5134,10 @@ async fn groups_and_parent_routes_enforce_auth_503_validation_and_emit_resync() 
     assert_eq!(detach_hub_child.json()["parentSessionId"], "");
     let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
     assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::WorkspaceMetadataChanged
     );
 
@@ -5123,7 +5155,10 @@ async fn groups_and_parent_routes_enforce_auth_503_validation_and_emit_resync() 
     assert_eq!(detach_synth.json()["parentSessionId"], "");
     let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
     assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::WorkspaceMetadataChanged
     );
 
@@ -5143,7 +5178,10 @@ async fn groups_and_parent_routes_enforce_auth_503_validation_and_emit_resync() 
     assert_eq!(attach_disk_to_synth.json()["groupId"], "");
     let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
     assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::WorkspaceMetadataChanged
     );
 
@@ -5165,7 +5203,10 @@ async fn groups_and_parent_routes_enforce_auth_503_validation_and_emit_resync() 
     assert_eq!(del_hub_grp.json()["ok"], true);
     let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
     assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::WorkspaceMetadataChanged
     );
 
@@ -6784,7 +6825,16 @@ async fn pre_tool_use_subagent_hook_inherits_parent_auto_approve_checks_deleted_
     let encrypted_push = captured_push.lock().unwrap()[0].clone();
     let decrypted = decrypt_aes128gcm_for_test(&ua_secret, &ua_pub, &ua_auth, &encrypted_push);
     let push_json: Value = serde_json::from_slice(&decrypted).unwrap();
-    assert_eq!(push_json["title"], "⚡ Cần duyệt lệnh · Hook Worker");
+    assert_eq!(
+        push_json["title"],
+        "Approval needed · Hook Worker • ProjHook"
+    );
+    assert!(
+        push_json["tag"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("perm:hook-perm-")),
+        "unexpected push tag: {push_json}"
+    );
     assert_eq!(
         push_json["url"],
         "/#/session/parent-acp/subagent/sub-hook-1"
@@ -6818,7 +6868,9 @@ async fn pre_tool_use_subagent_hook_inherits_parent_auto_approve_checks_deleted_
     let mut saw_perm_resolved_ui = false;
     let mut saw_meta_ui = false;
     for _ in 0..2 {
-        match ui_rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+        match recv_ui_until(&ui_rx, |ev| {
+            !matches!(ev, ServerUiEvent::NotificationCreated { .. })
+        }) {
             ServerUiEvent::HookPermissionResolved { perm_id: pid, .. } if pid == perm_id => {
                 saw_perm_resolved_ui = true;
             }
@@ -7322,7 +7374,10 @@ async fn acp_subagent_permission_wired_by_start_inner_resyncs_on_decide() {
 
     let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
     assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::WorkspaceMetadataChanged
     );
     let _ = read_ws_until(&mut ws, |v| {
@@ -7448,7 +7503,10 @@ async fn desktop_acp_decide_subagent_permission_emits_resync_and_workspace_metad
     .await;
 
     assert_eq!(
-        ui_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        recv_ui_until(&ui_rx, |ev| !matches!(
+            ev,
+            ServerUiEvent::NotificationCreated { .. }
+        )),
         ServerUiEvent::WorkspaceMetadataChanged
     );
 
@@ -8053,13 +8111,13 @@ async fn workflow_multi_step_advances_on_acp_turn_completed_uses_live_output_and
     assert!(
         decoded_cp
             .iter()
-            .any(|p| p["tag"].as_str().is_some_and(|t| t.starts_with("wf-cp-"))),
-        "expected wf-cp-* push, got {decoded_cp:?}"
+            .any(|p| p["tag"].as_str().is_some_and(|t| t.starts_with("wf-cp:"))),
+        "expected wf-cp:* push, got {decoded_cp:?}"
     );
     assert!(
-        !decoded_cp
-            .iter()
-            .any(|p| p["tag"].as_str().is_some_and(|t| t.starts_with("done-"))),
+        !decoded_cp.iter().any(|p| p["tag"]
+            .as_str()
+            .is_some_and(|t| { t.starts_with("session-done:") || t.starts_with("done-") })),
         "generic completion push must be suppressed, got {decoded_cp:?}"
     );
 
@@ -8160,12 +8218,12 @@ async fn workflow_multi_step_advances_on_acp_turn_completed_uses_live_output_and
             .collect();
         if decoded_all
             .iter()
-            .any(|p| p["tag"].as_str().is_some_and(|t| t.starts_with("wf-done-")))
+            .any(|p| p["tag"].as_str().is_some_and(|t| t.starts_with("wf-done:")))
         {
             assert!(
-                !decoded_all
-                    .iter()
-                    .any(|p| p["tag"].as_str().is_some_and(|t| t.starts_with("done-"))),
+                !decoded_all.iter().any(|p| p["tag"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("session-done:") || t.starts_with("done-"))),
                 "generic completion push must remain suppressed, got {decoded_all:?}"
             );
             break;
@@ -8912,6 +8970,13 @@ async fn stop_subagent_and_parent_clear_acp_pending_permissions_synchronously() 
     let state_editors = Arc::new(agent_desk_core::editors::EditorManager::new(Arc::new(
         EmptyTestEditorEnv,
     )));
+    let state_ui_event_tx = Arc::new(Mutex::new(Vec::new()));
+    let state_notifications = Arc::new(agent_desk_server::ServerNotificationHub::new(
+        Some(Arc::clone(&store)),
+        ws_tx.clone(),
+        Arc::clone(&state_ui_event_tx),
+        None,
+    ));
     let state = Arc::new(AppServerState {
         live_settings: Arc::new(RwLock::new(
             agent_desk_server::LiveServerSettings::from_config(&cfg, None),
@@ -8926,9 +8991,8 @@ async fn stop_subagent_and_parent_clear_acp_pending_permissions_synchronously() 
         keep_awake,
         settings_store: Some(Arc::clone(&store)),
         access_urls: Arc::new(RwLock::new(Vec::new())),
-        ui_event_tx: Arc::new(Mutex::new(Vec::new())),
+        ui_event_tx: state_ui_event_tx,
         push: None,
-        push_tx: None,
         hook_bridge: Arc::new(HookBridge::new(true)),
         auto_approve: make_default_auto_approve(),
         queued_sessions: Arc::new(RwLock::new(HashSet::new())),
@@ -8943,6 +9007,7 @@ async fn stop_subagent_and_parent_clear_acp_pending_permissions_synchronously() 
         editors: state_editors,
         git_forge: None,
         extensions: None,
+        notifications: state_notifications,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -15286,6 +15351,98 @@ async fn create_session_isolate_worktree_returns_503_without_settings_store() {
     .await;
     assert_eq!(resp.status, 503, "body={}", resp.body);
     assert!(!git_dir.join(".worktrees").exists());
+
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn state_endpoint_and_ws_hello_include_notifications_count_and_preferences() {
+    use agent_desk_core::notifications::{
+        NewNotificationInput, NotificationKind, NotificationPreferencesPatch, NotificationTarget,
+    };
+
+    let temp = TempDir::new("ws-hello-notifications");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let store =
+        Arc::new(SettingsStore::open(temp.path().join(".agent-desk").join("state.db")).unwrap());
+    let (acp, _) = make_recording_acp("s-notif-ws", "noop");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("notif-secret".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(store),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+
+    handle
+        .publish_app_update_notification("v2.0.0", Some("Major update"))
+        .expect("update notification should publish");
+    handle
+        .publish_notification(NewNotificationInput {
+            kind: NotificationKind::SessionDone,
+            severity: None,
+            title: "Finished".to_string(),
+            subtitle: None,
+            body: "All checks green".to_string(),
+            project_name: Some("agent-desk".to_string()),
+            target: Some(NotificationTarget::Session {
+                session_id: "s-notif-ws".to_string(),
+                subagent_id: None,
+            }),
+            dedupe_key: None,
+            created_at_ms: None,
+        })
+        .expect("session notification should publish");
+    handle
+        .update_notification_preferences(&NotificationPreferencesPatch {
+            workflow_status: Some(false),
+            git_new_pr: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let state_resp = send_http(
+        addr,
+        "GET",
+        "/api/state",
+        &[("Authorization", "Bearer notif-secret")],
+        None,
+    )
+    .await;
+    assert_eq!(state_resp.status, 200, "body={}", state_resp.body);
+    let state_json: Value = serde_json::from_str(&state_resp.body).unwrap();
+    assert_eq!(state_json["unreadNotificationsCount"], 2);
+    assert_eq!(state_json["notificationPreferences"]["enabled"], true);
+    assert_eq!(
+        state_json["notificationPreferences"]["workflowStatus"],
+        false
+    );
+    assert_eq!(state_json["notificationPreferences"]["gitNewPr"], false);
+    assert_eq!(state_json["notificationPreferences"]["appUpdate"], true);
+
+    let mut ws = RawWsClient::connect(addr, "/ws?token=notif-secret")
+        .await
+        .expect("websocket handshake should succeed");
+    let hello = read_ws_until(&mut ws, |v| v["type"] == "hello").await;
+    assert_eq!(hello["unreadNotificationsCount"], 2);
+    assert_eq!(hello["notificationPreferences"]["enabled"], true);
+    assert_eq!(hello["notificationPreferences"]["workflowStatus"], false);
+    assert_eq!(hello["notificationPreferences"]["gitNewPr"], false);
+    assert_eq!(hello["notificationPreferences"]["appUpdate"], true);
 
     handle.shutdown();
     acp.shutdown();

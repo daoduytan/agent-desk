@@ -69,6 +69,7 @@ use agent_desk_core::models::{
     SubagentInfo, WorkspaceSnapshot,
 };
 use agent_desk_core::network::AccessEndpoint;
+use agent_desk_core::notifications::{NotificationPreferences, NotificationRecord};
 use agent_desk_core::projectfs::{
     CloneStartRequest, ProjectCloneManager, ProjectFsError, ProjectFsService, redact_secret,
 };
@@ -119,7 +120,7 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc as tokio_mpsc, watch};
+use tokio::sync::{broadcast, watch};
 
 use crate::auth::{
     build_auth_cookie_header, build_clear_auth_cookie_header, constant_time_eq, is_authorized,
@@ -127,6 +128,7 @@ use crate::auth::{
 use crate::hook_bridge::{HookBridge, HookDecision};
 use crate::live::{ServerLiveState, ServerStreamingTurn, WsServerMessage};
 use crate::ls_poller::{LsDecideError, LsPermissionManager, is_external_permission_id};
+use crate::notifications::{ServerNotificationHub, build_permission_notification_input};
 use crate::push::{PushPayload, PushService, PushSubscription};
 use crate::static_ui;
 use crate::{LiveServerSettings, ServerConfig, ServerRuntimeStatus};
@@ -170,6 +172,16 @@ pub enum ServerUiEvent {
         error: Option<String>,
         summary: Option<String>,
     },
+    NotificationCreated {
+        notification: NotificationRecord,
+        unread_count: usize,
+    },
+    NotificationsChanged {
+        unread_count: usize,
+    },
+    NotificationPreferencesUpdated {
+        preferences: NotificationPreferences,
+    },
 }
 
 /// Shared state passed to every Axum HTTP and WebSocket route handler.
@@ -187,7 +199,6 @@ pub struct AppServerState {
     pub access_urls: Arc<RwLock<Vec<AccessEndpoint>>>,
     pub ui_event_tx: Arc<Mutex<Vec<mpsc::Sender<ServerUiEvent>>>>,
     pub push: Option<Arc<PushService>>,
-    pub push_tx: Option<tokio_mpsc::UnboundedSender<PushPayload>>,
     pub hook_bridge: Arc<HookBridge>,
     pub auto_approve: Arc<AutoApproveManager>,
     pub queued_sessions: Arc<RwLock<HashSet<String>>>,
@@ -205,6 +216,7 @@ pub struct AppServerState {
     pub editors: Arc<EditorManager>,
     pub git_forge: Option<Arc<GitForgeManager>>,
     pub extensions: Option<Arc<ExtensionsManager>>,
+    pub notifications: Arc<ServerNotificationHub>,
 }
 
 impl AppServerState {
@@ -432,6 +444,7 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
         .merge(crate::gitforge_routes::build_gitforge_router())
         .merge(crate::gitops_routes::build_gitops_router())
         .merge(crate::extensions_routes::build_extensions_router())
+        .merge(crate::notification_routes::build_notification_router())
         .route("/ws", get(ws_upgrade))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -1043,6 +1056,8 @@ struct StateResponse {
     git_accounts: Vec<GitAccountPublic>,
     watched_repos: Vec<WatchedRepo>,
     extensions: ExtensionsSummary,
+    unread_notifications_count: usize,
+    notification_preferences: NotificationPreferences,
 }
 
 async fn get_state(
@@ -1237,6 +1252,17 @@ async fn get_state(
         ExtensionsSummary::default()
     };
 
+    let notification_preferences = state.notifications.preferences();
+    let notifications = Arc::clone(&state.notifications);
+    let unread_notifications_count = tokio::task::spawn_blocking(move || {
+        notifications.unread_count().unwrap_or_else(|err| {
+            eprintln!("[agent-desk-server] warning: failed to count unread notifications: {err}");
+            0
+        })
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("notifications state task failed: {err}")))?;
+
     Ok(Json(StateResponse {
         app: state.app_info.clone(),
         node_name: state.live_node_name(),
@@ -1272,6 +1298,8 @@ async fn get_state(
         git_accounts,
         watched_repos,
         extensions,
+        unread_notifications_count,
+        notification_preferences,
     }))
 }
 
@@ -4634,6 +4662,7 @@ async fn handle_pre_tool_use_hook(
     let summary =
         build_hook_permission_summary_with_questions(tool_name, &tool_call.args, &questions);
     let args_json = serde_json::to_string(&tool_call.args).unwrap_or_else(|_| "{}".to_string());
+    let notif_project_name = project_name.clone();
     let (info, decision_rx) = {
         let mut live = write_unpoisoned(&state.live);
         let (info, decision_rx) = state.hook_bridge.register_permission(
@@ -4668,9 +4697,14 @@ async fn handle_pre_tool_use_hook(
         return raw_json_ok(r#"{"decision":"ask"}"#);
     }
 
-    if let Some(push_tx) = &state.push_tx {
-        let _ = push_tx.send(build_permission_push_payload(&info));
-    }
+    let notif_ts = info.created_at_ms;
+    let notif_input =
+        build_permission_notification_input(&info, notif_project_name.as_deref(), notif_ts);
+    let notifications = Arc::clone(&state.notifications);
+    let _ = tokio::task::spawn_blocking(move || {
+        notifications.publish(notif_input, notif_ts);
+    })
+    .await;
 
     tokio::select! {
         res = decision_rx => match res {
@@ -4807,98 +4841,6 @@ fn raw_json_ok(body: &'static str) -> Response {
         .into_response()
 }
 
-pub(crate) fn build_permission_push_payload(info: &PendingPermissionInfo) -> PushPayload {
-    if let Some(parent_id) = info
-        .parent_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let sub_label = info
-            .subagent_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Subagent");
-        return PushPayload {
-            title: format!("⚡ Cần duyệt lệnh · {sub_label}"),
-            body: info.summary.clone(),
-            tag: format!("perm-{}", info.id),
-            url: format!("/#/session/{parent_id}/subagent/{}", info.session_id),
-            kind: "warn".to_string(),
-            session_id: parent_id.to_string(),
-        };
-    }
-
-    PushPayload {
-        title: "⚡ Cần duyệt lệnh".to_string(),
-        body: info.summary.clone(),
-        tag: format!("perm-{}", info.id),
-        url: format!("/#/session/{}", info.session_id),
-        kind: "warn".to_string(),
-        session_id: info.session_id.clone(),
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SessionPushKind {
-    Done,
-    Error,
-}
-
-/// Builds a rich Web Push payload for session completion or error events, matching Go parity.
-pub(crate) fn build_session_push_payload(
-    kind: SessionPushKind,
-    session_id: &str,
-    project_name: &str,
-    session_title: &str,
-    detail: Option<&str>,
-) -> PushPayload {
-    let sid = session_id.trim();
-    let proj = project_name.trim();
-    let title_text = session_title.trim();
-    let detail_text = detail.map(str::trim).unwrap_or("");
-
-    let body = match (title_text.is_empty(), detail_text.is_empty()) {
-        (false, false) if !detail_text.eq_ignore_ascii_case(title_text) => {
-            format!("{title_text} — {detail_text}")
-        }
-        (false, _) => title_text.to_string(),
-        (true, false) => detail_text.to_string(),
-        (true, true) => match kind {
-            SessionPushKind::Done => "Phiên làm việc đã trả lời xong.".to_string(),
-            SessionPushKind::Error => "Phiên làm việc gặp lỗi.".to_string(),
-        },
-    };
-
-    match kind {
-        SessionPushKind::Done => PushPayload {
-            title: if proj.is_empty() {
-                "✅ Agent đã hoàn tất".to_string()
-            } else {
-                format!("✅ Hoàn tất • 📁 {proj}")
-            },
-            body,
-            tag: format!("done-{sid}"),
-            url: format!("/#/session/{sid}"),
-            kind: "done".to_string(),
-            session_id: sid.to_string(),
-        },
-        SessionPushKind::Error => PushPayload {
-            title: if proj.is_empty() {
-                "❌ Agent gặp lỗi".to_string()
-            } else {
-                format!("❌ Lỗi • 📁 {proj}")
-            },
-            body,
-            tag: format!("err-{sid}"),
-            url: format!("/#/session/{sid}"),
-            kind: "error".to_string(),
-            session_id: sid.to_string(),
-        },
-    }
-}
-
 pub(crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
@@ -4925,15 +4867,39 @@ async fn handle_ws_socket(mut socket: WebSocket, state: Arc<AppServerState>) {
     // Take the `hello` snapshot and subscribe to `ws_tx` under the same `live` read lock
     // (matching the bridge thread's `live -> ws_tx` lock order), subscribing before reading
     // `keep_awake.is_enabled()` and `hook_bridge.is_remote_intercept()` so clients get zero missed events.
-    let (hello, mut ws_rx) = {
+    let (mut hello, mut ws_rx) = {
         let live = read_unpoisoned(&state.live);
         let ws_rx = state.ws_tx.subscribe();
         let keep_awake = state.keep_awake.is_enabled();
         let remote_intercept = state.hook_bridge.is_remote_intercept();
         let auto_approve = state.auto_approve.snapshot();
-        let hello = live.hello_message(&state.app_info, keep_awake, remote_intercept, auto_approve);
+        let notification_preferences = state.notifications.preferences();
+        let hello = live.hello_message(
+            &state.app_info,
+            keep_awake,
+            remote_intercept,
+            auto_approve,
+            0,
+            notification_preferences,
+        );
         (hello, ws_rx)
     };
+    let notifications = Arc::clone(&state.notifications);
+    let unread_notifications_count = tokio::task::spawn_blocking(move || {
+        notifications.unread_count().unwrap_or_else(|err| {
+            eprintln!("[agent-desk-server] warning: failed to count unread notifications: {err}");
+            0
+        })
+    })
+    .await
+    .unwrap_or(0);
+    if let WsServerMessage::Hello {
+        unread_notifications_count: count,
+        ..
+    } = &mut hello
+    {
+        *count = unread_notifications_count;
+    }
     if send_ws_json(&mut socket, &hello).await.is_err() {
         return;
     }
@@ -7933,80 +7899,6 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn build_permission_push_payload_deep_links_subagent_and_preserves_direct_session() {
-        let direct = PendingPermissionInfo {
-            id: "hook-perm-1".to_string(),
-            session_id: "root-1".to_string(),
-            tool_name: "run_command".to_string(),
-            summary: "ls".to_string(),
-            args_json: "{}".to_string(),
-            created_at_ms: 100,
-            questions: Vec::new(),
-            parent_session_id: None,
-            subagent_name: None,
-        };
-        let direct_push = build_permission_push_payload(&direct);
-        assert_eq!(direct_push.title, "⚡ Cần duyệt lệnh");
-        assert_eq!(direct_push.url, "/#/session/root-1");
-        assert_eq!(direct_push.session_id, "root-1");
-
-        let sub = PendingPermissionInfo {
-            id: "hook-perm-2".to_string(),
-            session_id: "sub-1".to_string(),
-            tool_name: "run_command".to_string(),
-            summary: "cargo test".to_string(),
-            args_json: "{}".to_string(),
-            created_at_ms: 200,
-            questions: Vec::new(),
-            parent_session_id: Some("root-1".to_string()),
-            subagent_name: Some("Code Auditor".to_string()),
-        };
-        let sub_push = build_permission_push_payload(&sub);
-        assert_eq!(sub_push.title, "⚡ Cần duyệt lệnh · Code Auditor");
-        assert_eq!(sub_push.url, "/#/session/root-1/subagent/sub-1");
-        assert_eq!(sub_push.session_id, "root-1");
-    }
-
-    #[test]
-    fn build_session_push_payload_formats_rich_done_and_error_copy() {
-        let done = build_session_push_payload(
-            SessionPushKind::Done,
-            "s-42",
-            "agent-desk",
-            "Fix PWA push",
-            Some("Added toast banner and transition poller."),
-        );
-        assert_eq!(done.title, "✅ Hoàn tất • 📁 agent-desk");
-        assert_eq!(
-            done.body,
-            "Fix PWA push — Added toast banner and transition poller."
-        );
-        assert_eq!(done.tag, "done-s-42");
-        assert_eq!(done.url, "/#/session/s-42");
-        assert_eq!(done.kind, "done");
-        assert_eq!(done.session_id, "s-42");
-
-        let done_fallback =
-            build_session_push_payload(SessionPushKind::Done, "s-empty", "", "", None);
-        assert_eq!(done_fallback.title, "✅ Agent đã hoàn tất");
-        assert_eq!(done_fallback.body, "Phiên làm việc đã trả lời xong.");
-
-        let err = build_session_push_payload(
-            SessionPushKind::Error,
-            "s-err",
-            "agent-desk",
-            "Run deploy",
-            Some("command exited with 1"),
-        );
-        assert_eq!(err.title, "❌ Lỗi • 📁 agent-desk");
-        assert_eq!(err.body, "Run deploy — command exited with 1");
-        assert_eq!(err.tag, "err-s-err");
-        assert_eq!(err.url, "/#/session/s-err");
-        assert_eq!(err.kind, "error");
-        assert_eq!(err.session_id, "s-err");
     }
 
     #[test]

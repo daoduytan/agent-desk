@@ -9,14 +9,18 @@ use agent_desk_core::hooks::{
     default_antigravity_hooks_path, inspect_antigravity_hooks, install_antigravity_hooks,
     uninstall_antigravity_hooks,
 };
+use agent_desk_core::models::CoreError;
 use agent_desk_core::network::{AccessEndpoint, access_url_priority, slugify_node_id};
+use agent_desk_core::notifications::{
+    NotificationKind, NotificationPreferences, NotificationPreferencesPatch,
+};
 use agent_desk_core::qr::QrMatrix;
-use agent_desk_core::settings_store::generate_access_pin;
+use agent_desk_core::settings_store::{SettingsStore, generate_access_pin};
 use agent_desk_core::tunnel::TunnelState;
 use agent_desk_core::voice::settings::{
     VoiceAnnounceScope, VoiceCompletionVerbosity, VoiceInputMode, VoiceLang, VoiceSettingsPatch,
 };
-use agent_desk_server::ServerRuntimeStatus;
+use agent_desk_server::{EmbeddedServerHandle, ServerRuntimeStatus};
 use gpui::{
     AnyElement, App, Bounds, Context, Div, Element, ElementId, FontWeight, GlobalElementId,
     InspectorElementId, IntoElement, LayoutId, Pixels, Rgba, SharedString, Stateful, Style, Window,
@@ -24,6 +28,7 @@ use gpui::{
 };
 
 use crate::icons::{IconName, agent_logo, icon};
+use crate::notification_center_state::NotificationCenterState;
 use crate::notifications::{DesktopNavDotState, DesktopNotificationBadge};
 use crate::remote_access_state::{
     AGENT_MODEL_LIST_MAX_HEIGHT_PX, SettingsNavGroup, SettingsTab,
@@ -39,6 +44,215 @@ use crate::ui_kit;
 use crate::view::AgentDeskView;
 
 const QR_QUIET_ZONE_MODULES: usize = 4;
+
+/// Status pill state for the Tier-1 Notification Center & Events section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier1NotificationBadge {
+    Synced,
+    LocalOnly,
+    Off,
+}
+
+fn tier1_notification_badge(
+    prefs: &NotificationPreferences,
+    server_online: bool,
+) -> Tier1NotificationBadge {
+    if !prefs.enabled {
+        return Tier1NotificationBadge::Off;
+    }
+    if server_online {
+        Tier1NotificationBadge::Synced
+    } else {
+        Tier1NotificationBadge::LocalOnly
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Tier1EventToggleSpec {
+    kind: NotificationKind,
+    row_id: &'static str,
+    switch_id: &'static str,
+    title: &'static str,
+    description: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Tier1EventGroupSpec {
+    id: &'static str,
+    label: &'static str,
+    icon: IconName,
+    link_tab: Option<(SettingsTab, &'static str)>,
+    items: &'static [Tier1EventToggleSpec],
+}
+
+const TIER1_SESSION_TOGGLES: &[Tier1EventToggleSpec] = &[
+    Tier1EventToggleSpec {
+        kind: NotificationKind::SessionDone,
+        row_id: "s-notif-pref-session-done-row",
+        switch_id: "s-notif-pref-session-done-sw",
+        title: "Agent completes a task",
+        description: "Notify when an agent finishes a turn without errors.",
+    },
+    Tier1EventToggleSpec {
+        kind: NotificationKind::SessionError,
+        row_id: "s-notif-pref-session-error-row",
+        switch_id: "s-notif-pref-session-error-sw",
+        title: "Agent encounters an error",
+        description: "Notify when a running turn stops with an error.",
+    },
+    Tier1EventToggleSpec {
+        kind: NotificationKind::SessionPermission,
+        row_id: "s-notif-pref-session-permission-row",
+        switch_id: "s-notif-pref-session-permission-sw",
+        title: "Approval needed",
+        description: "Notify when an agent asks for tool or command approval.",
+    },
+];
+
+const TIER1_GIT_TOGGLES: &[Tier1EventToggleSpec] = &[Tier1EventToggleSpec {
+    kind: NotificationKind::GitNewPr,
+    row_id: "s-notif-pref-git-new-pr-row",
+    switch_id: "s-notif-pref-git-new-pr-sw",
+    title: "New pull / merge requests",
+    description: "Notify when new PRs or MRs appear in watched repositories. Works together with per-repo notify_new_pr (Push) toggles in Git Integration.",
+}];
+
+const TIER1_WORKFLOW_TOGGLES: &[Tier1EventToggleSpec] = &[
+    Tier1EventToggleSpec {
+        kind: NotificationKind::WorkflowCheckpoint,
+        row_id: "s-notif-pref-workflow-checkpoint-row",
+        switch_id: "s-notif-pref-workflow-checkpoint-sw",
+        title: "Workflow checkpoint",
+        description: "Notify when a workflow pauses at a checkpoint waiting for review.",
+    },
+    Tier1EventToggleSpec {
+        kind: NotificationKind::WorkflowStatus,
+        row_id: "s-notif-pref-workflow-status-row",
+        switch_id: "s-notif-pref-workflow-status-sw",
+        title: "Workflow completed or failed",
+        description: "Notify when a workflow run finishes or stops with an error.",
+    },
+    Tier1EventToggleSpec {
+        kind: NotificationKind::AutomationStatus,
+        row_id: "s-notif-pref-automation-status-row",
+        switch_id: "s-notif-pref-automation-status-sw",
+        title: "Scheduled automation",
+        description: "Notify when a scheduled automation run completes or fails.",
+    },
+];
+
+const TIER1_UPDATE_TOGGLES: &[Tier1EventToggleSpec] = &[Tier1EventToggleSpec {
+    kind: NotificationKind::AppUpdate,
+    row_id: "s-notif-pref-app-update-row",
+    switch_id: "s-notif-pref-app-update-sw",
+    title: "App updates",
+    description: "Notify when a new version of Agent Desk is available to install.",
+}];
+
+const TIER1_EVENT_GROUPS: &[Tier1EventGroupSpec] = &[
+    Tier1EventGroupSpec {
+        id: "s-notif-group-session",
+        label: "Session",
+        icon: IconName::MessageSquare,
+        link_tab: None,
+        items: TIER1_SESSION_TOGGLES,
+    },
+    Tier1EventGroupSpec {
+        id: "s-notif-group-git",
+        label: "Git",
+        icon: IconName::GitPullRequest,
+        link_tab: Some((SettingsTab::Git, "Git Integration")),
+        items: TIER1_GIT_TOGGLES,
+    },
+    Tier1EventGroupSpec {
+        id: "s-notif-group-workflow",
+        label: "Workflow & Automation",
+        icon: IconName::Workflow,
+        link_tab: None,
+        items: TIER1_WORKFLOW_TOGGLES,
+    },
+    Tier1EventGroupSpec {
+        id: "s-notif-group-updates",
+        label: "App Updates",
+        icon: IconName::Download,
+        link_tab: None,
+        items: TIER1_UPDATE_TOGGLES,
+    },
+];
+
+pub(crate) trait NotificationPreferencesSink {
+    fn notification_preferences(&self) -> NotificationPreferences;
+    fn update_notification_preferences(
+        &self,
+        patch: &NotificationPreferencesPatch,
+    ) -> Result<NotificationPreferences, CoreError>;
+}
+
+impl NotificationPreferencesSink for EmbeddedServerHandle {
+    fn notification_preferences(&self) -> NotificationPreferences {
+        EmbeddedServerHandle::notification_preferences(self)
+    }
+
+    fn update_notification_preferences(
+        &self,
+        patch: &NotificationPreferencesPatch,
+    ) -> Result<NotificationPreferences, CoreError> {
+        EmbeddedServerHandle::update_notification_preferences(self, patch)
+    }
+}
+
+/// Hydrates Tier-1 [`NotificationPreferences`] into the Notification Center state,
+/// preferring the live server hub when online and falling back to `state.db` offline.
+pub(crate) fn hydrate_notification_preferences(
+    notification_center: &mut NotificationCenterState,
+    server_handle: Option<&dyn NotificationPreferencesSink>,
+    settings_store: Option<&SettingsStore>,
+) {
+    if let Some(handle) = server_handle {
+        notification_center.apply_preferences(handle.notification_preferences());
+        return;
+    }
+    if let Some(store) = settings_store {
+        match store.load_notification_preferences() {
+            Ok(prefs) => notification_center.apply_preferences(prefs),
+            Err(err) => notification_center
+                .set_error(format!("Failed to load notification preferences: {err}")),
+        }
+    }
+}
+
+/// Applies `patch` to Tier-1 preferences and persists it: through the embedded server
+/// (which broadcasts `NotificationPreferencesUpdated` to the Mobile PWA) when online,
+/// or directly via `SettingsStore` when the server is offline / store-only.
+fn apply_and_persist_notification_preferences(
+    notification_center: &mut NotificationCenterState,
+    patch: &NotificationPreferencesPatch,
+    server_handle: Option<&dyn NotificationPreferencesSink>,
+    settings_store: Option<&SettingsStore>,
+) {
+    if patch.is_empty() {
+        return;
+    }
+    if let Some(handle) = server_handle {
+        match handle.update_notification_preferences(patch) {
+            Ok(prefs) => notification_center.apply_preferences(prefs),
+            Err(err) => notification_center
+                .set_error(format!("Failed to save notification preferences: {err}")),
+        }
+        return;
+    }
+    let base = settings_store
+        .and_then(|store| store.load_notification_preferences().ok())
+        .unwrap_or_else(|| notification_center.preferences.clone());
+    let next = base.apply_patch(patch);
+    if let Some(store) = settings_store
+        && let Err(err) = store.save_notification_preferences(&next)
+    {
+        notification_center.set_error(format!("Failed to save notification preferences: {err}"));
+        return;
+    }
+    notification_center.apply_preferences(next);
+}
 
 fn resolve_home_dir() -> PathBuf {
     std::env::var_os("HOME")
@@ -184,6 +398,19 @@ impl AgentDeskView {
                     resolve_home_dir().to_string_lossy().into_owned();
             }
         }
+        let server_online = matches!(self.server_status, ServerRuntimeStatus::Running { .. });
+        let server_sink: Option<&dyn NotificationPreferencesSink> = if server_online {
+            self.server_handle
+                .as_deref()
+                .map(|h| h as &dyn NotificationPreferencesSink)
+        } else {
+            None
+        };
+        hydrate_notification_preferences(
+            &mut self.state.notification_center,
+            server_sink,
+            self.settings_store.as_deref(),
+        );
         let default_ws = self.state.default_workspace_dir.clone();
         self.state.project_manager.default_workspace_dir_draft = default_ws.clone();
         self.pm_default_ws_input.update(cx, |input, cx| {
@@ -773,6 +1000,14 @@ impl AgentDeskView {
                         {
                             this.handle_refresh_voice_list(cx);
                         }
+                        if tab == SettingsTab::Notifications
+                            && matches!(this.server_status, ServerRuntimeStatus::Running { .. })
+                            && let Some(handle) = &this.server_handle
+                        {
+                            this.state
+                                .notification_center
+                                .apply_preferences(handle.notification_preferences());
+                        }
                         cx.notify();
                     }));
 
@@ -958,7 +1193,11 @@ impl AgentDeskView {
             SettingsTab::Notifications => {
                 let server_online =
                     matches!(self.server_status, ServerRuntimeStatus::Running { .. });
-                let dot_color = match self.state.desktop_notifications.nav_dot(server_online) {
+                let dot_color = match self
+                    .state
+                    .desktop_notifications
+                    .nav_dot(&self.state.notification_center.preferences, server_online)
+                {
                     DesktopNavDotState::Positive => p.status_positive,
                     DesktopNavDotState::Warning => p.accent_amber,
                     DesktopNavDotState::Muted => p.border_strong,
@@ -3105,7 +3344,33 @@ impl AgentDeskView {
         body
     }
 
-    /// **Notifications** tab combining native macOS desktop alerts and Mobile Web Push readiness.
+    /// Persists a Tier-1 notification preference patch through the embedded server when
+    /// it is running (broadcasting `NotificationPreferencesUpdated` to the Mobile PWA),
+    /// or directly via `SettingsStore` when the server is offline.
+    pub(crate) fn handle_update_notification_preferences(
+        &mut self,
+        patch: NotificationPreferencesPatch,
+        cx: &mut Context<Self>,
+    ) {
+        let server_online = matches!(self.server_status, ServerRuntimeStatus::Running { .. });
+        let server_sink: Option<&dyn NotificationPreferencesSink> = if server_online {
+            self.server_handle
+                .as_deref()
+                .map(|h| h as &dyn NotificationPreferencesSink)
+        } else {
+            None
+        };
+        apply_and_persist_notification_preferences(
+            &mut self.state.notification_center,
+            &patch,
+            server_sink,
+            self.settings_store.as_deref(),
+        );
+        cx.notify();
+    }
+
+    /// **Notifications** tab combining Tier-1 event preferences, native macOS desktop
+    /// alerts, and Mobile Web Push readiness.
     fn append_notifications_tab(
         &self,
         mut body: Stateful<Div>,
@@ -3115,6 +3380,7 @@ impl AgentDeskView {
         let dn = &self.state.desktop_notifications;
         let s = &dn.settings;
         let permission = dn.permission;
+        let prefs = &self.state.notification_center.preferences;
         let server_online = matches!(self.server_status, ServerRuntimeStatus::Running { .. });
         let tunnel_running = matches!(self.tunnel_state, TunnelState::Running { .. });
 
@@ -3312,7 +3578,7 @@ impl AgentDeskView {
                             if s.enabled {
                                 "On: Native macOS banners appear when Agent Desk is unfocused."
                             } else {
-                                "Off: Desktop notifications are muted on this Mac."
+                                "Off: Desktop banners are muted on this Mac (events still appear in Notification Center)."
                             },
                             self.settings_switch("s-notif-enabled-sw", s.enabled, false, p)
                                 .into_any_element(),
@@ -3332,57 +3598,6 @@ impl AgentDeskView {
                     this.handle_update_desktop_notification_settings(
                         DesktopNotificationSettingsPatch {
                             sound: Some(next),
-                            ..DesktopNotificationSettingsPatch::default()
-                        },
-                        cx,
-                    );
-                },
-            ))
-            .child(sub_toggle_row(
-                "s-notif-done-row",
-                "s-notif-done-sw",
-                "Agent completes a task",
-                "Notify when an agent finishes a turn without errors.",
-                s.notify_done,
-                |this, cx| {
-                    let next = !this.state.desktop_notifications.settings.notify_done;
-                    this.handle_update_desktop_notification_settings(
-                        DesktopNotificationSettingsPatch {
-                            notify_done: Some(next),
-                            ..DesktopNotificationSettingsPatch::default()
-                        },
-                        cx,
-                    );
-                },
-            ))
-            .child(sub_toggle_row(
-                "s-notif-error-row",
-                "s-notif-error-sw",
-                "Agent encounters an error",
-                "Notify when a running turn stops with an error.",
-                s.notify_error,
-                |this, cx| {
-                    let next = !this.state.desktop_notifications.settings.notify_error;
-                    this.handle_update_desktop_notification_settings(
-                        DesktopNotificationSettingsPatch {
-                            notify_error: Some(next),
-                            ..DesktopNotificationSettingsPatch::default()
-                        },
-                        cx,
-                    );
-                },
-            ))
-            .child(sub_toggle_row(
-                "s-notif-permission-row",
-                "s-notif-permission-sw",
-                "Approval needed",
-                "Notify when an agent asks for tool or command approval.",
-                s.notify_permission,
-                |this, cx| {
-                    let next = !this.state.desktop_notifications.settings.notify_permission;
-                    this.handle_update_desktop_notification_settings(
-                        DesktopNotificationSettingsPatch {
-                            notify_permission: Some(next),
                             ..DesktopNotificationSettingsPatch::default()
                         },
                         cx,
@@ -3455,6 +3670,198 @@ impl AgentDeskView {
             }
             desktop_card = desktop_card.child(footer);
         }
+
+        // Tier 1 — Notification Center & Events: master switch plus per-event toggles,
+        // synced with the Mobile PWA when the embedded server is running.
+        let tier1_master_enabled = prefs.enabled;
+        let (tier1_label, tier1_border, tier1_bg, tier1_dot, tier1_ink) =
+            match tier1_notification_badge(prefs, server_online) {
+                Tier1NotificationBadge::Synced => (
+                    "Synced",
+                    p.status_positive_border,
+                    p.status_positive_surface,
+                    p.status_positive,
+                    p.status_positive_ink,
+                ),
+                Tier1NotificationBadge::LocalOnly => (
+                    "Local only",
+                    p.accent_amber_border,
+                    p.accent_amber_surface,
+                    p.accent_amber,
+                    p.accent_amber_ink,
+                ),
+                Tier1NotificationBadge::Off => (
+                    "Off",
+                    p.border_hairline,
+                    p.bg_raised,
+                    p.border_strong,
+                    p.text_secondary,
+                ),
+            };
+        let tier1_pill = status_pill(tier1_label, tier1_border, tier1_bg, tier1_dot, tier1_ink);
+
+        let mut tier1_card = self
+            .settings_card(p)
+            .child(
+                div()
+                    .id("s-notif-pref-enabled-row")
+                    .w_full()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        let next = !this.state.notification_center.preferences.enabled;
+                        this.handle_update_notification_preferences(
+                            NotificationPreferencesPatch {
+                                enabled: Some(next),
+                                ..NotificationPreferencesPatch::default()
+                            },
+                            cx,
+                        );
+                    }))
+                    .child(self.settings_row(
+                        "Notifications",
+                        if tier1_master_enabled {
+                            "On: Agent Desk records events and delivers them to desktop banners, the mobile PWA, and the Notification Center."
+                        } else {
+                            "Off: All notification events are muted on every channel."
+                        },
+                        self.settings_switch(
+                            "s-notif-pref-enabled-sw",
+                            tier1_master_enabled,
+                            false,
+                            p,
+                        )
+                        .into_any_element(),
+                        false,
+                        p,
+                    )),
+            );
+
+        for group in TIER1_EVENT_GROUPS {
+            let mut group_head = div()
+                .w_full()
+                .min_w_0()
+                .px(px(18.0))
+                .py(px(10.0))
+                .border_t_1()
+                .border_color(p.border_hairline)
+                .bg(token_alpha(p.bg_deep, 0.35))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .when(!tier1_master_enabled, |el| el.opacity(0.5))
+                        .child(icon(group.icon, p.text_secondary, px(13.0)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_secondary)
+                                .child(group.label),
+                        ),
+                );
+            if let Some((tab, link_label)) = group.link_tab {
+                let link_hover_bg = p.bg_hover;
+                group_head = group_head.child(
+                    div()
+                        .id(group.id)
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .hover(move |s| s.bg(link_hover_bg))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.accent_primary)
+                        .child(link_label)
+                        .child(icon(IconName::ExternalLink, p.accent_primary, px(11.0)))
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.state.remote_access.active_tab = tab;
+                            cx.notify();
+                        })),
+                );
+            }
+            tier1_card = tier1_card.child(group_head);
+
+            for item in group.items {
+                let checked = prefs.kind_enabled(item.kind);
+                let sw = self
+                    .settings_switch(item.switch_id, checked, false, p)
+                    .when(!tier1_master_enabled, |el| el.cursor_default());
+                let kind = item.kind;
+                tier1_card = tier1_card.child(
+                    div()
+                        .id(item.row_id)
+                        .w_full()
+                        .min_w_0()
+                        .when(!tier1_master_enabled, |el| el.opacity(0.5))
+                        .when(tier1_master_enabled, |el| {
+                            el.cursor_pointer()
+                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                    let next = !this
+                                        .state
+                                        .notification_center
+                                        .preferences
+                                        .kind_enabled(kind);
+                                    this.handle_update_notification_preferences(
+                                        NotificationPreferencesPatch::for_kind(kind, next),
+                                        cx,
+                                    );
+                                }))
+                        })
+                        .child(self.settings_row(
+                            item.title,
+                            item.description,
+                            sw.into_any_element(),
+                            true,
+                            p,
+                        )),
+                );
+            }
+        }
+
+        if let Some(err) = self.state.notification_center.last_error.as_ref() {
+            tier1_card = tier1_card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(18.0))
+                    .py(px(12.0))
+                    .border_t_1()
+                    .border_color(p.border_hairline)
+                    .bg(token_alpha(p.bg_deep, 0.35))
+                    .child(banner(
+                        p.status_negative_border,
+                        p.status_negative_surface,
+                        p.status_negative_ink,
+                        IconName::AlertTriangle,
+                        SharedString::from(err.clone()),
+                    )),
+            );
+        }
+
+        body = body.child(self.settings_section(
+            "Notification Center & Events",
+            None,
+            Some(tier1_pill.into_any_element()),
+            tier1_card.into_any_element(),
+            p,
+        ));
 
         body = body.child(self.settings_section(
             "Desktop (macOS)",
@@ -5671,5 +6078,320 @@ impl AgentDeskView {
 
         body = body.child(pin_card).child(form_card).child(hooks_card);
         body
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDbPath(PathBuf);
+
+    impl TempDbPath {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(1);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "agent-desk-remote-access-view-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir.join("state.db"))
+        }
+
+        fn path(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDbPath {
+        fn drop(&mut self) {
+            if let Some(parent) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
+        }
+    }
+
+    struct MockNotificationSink {
+        prefs: RefCell<NotificationPreferences>,
+        patches: RefCell<Vec<NotificationPreferencesPatch>>,
+        fail_with: Option<String>,
+    }
+
+    impl MockNotificationSink {
+        fn new(initial: NotificationPreferences) -> Self {
+            Self {
+                prefs: RefCell::new(initial),
+                patches: RefCell::new(Vec::new()),
+                fail_with: None,
+            }
+        }
+
+        fn failing(initial: NotificationPreferences, msg: impl Into<String>) -> Self {
+            Self {
+                prefs: RefCell::new(initial),
+                patches: RefCell::new(Vec::new()),
+                fail_with: Some(msg.into()),
+            }
+        }
+    }
+
+    impl NotificationPreferencesSink for MockNotificationSink {
+        fn notification_preferences(&self) -> NotificationPreferences {
+            self.prefs.borrow().clone()
+        }
+
+        fn update_notification_preferences(
+            &self,
+            patch: &NotificationPreferencesPatch,
+        ) -> Result<NotificationPreferences, CoreError> {
+            self.patches.borrow_mut().push(patch.clone());
+            if let Some(err) = &self.fail_with {
+                return Err(CoreError::Io(std::io::Error::other(err.clone())));
+            }
+            let next = self.prefs.borrow().apply_patch(patch);
+            *self.prefs.borrow_mut() = next.clone();
+            Ok(next)
+        }
+    }
+
+    #[test]
+    fn tier1_notification_badge_covers_enabled_and_server_states() {
+        let on = NotificationPreferences::default();
+        let off = NotificationPreferences {
+            enabled: false,
+            ..NotificationPreferences::default()
+        };
+
+        assert_eq!(
+            tier1_notification_badge(&on, true),
+            Tier1NotificationBadge::Synced
+        );
+        assert_eq!(
+            tier1_notification_badge(&on, false),
+            Tier1NotificationBadge::LocalOnly
+        );
+        assert_eq!(
+            tier1_notification_badge(&off, true),
+            Tier1NotificationBadge::Off
+        );
+        assert_eq!(
+            tier1_notification_badge(&off, false),
+            Tier1NotificationBadge::Off
+        );
+    }
+
+    #[test]
+    fn tier1_event_groups_cover_all_eight_kinds_in_design_order_with_unique_ids() {
+        let labels: Vec<&str> = TIER1_EVENT_GROUPS.iter().map(|g| g.label).collect();
+        assert_eq!(
+            labels,
+            vec!["Session", "Git", "Workflow & Automation", "App Updates"]
+        );
+
+        let mut seen_kinds = Vec::new();
+        let mut seen_ids = HashSet::new();
+        for group in TIER1_EVENT_GROUPS {
+            assert!(!group.id.is_empty());
+            assert!(
+                seen_ids.insert(group.id),
+                "duplicate group id: {}",
+                group.id
+            );
+            assert!(!group.items.is_empty());
+            for item in group.items {
+                assert!(!item.row_id.is_empty());
+                assert!(!item.switch_id.is_empty());
+                assert!(!item.title.is_empty());
+                assert!(!item.description.is_empty());
+                assert!(
+                    seen_ids.insert(item.row_id),
+                    "duplicate row id: {}",
+                    item.row_id
+                );
+                assert!(
+                    seen_ids.insert(item.switch_id),
+                    "duplicate switch id: {}",
+                    item.switch_id
+                );
+                seen_kinds.push(item.kind);
+            }
+        }
+
+        assert_eq!(seen_kinds, NotificationKind::ALL.to_vec());
+
+        let git_group = &TIER1_EVENT_GROUPS[1];
+        assert_eq!(
+            git_group.link_tab,
+            Some((SettingsTab::Git, "Git Integration"))
+        );
+        let git_pr = &git_group.items[0];
+        assert_eq!(git_pr.kind, NotificationKind::GitNewPr);
+        assert!(git_pr.description.contains("Git Integration"));
+        assert!(git_pr.description.contains("notify_new_pr"));
+    }
+
+    #[test]
+    fn apply_and_persist_uses_server_handle_when_online_and_surfaces_errors() {
+        let tmp = TempDbPath::new("online");
+        let store = SettingsStore::open(tmp.path().clone()).expect("open store");
+        let sentinel = NotificationPreferences {
+            app_update: false,
+            ..NotificationPreferences::default()
+        };
+        store
+            .save_notification_preferences(&sentinel)
+            .expect("save sentinel");
+
+        let sink = MockNotificationSink::new(NotificationPreferences::default());
+        let mut nc = NotificationCenterState::default();
+        nc.set_error("stale error");
+
+        // Empty patch is a no-op.
+        apply_and_persist_notification_preferences(
+            &mut nc,
+            &NotificationPreferencesPatch::default(),
+            Some(&sink),
+            Some(&store),
+        );
+        assert!(sink.patches.borrow().is_empty());
+        assert_eq!(nc.last_error.as_deref(), Some("stale error"));
+
+        // Per-kind patch goes through sink, clears error, and does not write directly to store.
+        let kind_patch = NotificationPreferencesPatch::for_kind(NotificationKind::GitNewPr, false);
+        apply_and_persist_notification_preferences(&mut nc, &kind_patch, Some(&sink), Some(&store));
+        assert!(!nc.preferences.git_new_pr);
+        assert_eq!(nc.last_error, None);
+        assert_eq!(sink.patches.borrow().len(), 1);
+        assert_eq!(
+            store.load_notification_preferences().expect("reload"),
+            sentinel
+        );
+
+        // Master switch patch propagates through sink.
+        let master_patch = NotificationPreferencesPatch {
+            enabled: Some(false),
+            ..NotificationPreferencesPatch::default()
+        };
+        apply_and_persist_notification_preferences(
+            &mut nc,
+            &master_patch,
+            Some(&sink),
+            Some(&store),
+        );
+        assert!(!nc.preferences.enabled);
+        assert!(!nc.preferences.git_new_pr);
+        assert_eq!(sink.patches.borrow().len(), 2);
+
+        // Sink error leaves preferences intact and records last_error.
+        let failing_sink = MockNotificationSink::failing(nc.preferences.clone(), "disk full");
+        apply_and_persist_notification_preferences(
+            &mut nc,
+            &NotificationPreferencesPatch {
+                enabled: Some(true),
+                ..NotificationPreferencesPatch::default()
+            },
+            Some(&failing_sink),
+            Some(&store),
+        );
+        assert!(!nc.preferences.enabled);
+        assert!(
+            nc.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("disk full"))
+        );
+    }
+
+    #[test]
+    fn apply_and_persist_falls_back_to_settings_store_when_offline() {
+        let tmp = TempDbPath::new("offline");
+        let store = SettingsStore::open(tmp.path().clone()).expect("open store");
+        let mut nc = NotificationCenterState::default();
+        nc.set_error("previous error");
+
+        // Per-kind toggle persists directly to SQLite when offline.
+        apply_and_persist_notification_preferences(
+            &mut nc,
+            &NotificationPreferencesPatch::for_kind(NotificationKind::WorkflowCheckpoint, false),
+            None,
+            Some(&store),
+        );
+        assert!(!nc.preferences.workflow_checkpoint);
+        assert_eq!(nc.last_error, None);
+        assert_eq!(
+            store.load_notification_preferences().expect("reload"),
+            nc.preferences
+        );
+
+        // Master switch off preserves per-kind flags and persists directly.
+        apply_and_persist_notification_preferences(
+            &mut nc,
+            &NotificationPreferencesPatch {
+                enabled: Some(false),
+                ..NotificationPreferencesPatch::default()
+            },
+            None,
+            Some(&store),
+        );
+        assert!(!nc.preferences.enabled);
+        assert!(!nc.preferences.workflow_checkpoint);
+        assert!(nc.preferences.session_done);
+        assert_eq!(
+            store.load_notification_preferences().expect("reload"),
+            nc.preferences
+        );
+
+        // Store-less fallback updates in memory only.
+        let mut mem = NotificationCenterState::default();
+        mem.set_error("err");
+        apply_and_persist_notification_preferences(
+            &mut mem,
+            &NotificationPreferencesPatch::for_kind(NotificationKind::AppUpdate, false),
+            None,
+            None,
+        );
+        assert!(!mem.preferences.app_update);
+        assert_eq!(mem.last_error, None);
+    }
+
+    #[test]
+    fn hydrate_notification_preferences_syncs_online_offline_and_storeless() {
+        let tmp = TempDbPath::new("hydrate");
+        let store = SettingsStore::open(tmp.path().clone()).expect("open store");
+        let stored = NotificationPreferences {
+            git_new_pr: false,
+            ..NotificationPreferences::default()
+        };
+        store
+            .save_notification_preferences(&stored)
+            .expect("save stored");
+
+        let server_prefs = NotificationPreferences {
+            enabled: false,
+            app_update: false,
+            ..NotificationPreferences::default()
+        };
+        let sink = MockNotificationSink::new(server_prefs.clone());
+
+        // Online prefers server handle over store.
+        let mut nc = NotificationCenterState::default();
+        nc.set_error("old");
+        hydrate_notification_preferences(&mut nc, Some(&sink), Some(&store));
+        assert_eq!(nc.preferences, server_prefs);
+        assert_eq!(nc.last_error, None);
+
+        // Offline reloads from store.
+        nc.set_error("old");
+        hydrate_notification_preferences(&mut nc, None, Some(&store));
+        assert_eq!(nc.preferences, stored);
+        assert_eq!(nc.last_error, None);
+
+        // Store-less and offline preserves existing in-memory preferences.
+        let before = nc.preferences.clone();
+        hydrate_notification_preferences(&mut nc, None, None);
+        assert_eq!(nc.preferences, before);
     }
 }

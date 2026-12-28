@@ -330,8 +330,8 @@ test("getCheckpointRetryTargets lists only prior agent_prompt steps when waiting
   });
 
   assert.deepEqual(getCheckpointRetryTargets(run), [
-    { index: 0, label: "Bước 1: Analyze" },
-    { index: 2, label: "Bước 3: Phiên con" },
+    { index: 0, label: "Step 1: Analyze" },
+    { index: 2, label: "Step 3: Subagent Session" },
   ]);
 
   assert.deepEqual(
@@ -439,8 +439,8 @@ test("workflow helpers filter active runs, compute detail actions, validate step
   );
   assert.equal(getWorkflowRunDetailActions(activeRun), null);
 
-  assert.equal(workflowRunStatusLabel("waiting_checkpoint"), "Chờ duyệt");
-  assert.equal(workflowSessionModeLabel("new_sub"), "Phiên con");
+  assert.equal(workflowRunStatusLabel("waiting_checkpoint"), "Waiting Approval");
+  assert.equal(workflowSessionModeLabel("new_sub"), "Subagent Session");
   assert.equal(
     workflowRunProgressLabel({
       status: "running",
@@ -448,7 +448,7 @@ test("workflow helpers filter active runs, compute detail actions, validate step
       currentStepIndex: -1,
       steps: [makeStepRun(), makeStepRun()],
     }),
-    "Chờ lượt hiện tại (2 bước)"
+    "Waiting for current turn (2 steps)"
   );
 
   assert.equal(appendVariableToken("Implement", "{{title}}"), "Implement {{title}}");
@@ -1019,12 +1019,12 @@ test("formatAttachedWorkflowPreviewSteps prepends Your request only for append",
   );
   assert.deepEqual(formatAttachedWorkflowPreviewSteps(appendDraft, "Fix login bug"), [
     "Yêu cầu của bạn",
-    "Bước 1: Review",
-    "Bước 2: Report",
+    "Step 1: Review",
+    "Step 2: Report",
   ]);
   assert.deepEqual(formatAttachedWorkflowPreviewSteps(appendDraft, "   "), [
-    "Bước 1: Review",
-    "Bước 2: Report",
+    "Step 1: Review",
+    "Step 2: Report",
   ]);
 
   const varsDraft = createAttachedDraftFromTemplate(
@@ -1036,8 +1036,8 @@ test("formatAttachedWorkflowPreviewSteps prepends Your request only for append",
     })
   );
   assert.deepEqual(formatAttachedWorkflowPreviewSteps(varsDraft, "Auth fix"), [
-    "Bước 1: Implement",
-    "Bước 2: Review",
+    "Step 1: Implement",
+    "Step 2: Review",
   ]);
 });
 
@@ -2186,10 +2186,10 @@ test("formatAttachedWorkflowPreviewSteps shows step 0 for attachment-only append
   );
   assert.deepEqual(formatAttachedWorkflowPreviewSteps(appendDraft, "", true), [
     "Yêu cầu của bạn",
-    "Bước 1: Review",
+    "Step 1: Review",
   ]);
   assert.deepEqual(formatAttachedWorkflowPreviewSteps(appendDraft, "", false), [
-    "Bước 1: Review",
+    "Step 1: Review",
   ]);
   // template_vars never prepends the composer step.
   const varsDraft = createAttachedDraftFromTemplate(
@@ -2200,7 +2200,7 @@ test("formatAttachedWorkflowPreviewSteps shows step 0 for attachment-only append
     })
   );
   assert.deepEqual(formatAttachedWorkflowPreviewSteps(varsDraft, "", true), [
-    "Bước 1: Implement",
+    "Step 1: Implement",
   ]);
 });
 

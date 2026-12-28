@@ -9,6 +9,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::auto_approve::AutoApproveConfig;
 use crate::models::CoreError;
+pub use crate::notifications::{
+    MAX_NOTIFICATION_RECORDS, NOTIFICATION_PREFERENCES_KEY, NotificationDedupeWindow,
+    RECURRING_NOTIFICATION_DEDUPE_TTL_MS,
+};
+use crate::notifications::{
+    NewNotificationInput, NotificationListFilter, NotificationPreferences, NotificationRecord,
+};
 
 /// Default directory under `$HOME` where `agent-desk` persists its own writable state.
 pub const DEFAULT_STATE_DIR_NAME: &str = ".agent-desk";
@@ -163,6 +170,26 @@ const INIT_SCHEMA_SQL: &str = "
         updated_at TEXT NOT NULL,
         PRIMARY KEY (bucket, id)
     );
+    CREATE TABLE IF NOT EXISTS notifications (
+        id TEXT PRIMARY KEY,
+        category TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        severity TEXT NOT NULL,
+        title TEXT NOT NULL,
+        subtitle TEXT,
+        body TEXT NOT NULL,
+        project_name TEXT,
+        created_at_ms INTEGER NOT NULL,
+        read_at_ms INTEGER,
+        dedupe_key TEXT,
+        target_json TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_notifications_created_at
+        ON notifications (created_at_ms DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_notifications_read_at
+        ON notifications (read_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_notifications_dedupe_key
+        ON notifications (dedupe_key, created_at_ms DESC);
 ";
 
 /// Returns the default writable state DB path (`<home_dir>/.agent-desk/state.db`).
@@ -383,6 +410,130 @@ impl SettingsStore {
             ))
         })?;
         self.set_kv(SETTING_BUCKET, DESKTOP_NOTIFICATION_SETTINGS_KEY, &payload)
+    }
+
+    /// Loads Tier-1 notification preferences, migrating legacy `desktop_notification_settings_v1`
+    /// on first load if `notification_preferences_v1` is absent.
+    pub fn load_notification_preferences(&self) -> Result<NotificationPreferences, CoreError> {
+        self.with_transaction(|tx| {
+            if let Some(raw) = tx.get_kv(SETTING_BUCKET, NOTIFICATION_PREFERENCES_KEY)? {
+                return match serde_json::from_str::<NotificationPreferences>(raw.trim()) {
+                    Ok(prefs) => Ok(prefs),
+                    Err(err) => {
+                        eprintln!(
+                            "[agent-desk] warning: ignoring corrupt notification_preferences_v1: {err}"
+                        );
+                        Ok(NotificationPreferences::default())
+                    }
+                };
+            }
+
+            let Some(legacy_raw) = tx.get_kv(SETTING_BUCKET, DESKTOP_NOTIFICATION_SETTINGS_KEY)?
+            else {
+                return Ok(NotificationPreferences::default());
+            };
+
+            let legacy = match serde_json::from_str::<
+                crate::desktop_notifications::settings::DesktopNotificationSettings,
+            >(legacy_raw.trim())
+            {
+                Ok(settings) => settings,
+                Err(err) => {
+                    eprintln!(
+                        "[agent-desk] warning: ignoring corrupt desktop_notification_settings_v1 during migration: {err}"
+                    );
+                    return Ok(NotificationPreferences::default());
+                }
+            };
+
+            let migrated = NotificationPreferences::from_legacy_desktop_settings(&legacy);
+            let payload = serde_json::to_string(&migrated).map_err(|err| {
+                CoreError::Parse(format!(
+                    "failed to serialize migrated notification_preferences_v1: {err}"
+                ))
+            })?;
+            tx.set_kv(SETTING_BUCKET, NOTIFICATION_PREFERENCES_KEY, &payload)?;
+            Ok(migrated)
+        })
+    }
+
+    /// Persists Tier-1 notification preferences under `setting/notification_preferences_v1`.
+    pub fn save_notification_preferences(
+        &self,
+        prefs: &NotificationPreferences,
+    ) -> Result<(), CoreError> {
+        let payload = serde_json::to_string(prefs).map_err(|err| {
+            CoreError::Parse(format!(
+                "failed to serialize notification_preferences_v1: {err}"
+            ))
+        })?;
+        self.set_kv(SETTING_BUCKET, NOTIFICATION_PREFERENCES_KEY, &payload)
+    }
+
+    /// Records a notification using the default dedupe window, pruning oldest entries above 200.
+    pub fn record_notification(
+        &self,
+        input: NewNotificationInput,
+        now_ms: i64,
+    ) -> Result<Option<NotificationRecord>, CoreError> {
+        let conn = self.lock_conn();
+        crate::notifications::store::record_notification_conn(&conn, input, now_ms, None)
+    }
+
+    /// Records a notification using an explicit dedupe window override, pruning oldest above 200.
+    pub fn record_notification_with_dedupe(
+        &self,
+        input: NewNotificationInput,
+        now_ms: i64,
+        window: NotificationDedupeWindow,
+    ) -> Result<Option<NotificationRecord>, CoreError> {
+        let conn = self.lock_conn();
+        crate::notifications::store::record_notification_conn(&conn, input, now_ms, Some(window))
+    }
+
+    /// Lists stored notifications ordered newest-first matching `filter`.
+    pub fn list_notifications(
+        &self,
+        filter: &NotificationListFilter,
+    ) -> Result<Vec<NotificationRecord>, CoreError> {
+        let conn = self.lock_conn();
+        crate::notifications::store::list_notifications_conn(&conn, filter)
+    }
+
+    /// Returns a single notification record by ID, if present.
+    pub fn get_notification(&self, id: &str) -> Result<Option<NotificationRecord>, CoreError> {
+        let conn = self.lock_conn();
+        crate::notifications::store::get_notification_conn(&conn, id)
+    }
+
+    /// Returns the number of unread notifications currently retained in `state.db`.
+    pub fn unread_notification_count(&self) -> Result<usize, CoreError> {
+        let conn = self.lock_conn();
+        crate::notifications::store::unread_notification_count_conn(&conn)
+    }
+
+    /// Marks a single notification as read if currently unread.
+    pub fn mark_notification_read(&self, id: &str, now_ms: i64) -> Result<bool, CoreError> {
+        let conn = self.lock_conn();
+        crate::notifications::store::mark_notification_read_conn(&conn, id, now_ms)
+    }
+
+    /// Marks all unread notifications as read, returning how many rows changed.
+    pub fn mark_all_notifications_read(&self, now_ms: i64) -> Result<usize, CoreError> {
+        let conn = self.lock_conn();
+        crate::notifications::store::mark_all_notifications_read_conn(&conn, now_ms)
+    }
+
+    /// Deletes a notification by ID, returning `true` when a row was removed.
+    pub fn delete_notification(&self, id: &str) -> Result<bool, CoreError> {
+        let conn = self.lock_conn();
+        crate::notifications::store::delete_notification_conn(&conn, id)
+    }
+
+    /// Deletes all stored notifications, returning how many rows were removed.
+    pub fn clear_notifications(&self) -> Result<usize, CoreError> {
+        let conn = self.lock_conn();
+        crate::notifications::store::clear_notifications_conn(&conn)
     }
 
     /// Reads persisted remote server settings (`None` when not yet saved).
@@ -1152,6 +1303,271 @@ mod tests {
             store.load_desktop_notification_settings().unwrap(),
             DesktopNotificationSettings::default()
         );
+    }
+
+    #[test]
+    fn settings_store_creates_notifications_table_and_indexes_on_fresh_and_preexisting_db() {
+        let inspect = |db_path: &Path| {
+            let conn = Connection::open(db_path).unwrap();
+            let cols: Vec<String> = conn
+                .prepare("PRAGMA table_info(notifications)")
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(
+                cols,
+                vec![
+                    "id",
+                    "category",
+                    "kind",
+                    "severity",
+                    "title",
+                    "subtitle",
+                    "body",
+                    "project_name",
+                    "created_at_ms",
+                    "read_at_ms",
+                    "dedupe_key",
+                    "target_json",
+                ]
+            );
+            let indexes: Vec<String> = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master
+                     WHERE type = 'index' AND tbl_name = 'notifications' AND name LIKE 'idx_%'
+                     ORDER BY name ASC",
+                )
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(
+                indexes,
+                vec![
+                    "idx_notifications_created_at",
+                    "idx_notifications_dedupe_key",
+                    "idx_notifications_read_at",
+                ]
+            );
+        };
+
+        // Fresh DB.
+        let fresh_dir = TempDir::new("notif-schema-fresh");
+        let fresh_db = fresh_dir.path().join("state.db");
+        let _store = SettingsStore::open(fresh_db.clone()).unwrap();
+        inspect(&fresh_db);
+
+        // Pre-existing DB with only kv_records.
+        let legacy_dir = TempDir::new("notif-schema-legacy");
+        let legacy_db = legacy_dir.path().join("state.db");
+        std::fs::create_dir_all(legacy_dir.path()).unwrap();
+        {
+            let conn = Connection::open(&legacy_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE kv_records (
+                    bucket TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (bucket, id)
+                );
+                INSERT INTO kv_records (bucket, id, payload, updated_at)
+                VALUES ('setting', 'keep_awake', 'true', '1700000000000');",
+            )
+            .unwrap();
+        }
+        let upgraded = SettingsStore::open(legacy_db.clone()).unwrap();
+        assert!(upgraded.get_keep_awake().unwrap());
+        drop(upgraded);
+        inspect(&legacy_db);
+    }
+
+    #[test]
+    fn notification_preferences_migrates_legacy_desktop_settings_persists_and_recovers_corrupt_json()
+     {
+        use crate::desktop_notifications::settings::DesktopNotificationSettings;
+        use crate::notifications::NotificationKind;
+
+        // Fresh DB returns defaults without writing notification_preferences_v1.
+        let fresh_dir = TempDir::new("notif-prefs-fresh");
+        let fresh_store = SettingsStore::open(fresh_dir.path().join("state.db")).unwrap();
+        assert_eq!(
+            fresh_store.load_notification_preferences().unwrap(),
+            NotificationPreferences::default()
+        );
+        assert_eq!(
+            fresh_store
+                .get_kv(SETTING_BUCKET, NOTIFICATION_PREFERENCES_KEY)
+                .unwrap(),
+            None
+        );
+
+        // Legacy desktop_notification_settings_v1 migrates on first load and persists.
+        let legacy_dir = TempDir::new("notif-prefs-legacy");
+        let legacy_db = legacy_dir.path().join("state.db");
+        {
+            let store = SettingsStore::open(legacy_db.clone()).unwrap();
+            let legacy = DesktopNotificationSettings {
+                enabled: false,
+                sound: false,
+                notify_done: false,
+                notify_error: true,
+                notify_permission: false,
+            };
+            store.save_desktop_notification_settings(&legacy).unwrap();
+
+            let migrated = store.load_notification_preferences().unwrap();
+            assert!(migrated.enabled);
+            assert!(!migrated.allows_kind(NotificationKind::SessionDone));
+            assert!(migrated.allows_kind(NotificationKind::SessionError));
+            assert!(!migrated.allows_kind(NotificationKind::SessionPermission));
+            assert!(migrated.allows_kind(NotificationKind::GitNewPr));
+            assert!(migrated.allows_kind(NotificationKind::WorkflowCheckpoint));
+            assert!(migrated.allows_kind(NotificationKind::WorkflowStatus));
+            assert!(migrated.allows_kind(NotificationKind::AutomationStatus));
+            assert!(migrated.allows_kind(NotificationKind::AppUpdate));
+
+            // Subsequent edit to legacy key must not overwrite migrated notification_preferences_v1.
+            store
+                .save_desktop_notification_settings(&DesktopNotificationSettings::default())
+                .unwrap();
+            assert_eq!(store.load_notification_preferences().unwrap(), migrated);
+
+            let saved = NotificationPreferences {
+                enabled: true,
+                git_new_pr: false,
+                app_update: false,
+                ..migrated
+            };
+            store.save_notification_preferences(&saved).unwrap();
+        }
+
+        // Reopen verifies persistence and corrupt JSON recovery.
+        {
+            let store = SettingsStore::open(legacy_db.clone()).unwrap();
+            let loaded = store.load_notification_preferences().unwrap();
+            assert!(!loaded.session_done);
+            assert!(loaded.session_error);
+            assert!(!loaded.session_permission);
+            assert!(!loaded.git_new_pr);
+            assert!(!loaded.app_update);
+
+            store
+                .set_kv(SETTING_BUCKET, NOTIFICATION_PREFERENCES_KEY, "{bad-json")
+                .unwrap();
+            assert_eq!(
+                store.load_notification_preferences().unwrap(),
+                NotificationPreferences::default()
+            );
+        }
+
+        // Corrupt legacy desktop settings (with notification_preferences_v1 absent) recovers cleanly.
+        let corrupt_legacy_dir = TempDir::new("notif-prefs-corrupt-legacy");
+        let corrupt_store =
+            SettingsStore::open(corrupt_legacy_dir.path().join("state.db")).unwrap();
+        corrupt_store
+            .set_kv(
+                SETTING_BUCKET,
+                DESKTOP_NOTIFICATION_SETTINGS_KEY,
+                "{bad-legacy",
+            )
+            .unwrap();
+        assert_eq!(
+            corrupt_store.load_notification_preferences().unwrap(),
+            NotificationPreferences::default()
+        );
+    }
+
+    #[test]
+    fn settings_store_notification_history_end_to_end_persists_across_reopen() {
+        use crate::notifications::{NotificationKind, NotificationTarget};
+
+        let dir = TempDir::new("notif-e2e");
+        let db_path = dir.path().join("state.db");
+        let base_ts = 1_700_000_000_000;
+
+        let (id1, id2) = {
+            let store = SettingsStore::open(db_path.clone()).unwrap();
+            let r1 = store
+                .record_notification(
+                    NewNotificationInput {
+                        kind: NotificationKind::AppUpdate,
+                        severity: None,
+                        title: "Update 0.7.0".into(),
+                        subtitle: None,
+                        body: "Ready".into(),
+                        project_name: None,
+                        target: Some(NotificationTarget::AppUpdate {
+                            version: "0.7.0".into(),
+                        }),
+                        dedupe_key: Some("app-update:0.7.0".into()),
+                        created_at_ms: Some(base_ts + 1),
+                    },
+                    base_ts + 1,
+                )
+                .unwrap()
+                .unwrap();
+            let r2 = store
+                .record_notification(
+                    NewNotificationInput {
+                        kind: NotificationKind::GitNewPr,
+                        severity: None,
+                        title: "PR #12".into(),
+                        subtitle: Some("acme/app".into()),
+                        body: "Review needed".into(),
+                        project_name: Some("app".into()),
+                        target: Some(NotificationTarget::PullRequest {
+                            repo_id: "repo-1".into(),
+                            number: 12,
+                        }),
+                        dedupe_key: Some("git-pr:repo-1:12".into()),
+                        created_at_ms: Some(base_ts + 2),
+                    },
+                    base_ts + 2,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(store.mark_notification_read(&r1.id, base_ts + 50).unwrap());
+            (r1.id, r2.id)
+        };
+
+        let reopened = SettingsStore::open(db_path).unwrap();
+        assert_eq!(reopened.unread_notification_count().unwrap(), 1);
+        let listed = reopened
+            .list_notifications(&NotificationListFilter::default())
+            .unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, id2);
+        assert_eq!(listed[1].id, id1);
+        assert_eq!(
+            reopened.get_notification(&id1).unwrap().unwrap().read_at_ms,
+            Some(base_ts + 50)
+        );
+        // Exact dedupe persists across reopen.
+        let dup = reopened
+            .record_notification(
+                NewNotificationInput {
+                    kind: NotificationKind::AppUpdate,
+                    severity: None,
+                    title: "Update 0.7.0".into(),
+                    subtitle: None,
+                    body: "Ready".into(),
+                    project_name: None,
+                    target: None,
+                    dedupe_key: Some("app-update:0.7.0".into()),
+                    created_at_ms: Some(base_ts + 999),
+                },
+                base_ts + 999,
+            )
+            .unwrap();
+        assert_eq!(dup, None);
+
+        assert!(reopened.delete_notification(&id2).unwrap());
+        assert_eq!(reopened.unread_notification_count().unwrap(), 0);
+        assert_eq!(reopened.clear_notifications().unwrap(), 1);
     }
 
     #[test]

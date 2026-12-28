@@ -27,6 +27,8 @@ import {
   type CodingAgentSettings,
   type GitAccountPublic,
   type LabelColor,
+  type NotificationPreferences,
+  type NotificationPreferencesPatch,
   type Project,
   type Session,
   type SessionGroup,
@@ -45,6 +47,100 @@ import { GitSettingsSection } from "./GitSettingsSection";
 import { LabelColorPicker } from "./LabelColorPicker";
 import { VoiceSettingsPanel } from "./VoiceSettingsPanel";
 
+type NotificationPreferenceKey = Exclude<
+  keyof NotificationPreferences,
+  "enabled"
+>;
+
+interface NotificationToggleSpec {
+  key: NotificationPreferenceKey;
+  title: string;
+  description: string;
+}
+
+interface NotificationToggleGroupSpec {
+  label: string;
+  items: readonly NotificationToggleSpec[];
+}
+
+const NOTIFICATION_TOGGLE_GROUPS: readonly NotificationToggleGroupSpec[] = [
+  {
+    label: "Session",
+    items: [
+      {
+        key: "sessionDone",
+        title: "Agent hoàn tất tác vụ",
+        description: "Khi agent kết thúc lượt chạy mà không gặp lỗi.",
+      },
+      {
+        key: "sessionError",
+        title: "Agent gặp lỗi",
+        description: "Khi một lượt chạy dừng lại vì lỗi.",
+      },
+      {
+        key: "sessionPermission",
+        title: "Cần duyệt lệnh",
+        description: "Khi agent đang chờ bạn duyệt hoặc từ chối lệnh.",
+      },
+    ],
+  },
+  {
+    label: "Git",
+    items: [
+      {
+        key: "gitNewPr",
+        title: "Pull/Merge Request mới",
+        description: "Khi có PR/MR mới trong các repo đang theo dõi.",
+      },
+    ],
+  },
+  {
+    label: "Workflow & Automation",
+    items: [
+      {
+        key: "workflowCheckpoint",
+        title: "Workflow chờ duyệt checkpoint",
+        description: "Khi workflow tạm dừng tại checkpoint cần bạn xem xét.",
+      },
+      {
+        key: "workflowStatus",
+        title: "Workflow hoàn tất hoặc thất bại",
+        description: "Khi một lượt chạy workflow kết thúc hoặc gặp lỗi.",
+      },
+      {
+        key: "automationStatus",
+        title: "Lịch tự động hoàn tất hoặc thất bại",
+        description:
+          "Khi một lượt chạy automation theo lịch hoàn tất hoặc gặp lỗi.",
+      },
+    ],
+  },
+  {
+    label: "Cập nhật ứng dụng",
+    items: [
+      {
+        key: "appUpdate",
+        title: "Bản cập nhật ứng dụng",
+        description: "Khi có phiên bản Agent Desk mới sẵn sàng cài đặt.",
+      },
+    ],
+  },
+];
+
+const NOTIFICATION_PREFERENCE_PATCH_BUILDERS: Record<
+  NotificationPreferenceKey,
+  (value: boolean) => NotificationPreferencesPatch
+> = {
+  sessionDone: (value) => ({ sessionDone: value }),
+  sessionError: (value) => ({ sessionError: value }),
+  sessionPermission: (value) => ({ sessionPermission: value }),
+  gitNewPr: (value) => ({ gitNewPr: value }),
+  workflowCheckpoint: (value) => ({ workflowCheckpoint: value }),
+  workflowStatus: (value) => ({ workflowStatus: value }),
+  automationStatus: (value) => ({ automationStatus: value }),
+  appUpdate: (value) => ({ appUpdate: value }),
+};
+
 interface SettingsSheetProps {
   open: boolean;
   appInfo: AppInfo;
@@ -58,6 +154,7 @@ interface SettingsSheetProps {
   groups: SessionGroup[];
   gitAccounts: GitAccountPublic[];
   watchedRepos: WatchedRepo[];
+  notificationPreferences: NotificationPreferences;
   pushSupported: boolean;
   pushSubscribed: boolean;
   pushBusy: boolean;
@@ -77,6 +174,9 @@ interface SettingsSheetProps {
     next: CodingAgentSettings,
     statuses?: AgentDiscoveryStatus[]
   ) => void;
+  onNotificationPreferencesUpdated: (
+    patch: NotificationPreferencesPatch
+  ) => Promise<void> | void;
   onKeepAwakeUpdated: (enabled: boolean) => void;
   onAutoApproveUpdated: (config: AutoApproveConfig) => void;
   onLabelUpserted: (label: SessionLabel) => void;
@@ -168,6 +268,7 @@ export function SettingsSheet({
   groups,
   gitAccounts,
   watchedRepos,
+  notificationPreferences,
   pushSupported,
   pushSubscribed,
   pushBusy,
@@ -184,6 +285,7 @@ export function SettingsSheet({
   onRefreshModels,
   onRefreshQuotas,
   onCodingAgentSettingsUpdated,
+  onNotificationPreferencesUpdated,
   onKeepAwakeUpdated,
   onAutoApproveUpdated,
   onLabelUpserted,
@@ -206,6 +308,10 @@ export function SettingsSheet({
   const [loggingOut, setLoggingOut] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  const [notificationPrefSaving, setNotificationPrefSaving] = useState(false);
+  const [notificationPrefError, setNotificationPrefError] = useState<
+    string | null
+  >(null);
 
   const [editingLabelId, setEditingLabelId] = useState<string | null>(null);
   const [labelNameDraft, setLabelNameDraft] = useState("");
@@ -314,6 +420,7 @@ export function SettingsSheet({
     wasOpenRef.current = open;
     if (open && !wasOpen) {
       setError(null);
+      setNotificationPrefError(null);
       setLabelError(null);
       setEditingLabelId(null);
       setLabelNameDraft("");
@@ -605,6 +712,25 @@ export function SettingsSheet({
       );
     } finally {
       setTogglingIntercept(false);
+    }
+  };
+
+  const handleToggleNotificationPreference = async (
+    patch: NotificationPreferencesPatch
+  ) => {
+    if (notificationPrefSaving) return;
+    setNotificationPrefSaving(true);
+    setNotificationPrefError(null);
+    try {
+      await onNotificationPreferencesUpdated(patch);
+    } catch (err) {
+      setNotificationPrefError(
+        err instanceof Error && err.message.trim().length > 0
+          ? err.message
+          : "Không thể lưu cài đặt thông báo."
+      );
+    } finally {
+      setNotificationPrefSaving(false);
     }
   };
 
@@ -1222,72 +1348,174 @@ export function SettingsSheet({
             )}
           </div>
 
-          <div className="setting-card setting-card--stack">
-            <div className="setting-card-head">
-              <div className="option-main">
-                <span className="option-name">Push Notifications (Web Push)</span>
-                <span className="option-desc">
-                  Receive alerts when an agent awaits approval, finishes, or errors,
-                  even when your screen is off.
-                </span>
-              </div>
-              <span
-                className={`status-pill ${
-                  pushSubscribed ? "status-pill--running" : "status-pill--idle"
-                }`}
-              >
-                <span className="status-dot" />
-                {pushSubscribed ? "On" : "Off"}
-              </span>
-            </div>
-
-            {!pushSupported ? (
-              <p className="setting-hint">
-                Push notifications are not enabled on this server yet.
-              </p>
-            ) : needsIosInstall ? (
-              <p className="setting-hint setting-hint--warn">
-                On iPhone/iPad: tap Share → Add to Home Screen to enable
-                push notifications.
-              </p>
-            ) : !browserPushCapable ? (
-              <p className="setting-hint setting-hint--warn">
-                {!isSecureContext
-                  ? "An HTTPS connection (or localhost) is required to enable push notifications."
-                  : "This browser does not support the Web Push API."}
-              </p>
-            ) : (
-              <div className="setting-actions">
+          <div className="field-group">
+            <span className="field-label">
+              Level 1 · Event notifications (synced with Desktop)
+            </span>
+            <div className="setting-card setting-card--stack notif-pref-card">
+              <div className="setting-subrow notif-pref-master">
+                <div className="option-main">
+                  <span className="option-name">Enable notifications</span>
+                  <span className="option-desc">
+                    Turn all event notifications on or off across every device.
+                    When disabled, the categories below are paused.
+                  </span>
+                </div>
                 <button
                   type="button"
-                  className={`btn btn--sm ${pushSubscribed ? "" : "btn--primary"}`}
-                  disabled={pushBusy}
-                  onClick={() => void onTogglePush()}
+                  role="switch"
+                  aria-checked={notificationPreferences.enabled}
+                  aria-label="Bật tắt thông báo"
+                  className={`toggle-switch ${
+                    notificationPreferences.enabled ? "toggle-switch--on" : ""
+                  }`}
+                  disabled={notificationPrefSaving}
+                  onClick={() =>
+                    void handleToggleNotificationPreference({
+                      enabled: !notificationPreferences.enabled,
+                    })
+                  }
                 >
-                  {pushBusy
-                    ? "Processing..."
-                    : pushSubscribed
-                      ? "Disable push notifications"
-                      : "Enable push notifications"}
+                  <span className="toggle-knob" />
                 </button>
-                {pushSubscribed && (
+              </div>
+
+              {notificationPrefError && (
+                <div
+                  className="banner banner--error notif-pref-error"
+                  role="alert"
+                >
+                  <span>{notificationPrefError}</span>
+                </div>
+              )}
+
+              <div className="notif-pref-groups">
+                {NOTIFICATION_TOGGLE_GROUPS.map((group) => (
+                  <div key={group.label} className="notif-pref-group">
+                    <span className="notif-pref-group-title">
+                      {group.label}
+                    </span>
+                    <div className="setting-sublist notif-pref-sublist">
+                      {group.items.map((item) => {
+                        const checked = notificationPreferences[item.key];
+                        const disabled =
+                          notificationPrefSaving ||
+                          !notificationPreferences.enabled;
+                        return (
+                          <div
+                            key={item.key}
+                            className={`setting-subrow notif-pref-row${
+                              disabled ? " notif-pref-row--disabled" : ""
+                            }`}
+                          >
+                            <div className="option-main">
+                              <span className="option-name">{item.title}</span>
+                              <span className="option-desc">
+                                {item.description}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={checked}
+                              aria-label={`Bật tắt ${item.title}`}
+                              className={`toggle-switch ${
+                                checked ? "toggle-switch--on" : ""
+                              }`}
+                              disabled={disabled}
+                              onClick={() =>
+                                void handleToggleNotificationPreference(
+                                  NOTIFICATION_PREFERENCE_PATCH_BUILDERS[
+                                    item.key
+                                  ](!checked)
+                                )
+                              }
+                            >
+                              <span className="toggle-knob" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="field-group">
+            <span className="field-label">
+              Level 2 · Push notifications on this device (Web Push)
+            </span>
+            <div className="setting-card setting-card--stack">
+              <div className="setting-card-head">
+                <div className="option-main">
+                  <span className="option-name">
+                    Push Notifications (Web Push)
+                  </span>
+                  <span className="option-desc">
+                    Receive alerts when an agent awaits approval, finishes, or
+                    errors, even when your screen is off.
+                  </span>
+                </div>
+                <span
+                  className={`status-pill ${
+                    pushSubscribed ? "status-pill--running" : "status-pill--idle"
+                  }`}
+                >
+                  <span className="status-dot" />
+                  {pushSubscribed ? "On" : "Off"}
+                </span>
+              </div>
+
+              {!pushSupported ? (
+                <p className="setting-hint">
+                  Push notifications are not enabled on this server yet.
+                </p>
+              ) : needsIosInstall ? (
+                <p className="setting-hint setting-hint--warn">
+                  On iPhone/iPad: tap Share → Add to Home Screen to enable push
+                  notifications.
+                </p>
+              ) : !browserPushCapable ? (
+                <p className="setting-hint setting-hint--warn">
+                  {!isSecureContext
+                    ? "An HTTPS connection (or localhost) is required to enable push notifications."
+                    : "This browser does not support the Web Push API."}
+                </p>
+              ) : (
+                <div className="setting-actions">
                   <button
                     type="button"
-                    className="btn btn--sm"
+                    className={`btn btn--sm ${pushSubscribed ? "" : "btn--primary"}`}
                     disabled={pushBusy}
-                    onClick={() => void onSendTestPush()}
+                    onClick={() => void onTogglePush()}
                   >
-                    Send test notification
+                    {pushBusy
+                      ? "Processing..."
+                      : pushSubscribed
+                        ? "Disable push notifications"
+                        : "Enable push notifications"}
                   </button>
-                )}
-              </div>
-            )}
+                  {pushSubscribed && (
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      disabled={pushBusy}
+                      onClick={() => void onSendTestPush()}
+                    >
+                      Send test notification
+                    </button>
+                  )}
+                </div>
+              )}
 
-            {pushMessage && (
-              <p className="setting-feedback" role="status">
-                {pushMessage}
-              </p>
-            )}
+              {pushMessage && (
+                <p className="setting-feedback" role="status">
+                  {pushMessage}
+                </p>
+              )}
+            </div>
           </div>
 
           <div className="field-group">

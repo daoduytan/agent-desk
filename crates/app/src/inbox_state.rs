@@ -801,6 +801,7 @@ pub enum OverlayEscapeTarget {
     SessionMenu,
     InboxFilter,
     SidebarPopover,
+    NotificationPopover,
 }
 
 /// Resolves which floating overlay `Escape` closes first.
@@ -808,6 +809,7 @@ pub fn resolve_overlay_escape(
     has_session_menu: bool,
     has_inbox_filter: bool,
     has_sidebar_popover: bool,
+    has_notification_popover: bool,
 ) -> OverlayEscapeTarget {
     if has_session_menu {
         OverlayEscapeTarget::SessionMenu
@@ -815,6 +817,8 @@ pub fn resolve_overlay_escape(
         OverlayEscapeTarget::InboxFilter
     } else if has_sidebar_popover {
         OverlayEscapeTarget::SidebarPopover
+    } else if has_notification_popover {
+        OverlayEscapeTarget::NotificationPopover
     } else {
         OverlayEscapeTarget::None
     }
@@ -1215,23 +1219,36 @@ mod tests {
     }
 
     #[test]
-    fn overlay_dismiss_priority_closes_context_menu_then_filter_then_sidebar() {
-        assert_eq!(
-            resolve_overlay_escape(true, true, true),
-            OverlayEscapeTarget::SessionMenu
-        );
-        assert_eq!(
-            resolve_overlay_escape(false, true, true),
-            OverlayEscapeTarget::InboxFilter
-        );
-        assert_eq!(
-            resolve_overlay_escape(false, false, true),
-            OverlayEscapeTarget::SidebarPopover
-        );
-        assert_eq!(
-            resolve_overlay_escape(false, false, false),
-            OverlayEscapeTarget::None
-        );
+    fn overlay_dismiss_priority_closes_context_menu_then_filter_then_sidebar_then_notifications() {
+        for has_session_menu in [false, true] {
+            for has_inbox_filter in [false, true] {
+                for has_sidebar_popover in [false, true] {
+                    for has_notification_popover in [false, true] {
+                        let expected = if has_session_menu {
+                            OverlayEscapeTarget::SessionMenu
+                        } else if has_inbox_filter {
+                            OverlayEscapeTarget::InboxFilter
+                        } else if has_sidebar_popover {
+                            OverlayEscapeTarget::SidebarPopover
+                        } else if has_notification_popover {
+                            OverlayEscapeTarget::NotificationPopover
+                        } else {
+                            OverlayEscapeTarget::None
+                        };
+                        assert_eq!(
+                            resolve_overlay_escape(
+                                has_session_menu,
+                                has_inbox_filter,
+                                has_sidebar_popover,
+                                has_notification_popover,
+                            ),
+                            expected,
+                            "mismatch for ({has_session_menu}, {has_inbox_filter}, {has_sidebar_popover}, {has_notification_popover})"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

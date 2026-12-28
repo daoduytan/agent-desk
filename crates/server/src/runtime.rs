@@ -33,10 +33,14 @@ use agent_desk_core::metadata::ensure_default_labels_seeded;
 use agent_desk_core::model_catalog::{
     AgentModelCatalog, load_cached_model_catalog, save_cached_model_catalog,
 };
-use agent_desk_core::models::{EditorsSnapshot, Project, ProjectCloneJob};
+use agent_desk_core::models::{CoreError, EditorsSnapshot, Project, ProjectCloneJob};
 use agent_desk_core::network::{
     AccessEndpoint, AccessUrlKind, detect_default_machine_name, discover_access_endpoints,
     merge_tunnel_endpoint,
+};
+use agent_desk_core::notifications::{
+    NewNotificationInput, NotificationListFilter, NotificationPreferences,
+    NotificationPreferencesPatch, NotificationRecord,
 };
 use agent_desk_core::projectfs::{
     CloneManagerConfig, CloneStartRequest, GitCloneRunner, ProjectCloneManager, ProjectFsError,
@@ -63,11 +67,13 @@ use crate::ls_poller::{
     LsPermissionHooks, LsPermissionManager, LsPollStats, MIN_LS_POLL_INTERVAL_MS,
     is_external_permission_id,
 };
+use crate::notifications::{
+    ServerNotificationHub, build_permission_notification_input, build_session_notification_input,
+};
 use crate::push::{DEFAULT_VAPID_SUBJECT, PushPayload, PushService};
 use crate::quota_refresher::{QuotaRefreshCoordinator, spawn_quota_refresh_loop};
 use crate::routes::{
-    AppServerState, ServerUiEvent, SessionPushKind, StopSubagentOutcome,
-    build_permission_push_payload, build_router, build_session_push_payload,
+    AppServerState, ServerUiEvent, StopSubagentOutcome, build_router,
     cancel_subagent_ls_if_eligible, emit_metadata_resync_parts, emit_ui_event_to,
     finalize_subagent_stop_and_resync, load_merged_snapshot_blocking, now_epoch_ms,
     read_unpoisoned, record_stop_and_deny_subagent_hooks, resolve_hook_permission_in_live,
@@ -149,6 +155,7 @@ pub struct EmbeddedServerHandle {
     git_forge: Option<Arc<GitForgeManager>>,
     extensions: Option<Arc<ExtensionsManager>>,
     quota_refresher: Arc<QuotaRefreshCoordinator>,
+    notifications: Arc<ServerNotificationHub>,
     http_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -328,6 +335,77 @@ impl EmbeddedServerHandle {
     /// Returns the shared [`ExtensionsManager`] when `state.db` is available.
     pub fn extensions(&self) -> Option<Arc<ExtensionsManager>> {
         self.extensions.clone()
+    }
+
+    /// Returns the shared [`ServerNotificationHub`] owned by this embedded server instance.
+    pub fn notifications(&self) -> Arc<ServerNotificationHub> {
+        Arc::clone(&self.notifications)
+    }
+
+    /// Lists persisted notifications ordered newest-first matching `filter`.
+    pub fn list_notifications(
+        &self,
+        filter: &NotificationListFilter,
+    ) -> Result<Vec<NotificationRecord>, CoreError> {
+        self.notifications.list(filter)
+    }
+
+    /// Fetches a single persisted notification by ID, if present.
+    pub fn get_notification(&self, id: &str) -> Result<Option<NotificationRecord>, CoreError> {
+        self.notifications.get(id)
+    }
+
+    /// Returns the number of unread notifications currently retained in `state.db`.
+    pub fn unread_notification_count(&self) -> Result<usize, CoreError> {
+        self.notifications.unread_count()
+    }
+
+    /// Marks one notification as read and broadcasts `NotificationsChanged` if modified.
+    pub fn mark_notification_read(&self, id: &str) -> Result<bool, CoreError> {
+        self.notifications.mark_read(id, now_epoch_ms())
+    }
+
+    /// Marks all unread notifications as read and broadcasts `NotificationsChanged` if modified.
+    pub fn mark_all_notifications_read(&self) -> Result<usize, CoreError> {
+        self.notifications.mark_all_read(now_epoch_ms())
+    }
+
+    /// Deletes one notification by ID and broadcasts `NotificationsChanged` if removed.
+    pub fn delete_notification(&self, id: &str) -> Result<bool, CoreError> {
+        self.notifications.delete(id)
+    }
+
+    /// Deletes all stored notifications and broadcasts `NotificationsChanged` if any were removed.
+    pub fn clear_notifications(&self) -> Result<usize, CoreError> {
+        self.notifications.clear()
+    }
+
+    /// Returns cached Tier-1 [`NotificationPreferences`].
+    pub fn notification_preferences(&self) -> NotificationPreferences {
+        self.notifications.preferences()
+    }
+
+    /// Updates and persists Tier-1 [`NotificationPreferences`], broadcasting updates live.
+    pub fn update_notification_preferences(
+        &self,
+        patch: &NotificationPreferencesPatch,
+    ) -> Result<NotificationPreferences, CoreError> {
+        self.notifications.update_preferences(patch)
+    }
+
+    /// Publishes a notification through the unified Tier-1 server hub pipeline.
+    pub fn publish_notification(&self, input: NewNotificationInput) -> Option<NotificationRecord> {
+        self.notifications.publish(input, now_epoch_ms())
+    }
+
+    /// Publishes an `app_update` notification deduplicated under `app-update:<version>`.
+    pub fn publish_app_update_notification(
+        &self,
+        version: &str,
+        notes: Option<&str>,
+    ) -> Option<NotificationRecord> {
+        self.notifications
+            .publish_app_update_notification(version, notes, now_epoch_ms())
     }
 
     /// Starts an asynchronous Git clone job honoring the server's live `allowed_roots`
@@ -521,7 +599,7 @@ impl EmbeddedServerHandle {
             &self.auto_approve,
             &self.ws_tx,
             &self.ui_event_tx,
-            None,
+            Some(self.notifications.as_ref()),
             now_epoch_ms(),
         )
     }
@@ -1173,12 +1251,18 @@ fn start_inner(
     let protected_attachment_ids = Arc::new(RwLock::new(HashSet::new()));
     let composer_protected_attachment_ids = Arc::new(RwLock::new(HashSet::new()));
 
-    let (push_tx, push_rx_opt) = if push.is_some() {
+    let (push_sender, push_rx_opt) = if push.is_some() {
         let (tx, rx) = tokio_mpsc::unbounded_channel::<PushPayload>();
         (Some(tx), Some(rx))
     } else {
         (None, None)
     };
+    let notifications = Arc::new(ServerNotificationHub::new(
+        settings_store.clone(),
+        ws_tx.clone(),
+        Arc::clone(&ui_event_tx),
+        push_sender,
+    ));
 
     let handle_acp = Arc::clone(&acp);
     let handle_auto_approve = Arc::clone(&auto_approve);
@@ -1214,7 +1298,7 @@ fn start_inner(
         live: Arc::clone(&live),
         ws_tx: ws_tx.clone(),
         ui_event_tx: Arc::clone(&ui_event_tx),
-        push_tx: push_tx.clone(),
+        notifications: Arc::clone(&notifications),
     });
     let wf_session_runner: Arc<dyn WorkflowSessionRunner> = session_runner.clone();
     let wf_notifier: Arc<dyn WorkflowNotifier> = engine_notifier.clone();
@@ -1348,7 +1432,7 @@ fn start_inner(
         let notifier = Arc::new(ServerGitForgeNotifier {
             ws_tx: ws_tx.clone(),
             ui_event_tx: Arc::clone(&ui_event_tx),
-            push_tx: push_tx.clone(),
+            notifications: Arc::clone(&notifications),
         });
         let local_paths = paths.clone();
         let local_store = Some(Arc::clone(store));
@@ -1441,7 +1525,6 @@ fn start_inner(
         access_urls: Arc::clone(&access_urls),
         ui_event_tx: Arc::clone(&ui_event_tx),
         push: push.clone(),
-        push_tx: push_tx.clone(),
         hook_bridge: Arc::clone(&hook_bridge),
         auto_approve: Arc::clone(&auto_approve),
         queued_sessions: Arc::clone(&queued_sessions),
@@ -1456,6 +1539,7 @@ fn start_inner(
         editors: Arc::clone(&editors),
         git_forge,
         extensions,
+        notifications: Arc::clone(&notifications),
     });
 
     if discover_network {
@@ -1586,7 +1670,8 @@ fn start_inner(
     let bridge_ws_tx = ws_tx.clone();
     let bridge_ui_event_tx = Arc::clone(&ui_event_tx);
     let bridge_shutdown_rx = shutdown_rx.clone();
-    let bridge_push_tx = push_tx.clone();
+    let bridge_notifications = Arc::clone(&notifications);
+    let bridge_queued_sessions = Arc::clone(&queued_sessions);
     let bridge_workflow_engine = Arc::clone(&workflow_engine);
     let bridge_automation_engine = Arc::clone(&automation_engine);
     let bridge_sync_thread = Arc::clone(&bridge_sync);
@@ -1605,7 +1690,8 @@ fn start_inner(
                     &bridge_live,
                     &bridge_ws_tx,
                     &bridge_ui_event_tx,
-                    bridge_push_tx.as_ref(),
+                    Some(&bridge_notifications),
+                    Some(&bridge_queued_sessions),
                     Some(&bridge_workflow_engine),
                     Some(&bridge_automation_engine),
                     Some(&bridge_sync_thread),
@@ -1634,7 +1720,7 @@ fn start_inner(
     let ls_poll_auto_approve = Arc::clone(&auto_approve);
     let ls_poll_ws_tx = ws_tx.clone();
     let ls_poll_ui_tx = Arc::clone(&ui_event_tx);
-    let ls_poll_push_tx = push_tx.clone();
+    let ls_poll_notifications = Arc::clone(&notifications);
     let ls_poll_mgr = Arc::clone(&ls_permissions);
     let sweep_store = handle_settings_store.clone();
     let sweep_protected_ids = Arc::clone(&protected_attachment_ids);
@@ -1734,7 +1820,7 @@ fn start_inner(
                             let aa_bg = Arc::clone(&ls_poll_auto_approve);
                             let ws_bg = ls_poll_ws_tx.clone();
                             let ui_bg = Arc::clone(&ls_poll_ui_tx);
-                            let push_bg = ls_poll_push_tx.clone();
+                            let notif_bg = Arc::clone(&ls_poll_notifications);
                             let _ = tokio::task::spawn_blocking(move || {
                                 mgr.poll_once(
                                     &paths_bg,
@@ -1744,7 +1830,7 @@ fn start_inner(
                                     &aa_bg,
                                     &ws_bg,
                                     &ui_bg,
-                                    push_bg.as_ref(),
+                                    Some(notif_bg.as_ref()),
                                     now_epoch_ms(),
                                 );
                             })
@@ -1893,6 +1979,7 @@ fn start_inner(
                 git_forge: handle_git_forge,
                 extensions: handle_extensions,
                 quota_refresher,
+                notifications,
                 http_thread: Mutex::new(Some(http_thread)),
             })
         }
@@ -1985,7 +2072,8 @@ fn handle_acp_bridge_event(
     live: &RwLock<ServerLiveState>,
     ws_tx: &broadcast::Sender<WsServerMessage>,
     ui_event_tx: &Mutex<Vec<mpsc::Sender<ServerUiEvent>>>,
-    push_tx: Option<&tokio_mpsc::UnboundedSender<PushPayload>>,
+    notifications: Option<&ServerNotificationHub>,
+    queued_sessions: Option<&RwLock<HashSet<String>>>,
     workflow_engine: Option<&WorkflowEngine>,
     automation_engine: Option<&AutomationEngine>,
     bridge_sync: Option<&AcpBridgeSync>,
@@ -2014,7 +2102,7 @@ fn handle_acp_bridge_event(
         &event,
         AcpEvent::ModelsDiscovered { models, .. } if !models.is_empty()
     );
-    let (subagent_perm_cleared, catalog_to_save, completed_summary, maybe_push) = {
+    let (subagent_perm_cleared, catalog_to_save, completed_summary, maybe_notification) = {
         let mut guard = write_unpoisoned(live);
         let completed_summary = match completed_info.as_ref() {
             Some((sid, false, None)) => guard.streaming_turns.get(sid).and_then(|turn| {
@@ -2028,10 +2116,11 @@ fn handle_acp_bridge_event(
         if let Some((ref sid, _, _)) = completed_info {
             guard.record_recent_acp_completion(sid, now_ms);
         }
-        let maybe_push = push_payload_for_acp_event(&event, &guard, completed_summary.as_deref());
+        let maybe_notification =
+            notification_input_for_acp_event(&event, &guard, completed_summary.as_deref(), now_ms);
         let _ = ws_tx.send(WsServerMessage::AcpEvent { event });
         let catalog = has_new_models.then(|| guard.models_catalog.clone());
-        (cleared, catalog, completed_summary, maybe_push)
+        (cleared, catalog, completed_summary, maybe_notification)
     };
     if let (Some(store), Some(catalog)) = (settings_store, catalog_to_save)
         && let Err(err) = save_cached_model_catalog(store, &catalog)
@@ -2106,8 +2195,16 @@ fn handle_acp_bridge_event(
         false
     };
 
-    if !workflow_consumed && let (Some(tx), Some(payload)) = (push_tx, maybe_push) {
-        let _ = tx.send(payload);
+    let suppressed_by_queue = matches!(
+        completed_info.as_ref(),
+        Some((sid, false, None))
+            if queued_sessions.is_some_and(|qs| read_unpoisoned(qs).contains(sid.trim()))
+    );
+    if !workflow_consumed
+        && !suppressed_by_queue
+        && let (Some(hub), Some(input)) = (notifications, maybe_notification)
+    {
+        hub.publish(input, now_ms);
     }
     if !workflow_consumed && let Some((session_id, false, error)) = completed_info {
         emit_ui_event_to(
@@ -2121,40 +2218,61 @@ fn handle_acp_bridge_event(
     }
 }
 
-fn push_payload_for_acp_event(
+fn notification_input_for_acp_event(
     event: &AcpEvent,
     live: &ServerLiveState,
     completed_summary: Option<&str>,
-) -> Option<PushPayload> {
+    now_ms: i64,
+) -> Option<agent_desk_core::notifications::NewNotificationInput> {
+    use agent_desk_core::notifications::NotificationKind;
+
     match event {
-        AcpEvent::PermissionRequested(info) => Some(build_permission_push_payload(info)),
+        AcpEvent::PermissionRequested(info) => {
+            let root_sid = info
+                .parent_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(info.session_id.as_str());
+            let project_name = live
+                .synthetic_sessions
+                .get(root_sid)
+                .map(|s| s.project_name.as_str());
+            Some(build_permission_notification_input(
+                info,
+                project_name,
+                now_ms,
+            ))
+        }
         AcpEvent::TurnCompleted {
             session_id,
             cancelled: false,
             error,
         } => {
             let synth = live.synthetic_sessions.get(session_id);
-            let project_name = synth.map(|s| s.project_name.as_str()).unwrap_or("");
-            let session_title = synth.map(|s| s.title.as_str()).unwrap_or("");
+            let project_name = synth.map(|s| s.project_name.as_str());
+            let session_title = synth.map(|s| s.title.as_str());
             match error {
-                Some(err) => Some(build_session_push_payload(
-                    SessionPushKind::Error,
+                Some(err) => Some(build_session_notification_input(
+                    NotificationKind::SessionError,
                     session_id,
                     project_name,
                     session_title,
                     Some(err.as_str()),
+                    now_ms,
                 )),
                 None => {
                     let summary = synth
                         .map(|s| s.summary.as_str())
                         .filter(|s| !s.trim().is_empty())
                         .or(completed_summary);
-                    Some(build_session_push_payload(
-                        SessionPushKind::Done,
+                    Some(build_session_notification_input(
+                        NotificationKind::SessionDone,
                         session_id,
                         project_name,
                         session_title,
                         summary,
+                        now_ms,
                     ))
                 }
             }
@@ -2376,6 +2494,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             AcpEvent::PermissionRequested(PendingPermissionInfo {
                 id: "acp-direct-1".to_string(),
                 session_id: "parent-1".to_string(),
@@ -2399,6 +2518,7 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
+            None,
             None,
             None,
             None,
@@ -2429,6 +2549,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             AcpEvent::PermissionRequested(PendingPermissionInfo {
                 id: "acp-sub-1".to_string(),
                 session_id: "sub-1".to_string(),
@@ -2448,6 +2569,7 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
+            None,
             None,
             None,
             None,
@@ -2482,6 +2604,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             AcpEvent::PermissionRequested(PendingPermissionInfo {
                 id: format!("{HOOK_PERM_ID_PREFIX}sub-only"),
                 session_id: "sub-2".to_string(),
@@ -2500,6 +2623,7 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
+            None,
             None,
             None,
             None,
@@ -2538,6 +2662,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             AcpEvent::PermissionRequested(PendingPermissionInfo {
                 id: "acp-sub-orphan".to_string(),
                 session_id: "sub-orphan".to_string(),
@@ -2556,6 +2681,7 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
+            None,
             None,
             None,
             None,
@@ -2702,7 +2828,7 @@ mod tests {
         });
         let engine = WorkflowEngine::new(WorkflowEngineConfig {
             paths,
-            settings_store: Some(store),
+            settings_store: Some(Arc::clone(&store)),
             runner: Some(runner.clone()),
             notifier: Some(Arc::new(BridgeTestNotifier)),
             node_id: "mac-mini-local".to_string(),
@@ -2738,14 +2864,21 @@ mod tests {
         engine.wait_dispatches_for_test();
 
         let (ws_tx, _ws_rx) = broadcast::channel::<WsServerMessage>(16);
-        let ui_event_tx = Mutex::new(Vec::new());
+        let ui_event_tx = Arc::new(Mutex::new(Vec::new()));
         let (push_tx, mut push_rx) = tokio_mpsc::unbounded_channel::<PushPayload>();
+        let notifications = ServerNotificationHub::new(
+            Some(Arc::clone(&store)),
+            ws_tx.clone(),
+            Arc::clone(&ui_event_tx),
+            Some(push_tx),
+        );
 
         handle_acp_bridge_event(
             &live,
             &ws_tx,
             &ui_event_tx,
-            Some(&push_tx),
+            Some(&notifications),
+            None,
             Some(&engine),
             None,
             None,
@@ -2761,7 +2894,8 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
-            Some(&push_tx),
+            Some(&notifications),
+            None,
             Some(&engine),
             None,
             None,
@@ -2778,7 +2912,8 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
-            Some(&push_tx),
+            Some(&notifications),
+            None,
             Some(&engine),
             None,
             None,
@@ -2802,15 +2937,17 @@ mod tests {
         );
         assert_eq!(updated.status, WorkflowRunStatus::Running);
 
-        // Workflow consumed TurnCompleted -> generic completion push MUST be suppressed.
+        // Workflow consumed TurnCompleted -> generic completion push and DB notification MUST be suppressed.
         assert!(push_rx.try_recv().is_err());
+        assert_eq!(notifications.unread_count().unwrap(), 0);
 
-        // Non-workflow session TurnCompleted -> generic completion push IS emitted.
+        // Non-workflow session TurnCompleted -> generic completion push and DB notification ARE emitted.
         handle_acp_bridge_event(
             &live,
             &ws_tx,
             &ui_event_tx,
-            Some(&push_tx),
+            Some(&notifications),
+            None,
             Some(&engine),
             None,
             None,
@@ -2823,7 +2960,8 @@ mod tests {
             now_ms + 40,
         );
         let generic_push = push_rx.try_recv().expect("unrelated turn should emit push");
-        assert_eq!(generic_push.tag, "done-s-unrelated");
+        assert_eq!(generic_push.tag, "session-done:s-unrelated");
+        assert_eq!(notifications.unread_count().unwrap(), 1);
         assert!(
             live.read()
                 .unwrap()
@@ -2838,7 +2976,8 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
-            Some(&push_tx),
+            Some(&notifications),
+            None,
             Some(&engine),
             None,
             Some(&sync),
@@ -2851,13 +2990,15 @@ mod tests {
             now_ms + 50,
         );
         assert!(push_rx.try_recv().is_err());
+        assert_eq!(notifications.unread_count().unwrap(), 1);
 
         // Subsequent manual turn on the same session (once no longer pending/active) is NOT suppressed.
         handle_acp_bridge_event(
             &live,
             &ws_tx,
             &ui_event_tx,
-            Some(&push_tx),
+            Some(&notifications),
+            None,
             Some(&engine),
             None,
             Some(&sync),
@@ -2872,7 +3013,8 @@ mod tests {
         let manual_push = push_rx
             .try_recv()
             .expect("subsequent manual turn emits push");
-        assert_eq!(manual_push.tag, "done-s-early-new");
+        assert_eq!(manual_push.tag, "session-done:s-early-new");
+        assert_eq!(notifications.unread_count().unwrap(), 2);
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -2996,6 +3138,7 @@ mod tests {
                 &ws_tx,
                 &ui_event_tx,
                 None,
+                None,
                 Some(&engine),
                 None,
                 None,
@@ -3011,6 +3154,7 @@ mod tests {
                 &live,
                 &ws_tx,
                 &ui_event_tx,
+                None,
                 None,
                 Some(&engine),
                 None,
@@ -3032,6 +3176,7 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
+            None,
             None,
             Some(&engine),
             None,
@@ -3059,6 +3204,7 @@ mod tests {
             &ws_tx,
             &ui_event_tx,
             None,
+            None,
             Some(&engine),
             None,
             None,
@@ -3085,6 +3231,7 @@ mod tests {
             &ws_tx,
             &ui_event_tx,
             None,
+            None,
             Some(&engine),
             None,
             None,
@@ -3103,6 +3250,7 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
+            None,
             None,
             Some(&engine),
             None,
@@ -3146,6 +3294,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Some(&store),
             AcpEvent::TurnCompleted {
                 session_id: "s-srv".to_string(),
@@ -3167,6 +3316,7 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
+            None,
             None,
             None,
             None,
@@ -3196,6 +3346,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Some(&store),
             AcpEvent::TurnCompleted {
                 session_id: "s-srv".to_string(),
@@ -3212,6 +3363,589 @@ mod tests {
                 updated_at_ms: 12_000,
             })
         );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn handle_notification_methods_sync_store_ws_ui_and_state_endpoint() {
+        use agent_desk_core::notifications::{NotificationKind, NotificationTarget};
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-runtime-notif-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let paths = WorkspacePaths::from_home(&temp_dir);
+        let store =
+            Arc::new(SettingsStore::open(temp_dir.join(".agent-desk").join("state.db")).unwrap());
+        let (acp, _rx) = AgentRuntime::new(AcpConfig::default_antigravity(Some(&temp_dir)));
+        let acp = Arc::new(acp);
+        let keep_awake = Arc::new(KeepAwakeManager::with_inhibitor(Arc::new(NoopInhibitor)));
+        let auto_approve = Arc::new(AutoApproveManager::new(AutoApproveConfig::default()));
+        let cfg = ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            home_dir: Some(temp_dir.clone()),
+            ..Default::default()
+        };
+
+        let handle = start_embedded_server_on_ephemeral_port(
+            cfg,
+            paths,
+            Arc::clone(&acp),
+            AppInfo::default(),
+            keep_awake,
+            Some(store),
+            auto_approve,
+        )
+        .expect("server should start");
+
+        let mut ws_rx = handle.ws_tx.subscribe();
+        let ui_rx = handle.subscribe_ui_events();
+
+        assert_eq!(
+            handle.notification_preferences(),
+            NotificationPreferences::default()
+        );
+        assert_eq!(handle.unread_notification_count().unwrap(), 0);
+
+        let update_rec = handle
+            .publish_app_update_notification("v1.2.3", Some("Release notes"))
+            .expect("app update notification should publish");
+        assert_eq!(update_rec.kind, NotificationKind::AppUpdate);
+        assert_eq!(update_rec.dedupe_key.as_deref(), Some("app-update:1.2.3"));
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::NotificationCreated {
+                unread_count: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(ServerUiEvent::NotificationCreated {
+                unread_count: 1,
+                ..
+            })
+        ));
+        assert!(
+            handle
+                .publish_app_update_notification("1.2.3", Some("dup"))
+                .is_none()
+        );
+
+        let session_rec = handle
+            .publish_notification(NewNotificationInput {
+                kind: NotificationKind::SessionDone,
+                severity: None,
+                title: "Session done".to_string(),
+                subtitle: None,
+                body: "Ready".to_string(),
+                project_name: Some("agent-desk".to_string()),
+                target: Some(NotificationTarget::Session {
+                    session_id: "s-rt-1".to_string(),
+                    subagent_id: None,
+                }),
+                dedupe_key: None,
+                created_at_ms: None,
+            })
+            .expect("session notification should publish");
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::NotificationCreated {
+                unread_count: 2,
+                ..
+            })
+        ));
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(ServerUiEvent::NotificationCreated {
+                unread_count: 2,
+                ..
+            })
+        ));
+
+        let updated_prefs = handle
+            .update_notification_preferences(&NotificationPreferencesPatch {
+                git_new_pr: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!updated_prefs.git_new_pr);
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::NotificationPreferencesUpdated { .. })
+        ));
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(ServerUiEvent::NotificationPreferencesUpdated { .. })
+        ));
+
+        // Verify GET /api/state exposes unreadNotificationsCount and notificationPreferences.
+        let url = format!("http://{}/api/state", handle.local_addr());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state_json: serde_json::Value = rt.block_on(async {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let body = client
+                .get(&url)
+                .send()
+                .await
+                .expect("GET /api/state should succeed")
+                .text()
+                .await
+                .expect("GET /api/state body should read");
+            serde_json::from_str(&body).expect("state JSON should parse")
+        });
+        assert_eq!(state_json["unreadNotificationsCount"], 2);
+        assert_eq!(state_json["notificationPreferences"]["enabled"], true);
+        assert_eq!(state_json["notificationPreferences"]["gitNewPr"], false);
+
+        assert_eq!(
+            handle
+                .list_notifications(&NotificationListFilter::default())
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            handle.get_notification(&update_rec.id).unwrap(),
+            Some(update_rec.clone())
+        );
+
+        assert!(handle.mark_notification_read(&update_rec.id).unwrap());
+        assert_eq!(handle.unread_notification_count().unwrap(), 1);
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::NotificationsChanged { unread_count: 1 })
+        ));
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(ServerUiEvent::NotificationsChanged { unread_count: 1 })
+        ));
+
+        assert_eq!(handle.mark_all_notifications_read().unwrap(), 1);
+        assert_eq!(handle.unread_notification_count().unwrap(), 0);
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::NotificationsChanged { unread_count: 0 })
+        ));
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(ServerUiEvent::NotificationsChanged { unread_count: 0 })
+        ));
+
+        assert!(handle.delete_notification(&session_rec.id).unwrap());
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::NotificationsChanged { unread_count: 0 })
+        ));
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(ServerUiEvent::NotificationsChanged { unread_count: 0 })
+        ));
+
+        assert_eq!(handle.clear_notifications().unwrap(), 1);
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::NotificationsChanged { unread_count: 0 })
+        ));
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(ServerUiEvent::NotificationsChanged { unread_count: 0 })
+        ));
+        assert!(
+            handle
+                .list_notifications(&NotificationListFilter::default())
+                .unwrap()
+                .is_empty()
+        );
+
+        handle.shutdown();
+        acp.shutdown();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn acp_bridge_suppresses_queued_session_done_but_allows_errors_and_permissions() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-runtime-queued-notif-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let store = Arc::new(SettingsStore::open(temp_dir.join("state.db")).unwrap());
+        let live = RwLock::new(ServerLiveState::default());
+        let queued = RwLock::new(HashSet::from(["s-queued".to_string()]));
+        let (ws_tx, mut ws_rx) = broadcast::channel::<WsServerMessage>(32);
+        let (ui_tx, ui_rx) = mpsc::channel::<ServerUiEvent>();
+        let ui_event_tx = Arc::new(Mutex::new(vec![ui_tx]));
+        let (push_tx, mut push_rx) = tokio_mpsc::unbounded_channel::<PushPayload>();
+        let notifications = ServerNotificationHub::new(
+            Some(Arc::clone(&store)),
+            ws_tx.clone(),
+            Arc::clone(&ui_event_tx),
+            Some(push_tx),
+        );
+
+        // 1. Clean TurnCompleted for queued session suppresses DB, NotificationCreated, and Push,
+        //    while still recording recent_acp_completions for the LS poller guard.
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&notifications),
+            Some(&queued),
+            None,
+            None,
+            None,
+            Some(&store),
+            AcpEvent::TurnCompleted {
+                session_id: "s-queued".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            10_000,
+        );
+        assert_eq!(notifications.unread_count().unwrap(), 0);
+        assert!(push_rx.try_recv().is_err());
+        assert!(
+            live.read()
+                .unwrap()
+                .is_recent_acp_completion("s-queued", 10_500)
+        );
+        while let Ok(msg) = ws_rx.try_recv() {
+            assert!(!matches!(msg, WsServerMessage::NotificationCreated { .. }));
+        }
+        while let Ok(ev) = ui_rx.try_recv() {
+            assert!(!matches!(ev, ServerUiEvent::NotificationCreated { .. }));
+        }
+
+        // 2. Error TurnCompleted on the same queued session IS published.
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&notifications),
+            Some(&queued),
+            None,
+            None,
+            None,
+            Some(&store),
+            AcpEvent::TurnCompleted {
+                session_id: "s-queued".to_string(),
+                cancelled: false,
+                error: Some("disk full".to_string()),
+            },
+            11_000,
+        );
+        assert_eq!(notifications.unread_count().unwrap(), 1);
+        assert_eq!(push_rx.try_recv().unwrap().tag, "session-err:s-queued");
+
+        // 3. PermissionRequested on the same queued session IS published.
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&notifications),
+            Some(&queued),
+            None,
+            None,
+            None,
+            Some(&store),
+            AcpEvent::PermissionRequested(PendingPermissionInfo {
+                id: "acp-q-perm".to_string(),
+                session_id: "s-queued".to_string(),
+                tool_name: "run_command".to_string(),
+                summary: "cargo check".to_string(),
+                args_json: "{}".to_string(),
+                created_at_ms: 11_500,
+                questions: Vec::new(),
+                parent_session_id: None,
+                subagent_name: None,
+            }),
+            11_500,
+        );
+        assert_eq!(notifications.unread_count().unwrap(), 2);
+        assert_eq!(push_rx.try_recv().unwrap().tag, "perm:acp-q-perm");
+
+        // 4. After queue clears, clean TurnCompleted IS published.
+        queued.write().unwrap().clear();
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&notifications),
+            Some(&queued),
+            None,
+            None,
+            None,
+            Some(&store),
+            AcpEvent::TurnCompleted {
+                session_id: "s-queued".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            12_000,
+        );
+        assert_eq!(notifications.unread_count().unwrap(), 3);
+        assert_eq!(push_rx.try_recv().unwrap().tag, "session-done:s-queued");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn acp_and_ls_poller_deduplicate_in_both_orders_and_respect_preferences() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-runtime-acp-ls-dedupe-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let paths = WorkspacePaths::from_home(&temp_dir);
+        let hub_store = SettingsStore::open(paths.hub_db.clone()).unwrap();
+        let store = Arc::new(SettingsStore::open(temp_dir.join("state.db")).unwrap());
+        let live = RwLock::new(ServerLiveState::default());
+        let hooks = HookBridge::new(false);
+        let auto_approve = AutoApproveManager::new(AutoApproveConfig::default());
+        let (ws_tx, _) = broadcast::channel::<WsServerMessage>(32);
+        let ui_event_tx = Arc::new(Mutex::new(Vec::new()));
+        let (push_tx, mut push_rx) = tokio_mpsc::unbounded_channel::<PushPayload>();
+        let notifications = ServerNotificationHub::new(
+            Some(Arc::clone(&store)),
+            ws_tx.clone(),
+            Arc::clone(&ui_event_tx),
+            Some(push_tx),
+        );
+        let mgr = LsPermissionManager::new();
+        mgr.set_hooks(LsPermissionHooks {
+            inspect: Arc::new(|_| (None, true)),
+            resolve: Arc::new(|_, _, _, _, _| Ok(())),
+        });
+
+        let put_session = |sid: &str, status: &str, updated_at: &str| {
+            hub_store
+                .set_kv(
+                    "session",
+                    sid,
+                    &serde_json::json!({
+                        "id": sid,
+                        "nodeId": "local",
+                        "agentType": "antigravity",
+                        "workspacePath": "/tmp/demo",
+                        "projectName": "DemoProj",
+                        "title": "Task",
+                        "status": status,
+                        "summary": "Done",
+                        "updatedAt": updated_at,
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+        };
+
+        put_session("s-acp-first", "running", "2026-12-23T10:00:00Z");
+        put_session("s-ls-first", "running", "2026-12-23T10:00:00Z");
+        mgr.poll_once(
+            &paths,
+            Some(&store),
+            &live,
+            &hooks,
+            &auto_approve,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&notifications),
+            10_000,
+        );
+
+        // Order 1: ACP completes first, then LS poller observes Idle.
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&notifications),
+            None,
+            None,
+            None,
+            None,
+            Some(&store),
+            AcpEvent::TurnCompleted {
+                session_id: "s-acp-first".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            11_000,
+        );
+        put_session("s-acp-first", "idle", "2026-12-23T10:00:02Z");
+
+        // Order 2: LS poller observes Idle first, then ACP completes shortly after.
+        put_session("s-ls-first", "idle", "2026-12-23T10:00:02Z");
+        mgr.poll_once(
+            &paths,
+            Some(&store),
+            &live,
+            &hooks,
+            &auto_approve,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&notifications),
+            12_000,
+        );
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&notifications),
+            None,
+            None,
+            None,
+            None,
+            Some(&store),
+            AcpEvent::TurnCompleted {
+                session_id: "s-ls-first".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            12_500,
+        );
+
+        // Exact permission dedupe if same permission ID arrives from ACP and LS/Hub.
+        let perm_info = PendingPermissionInfo {
+            id: "perm-shared-1".to_string(),
+            session_id: "s-acp-first".to_string(),
+            tool_name: "run_command".to_string(),
+            summary: "cargo test".to_string(),
+            args_json: "{}".to_string(),
+            created_at_ms: 12_600,
+            questions: Vec::new(),
+            parent_session_id: None,
+            subagent_name: None,
+        };
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&notifications),
+            None,
+            None,
+            None,
+            None,
+            Some(&store),
+            AcpEvent::PermissionRequested(perm_info.clone()),
+            12_600,
+        );
+        notifications.publish(
+            build_permission_notification_input(&perm_info, Some("DemoProj"), 12_700),
+            12_700,
+        );
+
+        let rows = notifications
+            .list(&NotificationListFilter::default())
+            .unwrap();
+        assert_eq!(rows.len(), 3, "got rows: {rows:?}");
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.dedupe_key.as_deref() == Some("session-done:s-acp-first"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.dedupe_key.as_deref() == Some("session-done:s-ls-first"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.dedupe_key.as_deref() == Some("perm:perm-shared-1"))
+                .count(),
+            1
+        );
+        let mut pushes = Vec::new();
+        while let Ok(p) = push_rx.try_recv() {
+            pushes.push(p);
+        }
+        assert_eq!(pushes.len(), 3);
+
+        // Preference gating across ACP session_done, session_error, and session_permission.
+        notifications
+            .update_preferences(&NotificationPreferencesPatch {
+                session_done: Some(false),
+                session_error: Some(false),
+                session_permission: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&notifications),
+            None,
+            None,
+            None,
+            None,
+            Some(&store),
+            AcpEvent::TurnCompleted {
+                session_id: "s-muted".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            13_000,
+        );
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&notifications),
+            None,
+            None,
+            None,
+            None,
+            Some(&store),
+            AcpEvent::TurnCompleted {
+                session_id: "s-muted".to_string(),
+                cancelled: false,
+                error: Some("err".to_string()),
+            },
+            13_100,
+        );
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&notifications),
+            None,
+            None,
+            None,
+            None,
+            Some(&store),
+            AcpEvent::PermissionRequested(PendingPermissionInfo {
+                id: "perm-muted".to_string(),
+                session_id: "s-muted".to_string(),
+                tool_name: "run_command".to_string(),
+                summary: "ls".to_string(),
+                args_json: "{}".to_string(),
+                created_at_ms: 13_200,
+                questions: Vec::new(),
+                parent_session_id: None,
+                subagent_name: None,
+            }),
+            13_200,
+        );
+        assert_eq!(notifications.unread_count().unwrap(), 3);
+        assert!(push_rx.try_recv().is_err());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

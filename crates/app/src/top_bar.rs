@@ -609,6 +609,7 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) {
         self.menu_nav_index = None;
+        self.state.notification_center.close();
         match tab_id {
             TopBarTabId::Chat => {
                 self.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
@@ -864,6 +865,7 @@ impl AgentDeskView {
         }
 
         let agent_strip = self.render_top_bar_agent_strip(p, cx);
+        let notification_btn = self.render_top_bar_notification_button(p, cx);
 
         div()
             .h(px(TITLEBAR_BAND_HEIGHT))
@@ -891,6 +893,7 @@ impl AgentDeskView {
                     .window_control_area(WindowControlArea::Drag),
             )
             .child(agent_strip)
+            .child(notification_btn)
             .child(settings_btn)
     }
 }
