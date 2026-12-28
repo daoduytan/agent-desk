@@ -7039,6 +7039,7 @@ impl AgentDeskView {
                     self.session_context_menu.is_some() || self.session_lifecycle_popover.is_some(),
                     self.inbox_filter_open,
                     self.sidebar_popover.is_some(),
+                    self.state.notification_center.open,
                 ) {
                     OverlayEscapeTarget::SessionMenu => {
                         self.close_session_context_menu(cx);
@@ -7052,6 +7053,12 @@ impl AgentDeskView {
                     }
                     OverlayEscapeTarget::SidebarPopover => {
                         self.close_sidebar_popover(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    OverlayEscapeTarget::NotificationPopover => {
+                        self.state.notification_center.close();
+                        cx.notify();
                         cx.stop_propagation();
                         return;
                     }

@@ -958,7 +958,11 @@ impl AgentDeskView {
             SettingsTab::Notifications => {
                 let server_online =
                     matches!(self.server_status, ServerRuntimeStatus::Running { .. });
-                let dot_color = match self.state.desktop_notifications.nav_dot(server_online) {
+                let dot_color = match self
+                    .state
+                    .desktop_notifications
+                    .nav_dot(&self.state.notification_center.preferences, server_online)
+                {
                     DesktopNavDotState::Positive => p.status_positive,
                     DesktopNavDotState::Warning => p.accent_amber,
                     DesktopNavDotState::Muted => p.border_strong,
