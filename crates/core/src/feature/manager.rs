@@ -722,6 +722,18 @@ impl FeatureManager {
             feature
         };
 
+        if let Some(auto_approve) = input.auto_approve
+            && let Ok(active_runs) = self.workflow_engine.list_runs(Some("active"), None, None)
+        {
+            for run in active_runs {
+                if run.feature_id == feature.id && run.auto_approve != auto_approve {
+                    let _ =
+                        self.workflow_engine
+                            .set_run_auto_approve(&run.id, auto_approve, now_ms);
+                }
+            }
+        }
+
         self.notify_changed();
         Ok(self.build_view(feature))
     }
@@ -5756,5 +5768,80 @@ mod tests {
         assert_eq!(mapped[0].fallback_agents, vec![AgentType::OpenCode]);
         assert_eq!(mapped[1].agent_type, Some(AgentType::OpenCode));
         assert_eq!(mapped[1].fallback_agents, vec![AgentType::Codex]);
+    }
+
+    #[test]
+    fn update_feature_syncs_auto_approve_to_active_workflow_runs() {
+        let env = TestEnv::new("sync-auto-approve");
+        let fid = "feat-sync-aa".to_string();
+        env.seed_feature(&Feature {
+            id: fid.clone(),
+            project_name: "demo".to_string(),
+            workspace_path: env.workspace(),
+            title: "Auto approve sync".to_string(),
+            requirement: "Sync flag to active run".to_string(),
+            confirmed: true,
+            auto_approve: false,
+            default_agent: AgentType::Antigravity,
+            ..Feature::default()
+        });
+
+        let active_run = env
+            .engine
+            .start_run(
+                StartRunInput {
+                    name: "Active feature run".to_string(),
+                    workspace_path: env.workspace(),
+                    project_name: "demo".to_string(),
+                    feature_id: fid.clone(),
+                    auto_approve: Some(false),
+                    steps: vec![WorkflowStepSpec {
+                        title: "Step 1".to_string(),
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "do work".to_string(),
+                        session_mode: Some(WorkflowSessionMode::New),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        let run_id = active_run.id.clone();
+        assert!(!active_run.auto_approve);
+
+        // Enabling auto_approve on the feature must propagate to its active run.
+        env.manager
+            .update_feature(
+                &fid,
+                UpdateFeatureInput {
+                    auto_approve: Some(true),
+                    ..Default::default()
+                },
+                BASE_TS + 2_000,
+            )
+            .unwrap();
+        let updated_on = env.engine.get_run(&run_id).unwrap();
+        assert!(
+            updated_on.auto_approve,
+            "expected active workflow run to enable auto_approve when feature enables it"
+        );
+
+        // Disabling auto_approve on the feature must also propagate to its active run.
+        env.manager
+            .update_feature(
+                &fid,
+                UpdateFeatureInput {
+                    auto_approve: Some(false),
+                    ..Default::default()
+                },
+                BASE_TS + 3_000,
+            )
+            .unwrap();
+        let updated_off = env.engine.get_run(&run_id).unwrap();
+        assert!(
+            !updated_off.auto_approve,
+            "expected active workflow run to disable auto_approve when feature disables it"
+        );
     }
 }

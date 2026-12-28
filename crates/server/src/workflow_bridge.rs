@@ -12,7 +12,7 @@ use agent_desk_core::attachments::{
     attach_workflow_uploads_to_session, collect_upload_attachment_ids,
     record_message_attachment_binding, remove_message_attachment_binding,
 };
-use agent_desk_core::auto_approve::AutoApproveManager;
+use agent_desk_core::auto_approve::{AutoApproveManager, AutoApproveScope};
 use agent_desk_core::feature::FeatureBrainstormLauncher;
 use agent_desk_core::metadata::{
     link_new_session_group_raw, link_new_session_parent_raw, set_session_title,
@@ -38,9 +38,10 @@ use crate::live::{ServerLiveState, WsServerMessage};
 use crate::push::PushPayload;
 use crate::routes::{
     ServerUiEvent, canonical_workspace_matches_project, collect_session_projects_for_auto_approve,
-    emit_metadata_resync_parts, extract_project_name_from_path, load_merged_snapshot_blocking,
-    now_epoch_ms, read_unpoisoned, stop_session_coordinated_blocking,
-    sweep_pending_permissions_for_auto_approve, validate_workspace_dir,
+    emit_metadata_resync_parts, emit_ui_event_to, extract_project_name_from_path,
+    load_merged_snapshot_blocking, now_epoch_ms, read_unpoisoned,
+    stop_session_coordinated_blocking, sweep_pending_permissions_for_auto_approve,
+    validate_workspace_dir,
 };
 
 const NEW_SESSION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(35);
@@ -252,6 +253,7 @@ pub(crate) struct ServerWorkflowRunner {
     pub(crate) home_dir: Option<PathBuf>,
     pub(crate) settings_store: Option<Arc<SettingsStore>>,
     pub(crate) acp: Arc<AgentRuntime>,
+    pub(crate) auto_approve: Arc<AutoApproveManager>,
     pub(crate) hook_bridge: Arc<HookBridge>,
     pub(crate) live: Arc<RwLock<ServerLiveState>>,
     pub(crate) queued_sessions: Arc<RwLock<HashSet<String>>>,
@@ -954,7 +956,7 @@ impl FeatureBrainstormLauncher for ServerWorkflowRunner {
         group_id: &str,
         agent_type: AgentType,
         model: &str,
-        _auto_approve: bool,
+        auto_approve: bool,
         prompt: &str,
         _now_ms: i64,
     ) -> Result<String, String> {
@@ -970,20 +972,61 @@ impl FeatureBrainstormLauncher for ServerWorkflowRunner {
             let trimmed = group_id.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
         };
-        self.start_new_session(WorkflowStartSessionParams {
-            workflow_run_id: String::new(),
-            agent_type,
-            workspace_path: workspace_path.to_string(),
-            prompt: prompt.to_string(),
-            attachments: Vec::new(),
-            model: model_opt,
-            hidden_context: None,
-            session_title: title_opt,
-            parent_session_id: None,
-            group_id: group_opt,
-            worktree: None,
-        })
-        .map_err(|err| err.to_string())
+        let sid = self
+            .start_new_session(WorkflowStartSessionParams {
+                workflow_run_id: String::new(),
+                agent_type,
+                workspace_path: workspace_path.to_string(),
+                prompt: prompt.to_string(),
+                attachments: Vec::new(),
+                model: model_opt,
+                hidden_context: None,
+                session_title: title_opt,
+                parent_session_id: None,
+                group_id: group_opt,
+                worktree: None,
+            })
+            .map_err(|err| err.to_string())?;
+        if auto_approve {
+            let trimmed_sid = sid.trim();
+            if !trimmed_sid.is_empty() {
+                match self.auto_approve.set_scope_persisted(
+                    AutoApproveScope::Session,
+                    Some(trimmed_sid),
+                    true,
+                    self.settings_store.as_deref(),
+                ) {
+                    Ok(cfg) => {
+                        let _ = self.ws_tx.send(WsServerMessage::AutoApproveChanged {
+                            auto_approve: cfg.clone(),
+                        });
+                        emit_ui_event_to(&self.ui_event_tx, ServerUiEvent::AutoApproveChanged(cfg));
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[agent-desk-server] warning: failed to persist brainstorm auto-approve for {trimmed_sid}: {err}"
+                        );
+                    }
+                }
+                let effective_cfg = self.auto_approve.effective_config();
+                let session_projects = collect_session_projects_for_auto_approve(
+                    &self.paths,
+                    self.settings_store.as_deref(),
+                    &self.live,
+                    now_epoch_ms(),
+                );
+                let _ = sweep_pending_permissions_for_auto_approve(
+                    &self.acp,
+                    &self.hook_bridge,
+                    &self.live,
+                    &self.ws_tx,
+                    &self.ui_event_tx,
+                    &effective_cfg,
+                    &session_projects,
+                );
+            }
+        }
+        Ok(sid)
     }
 }
 
@@ -1057,6 +1100,7 @@ mod tests {
             home_dir: None,
             settings_store: Some(Arc::clone(&store)),
             acp: Arc::new(acp),
+            auto_approve: Arc::new(AutoApproveManager::new(Default::default())),
             hook_bridge: Arc::new(HookBridge::new(false)),
             live: Arc::new(RwLock::new(ServerLiveState::default())),
             queued_sessions: Arc::new(RwLock::new(HashSet::new())),
@@ -1727,6 +1771,7 @@ mod tests {
             home_dir: None,
             settings_store: Some(Arc::clone(&store)),
             acp: Arc::clone(&acp),
+            auto_approve: Arc::new(AutoApproveManager::new(Default::default())),
             hook_bridge: Arc::new(HookBridge::new(false)),
             live: Arc::clone(&live),
             queued_sessions: Arc::new(RwLock::new(HashSet::new())),
