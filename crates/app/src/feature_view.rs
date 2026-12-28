@@ -383,10 +383,14 @@ fn dropdown_trigger(
         .child(icon(IconName::ChevronDown, p.text_muted, px(12.0)))
 }
 
-fn picker_panel(id: impl Into<ElementId>, p: &ThemeTokens) -> Stateful<Div> {
+fn picker_panel(id: impl Into<ElementId>, width: gpui::Pixels, p: &ThemeTokens) -> Stateful<Div> {
     div()
         .id(id)
-        .w_full()
+        .occlude()
+        .absolute()
+        .top(px(32.0))
+        .left(px(0.0))
+        .w(width)
         .max_h(px(240.0))
         .overflow_y_scroll()
         .p(px(4.0))
@@ -394,10 +398,12 @@ fn picker_panel(id: impl Into<ElementId>, p: &ThemeTokens) -> Stateful<Div> {
         .border_1()
         .border_color(p.border_strong)
         .bg(ui_kit::popover_menu_bg(p))
+        .shadow_md()
         .flex()
         .flex_col()
         .gap(px(2.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
 }
 
 fn picker_option_row(
@@ -2298,6 +2304,7 @@ impl AgentDeskView {
     {
         let mut panel = picker_panel(
             gpui::ElementId::Name(format!("{id_prefix}-panel").into()),
+            px(220.0),
             p,
         );
         if include_inherit {
@@ -2359,6 +2366,7 @@ impl AgentDeskView {
         let cb_default = on_select.clone();
         let mut panel = picker_panel(
             gpui::ElementId::Name(format!("{id_prefix}-panel").into()),
+            px(300.0),
             p,
         )
         .child(
@@ -2506,6 +2514,41 @@ impl AgentDeskView {
             }))
         });
 
+        let agent_anchor = div()
+            .relative()
+            .child(agent_trigger)
+            .when(agent_menu_open, |el| {
+                el.child(deferred(self.render_agent_picker_menu(
+                    "feat-new-agent-opt",
+                    false,
+                    Some(&draft.default_agent),
+                    p,
+                    |this, picked, _cx| {
+                        if let Some(agent) = picked {
+                            this.state.features.new_draft.default_agent = agent;
+                            this.state.features.new_draft.default_model.clear();
+                        }
+                    },
+                    cx,
+                )))
+            });
+
+        let model_anchor = div()
+            .relative()
+            .child(model_trigger)
+            .when(model_menu_open, |el| {
+                el.child(deferred(self.render_model_picker_menu(
+                    "feat-new-model-opt",
+                    &draft.default_agent,
+                    &draft.default_model,
+                    p,
+                    |this, model_id, _cx| {
+                        this.state.features.new_draft.default_model = model_id;
+                    },
+                    cx,
+                )))
+            });
+
         div()
             .id("feat-new-panel")
             .w(px(640.0))
@@ -2610,7 +2653,7 @@ impl AgentDeskView {
                                     .text_color(p.text_muted)
                                     .child("Agent"),
                             )
-                            .child(agent_trigger),
+                            .child(agent_anchor),
                     )
                     .child(
                         div()
@@ -2623,36 +2666,9 @@ impl AgentDeskView {
                                     .text_color(p.text_muted)
                                     .child("Model"),
                             )
-                            .child(model_trigger),
+                            .child(model_anchor),
                     ),
             )
-            .when(agent_menu_open, |el| {
-                el.child(self.render_agent_picker_menu(
-                    "feat-new-agent-opt",
-                    false,
-                    Some(&draft.default_agent),
-                    p,
-                    |this, picked, _cx| {
-                        if let Some(agent) = picked {
-                            this.state.features.new_draft.default_agent = agent;
-                            this.state.features.new_draft.default_model.clear();
-                        }
-                    },
-                    cx,
-                ))
-            })
-            .when(model_menu_open, |el| {
-                el.child(self.render_model_picker_menu(
-                    "feat-new-model-opt",
-                    &draft.default_agent,
-                    &draft.default_model,
-                    p,
-                    |this, model_id, _cx| {
-                        this.state.features.new_draft.default_model = model_id;
-                    },
-                    cx,
-                ))
-            })
             .child(
                 div()
                     .pt(px(4.0))
@@ -3518,158 +3534,12 @@ impl AgentDeskView {
             }))
         });
 
-        let settings_card = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(agent_trigger)
-                            .child(model_trigger),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .p(px(2.0))
-                                    .rounded(px(6.0))
-                                    .border_1()
-                                    .border_color(p.border_hairline)
-                                    .bg(p.bg_raised)
-                                    .child(
-                                        segment_chip(
-                                            "feat-detail-mode-confirm",
-                                            "Confirm",
-                                            feature.advance_mode == FeatureAdvanceMode::Confirm,
-                                            p,
-                                        )
-                                        .when(
-                                            !busy,
-                                            |el| {
-                                                el.on_click(cx.listener(move |this, _, _, cx| {
-                                                    let id = fid_mode_confirm.clone();
-                                                    this.run_feature_manager_action(
-                                                        move |fm, now_ms| {
-                                                            fm.update_feature(
-                                                                &id,
-                                                                UpdateFeatureInput {
-                                                                    advance_mode: Some(
-                                                                        FeatureAdvanceMode::Confirm,
-                                                                    ),
-                                                                    ..Default::default()
-                                                                },
-                                                                now_ms,
-                                                            )
-                                                            .map(|v| Some(v.feature.id))
-                                                        },
-                                                        |_, _, _| {},
-                                                        cx,
-                                                    );
-                                                }))
-                                            },
-                                        ),
-                                    )
-                                    .child(
-                                        segment_chip(
-                                            "feat-detail-mode-auto",
-                                            "Auto",
-                                            feature.advance_mode == FeatureAdvanceMode::Auto,
-                                            p,
-                                        )
-                                        .when(
-                                            !busy,
-                                            |el| {
-                                                el.on_click(cx.listener(move |this, _, _, cx| {
-                                                    let id = fid_mode_auto.clone();
-                                                    this.run_feature_manager_action(
-                                                        move |fm, now_ms| {
-                                                            fm.update_feature(
-                                                                &id,
-                                                                UpdateFeatureInput {
-                                                                    advance_mode: Some(
-                                                                        FeatureAdvanceMode::Auto,
-                                                                    ),
-                                                                    ..Default::default()
-                                                                },
-                                                                now_ms,
-                                                            )
-                                                            .map(|v| Some(v.feature.id))
-                                                        },
-                                                        |_, _, _| {},
-                                                        cx,
-                                                    );
-                                                }))
-                                            },
-                                        ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(p.text_muted)
-                                            .child("Auto-Approve"),
-                                    )
-                                    .child(
-                                        ui_kit::toggle_switch(
-                                            "feat-detail-auto-approve",
-                                            feature.auto_approve,
-                                            p,
-                                        )
-                                        .when(
-                                            !busy,
-                                            |el| {
-                                                el.on_click(cx.listener(move |this, _, _, cx| {
-                                                    let id = fid_auto_approve.clone();
-                                                    this.run_feature_manager_action(
-                                                        move |fm, now_ms| {
-                                                            fm.update_feature(
-                                                                &id,
-                                                                UpdateFeatureInput {
-                                                                    auto_approve: Some(next_aa),
-                                                                    ..Default::default()
-                                                                },
-                                                                now_ms,
-                                                            )
-                                                            .map(|v| Some(v.feature.id))
-                                                        },
-                                                        |_, _, _| {},
-                                                        cx,
-                                                    );
-                                                }))
-                                            },
-                                        ),
-                                    ),
-                            ),
-                    ),
-            )
+        let agent_anchor = div()
+            .relative()
+            .child(agent_trigger)
             .when(detail_agent_open, |el| {
                 let target_fid = fid_agent_menu.clone();
-                el.child(self.render_agent_picker_menu(
+                el.child(deferred(self.render_agent_picker_menu(
                     "feat-detail-agent-opt",
                     false,
                     Some(&feature.default_agent),
@@ -3696,11 +3566,15 @@ impl AgentDeskView {
                         }
                     },
                     cx,
-                ))
-            })
+                )))
+            });
+
+        let model_anchor = div()
+            .relative()
+            .child(model_trigger)
             .when(detail_model_open, |el| {
                 let target_fid = fid_model_menu.clone();
-                el.child(self.render_model_picker_menu(
+                el.child(deferred(self.render_model_picker_menu(
                     "feat-detail-model-opt",
                     &feature.default_agent,
                     &feature.default_model,
@@ -3724,8 +3598,145 @@ impl AgentDeskView {
                         );
                     },
                     cx,
-                ))
+                )))
             });
+
+        let settings_card = div().flex().flex_col().gap(px(6.0)).child(
+            div()
+                .px(px(12.0))
+                .py(px(8.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(agent_anchor)
+                        .child(model_anchor),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .p(px(2.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(p.border_hairline)
+                                .bg(p.bg_raised)
+                                .child(
+                                    segment_chip(
+                                        "feat-detail-mode-confirm",
+                                        "Confirm",
+                                        feature.advance_mode == FeatureAdvanceMode::Confirm,
+                                        p,
+                                    )
+                                    .when(!busy, |el| {
+                                        el.on_click(cx.listener(move |this, _, _, cx| {
+                                            let id = fid_mode_confirm.clone();
+                                            this.run_feature_manager_action(
+                                                move |fm, now_ms| {
+                                                    fm.update_feature(
+                                                        &id,
+                                                        UpdateFeatureInput {
+                                                            advance_mode: Some(
+                                                                FeatureAdvanceMode::Confirm,
+                                                            ),
+                                                            ..Default::default()
+                                                        },
+                                                        now_ms,
+                                                    )
+                                                    .map(|v| Some(v.feature.id))
+                                                },
+                                                |_, _, _| {},
+                                                cx,
+                                            );
+                                        }))
+                                    }),
+                                )
+                                .child(
+                                    segment_chip(
+                                        "feat-detail-mode-auto",
+                                        "Auto",
+                                        feature.advance_mode == FeatureAdvanceMode::Auto,
+                                        p,
+                                    )
+                                    .when(!busy, |el| {
+                                        el.on_click(cx.listener(move |this, _, _, cx| {
+                                            let id = fid_mode_auto.clone();
+                                            this.run_feature_manager_action(
+                                                move |fm, now_ms| {
+                                                    fm.update_feature(
+                                                        &id,
+                                                        UpdateFeatureInput {
+                                                            advance_mode: Some(
+                                                                FeatureAdvanceMode::Auto,
+                                                            ),
+                                                            ..Default::default()
+                                                        },
+                                                        now_ms,
+                                                    )
+                                                    .map(|v| Some(v.feature.id))
+                                                },
+                                                |_, _, _| {},
+                                                cx,
+                                            );
+                                        }))
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_muted)
+                                        .child("Auto-Approve"),
+                                )
+                                .child(
+                                    ui_kit::toggle_switch(
+                                        "feat-detail-auto-approve",
+                                        feature.auto_approve,
+                                        p,
+                                    )
+                                    .when(!busy, |el| {
+                                        el.on_click(cx.listener(move |this, _, _, cx| {
+                                            let id = fid_auto_approve.clone();
+                                            this.run_feature_manager_action(
+                                                move |fm, now_ms| {
+                                                    fm.update_feature(
+                                                        &id,
+                                                        UpdateFeatureInput {
+                                                            auto_approve: Some(next_aa),
+                                                            ..Default::default()
+                                                        },
+                                                        now_ms,
+                                                    )
+                                                    .map(|v| Some(v.feature.id))
+                                                },
+                                                |_, _, _| {},
+                                                cx,
+                                            );
+                                        }))
+                                    }),
+                                ),
+                        ),
+                ),
+        );
 
         // Collapsible Requirement section
         let req_section = self.render_requirement_section(view, busy, p, cx);
@@ -5448,6 +5459,45 @@ impl AgentDeskView {
             }))
         });
 
+        let agent_anchor = div()
+            .relative()
+            .child(agent_trigger)
+            .when(agent_menu_open, |el| {
+                el.child(deferred(self.render_agent_picker_menu(
+                    "feat-task-agent-opt",
+                    true,
+                    selected_agent.as_ref(),
+                    p,
+                    |this, picked, _cx| {
+                        if let Some(ref mut d) = this.state.features.task_editor
+                            && d.agent_type != picked
+                        {
+                            d.agent_type = picked;
+                            d.model.clear();
+                        }
+                    },
+                    cx,
+                )))
+            });
+
+        let model_anchor = div()
+            .relative()
+            .child(model_trigger)
+            .when(model_menu_open, |el| {
+                el.child(deferred(self.render_model_picker_menu(
+                    "feat-task-model-opt",
+                    effective_agent,
+                    &selected_model,
+                    p,
+                    |this, model_val, _cx| {
+                        if let Some(ref mut d) = this.state.features.task_editor {
+                            d.model = model_val;
+                        }
+                    },
+                    cx,
+                )))
+            });
+
         div()
             .p(px(12.0))
             .rounded(px(8.0))
@@ -5504,8 +5554,8 @@ impl AgentDeskView {
                             .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
-                            .child(agent_trigger)
-                            .child(model_trigger),
+                            .child(agent_anchor)
+                            .child(model_anchor),
                     )
                     .child(
                         div()
@@ -5545,37 +5595,6 @@ impl AgentDeskView {
                             ),
                     ),
             )
-            .when(agent_menu_open, |el| {
-                el.child(self.render_agent_picker_menu(
-                    "feat-task-agent-opt",
-                    true,
-                    selected_agent.as_ref(),
-                    p,
-                    |this, picked, _cx| {
-                        if let Some(ref mut d) = this.state.features.task_editor
-                            && d.agent_type != picked
-                        {
-                            d.agent_type = picked;
-                            d.model.clear();
-                        }
-                    },
-                    cx,
-                ))
-            })
-            .when(model_menu_open, |el| {
-                el.child(self.render_model_picker_menu(
-                    "feat-task-model-opt",
-                    effective_agent,
-                    &selected_model,
-                    p,
-                    |this, model_val, _cx| {
-                        if let Some(ref mut d) = this.state.features.task_editor {
-                            d.model = model_val;
-                        }
-                    },
-                    cx,
-                ))
-            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5985,6 +6004,90 @@ impl AgentDeskView {
             more_anchor = more_anchor.child(deferred(menu));
         }
 
+        if deps_menu_open {
+            let mut deps_panel = div()
+                .id(gpui::ElementId::Name(
+                    format!("feat-task-deps-popover-{tid}").into(),
+                ))
+                .occlude()
+                .absolute()
+                .top(px(30.0))
+                .right(px(0.0))
+                .w(px(320.0))
+                .max_h(px(260.0))
+                .overflow_y_scroll()
+                .p(px(8.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(p.border_strong)
+                .bg(ui_kit::popover_menu_bg(p))
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child("Dependencies (depends_on)"),
+                        )
+                        .child(
+                            compact_button(
+                                gpui::ElementId::Name(format!("feat-task-deps-close-{tid}").into()),
+                                "Done",
+                                false,
+                                false,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.features.close_menu();
+                                cx.notify();
+                            })),
+                        ),
+                );
+            let mut chips = div().flex().flex_wrap().items_center().gap(px(5.0));
+            for (other_idx, other) in feature.tasks.iter().enumerate() {
+                if other.id == task.id {
+                    continue;
+                }
+                let is_dep = task.depends_on.iter().any(|d| d.trim() == other.id.trim());
+                let next_deps = toggle_task_dependency(&task.depends_on, &task.id, &other.id);
+                let upd_fid = fid.clone();
+                let upd_tid = tid.clone();
+                let upd_fallbacks = task.fallback_agents.clone();
+                chips = chips.child(
+                    segment_chip(
+                        gpui::ElementId::Name(format!("feat-task-dep-{tid}-{}", other.id).into()),
+                        format!("#{:02} {}", other_idx.saturating_add(1), other.title),
+                        is_dep,
+                        p,
+                    )
+                    .when(!locked, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.handle_update_task_dag(
+                                upd_fid.clone(),
+                                upd_tid.clone(),
+                                next_deps.clone(),
+                                upd_fallbacks.clone(),
+                                cx,
+                            );
+                        }))
+                    }),
+                );
+            }
+            deps_panel = deps_panel.child(chips);
+            more_anchor = more_anchor.child(deferred(deps_panel));
+        }
+
         actions = actions.child(more_anchor);
 
         let mut card = div()
@@ -6162,79 +6265,6 @@ impl AgentDeskView {
                     )
                     .child(actions),
             );
-
-        if deps_menu_open {
-            let mut deps_panel = div()
-                .w_full()
-                .p(px(8.0))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(p.border_strong)
-                .bg(ui_kit::popover_menu_bg(p))
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .child("Dependencies (depends_on)"),
-                        )
-                        .child(
-                            compact_button(
-                                gpui::ElementId::Name(format!("feat-task-deps-close-{tid}").into()),
-                                "Done",
-                                false,
-                                false,
-                                false,
-                                p,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.features.close_menu();
-                                cx.notify();
-                            })),
-                        ),
-                );
-            let mut chips = div().flex().flex_wrap().items_center().gap(px(5.0));
-            for (other_idx, other) in feature.tasks.iter().enumerate() {
-                if other.id == task.id {
-                    continue;
-                }
-                let is_dep = task.depends_on.iter().any(|d| d.trim() == other.id.trim());
-                let next_deps = toggle_task_dependency(&task.depends_on, &task.id, &other.id);
-                let upd_fid = fid.clone();
-                let upd_tid = tid.clone();
-                let upd_fallbacks = task.fallback_agents.clone();
-                chips = chips.child(
-                    segment_chip(
-                        gpui::ElementId::Name(format!("feat-task-dep-{tid}-{}", other.id).into()),
-                        format!("#{:02} {}", other_idx.saturating_add(1), other.title),
-                        is_dep,
-                        p,
-                    )
-                    .when(!locked, |el| {
-                        el.on_click(cx.listener(move |this, _, _, cx| {
-                            this.handle_update_task_dag(
-                                upd_fid.clone(),
-                                upd_tid.clone(),
-                                next_deps.clone(),
-                                upd_fallbacks.clone(),
-                                cx,
-                            );
-                        }))
-                    }),
-                );
-            }
-            deps_panel = deps_panel.child(chips);
-            card = card.child(deps_panel);
-        }
 
         if task.status == FeatureTaskStatus::Review {
             card = card.child(self.render_inline_confirm_card(

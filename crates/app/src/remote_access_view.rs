@@ -2633,44 +2633,44 @@ impl AgentDeskView {
                         .text_xs()
                         .text_color(p.text_muted)
                         .child("Default model"),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "settings-agent-model-btn-{}",
-                            agent.as_str()
-                        )))
-                        .max_w(px(280.0))
-                        .min_w_0()
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(if picker_open {
-                            p.accent_primary
-                        } else {
-                            p.border_strong
-                        })
-                        .bg(p.bg_raised)
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(p.text_primary)
-                        .truncate()
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            let cur = this.state.remote_access.open_agent_model_picker.as_ref();
-                            this.state.remote_access.open_agent_model_picker =
-                                if cur == Some(&agent_for_picker) {
-                                    None
-                                } else {
-                                    Some(agent_for_picker.clone())
-                                };
-                            this.agent_model_list_scroll
-                                .set_offset(point(px(0.0), px(0.0)));
-                            cx.notify();
-                        }))
-                        .child(model_button_label),
                 );
-            block = block.child(model_row);
+            let model_trigger = div()
+                .id(SharedString::from(format!(
+                    "settings-agent-model-btn-{}",
+                    agent.as_str()
+                )))
+                .max_w(px(280.0))
+                .min_w_0()
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(if picker_open {
+                    p.accent_primary
+                } else {
+                    p.border_strong
+                })
+                .bg(p.bg_raised)
+                .cursor_pointer()
+                .text_xs()
+                .text_color(p.text_primary)
+                .truncate()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    let cur = this.state.remote_access.open_agent_model_picker.as_ref();
+                    this.state.remote_access.open_agent_model_picker =
+                        if cur == Some(&agent_for_picker) {
+                            None
+                        } else {
+                            Some(agent_for_picker.clone())
+                        };
+                    this.agent_model_list_scroll
+                        .set_offset(point(px(0.0), px(0.0)));
+                    cx.notify();
+                }))
+                .child(model_button_label);
+
+            let mut model_anchor = div().relative().min_w_0().child(model_trigger);
 
             if picker_open {
                 let row_count = models.len().saturating_add(1);
@@ -2686,6 +2686,7 @@ impl AgentDeskView {
                 } else {
                     px(10.0)
                 };
+                let popover_bg = ui_kit::popover_menu_bg(p);
                 let mut options_inner = div().w_full().min_w_0().flex().flex_col();
                 let auto_agent = agent.clone();
                 let auto_selected = saved_default_model.is_none();
@@ -2703,7 +2704,7 @@ impl AgentDeskView {
                         .bg(if auto_selected {
                             token_alpha(p.accent_primary, 0.12)
                         } else {
-                            p.bg_card
+                            popover_bg
                         })
                         .hover(|s| s.bg(p.menu_hover_bg))
                         .text_xs()
@@ -2743,7 +2744,7 @@ impl AgentDeskView {
                             .bg(if selected {
                                 token_alpha(p.accent_primary, 0.12)
                             } else {
-                                p.bg_card
+                                popover_bg
                             })
                             .hover(|s| s.bg(p.menu_hover_bg))
                             .text_xs()
@@ -2772,20 +2773,32 @@ impl AgentDeskView {
                     .overflow_y_scroll()
                     .overflow_x_hidden()
                     .track_scroll(&self.agent_model_list_scroll)
-                    .when(should_occlude_scroll, |el| el.occlude())
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(p.border_hairline)
-                    .bg(p.bg_card)
+                    .border_color(p.border_strong)
+                    .bg(popover_bg)
                     .child(options_inner);
                 let scrollbar_thumb = agent_model_list_scrollbar_thumb(
                     (tracked_viewport_h - 8.0).max(0.0),
                     tracked_max_offset_y,
                     tracked_offset_y,
                 );
-                let options_container = div().relative().w_full().child(options).when_some(
-                    scrollbar_thumb,
-                    |el, (thumb_top, thumb_h)| {
+                let options_container = div()
+                    .id(SharedString::from(format!(
+                        "settings-agent-model-popover-{}",
+                        agent.as_str()
+                    )))
+                    .occlude()
+                    .absolute()
+                    .top(px(30.0))
+                    .right(px(0.0))
+                    .w(px(300.0))
+                    .shadow_md()
+                    .rounded(px(8.0))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(options)
+                    .when_some(scrollbar_thumb, |el, (thumb_top, thumb_h)| {
                         el.child(
                             div()
                                 .absolute()
@@ -2802,10 +2815,12 @@ impl AgentDeskView {
                                         .bg(token_alpha(p.text_muted, 0.45)),
                                 ),
                         )
-                    },
-                );
-                block = block.child(options_container);
+                    });
+                model_anchor = model_anchor.child(gpui::deferred(options_container));
             }
+
+            let model_row = model_row.child(model_anchor);
+            block = block.child(model_row);
 
             if agent_desk_core::coding_agent_quota::agent_supports_quota(agent) {
                 use agent_desk_core::coding_agent_quota::{
