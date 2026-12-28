@@ -139,7 +139,7 @@ export function MarkdownPanel({
         }
       } catch (err) {
         setDoc(null);
-        setDocError(formatApiError(err, "Không thể tải nội dung file."));
+        setDocError(formatApiError(err, "Unable to load file content."));
       } finally {
         setDocLoading(false);
       }
@@ -267,7 +267,7 @@ export function MarkdownPanel({
       if (err instanceof MarkdownConflictError) {
         setConflictDoc(err.current);
       } else {
-        setDocError(formatApiError(err, "Không thể lưu file Markdown."));
+        setDocError(formatApiError(err, "Unable to save Markdown file."));
       }
     } finally {
       setSaving(false);

@@ -248,7 +248,7 @@ impl AgentDeskView {
                             .text_xs()
                             .text_color(p.text_secondary)
                             .cursor_pointer()
-                            .child("Quản lý trong Extensions")
+                            .child("Manage in Extensions")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_active_modal_without_focus(cx);
                                 this.open_extensions_view(
@@ -269,7 +269,7 @@ impl AgentDeskView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.btn_primary_ink)
                             .cursor_pointer()
-                            .child("+ Tạo script")
+                            .child("+ New Script")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.handle_scripts_begin_create(window, cx);
                             })),
@@ -284,7 +284,7 @@ impl AgentDeskView {
                             .text_xs()
                             .text_color(p.text_secondary)
                             .cursor_pointer()
-                            .child("Đóng")
+                            .child("Close")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.close_active_modal_without_focus(cx);
                                 this.restore_previous_focus(window, cx);
@@ -309,7 +309,7 @@ impl AgentDeskView {
                     .text_xs()
                     .text_color(p.text_muted)
                     .child(
-                        "Chưa có script nào. Bấm “+ Tạo script” để thêm tác vụ nhanh như check & push code.",
+                        "No scripts yet. Click “+ New Script” to add quick actions like check & push.",
                     ),
             );
         } else {
@@ -392,7 +392,7 @@ impl AgentDeskView {
                                             p.btn_primary_ink
                                         })
                                         .cursor_pointer()
-                                        .child(if is_running { "..." } else { "Chạy" })
+                                        .child(if is_running { "..." } else { "Run" })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.handle_scripts_run(def_run.clone(), cx);
                                         })),
@@ -410,7 +410,7 @@ impl AgentDeskView {
                                         .text_xs()
                                         .text_color(p.text_secondary)
                                         .cursor_pointer()
-                                        .child("Sửa")
+                                        .child("Edit")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.handle_scripts_begin_edit(
                                                 id_edit.clone(),
@@ -432,7 +432,7 @@ impl AgentDeskView {
                                         .text_xs()
                                         .text_color(p.status_negative)
                                         .cursor_pointer()
-                                        .child("Xoá")
+                                        .child("Delete")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.handle_scripts_delete(id_del.clone(), cx);
                                         })),
@@ -488,7 +488,7 @@ impl AgentDeskView {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let is_global = self.state.scripts.form.is_global;
         let scope_label = if is_global {
-            "Phạm vi: Global".to_string()
+            "Scope: Global".to_string()
         } else if let Some(target_ws) = self
             .state
             .scripts
@@ -501,9 +501,9 @@ impl AgentDeskView {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(target_ws);
-            format!("Phạm vi: Project ({short})")
+            format!("Scope: Project ({short})")
         } else {
-            "Phạm vi: Project hiện tại".to_string()
+            "Scope: Current Project".to_string()
         };
         let form_err = self.state.scripts.form.validation_error.clone();
         let mut form_box = div()
@@ -521,9 +521,9 @@ impl AgentDeskView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_primary)
                     .child(if self.state.scripts.form.editing_id.is_some() {
-                        "Sửa script"
+                        "Edit Script"
                     } else {
-                        "Tạo script mới"
+                        "New Script"
                     }),
             )
             .child(self.script_name_input.clone())
@@ -573,7 +573,7 @@ impl AgentDeskView {
                         .text_xs()
                         .text_color(p.text_secondary)
                         .cursor_pointer()
-                        .child("Hủy")
+                        .child("Cancel")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.scripts.close_form();
                             cx.notify();
@@ -589,7 +589,7 @@ impl AgentDeskView {
                         .text_xs()
                         .text_color(p.btn_primary_ink)
                         .cursor_pointer()
-                        .child("Lưu")
+                        .child("Save")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.handle_scripts_save_form(cx);
                         })),
@@ -657,7 +657,7 @@ impl AgentDeskView {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.btn_primary_ink)
                                 .cursor_pointer()
-                                .child("Nhờ agent sửa")
+                                .child("Ask Agent to Fix")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.handle_scripts_handoff_to_agent(window, cx);
                                 })),

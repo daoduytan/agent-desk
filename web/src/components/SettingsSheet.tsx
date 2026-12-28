@@ -120,13 +120,13 @@ function detectBrowserPushCapability(): boolean {
 function wsStatusLabel(status: WsConnectionStatus): string {
   switch (status) {
     case "connected":
-      return "Đã kết nối";
+      return "Connected";
     case "reconnecting":
-      return "Đang kết nối lại...";
+      return "Reconnecting...";
     case "connecting":
-      return "Đang kết nối...";
+      return "Connecting...";
     case "disconnected":
-      return "Mất kết nối";
+      return "Disconnected";
   }
 }
 
@@ -401,11 +401,11 @@ export function SettingsSheet({
     if (labelBusy) return;
     const trimmed = labelNameDraft.trim();
     if (!trimmed) {
-      setLabelError("Vui lòng nhập tên nhãn.");
+      setLabelError("Please enter a label name.");
       return;
     }
     if (countUnicodeChars(trimmed) > MAX_LABEL_NAME_CHARS) {
-      setLabelError(`Tên nhãn tối đa ${MAX_LABEL_NAME_CHARS} ký tự.`);
+      setLabelError(`Label name must be at most ${MAX_LABEL_NAME_CHARS} characters.`);
       return;
     }
 
@@ -431,7 +431,7 @@ export function SettingsSheet({
       setLabelError(
         formatApiError(
           err,
-          editingLabelId ? "Không thể cập nhật nhãn." : "Không thể tạo nhãn."
+          editingLabelId ? "Unable to update label." : "Unable to create label."
         )
       );
     } finally {
@@ -452,7 +452,7 @@ export function SettingsSheet({
       setPendingDeleteLabelId(null);
       await onMetadataUpdated();
     } catch (err) {
-      setLabelError(formatApiError(err, "Không thể xóa nhãn."));
+      setLabelError(formatApiError(err, "Unable to delete label."));
     } finally {
       setLabelBusy(false);
     }
@@ -501,11 +501,11 @@ export function SettingsSheet({
     if (groupBusy || !selectedGroupProjectId) return;
     const trimmed = groupNameDraft.trim();
     if (!trimmed) {
-      setGroupError("Vui lòng nhập tên nhóm.");
+      setGroupError("Please enter a group name.");
       return;
     }
     if (countUnicodeChars(trimmed) > MAX_GROUP_NAME_CHARS) {
-      setGroupError(`Tên nhóm tối đa ${MAX_GROUP_NAME_CHARS} ký tự.`);
+      setGroupError(`Group name must be at most ${MAX_GROUP_NAME_CHARS} characters.`);
       return;
     }
 
@@ -528,7 +528,7 @@ export function SettingsSheet({
       setGroupError(
         formatApiError(
           err,
-          editingGroupId ? "Không thể đổi tên nhóm." : "Không thể tạo nhóm."
+          editingGroupId ? "Unable to rename group." : "Unable to create group."
         )
       );
     } finally {
@@ -549,7 +549,7 @@ export function SettingsSheet({
       setPendingDeleteGroupId(null);
       await onMetadataUpdated();
     } catch (err) {
-      setGroupError(formatApiError(err, "Không thể xóa nhóm."));
+      setGroupError(formatApiError(err, "Unable to delete group."));
     } finally {
       setGroupBusy(false);
     }
@@ -584,7 +584,7 @@ export function SettingsSheet({
       onKeepAwakeUpdated(res.keepAwake);
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : "Không thể thay đổi Keep-Awake."
+        err instanceof Error ? err.message : "Unable to update Keep-Awake."
       );
     } finally {
       setToggling(false);
@@ -601,7 +601,7 @@ export function SettingsSheet({
       setError(
         err instanceof Error
           ? err.message
-          : "Không thể thay đổi Chặn duyệt từ xa."
+          : "Unable to update Remote Intercept."
       );
     } finally {
       setTogglingIntercept(false);
@@ -622,7 +622,7 @@ export function SettingsSheet({
       onAutoApproveUpdated(res.autoApprove);
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : "Không thể cập nhật Tự duyệt."
+        err instanceof Error ? err.message : "Unable to update Auto-Approve."
       );
     } finally {
       setTogglingAutoApproveKey(null);
@@ -647,7 +647,7 @@ export function SettingsSheet({
       await onLogout();
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Không thể đăng xuất.");
+      setError(err instanceof Error ? err.message : "Unable to log out.");
     } finally {
       setLoggingOut(false);
     }
@@ -660,14 +660,14 @@ export function SettingsSheet({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="sheet" role="dialog" aria-label="Cài đặt">
+      <div className="sheet" role="dialog" aria-label="Settings">
         <div className="sheet-handle" />
         <div className="sheet-header">
-          <h3 className="sheet-title">Cài đặt</h3>
+          <h3 className="sheet-title">Settings</h3>
           <button
             type="button"
             className="icon-btn"
-            aria-label="Đóng"
+            aria-label="Close"
             onClick={onClose}
           >
             ×
@@ -683,17 +683,17 @@ export function SettingsSheet({
 
           <div className="setting-card">
             <div className="option-main">
-              <span className="option-name">Giao diện</span>
+              <span className="option-name">Appearance</span>
               <span className="option-desc">
-                Chọn chế độ Sáng, Tối hoặc tự động theo hệ thống.
+                Choose Light, Dark, or match your system preference.
               </span>
             </div>
-            <div className="theme-segmented" role="radiogroup" aria-label="Chọn giao diện">
+            <div className="theme-segmented" role="radiogroup" aria-label="Choose theme">
               {(
                 [
-                  ["system", "Hệ thống"],
-                  ["dark", "Tối"],
-                  ["light", "Sáng"],
+                  ["system", "System"],
+                  ["dark", "Dark"],
+                  ["light", "Light"],
                 ] as const
               ).map(([value, label]) => (
                 <button
@@ -718,16 +718,16 @@ export function SettingsSheet({
 
           <div className="setting-card">
             <div className="option-main">
-              <span className="option-name">Giữ thức Mac (Keep-Awake)</span>
+              <span className="option-name">Keep Mac Awake</span>
               <span className="option-desc">
-                Ngăn máy Mac tự ngủ khi đang chạy agent từ xa (caffeinate).
+                Prevents your Mac from sleeping while running agents remotely (caffeinate).
               </span>
             </div>
             <button
               type="button"
               role="switch"
               aria-checked={keepAwake}
-              aria-label="Bật tắt Giữ thức Mac"
+              aria-label="Toggle Keep Mac Awake"
               className={`toggle-switch ${keepAwake ? "toggle-switch--on" : ""}`}
               disabled={toggling}
               onClick={() => void handleToggleKeepAwake()}
@@ -739,17 +739,17 @@ export function SettingsSheet({
           <div className="setting-card">
             <div className="option-main">
               <span className="option-name">
-                Chặn duyệt từ xa (Remote Intercept)
+                Remote Intercept
               </span>
               <span className="option-desc">
-                Chuyển lệnh cần duyệt từ Antigravity IDE sang điện thoại.
+                Forward approval prompts from Antigravity IDE to your phone.
               </span>
             </div>
             <button
               type="button"
               role="switch"
               aria-checked={remoteIntercept}
-              aria-label="Bật tắt Chặn duyệt từ xa"
+              aria-label="Toggle Remote Intercept"
               className={`toggle-switch ${remoteIntercept ? "toggle-switch--on" : ""}`}
               disabled={togglingIntercept}
               onClick={() => void handleToggleRemoteIntercept()}
@@ -761,9 +761,9 @@ export function SettingsSheet({
           <div className="setting-card setting-card--stack">
             <div className="setting-card-head">
               <div className="option-main">
-                <span className="option-name">Tự duyệt (Auto-Approve)</span>
+                <span className="option-name">Auto-Approve</span>
                 <span className="option-desc">
-                  Tự động duyệt lệnh tool và chọn phương án (Recommended) cho
+                  Automatically approve tool calls and pick the recommended option for
                   ask_question.
                 </span>
               </div>
@@ -771,16 +771,16 @@ export function SettingsSheet({
 
             <div className="setting-subrow">
               <div className="option-main">
-                <span className="option-name">Toàn cục</span>
+                <span className="option-name">Global</span>
                 <span className="option-desc">
-                  Áp dụng cho mọi dự án và phiên làm việc.
+                  Applies to all projects and sessions.
                 </span>
               </div>
               <button
                 type="button"
                 role="switch"
                 aria-checked={autoApprove.global}
-                aria-label="Bật tắt Tự duyệt Toàn cục"
+                aria-label="Toggle Global Auto-Approve"
                 className={`toggle-switch ${
                   autoApprove.global ? "toggle-switch--on" : ""
                 }`}
@@ -794,10 +794,10 @@ export function SettingsSheet({
             </div>
 
             <div className="setting-sublist">
-              <span className="field-label">Theo dự án</span>
+              <span className="field-label">By project</span>
               {projectNames.length === 0 ? (
                 <p className="empty-state-desc">
-                  Chưa có dự án nào trong workspace.
+                  No projects in workspace yet.
                 </p>
               ) : (
                 projectNames.map((name) => {
@@ -813,7 +813,7 @@ export function SettingsSheet({
                         <span className="option-name">{name}</span>
                         {!active && autoApprove.global && (
                           <span className="option-desc">
-                            Đang bật theo Toàn cục
+                            Enabled via Global
                           </span>
                         )}
                       </div>
@@ -821,7 +821,7 @@ export function SettingsSheet({
                         type="button"
                         role="switch"
                         aria-checked={active}
-                        aria-label={`Bật tắt Tự duyệt dự án ${name}`}
+                        aria-label={`Toggle Auto-Approve for project ${name}`}
                         className={`toggle-switch ${
                           active ? "toggle-switch--on" : ""
                         }`}
@@ -846,13 +846,13 @@ export function SettingsSheet({
           <div className="setting-card setting-card--stack">
             <div className="setting-card-head">
               <div className="option-main">
-                <span className="option-name">Quản lý Nhãn</span>
+                <span className="option-name">Labels</span>
                 <span className="option-desc">
-                  Tạo, đổi tên/màu hoặc xóa nhãn dùng chung giữa Desktop và
+                  Create, rename, recolor, or delete labels shared across Desktop and
                   Mobile.
                 </span>
               </div>
-              <span className="project-tag">{labels.length} nhãn</span>
+              <span className="project-tag">{labels.length} labels</span>
             </div>
 
             {labelError && (
@@ -861,7 +861,7 @@ export function SettingsSheet({
                 <button
                   type="button"
                   className="banner-dismiss"
-                  aria-label="Đóng thông báo lỗi nhãn"
+                  aria-label="Dismiss label error"
                   onClick={() => setLabelError(null)}
                 >
                   ×
@@ -872,7 +872,7 @@ export function SettingsSheet({
             <div className="label-manager-form">
               <div className="action-section-head">
                 <span className="field-label">
-                  {isEditingLabel ? "Chỉnh sửa nhãn" : "Tạo nhãn mới"}
+                  {isEditingLabel ? "Edit label" : "New label"}
                 </span>
                 <span
                   className={`char-counter ${
@@ -885,7 +885,7 @@ export function SettingsSheet({
               <input
                 type="text"
                 className="text-input"
-                placeholder="Tên nhãn (tối đa 32 ký tự)..."
+                placeholder="Label name (max 32 characters)..."
                 value={labelNameDraft}
                 disabled={labelBusy}
                 onCompositionStart={() => {
@@ -899,7 +899,7 @@ export function SettingsSheet({
                 }}
                 onKeyDown={handleLabelInputKeyDown}
                 onChange={(e) => setLabelNameDraft(e.target.value)}
-                aria-label="Tên nhãn"
+                aria-label="Label name"
               />
               <LabelColorPicker
                 value={labelColorDraft}
@@ -917,10 +917,10 @@ export function SettingsSheet({
                   onClick={() => void handleSubmitLabel()}
                 >
                   {labelBusy
-                    ? "Đang lưu..."
+                    ? "Saving..."
                     : isEditingLabel
-                      ? "Lưu thay đổi"
-                      : "Tạo nhãn"}
+                      ? "Save changes"
+                      : "Create label"}
                 </button>
                 {isEditingLabel && (
                   <button
@@ -929,7 +929,7 @@ export function SettingsSheet({
                     disabled={labelBusy}
                     onClick={resetLabelForm}
                   >
-                    Hủy sửa
+                    Cancel edit
                   </button>
                 )}
               </div>
@@ -937,7 +937,7 @@ export function SettingsSheet({
 
             <div className="setting-sublist">
               {labels.length === 0 ? (
-                <p className="empty-state-desc">Chưa có nhãn nào.</p>
+                <p className="empty-state-desc">No labels yet.</p>
               ) : (
                 labels.map((label) => {
                   const usageCount = labelUsageCounts.get(label.id) ?? 0;
@@ -959,7 +959,7 @@ export function SettingsSheet({
                           <span className="label-chip-text">{label.name}</span>
                         </span>
                         <span className="label-usage-pill">
-                          {usageCount} phiên
+                          {usageCount} sessions
                         </span>
                       </div>
 
@@ -974,7 +974,7 @@ export function SettingsSheet({
                                 void handleConfirmDeleteLabel(label.id)
                               }
                             >
-                              Xác nhận xóa
+                              Confirm delete
                             </button>
                             <button
                               type="button"
@@ -982,7 +982,7 @@ export function SettingsSheet({
                               disabled={labelBusy}
                               onClick={() => setPendingDeleteLabelId(null)}
                             >
-                              Hủy
+                              Cancel
                             </button>
                           </>
                         ) : (
@@ -993,7 +993,7 @@ export function SettingsSheet({
                               disabled={labelBusy}
                               onClick={() => handleStartEditLabel(label)}
                             >
-                              Sửa
+                              Edit
                             </button>
                             <button
                               type="button"
@@ -1004,7 +1004,7 @@ export function SettingsSheet({
                                 setPendingDeleteLabelId(label.id);
                               }}
                             >
-                              Xóa
+                              Delete
                             </button>
                           </>
                         )}
@@ -1019,13 +1019,13 @@ export function SettingsSheet({
           <div className="setting-card setting-card--stack">
             <div className="setting-card-head">
               <div className="option-main">
-                <span className="option-name">Quản lý Nhóm</span>
+                <span className="option-name">Groups</span>
                 <span className="option-desc">
-                  Tạo, đổi tên hoặc xóa nhóm phiên theo từng dự án (xóa nhóm chỉ
-                  gỡ liên kết, không xóa phiên).
+                  Create, rename, or delete session groups per project (deleting a group
+                  only unlinks sessions without deleting them).
                 </span>
               </div>
-              <span className="project-tag">{projectGroups.length} nhóm</span>
+              <span className="project-tag">{projectGroups.length} groups</span>
             </div>
 
             {groupError && (
@@ -1034,7 +1034,7 @@ export function SettingsSheet({
                 <button
                   type="button"
                   className="banner-dismiss"
-                  aria-label="Đóng thông báo lỗi nhóm"
+                  aria-label="Dismiss group error"
                   onClick={() => setGroupError(null)}
                 >
                   ×
@@ -1044,13 +1044,13 @@ export function SettingsSheet({
 
             {sortedProjects.length === 0 ? (
               <p className="empty-state-desc">
-                Chưa có dự án nào trong workspace để tạo nhóm.
+                No projects in workspace yet to create groups.
               </p>
             ) : (
               <>
                 <div className="field-group">
                   <label className="field-label" htmlFor="settings-group-project">
-                    Dự án
+                    Project
                   </label>
                   <select
                     id="settings-group-project"
@@ -1078,7 +1078,7 @@ export function SettingsSheet({
                 <div className="label-manager-form">
                   <div className="action-section-head">
                     <span className="field-label">
-                      {isEditingGroup ? "Đổi tên nhóm" : "Tạo nhóm mới"}
+                      {isEditingGroup ? "Rename group" : "New group"}
                     </span>
                     <span
                       className={`char-counter ${
@@ -1091,7 +1091,7 @@ export function SettingsSheet({
                   <input
                     type="text"
                     className="text-input"
-                    placeholder="Tên nhóm (tối đa 48 ký tự)..."
+                    placeholder="Group name (max 48 characters)..."
                     value={groupNameDraft}
                     disabled={groupBusy || !selectedGroupProjectId}
                     onCompositionStart={() => {
@@ -1105,7 +1105,7 @@ export function SettingsSheet({
                     }}
                     onKeyDown={handleGroupInputKeyDown}
                     onChange={(e) => setGroupNameDraft(e.target.value)}
-                    aria-label="Tên nhóm"
+                    aria-label="Group name"
                   />
                   <div className="action-btn-row">
                     <button
@@ -1120,10 +1120,10 @@ export function SettingsSheet({
                       onClick={() => void handleSubmitGroup()}
                     >
                       {groupBusy
-                        ? "Đang lưu..."
+                        ? "Saving..."
                         : isEditingGroup
-                          ? "Lưu tên nhóm"
-                          : "Tạo nhóm"}
+                          ? "Save group name"
+                          : "Create group"}
                     </button>
                     {isEditingGroup && (
                       <button
@@ -1132,7 +1132,7 @@ export function SettingsSheet({
                         disabled={groupBusy}
                         onClick={resetGroupForm}
                       >
-                        Hủy sửa
+                        Cancel edit
                       </button>
                     )}
                   </div>
@@ -1141,7 +1141,7 @@ export function SettingsSheet({
                 <div className="setting-sublist">
                   {projectGroups.length === 0 ? (
                     <p className="empty-state-desc">
-                      Dự án này chưa có nhóm nào.
+                      No groups in this project yet.
                     </p>
                   ) : (
                     projectGroups.map((group) => {
@@ -1163,7 +1163,7 @@ export function SettingsSheet({
                               <span className="label-chip-text">{group.name}</span>
                             </span>
                             <span className="label-usage-pill">
-                              {rootCount} phiên gốc
+                              {rootCount} root sessions
                             </span>
                           </div>
 
@@ -1178,7 +1178,7 @@ export function SettingsSheet({
                                     void handleConfirmDeleteGroup(group.id)
                                   }
                                 >
-                                  Xác nhận xóa
+                                  Confirm delete
                                 </button>
                                 <button
                                   type="button"
@@ -1186,7 +1186,7 @@ export function SettingsSheet({
                                   disabled={groupBusy}
                                   onClick={() => setPendingDeleteGroupId(null)}
                                 >
-                                  Hủy
+                                  Cancel
                                 </button>
                               </>
                             ) : (
@@ -1197,7 +1197,7 @@ export function SettingsSheet({
                                   disabled={groupBusy}
                                   onClick={() => handleStartEditGroup(group)}
                                 >
-                                  Sửa
+                                  Edit
                                 </button>
                                 <button
                                   type="button"
@@ -1208,7 +1208,7 @@ export function SettingsSheet({
                                     setPendingDeleteGroupId(group.id);
                                   }}
                                 >
-                                  Xóa
+                                  Delete
                                 </button>
                               </>
                             )}
@@ -1225,10 +1225,10 @@ export function SettingsSheet({
           <div className="setting-card setting-card--stack">
             <div className="setting-card-head">
               <div className="option-main">
-                <span className="option-name">Thông báo đẩy (Web Push)</span>
+                <span className="option-name">Push Notifications (Web Push)</span>
                 <span className="option-desc">
-                  Nhận thông báo khi agent chờ duyệt lệnh, hoàn tất hoặc gặp lỗi
-                  ngay cả khi tắt màn hình.
+                  Receive alerts when an agent awaits approval, finishes, or errors,
+                  even when your screen is off.
                 </span>
               </div>
               <span
@@ -1237,24 +1237,24 @@ export function SettingsSheet({
                 }`}
               >
                 <span className="status-dot" />
-                {pushSubscribed ? "Đang bật" : "Đang tắt"}
+                {pushSubscribed ? "On" : "Off"}
               </span>
             </div>
 
             {!pushSupported ? (
               <p className="setting-hint">
-                Máy chủ hiện chưa kích hoạt dịch vụ thông báo đẩy.
+                Push notifications are not enabled on this server yet.
               </p>
             ) : needsIosInstall ? (
               <p className="setting-hint setting-hint--warn">
-                Trên iPhone/iPad: chọn Chia sẻ → Thêm vào Màn hình chính để bật
-                thông báo đẩy.
+                On iPhone/iPad: tap Share → Add to Home Screen to enable
+                push notifications.
               </p>
             ) : !browserPushCapable ? (
               <p className="setting-hint setting-hint--warn">
                 {!isSecureContext
-                  ? "Trình duyệt cần kết nối HTTPS (hoặc localhost) để bật thông báo đẩy."
-                  : "Trình duyệt hiện tại không hỗ trợ Web Push API."}
+                  ? "An HTTPS connection (or localhost) is required to enable push notifications."
+                  : "This browser does not support the Web Push API."}
               </p>
             ) : (
               <div className="setting-actions">
@@ -1265,10 +1265,10 @@ export function SettingsSheet({
                   onClick={() => void onTogglePush()}
                 >
                   {pushBusy
-                    ? "Đang xử lý..."
+                    ? "Processing..."
                     : pushSubscribed
-                      ? "Tắt thông báo đẩy"
-                      : "Bật thông báo đẩy"}
+                      ? "Disable push notifications"
+                      : "Enable push notifications"}
                 </button>
                 {pushSubscribed && (
                   <button
@@ -1277,7 +1277,7 @@ export function SettingsSheet({
                     disabled={pushBusy}
                     onClick={() => void onSendTestPush()}
                   >
-                    Gửi thử thông báo
+                    Send test notification
                   </button>
                 )}
               </div>
@@ -1291,7 +1291,7 @@ export function SettingsSheet({
           </div>
 
           <div className="field-group">
-            <span className="field-label">Điều khiển giọng nói (Voice)</span>
+            <span className="field-label">Voice control</span>
             <VoiceSettingsPanel standalone />
           </div>
 
@@ -1316,9 +1316,9 @@ export function SettingsSheet({
           />
 
           <div className="field-group">
-            <span className="field-label">Địa chỉ truy cập điện thoại</span>
+            <span className="field-label">Mobile access URLs</span>
             {accessUrls.length === 0 ? (
-              <p className="empty-state-desc">Đang phát hiện địa chỉ mạng...</p>
+              <p className="empty-state-desc">Detecting network addresses...</p>
             ) : (
               <div className="option-list">
                 {accessUrls.map((ep) => (
@@ -1332,7 +1332,7 @@ export function SettingsSheet({
                       className="btn btn--sm"
                       onClick={() => void handleCopy(ep.url)}
                     >
-                      {copiedUrl === ep.url ? "Đã chép" : "Chép"}
+                      {copiedUrl === ep.url ? "Copied" : "Copy"}
                     </button>
                   </div>
                 ))}
@@ -1360,7 +1360,7 @@ export function SettingsSheet({
               disabled={loggingOut}
               onClick={() => void handleLogout()}
             >
-              {loggingOut ? "Đang đăng xuất..." : "Đăng xuất PIN"}
+              {loggingOut ? "Signing out..." : "Sign out PIN"}
             </button>
           )}
         </div>

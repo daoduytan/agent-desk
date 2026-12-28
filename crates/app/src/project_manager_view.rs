@@ -35,29 +35,29 @@ fn ensure_within_roots(target: &Path, allowed_roots: Option<&[PathBuf]>) -> Resu
     if ok {
         Ok(())
     } else {
-        Err("Đường dẫn nằm ngoài thư mục workspace được phép.".to_string())
+        Err("Path is outside the allowed workspace directory.".to_string())
     }
 }
 
 fn validate_safe_rel_path(rel_path: &str) -> Result<String, String> {
     let trimmed = rel_path.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
-        return Err("Đường dẫn file không hợp lệ.".to_string());
+        return Err("Invalid file path.".to_string());
     }
     let path = Path::new(trimmed);
     if path.is_absolute() {
-        return Err("Không cho phép đường dẫn tuyệt đối.".to_string());
+        return Err("Absolute paths are not allowed.".to_string());
     }
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
             Component::Normal(part) => out.push(part),
             Component::CurDir => {}
-            _ => return Err("Đường dẫn file chứa segment không hợp lệ.".to_string()),
+            _ => return Err("File path contains an invalid segment.".to_string()),
         }
     }
     if out.as_os_str().is_empty() {
-        return Err("Đường dẫn file không hợp lệ.".to_string());
+        return Err("Invalid file path.".to_string());
     }
     Ok(out.to_string_lossy().into_owned())
 }
@@ -212,7 +212,7 @@ impl AgentDeskView {
 
     pub(crate) fn handle_import_local_project(&mut self, path: String, cx: &mut Context<Self>) {
         let Some(store) = self.settings_store.clone() else {
-            self.state.project_manager.error = Some("Không thể ghi state.db.".to_string());
+            self.state.project_manager.error = Some("Failed to write state.db.".to_string());
             cx.notify();
             return;
         };
@@ -276,7 +276,7 @@ impl AgentDeskView {
                 match res {
                     Ok(proj) => {
                         view.state.project_manager.notice =
-                            Some(format!("Đã thêm dự án \"{}\".", proj.name));
+                            Some(format!("Added project \"{}\".", proj.name));
                         view.trigger_background_reload(false, cx);
                         view.load_project_browser_dir(current_browse, cx);
                     }
@@ -295,7 +295,7 @@ impl AgentDeskView {
             return;
         }
         let Some(store) = self.settings_store.clone() else {
-            self.state.project_manager.error = Some("Không thể ghi state.db.".to_string());
+            self.state.project_manager.error = Some("Failed to write state.db.".to_string());
             cx.notify();
             return;
         };
@@ -362,7 +362,7 @@ impl AgentDeskView {
                             input.restore_text(String::new(), cx);
                         });
                         view.state.project_manager.notice =
-                            Some(format!("Đã tạo dự án \"{}\".", proj.name));
+                            Some(format!("Created project \"{}\".", proj.name));
                         view.trigger_background_reload(false, cx);
                     }
                     Err(err) => {
@@ -381,7 +381,7 @@ impl AgentDeskView {
         }
         let Some(server) = self.server_handle.clone() else {
             self.state.project_manager.error =
-                Some("Server nhúng hiện không chạy nên chưa thể clone.".to_string());
+                Some("Embedded server is not running — unable to clone.".to_string());
             cx.notify();
             return;
         };
@@ -451,7 +451,7 @@ impl AgentDeskView {
                             input.restore_text(String::new(), cx);
                         });
                         view.state.project_manager.notice =
-                            Some(format!("Đã bắt đầu clone {}.", job.remote_full_name));
+                            Some(format!("Started cloning {}.", job.remote_full_name));
                         if let Some(h) = &view.server_handle {
                             view.state.project_clone_jobs = h.project_clone_jobs();
                         }
@@ -495,12 +495,12 @@ impl AgentDeskView {
                 match res {
                     Ok(true) => {
                         view.state.project_manager.notice =
-                            Some("Đã gỡ đăng ký dự án (không xóa file trên đĩa).".to_string());
+                            Some("Unregistered project (files on disk were kept).".to_string());
                         view.trigger_background_reload(false, cx);
                     }
                     Ok(false) => {
                         view.state.project_manager.error =
-                            Some("Dự án này không phải bản ghi đã đăng ký.".to_string());
+                            Some("This project is not a registered entry.".to_string());
                     }
                     Err(err) => {
                         view.state.project_manager.error = Some(err);
@@ -593,7 +593,7 @@ impl AgentDeskView {
                 match res {
                     Ok(_) => {
                         view.state.project_manager.notice =
-                            Some("Đã ẩn dự án khỏi không gian làm việc.".to_string());
+                            Some("Hidden project from workspace.".to_string());
                         view.trigger_background_reload(false, cx);
                     }
                     Err(err) => {
@@ -652,7 +652,7 @@ impl AgentDeskView {
                 match res {
                     Ok(()) => {
                         view.state.project_manager.notice =
-                            Some(format!("Đã khôi phục \"{key_label}\"."));
+                            Some(format!("Restored \"{key_label}\"."));
                         view.trigger_background_reload(false, cx);
                     }
                     Err(err) => {
@@ -738,7 +738,7 @@ impl AgentDeskView {
                 view.state.project_manager.busy = false;
                 match res {
                     Ok(result) => {
-                        let msg = format!("Đã dọn {} mục nhàn rỗi.", result.cleaned_count);
+                        let msg = format!("Cleaned up {} idle item(s).", result.cleaned_count);
                         view.state.project_manager.notice = Some(msg.clone());
                         if view.state.active_modal != ActiveModal::ProjectManager {
                             view.state.editor_feedback = Some((true, msg));
@@ -807,7 +807,7 @@ impl AgentDeskView {
                             input.restore_text(dir_str, cx);
                         });
                         view.state.project_manager.notice =
-                            Some("Đã lưu thư mục workspace mặc định.".to_string());
+                            Some("Saved default workspace directory.".to_string());
                     }
                     Err(err) => {
                         view.state.project_manager.error = Some(err);
@@ -873,8 +873,7 @@ impl AgentDeskView {
             ProjectManagerState::resolve_default_editor(&self.state.editors).map(|e| e.id.clone())
         });
         let Some(editor_id) = requested_id else {
-            self.state.editor_feedback =
-                Some((false, "Không tìm thấy editor nào cài trên máy.".to_string()));
+            self.state.editor_feedback = Some((false, "No installed editors found.".to_string()));
             cx.notify();
             return;
         };
@@ -892,7 +891,7 @@ impl AgentDeskView {
                     server
                         .editors_manager()
                         .open(&editor_id, &dir, true, None)
-                        .map(|info| format!("Đã mở trong {}.", info.name))
+                        .map(|info| format!("Opened in {}.", info.name))
                         .map_err(|e| e.to_string())
                 })
                 .await;
@@ -923,8 +922,7 @@ impl AgentDeskView {
             ProjectManagerState::resolve_default_editor(&self.state.editors).map(|e| e.id.clone())
         });
         let Some(editor_id) = requested_id else {
-            self.state.editor_feedback =
-                Some((false, "Không tìm thấy editor nào cài trên máy.".to_string()));
+            self.state.editor_feedback = Some((false, "No installed editors found.".to_string()));
             cx.notify();
             return;
         };
@@ -941,20 +939,20 @@ impl AgentDeskView {
                         .map_err(|e| e.to_string())?;
                     ensure_within_roots(&ws_dir, allowed_roots.as_deref())?;
                     let target = std::fs::canonicalize(ws_dir.join(&clean_rel))
-                        .map_err(|e| format!("Không tìm thấy file: {e}"))?;
+                        .map_err(|e| format!("File not found: {e}"))?;
                     if !target.starts_with(&ws_dir) {
-                        return Err("File nằm ngoài thư mục workspace.".to_string());
+                        return Err("File is outside the workspace directory.".to_string());
                     }
                     if fs.is_sensitive_path(&target) {
-                        return Err("Không cho phép mở tệp nhạy cảm.".to_string());
+                        return Err("Opening sensitive files is not allowed.".to_string());
                     }
                     if !target.is_file() {
-                        return Err("Đường dẫn đích không phải tệp thường.".to_string());
+                        return Err("Target path is not a regular file.".to_string());
                     }
                     server
                         .editors_manager()
                         .open(&editor_id, &target, false, line)
-                        .map(|info| format!("Đã mở {} trong {}.", clean_rel, info.name))
+                        .map(|info| format!("Opened {} in {}.", clean_rel, info.name))
                         .map_err(|e| e.to_string())
                 })
                 .await;
@@ -988,7 +986,7 @@ impl AgentDeskView {
                     server
                         .editors_manager()
                         .open_folder(&dir)
-                        .map(|()| "Đã mở thư mục trong Finder.".to_string())
+                        .map(|()| "Opened folder in Finder.".to_string())
                         .map_err(|e| e.to_string())
                 })
                 .await;
@@ -1008,10 +1006,10 @@ impl AgentDeskView {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let pm = &self.state.project_manager;
         let tabs = [
-            (ProjectManagerTab::ImportLocal, "Import có sẵn"),
-            (ProjectManagerTab::CreateLocal, "Tạo mới"),
+            (ProjectManagerTab::ImportLocal, "Import Local"),
+            (ProjectManagerTab::CreateLocal, "Create New"),
             (ProjectManagerTab::CloneGit, "Clone Git"),
-            (ProjectManagerTab::ManageAndEditors, "Quản lý & Editors"),
+            (ProjectManagerTab::ManageAndEditors, "Manage & Editors"),
         ];
 
         let mut tab_bar = div().flex().items_center().gap(px(6.0));
@@ -1141,7 +1139,7 @@ impl AgentDeskView {
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .child("Quản lý Dự án & Editors"),
+                            .child("Projects & Editors"),
                     )
                     .child(
                         div()
@@ -1157,7 +1155,7 @@ impl AgentDeskView {
                             .on_click(cx.listener(|this, _event, window, cx| {
                                 this.close_active_modal(window, cx);
                             }))
-                            .child("Đóng"),
+                            .child("Close"),
                     ),
             )
             .child(tab_bar)
@@ -1196,7 +1194,7 @@ impl AgentDeskView {
                     } else {
                         p.text_muted
                     })
-                    .child("↑ Lên"),
+                    .child("↑ Up"),
             )
             .child(
                 div()
@@ -1207,7 +1205,7 @@ impl AgentDeskView {
                     .text_xs()
                     .text_color(p.text_muted)
                     .child(if current.is_empty() {
-                        "Đang tải...".to_string()
+                        "Loading...".to_string()
                     } else {
                         current.clone()
                     }),
@@ -1228,7 +1226,7 @@ impl AgentDeskView {
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.handle_import_local_project(import_cur.clone(), cx);
                     }))
-                    .child("Import thư mục này"),
+                    .child("Import This Folder"),
             );
         }
         wrap = wrap.child(bar);
@@ -1247,7 +1245,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .text_color(p.text_muted)
-                    .child("Đang duyệt thư mục..."),
+                    .child("Browsing directory..."),
             );
         }
 
@@ -1257,7 +1255,7 @@ impl AgentDeskView {
                     div()
                         .text_xs()
                         .text_color(p.text_muted)
-                        .child("Không có thư mục con nào."),
+                        .child("No subdirectories."),
                 );
             } else {
                 for (idx, entry) in listing.entries.iter().enumerate() {
@@ -1332,11 +1330,7 @@ impl AgentDeskView {
                             } else {
                                 p.btn_primary_ink
                             })
-                            .child(if entry.imported {
-                                "Đã thêm"
-                            } else {
-                                "Import"
-                            }),
+                            .child(if entry.imported { "Added" } else { "Import" }),
                     );
                     wrap = wrap.child(row);
                 }
@@ -1356,13 +1350,18 @@ impl AgentDeskView {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(div().text_xs().text_color(p.text_muted).child("Tên dự án"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child("Project Name"),
+            )
             .child(self.pm_create_name_input.clone())
             .child(
                 div()
                     .text_xs()
                     .text_color(p.text_muted)
-                    .child("Thư mục cha"),
+                    .child("Parent Directory"),
             )
             .child(self.pm_create_parent_input.clone())
             .when(!preview.is_empty(), |el| {
@@ -1371,7 +1370,7 @@ impl AgentDeskView {
                         .font_family("Menlo")
                         .text_xs()
                         .text_color(p.text_muted)
-                        .child(format!("Đích: {preview}")),
+                        .child(format!("Destination: {preview}")),
                 )
             })
             .child(
@@ -1392,9 +1391,9 @@ impl AgentDeskView {
                         cx.notify();
                     }))
                     .child(if init_git {
-                        "☑ Khởi tạo Git repository (git init)"
+                        "☑ Initialize Git repository (git init)"
                     } else {
-                        "☐ Khởi tạo Git repository (git init)"
+                        "☐ Initialize Git repository (git init)"
                     }),
             )
             .child(
@@ -1424,9 +1423,9 @@ impl AgentDeskView {
                             p.text_muted
                         })
                         .child(if pm.busy {
-                            "Đang tạo..."
+                            "Creating..."
                         } else {
-                            "Tạo dự án"
+                            "Create Project"
                         }),
                 ),
             )
@@ -1438,84 +1437,56 @@ impl AgentDeskView {
         let can_submit = pm.can_submit_clone();
         let preview = pm.clone_target_preview();
 
-        let mut wrap = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child("Git URL (HTTPS / SSH)"),
-            )
-            .child(self.pm_clone_url_input.clone())
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child("Thư mục cha"),
-            )
-            .child(self.pm_clone_parent_input.clone())
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child("Tên thư mục (tùy chọn — bỏ trống tự suy từ repo)"),
-            )
-            .child(self.pm_clone_folder_input.clone())
-            .when(!preview.is_empty(), |el| {
-                el.child(
+        let mut wrap =
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
                     div()
-                        .font_family("Menlo")
                         .text_xs()
                         .text_color(p.text_muted)
-                        .child(format!("Đích: {preview}")),
+                        .child("Git URL (HTTPS / SSH)"),
                 )
-            })
-            .when(!self.state.gitforge.accounts.is_empty(), |el| {
-                let selected_id = self.state.project_manager.clone_account_id.clone();
-                let mut acc_row = div().flex().flex_wrap().gap(px(6.0)).child(
+                .child(self.pm_clone_url_input.clone())
+                .child(
                     div()
-                        .id("pm-clone-acc-none")
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .border_1()
-                        .border_color(if selected_id.is_none() {
-                            p.focus_ring
-                        } else {
-                            p.border_strong
-                        })
-                        .bg(if selected_id.is_none() {
-                            crate::theme::status_tint_for_hex(0x3b82f6, 0.133, p)
-                        } else {
-                            p.bg_raised
-                        })
                         .text_xs()
-                        .text_color(p.text_secondary)
-                        .cursor_pointer()
-                        .child("Không chọn")
-                        .on_click(cx.listener(|this, _e, _w, cx| {
-                            this.state.project_manager.clone_account_id = None;
-                            cx.notify();
-                        })),
-                );
-                for acc in &self.state.gitforge.accounts {
-                    let aid = acc.id.clone();
-                    let active = selected_id.as_deref() == Some(acc.id.as_str());
-                    acc_row = acc_row.child(
+                        .text_color(p.text_muted)
+                        .child("Parent Directory"),
+                )
+                .child(self.pm_clone_parent_input.clone())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child("Folder name (optional — inferred from repo if empty)"),
+                )
+                .child(self.pm_clone_folder_input.clone())
+                .when(!preview.is_empty(), |el| {
+                    el.child(
                         div()
-                            .id(SharedString::from(format!("pm-clone-acc-{}", acc.id)))
+                            .font_family("Menlo")
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(format!("Destination: {preview}")),
+                    )
+                })
+                .when(!self.state.gitforge.accounts.is_empty(), |el| {
+                    let selected_id = self.state.project_manager.clone_account_id.clone();
+                    let mut acc_row = div().flex().flex_wrap().gap(px(6.0)).child(
+                        div()
+                            .id("pm-clone-acc-none")
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded(px(5.0))
                             .border_1()
-                            .border_color(if active {
+                            .border_color(if selected_id.is_none() {
                                 p.focus_ring
                             } else {
                                 p.border_strong
                             })
-                            .bg(if active {
+                            .bg(if selected_id.is_none() {
                                 crate::theme::status_tint_for_hex(0x3b82f6, 0.133, p)
                             } else {
                                 p.bg_raised
@@ -1523,61 +1494,87 @@ impl AgentDeskView {
                             .text_xs()
                             .text_color(p.text_secondary)
                             .cursor_pointer()
-                            .child(format!("{} · {}", acc.provider.display_name(), acc.label))
-                            .on_click(cx.listener(move |this, _e, _w, cx| {
-                                this.state.project_manager.clone_account_id = Some(aid.clone());
+                            .child("None")
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                this.state.project_manager.clone_account_id = None;
                                 cx.notify();
                             })),
                     );
-                }
-                el.child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .child("Tài khoản Git đã lưu (tự dùng PAT phía máy chủ)"),
-                )
-                .child(acc_row)
-            })
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child("Access Token / PAT dùng 1 lần (chỉ lưu trong RAM, không ghi đĩa)"),
-            )
-            .child(self.pm_clone_token_input.clone())
-            .child(
-                div().flex().child(
-                    div()
-                        .id("pm-clone-submit-btn")
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .bg(if can_submit {
-                            p.btn_primary_bg
-                        } else {
-                            p.bg_hover
-                        })
-                        .when(can_submit, |el| {
-                            el.hover(|s| s.bg(p.btn_primary_hover))
+                    for acc in &self.state.gitforge.accounts {
+                        let aid = acc.id.clone();
+                        let active = selected_id.as_deref() == Some(acc.id.as_str());
+                        acc_row = acc_row.child(
+                            div()
+                                .id(SharedString::from(format!("pm-clone-acc-{}", acc.id)))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(if active {
+                                    p.focus_ring
+                                } else {
+                                    p.border_strong
+                                })
+                                .bg(if active {
+                                    crate::theme::status_tint_for_hex(0x3b82f6, 0.133, p)
+                                } else {
+                                    p.bg_raised
+                                })
+                                .text_xs()
+                                .text_color(p.text_secondary)
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.handle_start_clone_project(cx);
-                                }))
-                        })
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if can_submit {
-                            p.btn_primary_ink
-                        } else {
-                            p.text_muted
-                        })
-                        .child(if pm.busy {
-                            "Đang bắt đầu..."
-                        } else {
-                            "Bắt đầu Clone"
-                        }),
-                ),
-            );
+                                .child(format!("{} · {}", acc.provider.display_name(), acc.label))
+                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                    this.state.project_manager.clone_account_id = Some(aid.clone());
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child("Saved Git account (uses server-side PAT)"),
+                    )
+                    .child(acc_row)
+                })
+                .child(div().text_xs().text_color(p.text_muted).child(
+                    "One-time Access Token / PAT (kept in memory only, never written to disk)",
+                ))
+                .child(self.pm_clone_token_input.clone())
+                .child(
+                    div().flex().child(
+                        div()
+                            .id("pm-clone-submit-btn")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(if can_submit {
+                                p.btn_primary_bg
+                            } else {
+                                p.bg_hover
+                            })
+                            .when(can_submit, |el| {
+                                el.hover(|s| s.bg(p.btn_primary_hover))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.handle_start_clone_project(cx);
+                                    }))
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if can_submit {
+                                p.btn_primary_ink
+                            } else {
+                                p.text_muted
+                            })
+                            .child(if pm.busy {
+                                "Starting..."
+                            } else {
+                                "Start Clone"
+                            }),
+                    ),
+                );
 
         if !self.state.project_clone_jobs.is_empty() {
             let mut jobs_box = div().mt(px(6.0)).flex().flex_col().gap(px(5.0)).child(
@@ -1585,13 +1582,13 @@ impl AgentDeskView {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_secondary)
-                    .child("Trạng thái clone"),
+                    .child("Clone Status"),
             );
             for job in &self.state.project_clone_jobs {
                 let (st_text, st_color) = match job.status {
-                    ProjectCloneStatus::Cloning => ("Đang clone...", 0x93c5fd),
-                    ProjectCloneStatus::Done => ("Hoàn tất", 0x86efac),
-                    ProjectCloneStatus::Failed => ("Lỗi", 0xf87171),
+                    ProjectCloneStatus::Cloning => ("Cloning...", 0x93c5fd),
+                    ProjectCloneStatus::Done => ("Done", 0x86efac),
+                    ProjectCloneStatus::Failed => ("Error", 0xf87171),
                 };
                 jobs_box = jobs_box.child(
                     div()
@@ -1668,7 +1665,7 @@ impl AgentDeskView {
                     div()
                         .text_xs()
                         .text_color(p.text_muted)
-                        .child("Thư mục workspace mặc định"),
+                        .child("Default Workspace Directory"),
                 )
                 .child(
                     div()
@@ -1690,7 +1687,7 @@ impl AgentDeskView {
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.handle_save_default_workspace_dir(cx);
                                 }))
-                                .child("Lưu"),
+                                .child("Save"),
                         ),
                 ),
         );
@@ -1728,7 +1725,7 @@ impl AgentDeskView {
                         this.handle_set_default_editor(ed_id.clone(), cx);
                     }))
                     .child(if is_def {
-                        format!("{} (mặc định)", ed.name)
+                        format!("{} (default)", ed.name)
                     } else {
                         ed.name.clone()
                     }),
@@ -1748,7 +1745,7 @@ impl AgentDeskView {
                             div()
                                 .text_xs()
                                 .text_color(p.text_muted)
-                                .child(format!("Editors cài trên máy ({})", editors.editors.len())),
+                                .child(format!("Installed Editors ({})", editors.editors.len())),
                         )
                         .child(
                             div()
@@ -1764,14 +1761,14 @@ impl AgentDeskView {
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.handle_refresh_editors(cx);
                                 }))
-                                .child("↻ Quét lại"),
+                                .child("↻ Rescan"),
                         ),
                 )
                 .child(if editors.editors.is_empty() {
                     div()
                         .text_xs()
                         .text_color(p.text_muted)
-                        .child("Chưa phát hiện editor nào được hỗ trợ.")
+                        .child("No supported editors detected.")
                 } else {
                     ed_row
                 }),
@@ -1782,7 +1779,7 @@ impl AgentDeskView {
             div()
                 .text_xs()
                 .text_color(p.text_muted)
-                .child(format!("Dự án ({})", self.state.snapshot.projects.len())),
+                .child(format!("Projects ({})", self.state.snapshot.projects.len())),
         );
         if pm.confirm_clean_idle {
             header = header.child(
@@ -1803,7 +1800,7 @@ impl AgentDeskView {
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.handle_clean_idle_projects(cx);
                             }))
-                            .child("Xác nhận dọn"),
+                            .child("Confirm Cleanup"),
                     )
                     .child(
                         div()
@@ -1819,7 +1816,7 @@ impl AgentDeskView {
                                 this.state.project_manager.confirm_clean_idle = false;
                                 cx.notify();
                             }))
-                            .child("Hủy"),
+                            .child("Cancel"),
                     ),
             );
         } else {
@@ -1838,7 +1835,7 @@ impl AgentDeskView {
                         this.state.project_manager.confirm_clean_idle = true;
                         cx.notify();
                     }))
-                    .child("Dọn dự án nhàn rỗi"),
+                    .child("Clean Up Idle"),
             );
         }
 
@@ -1908,7 +1905,7 @@ impl AgentDeskView {
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.handle_unregister_project(pid.clone(), cx);
                         }))
-                        .child("Gỡ"),
+                        .child("Unregister"),
                 );
             }
             if is_confirming {
@@ -1928,7 +1925,7 @@ impl AgentDeskView {
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 this.handle_hide_project(hn.clone(), hp.clone(), cx);
                             }))
-                            .child("Ẩn ngay"),
+                            .child("Confirm Hide"),
                     )
                     .child(
                         div()
@@ -1944,7 +1941,7 @@ impl AgentDeskView {
                                 this.state.project_manager.confirm_hide_project = None;
                                 cx.notify();
                             }))
-                            .child("Hủy"),
+                            .child("Cancel"),
                     );
             } else {
                 let target = ProjectDeleteTarget {
@@ -1967,7 +1964,7 @@ impl AgentDeskView {
                             this.state.project_manager.confirm_hide_project = Some(target.clone());
                             cx.notify();
                         }))
-                        .child("Ẩn"),
+                        .child("Hide"),
                 );
             }
 
@@ -2022,7 +2019,7 @@ impl AgentDeskView {
         if !self.state.hidden_projects.is_empty() {
             let mut hidden_box = div().flex().flex_col().gap(px(5.0)).child(
                 div().text_xs().text_color(p.text_muted).child(format!(
-                    "Dự án đã ẩn ({})",
+                    "Hidden Projects ({})",
                     self.state.hidden_projects.len()
                 )),
             );
@@ -2064,7 +2061,7 @@ impl AgentDeskView {
                                 .on_click(cx.listener(move |this, _event, _window, cx| {
                                     this.handle_unhide_project(restore_key.clone(), cx);
                                 }))
-                                .child("Hiện lại"),
+                                .child("Restore"),
                         ),
                 );
             }

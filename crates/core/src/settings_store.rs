@@ -70,7 +70,7 @@ impl RemoteServerSettings {
     /// Validates and normalizes port, access token, machine name, and allowed roots.
     pub fn validate_and_normalize(&self, home_dir: &Path) -> Result<Self, String> {
         if self.port == 0 {
-            return Err("Cổng server phải nằm trong khoảng 1..=65535.".to_string());
+            return Err("Server port must be between 1 and 65535.".to_string());
         }
 
         let access_token = match self.access_token.as_deref().map(str::trim) {
@@ -78,7 +78,7 @@ impl RemoteServerSettings {
             Some(tok) => {
                 if tok.contains(['\r', '\n', ';', '\0']) {
                     return Err(
-                        "Mã PIN / token không được chứa ký tự xuống dòng, ';', hoặc ký tự rỗng."
+                        "PIN / token must not contain newlines, ';', or NUL characters."
                             .to_string(),
                     );
                 }
@@ -88,10 +88,12 @@ impl RemoteServerSettings {
 
         let node_name = self.node_name.trim().to_string();
         if node_name.contains('\0') {
-            return Err("Tên máy không được chứa ký tự rỗng.".to_string());
+            return Err("Node name must not contain NUL characters.".to_string());
         }
         if node_name.chars().count() > MAX_NODE_NAME_CHARS {
-            return Err(format!("Tên máy tối đa {MAX_NODE_NAME_CHARS} ký tự."));
+            return Err(format!(
+                "Node name must be at most {MAX_NODE_NAME_CHARS} characters."
+            ));
         }
 
         let mut seen = HashSet::new();
@@ -102,7 +104,7 @@ impl RemoteServerSettings {
                 continue;
             }
             if trimmed.contains('\0') {
-                return Err("Đường dẫn workspace không được chứa ký tự rỗng.".to_string());
+                return Err("Workspace path must not contain NUL characters.".to_string());
             }
             let expanded = expand_tilde_path(trimmed, home_dir);
             if seen.insert(expanded.clone()) {

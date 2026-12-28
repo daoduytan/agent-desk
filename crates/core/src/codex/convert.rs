@@ -159,7 +159,7 @@ fn format_codex_tool_item(
                 .filter(|&code| code != 0)
                 .map(|code| format!(" (exit {code})"))
                 .unwrap_or_default();
-            let text = format!("Đang chạy lệnh: {command}");
+            let text = format!("Running command: {command}");
             let title = format!("run_command: {command}{exit_suffix}");
             let args = serde_json::to_string(&json!({ "command": command })).unwrap_or_default();
             Some((text, "run_command".to_string(), title, args))
@@ -177,11 +177,11 @@ fn format_codex_tool_item(
                 })
                 .unwrap_or_default();
             let (text, title) = if paths.is_empty() {
-                ("Đang sửa tệp".to_string(), "file_change".to_string())
+                ("Editing file".to_string(), "file_change".to_string())
             } else {
                 let joined = paths.join(", ");
                 (
-                    format!("Đang sửa tệp: {joined}"),
+                    format!("Editing files: {joined}"),
                     format!("file_change: {joined}"),
                 )
             };
@@ -209,7 +209,7 @@ fn format_codex_tool_item(
                 (true, false) => tool.to_string(),
                 (false, false) => format!("{server}.{tool}"),
             };
-            let text = format!("Đang gọi {tool_name}");
+            let text = format!("Calling {tool_name}");
             let args = item
                 .get("arguments")
                 .filter(|v| !v.is_null())
@@ -226,13 +226,13 @@ fn format_codex_tool_item(
             if query.is_empty() {
                 return None;
             }
-            let text = format!("Tìm web: {query}");
+            let text = format!("Web search: {query}");
             let title = format!("web_search: {query}");
             let args = serde_json::to_string(&json!({ "query": query })).unwrap_or_default();
             Some((text, "web_search".to_string(), title, args))
         }
         "plan" => Some((
-            "Đang lập kế hoạch".to_string(),
+            "Planning".to_string(),
             "plan".to_string(),
             "plan".to_string(),
             String::new(),
@@ -539,7 +539,7 @@ pub fn parse_approval_request(
             let summary = command
                 .clone()
                 .or_else(|| reason.clone())
-                .unwrap_or_else(|| "Cho phép chạy lệnh".to_string());
+                .unwrap_or_else(|| "Allow command execution".to_string());
             (
                 "run_command".to_string(),
                 summary,
@@ -555,7 +555,7 @@ pub fn parse_approval_request(
             let summary = reason
                 .clone()
                 .or_else(|| grant_root.clone())
-                .unwrap_or_else(|| "Cho phép chỉnh sửa tệp".to_string());
+                .unwrap_or_else(|| "Allow file edits".to_string());
             (
                 "file_change".to_string(),
                 summary,
@@ -575,7 +575,7 @@ pub fn parse_approval_request(
                 .unwrap_or_else(|| json!({}));
             let summary = reason
                 .clone()
-                .unwrap_or_else(|| "Cấp quyền bổ sung".to_string());
+                .unwrap_or_else(|| "Grant additional permissions".to_string());
             (
                 "request_permissions".to_string(),
                 summary,
@@ -865,7 +865,7 @@ mod tests {
                 text,
                 ..
             } => {
-                assert_eq!(text, "Đang chạy lệnh: cargo test");
+                assert_eq!(text, "Running command: cargo test");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -884,7 +884,7 @@ mod tests {
                 text,
                 ..
             } => {
-                assert_eq!(text, "Đang sửa tệp: src/a.rs, src/b.rs");
+                assert_eq!(text, "Editing files: src/a.rs, src/b.rs");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -896,7 +896,7 @@ mod tests {
         )
         .expect("mcp update");
         match mcp {
-            AcpEvent::Update { text, .. } => assert_eq!(text, "Đang gọi fs.read"),
+            AcpEvent::Update { text, .. } => assert_eq!(text, "Calling fs.read"),
             other => panic!("unexpected {other:?}"),
         }
 
@@ -907,7 +907,7 @@ mod tests {
         )
         .expect("web search update");
         match search {
-            AcpEvent::Update { text, .. } => assert_eq!(text, "Tìm web: rust 2024"),
+            AcpEvent::Update { text, .. } => assert_eq!(text, "Web search: rust 2024"),
             other => panic!("unexpected {other:?}"),
         }
 
@@ -948,7 +948,7 @@ mod tests {
                 tool: Some(tool),
                 ..
             } => {
-                assert_eq!(text, "Đang chạy lệnh: cargo test");
+                assert_eq!(text, "Running command: cargo test");
                 assert_eq!(tool.tool_call_id, "cmd-1");
                 assert_eq!(tool.tool_name, "run_command");
                 assert_eq!(tool.title, "run_command: cargo test");
@@ -1238,7 +1238,7 @@ mod tests {
         )
         .expect("permissions approval");
         assert_eq!(perms.info.tool_name, "request_permissions");
-        assert_eq!(perms.info.summary, "Cấp quyền bổ sung");
+        assert_eq!(perms.info.summary, "Grant additional permissions");
         assert_eq!(perms.raw_permissions, json!({ "network": true }));
         assert_eq!(perms.kind, ApprovalKind::Permissions);
 

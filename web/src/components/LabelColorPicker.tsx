@@ -22,7 +22,7 @@ export function LabelColorPicker({
     <div
       className="color-picker-row"
       role="group"
-      aria-label="Chọn màu nhãn"
+      aria-label="Choose label color"
     >
       {allowAuto && (
         <button
@@ -34,7 +34,7 @@ export function LabelColorPicker({
           aria-pressed={value === null}
           onClick={() => onChange(null)}
         >
-          Tự động
+          Auto
         </button>
       )}
       {LABEL_COLORS.map((color) => {
@@ -46,7 +46,7 @@ export function LabelColorPicker({
             className={`color-swatch-btn ${getLabelColorClass(color)} ${
               picked ? "color-swatch-btn--active" : ""
             }`}
-            aria-label={`Màu ${LABEL_COLOR_NAMES[color]}`}
+            aria-label={`Color ${LABEL_COLOR_NAMES[color]}`}
             aria-pressed={picked}
             disabled={disabled}
             onClick={() => onChange(color)}

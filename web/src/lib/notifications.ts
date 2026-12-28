@@ -81,7 +81,7 @@ export function toastFromVoiceEvent(
     const title = subLabel ? `${baseTitle} · ${subLabel}` : baseTitle;
     const message =
       stripMarkdownPreview(matchedPerm?.summary ?? "", 160) ||
-      "Đang chờ bạn duyệt hoặc từ chối lệnh.";
+      "Waiting for you to approve or reject a command.";
     return {
       id: `toast-${event.dedupeKey}`,
       kind: "warn",
@@ -96,7 +96,7 @@ export function toastFromVoiceEvent(
   if (event.kind === "error") {
     const message =
       stripMarkdownPreview(event.summary || session?.summary || "", 160) ||
-      "Phiên làm việc gặp lỗi trong quá trình xử lý.";
+      "Session encountered an error while processing.";
     return {
       id: `toast-${event.dedupeKey}`,
       kind: "error",
@@ -114,7 +114,7 @@ export function toastFromVoiceEvent(
     session?.summary?.trim() ||
     "";
   const message =
-    stripMarkdownPreview(rawBody, 160) || "Phiên làm việc đã trả lời xong.";
+    stripMarkdownPreview(rawBody, 160) || "Session has finished responding.";
 
   return {
     id: `toast-${event.dedupeKey}`,

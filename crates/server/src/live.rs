@@ -645,7 +645,7 @@ fn title_from_prompt(prompt: &str) -> String {
         .find(|line| !line.is_empty())
         .unwrap_or("");
     if first_line.is_empty() {
-        return "Phiên mới".to_string();
+        return "New session".to_string();
     }
     let mut chars = first_line.chars();
     let mut out: String = chars.by_ref().take(SYNTHETIC_TITLE_MAX_CHARS).collect();
@@ -660,7 +660,7 @@ fn title_from_prompt(prompt: &str) -> String {
 /// name is used (`name (+N)` for multiple).
 fn title_from_prompt_or_attachments(prompt: &str, attachments: &[PromptAttachment]) -> String {
     let from_prompt = title_from_prompt(prompt);
-    if from_prompt != "Phiên mới" || attachments.is_empty() {
+    if from_prompt != "New session" || attachments.is_empty() {
         return from_prompt;
     }
     let first_name = attachments
@@ -782,7 +782,7 @@ mod tests {
             1_050,
         );
         let blank_synth = live.synthetic_sessions.get("s-blank").unwrap();
-        assert_eq!(blank_synth.title, "Phiên mới");
+        assert_eq!(blank_synth.title, "New session");
         assert_eq!(blank_synth.project_name, "CustomName");
 
         // 2. Streaming updates preserve whitespace & newlines verbatim and non-text updates only bump updated_at_ms.

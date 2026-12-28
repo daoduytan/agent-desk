@@ -261,7 +261,7 @@ function branchPreviewSnippet(msg: ChatMessage): string {
     msg.content.trim() ||
     (msg.toolName.trim() ? `Tool: ${msg.toolName.trim()}` : "") ||
     msg.thinking.trim() ||
-    (msg.role === "user" ? "Tin nhắn người dùng" : "Phản hồi agent");
+    (msg.role === "user" ? "User message" : "Agent response");
   const collapsed = raw.replace(/\s+/g, " ").trim();
   const chars = Array.from(collapsed);
   if (chars.length <= 120) return collapsed;
@@ -296,7 +296,7 @@ function MsgAttachmentThumb({
       className="msg-attachment-thumb"
       onClick={() => onPreview({ src, name })}
       title={name}
-      aria-label={`Xem trước ${name}`}
+      aria-label={`Preview ${name}`}
     >
       <img
         src={src}
@@ -325,7 +325,7 @@ function MessageAttachments({
   return (
     <div className="msg-attachments">
       {attachments.map((att, idx) => {
-        const name = att.name || att.relPath || "tệp đính kèm";
+        const name = att.name || att.relPath || "attachment";
         const url = buildAttachmentContentUrl(att, { sessionId, workspacePath });
         const key = `${att.id || att.kind}-${att.relPath || att.name}-${idx}`;
         if (att.isImage && url) {
@@ -428,10 +428,10 @@ function SubagentItemRow({
           type="button"
           className="btn btn--danger subagent-stop-btn"
           disabled={isStopping}
-          aria-label={`Dừng ${displayName}`}
+          aria-label={`Stop ${displayName}`}
           onClick={() => onStopSubagent(sub.id)}
         >
-          {isStopping ? "..." : "■ Dừng"}
+          {isStopping ? "..." : "■ Stop"}
         </button>
       )}
     </div>
@@ -495,7 +495,7 @@ function InlineSubagentGroup({
                 : "subagents-count-pill--run"
             }`}
           >
-            {activeCount} đang chạy
+            {activeCount} running
           </span>
         )}
       </div>
@@ -556,7 +556,7 @@ function SubagentsCard({
     return (
       <section
         className="subagents-card subagents-card--collapsed"
-        aria-label="Danh sách subagent đã hoàn tất"
+        aria-label="Completed subagents"
       >
         <button
           type="button"
@@ -565,10 +565,10 @@ function SubagentsCard({
           onClick={onToggleIdleExpanded}
         >
           <span className="subagents-fold-title">
-            Subagents · {finished.length} đã xong {idleExpanded ? "▾" : "▸"}
+            Subagents · {finished.length} completed {idleExpanded ? "▾" : "▸"}
           </span>
           <span className="subagents-fold-hint">
-            {idleExpanded ? "Thu gọn" : "Mở xem"}
+            {idleExpanded ? "Collapse" : "Expand"}
           </span>
         </button>
 
@@ -584,8 +584,8 @@ function SubagentsCard({
       Boolean(sub.hasPendingPermission) || sub.status === "waiting_permission"
   );
   const headingText = session.waitingSubagents
-    ? "Đang chờ subagent"
-    : "Subagents đang chạy";
+    ? "Waiting for subagents"
+    : "Running subagents";
 
   return (
     <section
@@ -611,7 +611,7 @@ function SubagentsCard({
               : "subagents-count-pill--run"
           }`}
         >
-          {active.length} đang chạy
+          {active.length} running
         </span>
       </div>
 
@@ -626,7 +626,7 @@ function SubagentsCard({
             onClick={onToggleFinishedExpanded}
           >
             <span>
-              Đã hoàn tất ({finished.length}) {finishedExpanded ? "▾" : "▸"}
+              Completed ({finished.length}) {finishedExpanded ? "▾" : "▸"}
             </span>
           </button>
           {finishedExpanded && (
@@ -708,7 +708,7 @@ export function SessionDetail({
         await sendSessionPrompt(session.id, { prompt: trimmed });
         setTab("chat");
       } catch (err) {
-        setLocalError(formatApiError(err, "Không thể gửi review prompt."));
+        setLocalError(formatApiError(err, "Failed to send review prompt."));
       }
     },
     [session.id]
@@ -898,7 +898,7 @@ export function SessionDetail({
     } catch (err) {
       if (gen !== loadGenRef.current) return;
       setLocalError(
-        err instanceof Error ? err.message : "Không thể tải lịch sử tin nhắn."
+        err instanceof Error ? err.message : "Failed to load message history."
       );
     } finally {
       if (gen === loadGenRef.current) {
@@ -1200,11 +1200,11 @@ export function SessionDetail({
     const trimmedPrompt = branchPrompt.trim();
     const readyBranchAttachments = branchAtt.readyAttachments;
     if (!trimmedPrompt && readyBranchAttachments.length === 0) {
-      setBranchError("Vui lòng nhập yêu cầu hoặc đính kèm tệp cho nhánh mới.");
+      setBranchError("Please enter a prompt or attach a file for the new branch.");
       return;
     }
     if (branchAttItems.some((i) => i.status !== "ready")) {
-      setBranchError("Vui lòng đợi tải lên xong hoặc xóa các tệp bị lỗi.");
+      setBranchError("Please wait for uploads to finish or remove failed files.");
       return;
     }
 
@@ -1233,7 +1233,7 @@ export function SessionDetail({
     } catch (err) {
       setBranchSubmitting(false);
       onMarkBranchSubmitting(false);
-      setBranchError(formatApiError(err, "Không thể rẽ nhánh hội thoại."));
+      setBranchError(formatApiError(err, "Failed to branch conversation."));
     }
   };
 
@@ -1266,7 +1266,7 @@ export function SessionDetail({
       onSessionPatched(updated);
       await onMetadataUpdated();
     } catch (err) {
-      const msg = formatApiError(err, "Không thể cập nhật trạng thái ghim.");
+      const msg = formatApiError(err, "Failed to update pin state.");
       if (fromSheet) {
         setActionError(msg);
       } else {
@@ -1283,7 +1283,7 @@ export function SessionDetail({
     const trimmed = nextTitle.trim();
     if (countUnicodeChars(trimmed) > MAX_SESSION_TITLE_CHARS) {
       setActionError(
-        `Tiêu đề phiên tối đa ${MAX_SESSION_TITLE_CHARS} ký tự.`
+        `Session title must be at most ${MAX_SESSION_TITLE_CHARS} characters.`
       );
       return;
     }
@@ -1296,12 +1296,12 @@ export function SessionDetail({
       setRenameDraft(updated.title);
       setActionNotice(
         trimmed.length === 0
-          ? "Đã khôi phục tên gốc của phiên."
-          : "Đã lưu tiêu đề phiên."
+          ? "Restored original session title."
+          : "Session title saved."
       );
       await onMetadataUpdated();
     } catch (err) {
-      setActionError(formatApiError(err, "Không thể đổi tên phiên."));
+      setActionError(formatApiError(err, "Failed to rename session."));
     } finally {
       setActionBusy(false);
     }
@@ -1317,7 +1317,7 @@ export function SessionDetail({
       onSessionPatched(updated);
       await onMetadataUpdated();
     } catch (err) {
-      setActionError(formatApiError(err, "Không thể cập nhật tiến độ phiên."));
+      setActionError(formatApiError(err, "Failed to update session lifecycle."));
     } finally {
       setActionBusy(false);
     }
@@ -1333,7 +1333,7 @@ export function SessionDetail({
 
     if (!hasLabel && nextIds.length > MAX_LABELS_PER_SESSION) {
       setActionError(
-        `Mỗi phiên chỉ được gắn tối đa ${MAX_LABELS_PER_SESSION} nhãn.`
+        `Each session can have at most ${MAX_LABELS_PER_SESSION} labels.`
       );
       return;
     }
@@ -1346,7 +1346,7 @@ export function SessionDetail({
       onSessionPatched(updated);
       await onMetadataUpdated();
     } catch (err) {
-      setActionError(formatApiError(err, "Không thể cập nhật nhãn phiên."));
+      setActionError(formatApiError(err, "Failed to update session labels."));
     } finally {
       setActionBusy(false);
     }
@@ -1356,11 +1356,11 @@ export function SessionDetail({
     if (actionBusy) return;
     const trimmed = quickLabelName.trim();
     if (!trimmed) {
-      setActionError("Vui lòng nhập tên nhãn mới.");
+      setActionError("Please enter a name for the new label.");
       return;
     }
     if (countUnicodeChars(trimmed) > MAX_LABEL_NAME_CHARS) {
-      setActionError(`Tên nhãn tối đa ${MAX_LABEL_NAME_CHARS} ký tự.`);
+      setActionError(`Label name must be at most ${MAX_LABEL_NAME_CHARS} characters.`);
       return;
     }
 
@@ -1375,7 +1375,7 @@ export function SessionDetail({
         color: quickLabelColor ?? undefined,
       });
     } catch (err) {
-      setActionError(formatApiError(err, "Không thể tạo nhãn mới."));
+      setActionError(formatApiError(err, "Failed to create label."));
       setActionBusy(false);
       return;
     }
@@ -1395,16 +1395,16 @@ export function SessionDetail({
           created.id,
         ]);
         onSessionPatched(updated);
-        setActionNotice(`Đã tạo và gắn nhãn "${created.name}".`);
+        setActionNotice(`Created and applied label "${created.name}".`);
       } else {
         setActionNotice(
-          `Đã tạo nhãn "${created.name}" (phiên đã đủ ${MAX_LABELS_PER_SESSION} nhãn nên chưa gắn thêm).`
+          `Created label "${created.name}" (session already has ${MAX_LABELS_PER_SESSION} labels).`
         );
       }
     } catch (err) {
-      const reason = formatApiError(err, "Không thể tự động gắn vào phiên.");
+      const reason = formatApiError(err, "Could not auto-apply label to session.");
       setActionError(
-        `Đã tạo nhãn "${created.name}", nhưng chưa thể gắn vào phiên: ${reason}`
+        `Created label "${created.name}", but could not apply it to the session: ${reason}`
       );
     } finally {
       try {
@@ -1426,10 +1426,10 @@ export function SessionDetail({
         workspacePath: proj.path,
       });
       onSessionPatched(updated);
-      setActionNotice(`Đã chuyển phiên sang dự án "${updated.projectName}".`);
+      setActionNotice(`Moved session to project "${updated.projectName}".`);
       await onMetadataUpdated();
     } catch (err) {
-      setActionError(formatApiError(err, "Không thể chuyển dự án cho phiên."));
+      setActionError(formatApiError(err, "Failed to move session to project."));
     } finally {
       setActionBusy(false);
     }
@@ -1444,16 +1444,16 @@ export function SessionDetail({
       const updated = await setSessionGroup(session.id, groupId);
       onSessionPatched(updated);
       if (!groupId) {
-        setActionNotice("Đã gỡ phiên khỏi nhóm.");
+        setActionNotice("Removed session from group.");
       } else {
         const picked = groups.find((g) => g.id === groupId);
         setActionNotice(
-          picked ? `Đã gắn vào nhóm "${picked.name}".` : "Đã cập nhật nhóm phiên."
+          picked ? `Added to group "${picked.name}".` : "Updated session group."
         );
       }
       await onMetadataUpdated();
     } catch (err) {
-      setActionError(formatApiError(err, "Không thể cập nhật nhóm phiên."));
+      setActionError(formatApiError(err, "Failed to update session group."));
     } finally {
       setActionBusy(false);
     }
@@ -1470,18 +1470,18 @@ export function SessionDetail({
       setParentPickerOpen(false);
       setParentSearch("");
       if (!parentSessionId) {
-        setActionNotice("Đã tách phiên thành phiên độc lập.");
+        setActionNotice("Detached as standalone session.");
       } else {
         const pickedParent = sessionsById.get(parentSessionId);
         setActionNotice(
           pickedParent
-            ? `Đã gắn làm phiên con của "${sessionDisplayTitle(pickedParent)}".`
-            : "Đã gắn phiên cha."
+            ? `Linked as sub-session of "${sessionDisplayTitle(pickedParent)}".`
+            : "Linked to parent session."
         );
       }
       await onMetadataUpdated();
     } catch (err) {
-      setActionError(formatApiError(err, "Không thể cập nhật phiên cha."));
+      setActionError(formatApiError(err, "Failed to update parent session."));
     } finally {
       setActionBusy(false);
     }
@@ -1497,7 +1497,7 @@ export function SessionDetail({
       setActionsSheetOpen(false);
       await onSessionDeleted(session.id);
     } catch (err) {
-      setActionError(formatApiError(err, "Không thể xóa phiên."));
+      setActionError(formatApiError(err, "Failed to delete session."));
     } finally {
       setActionBusy(false);
     }
@@ -1559,7 +1559,7 @@ export function SessionDetail({
       if (gen !== loadGenRef.current) return;
       loadOlderBlockedByErrorRef.current = true;
       setLocalError(
-        err instanceof Error ? err.message : "Không thể tải tin nhắn cũ."
+        err instanceof Error ? err.message : "Failed to load older messages."
       );
     } finally {
       loadingOlderRef.current = false;
@@ -1649,7 +1649,7 @@ export function SessionDetail({
       if (skillsReqSeqRef.current !== reqSeq) return;
       skillsLoadedWsRef.current = null;
       setSkillsError(
-        err instanceof Error ? err.message : "Không thể tải danh sách skill."
+        err instanceof Error ? err.message : "Failed to load skills."
       );
     } finally {
       if (skillsReqSeqRef.current === reqSeq) {
@@ -2080,7 +2080,7 @@ export function SessionDetail({
     if (submitMode === "attach_conflict") {
       handleAttachDraftChange(null);
       setAttachMenuOpen(false);
-      setLocalError("Phiên đang gắn với một workflow khác.");
+      setLocalError("This session is attached to another workflow.");
       return;
     }
 
@@ -2096,7 +2096,7 @@ export function SessionDetail({
         attachments: composerAtt.readyAttachments,
       });
       if (built.error || !built.input) {
-        setLocalError(built.error ?? "Dữ liệu chuỗi workflow không hợp lệ.");
+        setLocalError(built.error ?? "Invalid workflow chain data.");
         return;
       }
 
@@ -2113,7 +2113,7 @@ export function SessionDetail({
         composerAtt.clearAttachments();
         await onMetadataUpdated();
       } catch (err) {
-        setLocalError(formatApiError(err, "Không thể chạy chuỗi workflow."));
+        setLocalError(formatApiError(err, "Failed to start workflow chain."));
       } finally {
         setSending(false);
       }
@@ -2167,7 +2167,7 @@ export function SessionDetail({
       // Attachments are now bound server-side — clear chips without deleting drafts.
       composerAtt.clearAttachments();
     } catch (err) {
-      setLocalError(formatApiError(err, "Gửi prompt thất bại."));
+      setLocalError(formatApiError(err, "Failed to send prompt."));
     } finally {
       setSending(false);
     }
@@ -2181,7 +2181,7 @@ export function SessionDetail({
       await pauseWorkflowRun(activeWorkflow.id);
       await onMetadataUpdated();
     } catch (err) {
-      setLocalError(formatApiError(err, "Không thể tạm dừng Workflow."));
+      setLocalError(formatApiError(err, "Failed to pause workflow."));
     } finally {
       setWorkflowActionBusy(false);
     }
@@ -2198,7 +2198,7 @@ export function SessionDetail({
       });
       await onMetadataUpdated();
     } catch (err) {
-      setLocalError(formatApiError(err, "Không thể tiếp tục Workflow."));
+      setLocalError(formatApiError(err, "Failed to resume workflow."));
     } finally {
       setWorkflowActionBusy(false);
     }
@@ -2212,7 +2212,7 @@ export function SessionDetail({
       await stopSession(session.id);
       await onMetadataUpdated();
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : "Không thể dừng phiên.");
+      setLocalError(err instanceof Error ? err.message : "Failed to stop session.");
     } finally {
       setStopping(false);
     }
@@ -2231,7 +2231,7 @@ export function SessionDetail({
       await onMetadataUpdated();
     } catch (err) {
       setLocalError(
-        formatApiError(err, "Không thể dừng subagent.")
+        formatApiError(err, "Failed to stop subagent.")
       );
     } finally {
       setStoppingSubagentIds((prev) => {
@@ -2257,7 +2257,7 @@ export function SessionDetail({
       }
     } catch (err) {
       setLocalError(
-        err instanceof Error ? err.message : "Không thể gửi quyết định quyền."
+        err instanceof Error ? err.message : "Failed to send permission decision."
       );
     } finally {
       setDecidingPermIds((prev) => {
@@ -2392,14 +2392,14 @@ export function SessionDetail({
         : null;
 
   const autoApproveLabel = togglingAutoApprove
-    ? "Đang đổi..."
+    ? "Updating..."
     : directSession
-      ? "Tự duyệt: Bật"
+      ? "Auto-approve: On"
       : inheritedSource === "project"
-        ? "Tự duyệt · Dự án"
+        ? "Auto-approve · Project"
         : inheritedSource === "global"
-          ? "Tự duyệt · Toàn cục"
-          : "Tự duyệt: Tắt";
+          ? "Auto-approve · Global"
+          : "Auto-approve: Off";
 
   const handleToggleSessionAutoApprove = async () => {
     if (togglingAutoApprove) return;
@@ -2410,7 +2410,7 @@ export function SessionDetail({
       onAutoApproveUpdated(res.autoApprove);
     } catch (err) {
       setLocalError(
-        err instanceof Error ? err.message : "Không thể cập nhật Tự duyệt."
+        err instanceof Error ? err.message : "Failed to update Auto-approve."
       );
     } finally {
       setTogglingAutoApprove(false);
@@ -2440,7 +2440,7 @@ export function SessionDetail({
     } catch (err) {
       if (skillsReqSeqRef.current !== reqSeq) return;
       setSkillsError(
-        err instanceof Error ? err.message : "Không thể tải danh sách skill."
+        err instanceof Error ? err.message : "Failed to load skills."
       );
     } finally {
       if (skillsReqSeqRef.current === reqSeq) {
@@ -2508,7 +2508,7 @@ export function SessionDetail({
       selectedModel,
       defaultModelId
     );
-    if (!effective) return "Model: Mặc định";
+    if (!effective) return "Model: Default";
     const found = agentModels.find((m) => m.id === effective);
     return found ? found.name : effective;
   }, [
@@ -2534,9 +2534,9 @@ export function SessionDetail({
 
   const disabledHint = useMemo(() => {
     if (!isPromptCapableAgent(session.agentType)) {
-      return `Phiên ${session.agentType} chỉ xem lịch sử — hiện chỉ hỗ trợ gửi prompt cho Antigravity, Cline, Grok Build, Devin, OpenCode và Codex.`;
+      return `${session.agentType} sessions are read-only — prompt sending is currently supported for Antigravity, Cline, Grok Build, Devin, OpenCode, and Codex.`;
     }
-    return "Phiên này không có đường dẫn workspace để gửi prompt.";
+    return "This session has no workspace path to send prompts to.";
   }, [session.agentType]);
 
   const headerStatus: Session["status"] =
@@ -2571,7 +2571,7 @@ export function SessionDetail({
           <button
             type="button"
             className="home-topbar-icon-btn"
-            aria-label="Quay lại danh sách"
+            aria-label="Back to list"
             onClick={onBack}
           >
             <ArrowLeftIcon size={18} />
@@ -2581,7 +2581,7 @@ export function SessionDetail({
             type="button"
             className="detail-title-group detail-title-btn"
             onClick={() => openActionsSheet("overview")}
-            title="Chạm để xem thông tin & thao tác phiên"
+            title="Tap to view session info & actions"
           >
             <span className="detail-title">{headerTitle}</span>
             <span className="detail-subtitle">
@@ -2610,8 +2610,8 @@ export function SessionDetail({
           <button
             type="button"
             className="home-topbar-icon-btn"
-            aria-label="Thao tác phiên"
-            title="Thao tác phiên"
+            aria-label="Session actions"
+            title="Session actions"
             onClick={() => openActionsSheet("overview")}
           >
             <MoreHorizontalIcon size={18} />
@@ -2619,7 +2619,7 @@ export function SessionDetail({
         </div>
 
         <div className="detail-header-tabs-row">
-          <div className="segmented detail-tabs-compact" role="tablist" aria-label="Chế độ xem phiên">
+          <div className="segmented detail-tabs-compact" role="tablist" aria-label="Session view mode">
             <button
               type="button"
               className={`segmented-btn ${
@@ -2672,7 +2672,7 @@ export function SessionDetail({
               disabled={togglingAutoApprove}
               title={
                 !directSession && inheritedSource
-                  ? `${autoApproveLabel} (đang kế thừa — chạm để bật riêng)`
+                  ? `${autoApproveLabel} (inherited — tap to override)`
                   : autoApproveLabel
               }
               onClick={() => void handleToggleSessionAutoApprove()}
@@ -2687,8 +2687,8 @@ export function SessionDetail({
                 voice.voiceSettings.enabled ? " is-active" : ""
               }`}
               aria-pressed={voice.voiceSettings.enabled}
-              aria-label={voice.voiceSettings.enabled ? "Tắt Voice" : "Bật Voice"}
-              title={voice.voiceSettings.enabled ? "Voice: Bật" : "Voice: Tắt"}
+              aria-label={voice.voiceSettings.enabled ? "Disable Voice" : "Enable Voice"}
+              title={voice.voiceSettings.enabled ? "Voice: On" : "Voice: Off"}
               onClick={() => {
                 const next = !voice.voiceSettings.enabled;
                 if (next) voice.unlockAudio();
@@ -2706,8 +2706,8 @@ export function SessionDetail({
               <button
                 type="button"
                 className="detail-quick-icon-btn"
-                aria-label="Cài đặt Voice"
-                title="Cài đặt Voice"
+                aria-label="Voice settings"
+                title="Voice settings"
                 onClick={() => voice.setVoiceSettingsModalOpen(true)}
               >
                 <SettingsIcon size={14} />
@@ -2727,7 +2727,7 @@ export function SessionDetail({
                         sessionId: session.id,
                       }).catch((err) =>
                         setLocalError(
-                          formatApiError(err, "Không thể mở dự án trong editor.")
+                          formatApiError(err, "Failed to open project in editor.")
                         )
                       );
                     }}
@@ -2741,7 +2741,7 @@ export function SessionDetail({
                       void openProjectFolder({ sessionId: session.id }).catch(
                         (err) =>
                           setLocalError(
-                            formatApiError(err, "Không thể mở thư mục dự án.")
+                            formatApiError(err, "Failed to open project folder.")
                           )
                       );
                     }}
@@ -2760,7 +2760,7 @@ export function SessionDetail({
           <button
             type="button"
             className="banner-dismiss"
-            aria-label="Đóng thông báo lỗi"
+            aria-label="Dismiss error"
             onClick={() => {
               setLocalError(null);
               onClearSessionError();
@@ -2777,7 +2777,7 @@ export function SessionDetail({
           <button
             type="button"
             className="banner-dismiss"
-            aria-label="Đóng cảnh báo"
+            aria-label="Dismiss warning"
             onClick={() => setSubagentWarning(null)}
           >
             ×
@@ -2791,7 +2791,7 @@ export function SessionDetail({
             <div
               className={`chat-workflow-bar chat-workflow-bar--${activeWorkflow.status}`}
               role="region"
-              aria-label="Workflow đang gắn"
+              aria-label="Attached workflow"
             >
               <div className="chat-workflow-bar-info">
                 <span className={`wf-pill wf-pill--${activeWorkflow.status}`}>
@@ -2810,7 +2810,7 @@ export function SessionDetail({
                     className="btn btn--subagent btn--sm"
                     onClick={() => onSelectSession(workflowStepSessionId)}
                   >
-                    Mở phiên bước →
+                    Open step session →
                   </button>
                 )}
                 {activeWorkflow.status === "running" && (
@@ -2820,7 +2820,7 @@ export function SessionDetail({
                     disabled={workflowActionBusy}
                     onClick={() => void handlePauseActiveWorkflow()}
                   >
-                    {workflowActionBusy ? "..." : "Tạm dừng"}
+                    {workflowActionBusy ? "..." : "Pause"}
                   </button>
                 )}
                 {(activeWorkflow.status === "paused" ||
@@ -2831,7 +2831,7 @@ export function SessionDetail({
                     disabled={workflowActionBusy}
                     onClick={() => void handleResumeActiveWorkflow()}
                   >
-                    {workflowActionBusy ? "..." : "Tiếp tục"}
+                    {workflowActionBusy ? "..." : "Resume"}
                   </button>
                 )}
                 <button
@@ -2839,7 +2839,7 @@ export function SessionDetail({
                   className="btn btn--sm"
                   onClick={() => onOpenWorkflowRun(activeWorkflow.id)}
                 >
-                  Mở Workflow
+                  Open Workflow
                 </button>
               </div>
             </div>
@@ -2849,10 +2849,10 @@ export function SessionDetail({
             <div
               className="branch-origin-banner"
               role="region"
-              aria-label="Nguồn nhánh"
+              aria-label="Branch source"
             >
               <div className="branch-origin-text">
-                <span className="branch-badge">⑂ Nhánh</span>
+                <span className="branch-badge">⑂ Branch</span>
                 <span className="branch-origin-desc">
                   {formatBranchOriginBanner(session.branchOrigin)}
                 </span>
@@ -2863,7 +2863,7 @@ export function SessionDetail({
                   className="branch-origin-btn"
                   onClick={() => onSelectSession(branchSourceSession.id)}
                 >
-                  Mở nguồn →
+                  Open source →
                 </button>
               )}
             </div>
@@ -2876,7 +2876,7 @@ export function SessionDetail({
                 {loadingOlder ? (
                   <div className="load-more-indicator" role="status" aria-live="polite">
                     <span className="status-spinner status-spinner-run status-spinner--sm" />
-                    <span>Đang tải tin nhắn cũ…</span>
+                    <span>Loading older messages…</span>
                   </div>
                 ) : (
                   <button
@@ -2884,7 +2884,7 @@ export function SessionDetail({
                     className="btn btn--sm load-more-btn"
                     onClick={() => void handleLoadOlder()}
                   >
-                    Tải thêm tin nhắn cũ
+                    Load older messages
                   </button>
                 )}
               </div>
@@ -2892,15 +2892,15 @@ export function SessionDetail({
 
             {loadingMessages && messages.length === 0 && !streamingTurn ? (
               <div className="empty-state">
-                <p className="empty-state-title">Đang tải cuộc hội thoại...</p>
+                <p className="empty-state-title">Loading conversation...</p>
               </div>
             ) : messages.length === 0 &&
               !streamingTurn &&
               (session.subagents?.length ?? 0) === 0 ? (
               <div className="empty-state">
-                <p className="empty-state-title">Chưa có tin nhắn</p>
+                <p className="empty-state-title">No messages yet</p>
                 <p className="empty-state-desc">
-                  Gửi prompt bên dưới để tiếp tục trao đổi với agent.
+                  Send a prompt below to start chatting with the agent.
                 </p>
               </div>
             ) : (
@@ -3018,7 +3018,7 @@ export function SessionDetail({
 
                       {!isUser && msg.thinking.trim().length > 0 && (
                         <CollapsibleBlock
-                          label="💭 Suy nghĩ"
+                          label="💭 Thinking"
                           content={msg.thinking}
                         />
                       )}
@@ -3030,7 +3030,7 @@ export function SessionDetail({
                             prettyToolArgs ||
                             msg.toolArgs ||
                             msg.content.trim() ||
-                            "(không có tham số)"
+                            "(no arguments)"
                           }
                         />
                       )}
@@ -3066,7 +3066,7 @@ export function SessionDetail({
 
                     <div className="msg-meta">
                       {msg.isBranchContext && (
-                        <span className="branch-context-badge">Nhánh cha</span>
+                        <span className="branch-context-badge">Parent branch</span>
                       )}
                       {msg.agentType &&
                         (session.isMultiAgent ||
@@ -3083,9 +3083,9 @@ export function SessionDetail({
                           type="button"
                           className="msg-branch-btn"
                           onClick={() => openBranchSheet(msg)}
-                          aria-label={`Rẽ nhánh từ bước ${msg.stepIndex}`}
+                          aria-label={`Branch from step ${msg.stepIndex}`}
                         >
-                          <span className="msg-branch-pill">⑂ Rẽ nhánh</span>
+                          <span className="msg-branch-pill">⑂ Branch</span>
                         </button>
                       )}
                       {!isUser &&
@@ -3100,8 +3100,8 @@ export function SessionDetail({
                             }`}
                             aria-label={
                               voice.speaking && voice.speakingMessageId === key
-                                ? "Dừng đọc tin nhắn"
-                                : "Đọc tin nhắn"
+                                ? "Stop reading message"
+                                : "Read message"
                             }
                             onClick={() => {
                               if (voice.speaking && voice.speakingMessageId === key) {
@@ -3111,7 +3111,7 @@ export function SessionDetail({
                               }
                             }}
                           >
-                            {voice.speaking && voice.speakingMessageId === key ? "⏹ Dừng" : "🔊 Đọc"}
+                            {voice.speaking && voice.speakingMessageId === key ? "⏹ Stop" : "🔊 Read"}
                           </button>
                         )}
                     </div>
@@ -3284,8 +3284,8 @@ export function SessionDetail({
             ) : workflowLocked && activeWorkflow ? (
               <div className="composer-workflow-lock" role="status">
                 <div className="composer-workflow-lock-text">
-                  Workflow đang chạy bước trên phiên này — hãy Tạm dừng nếu muốn
-                  gửi tin nhắn tay.
+                  A workflow is running a step on this session — pause it to send
+                  a manual message.
                 </div>
                 <div className="composer-workflow-lock-actions">
                   <button
@@ -3294,14 +3294,14 @@ export function SessionDetail({
                     disabled={workflowActionBusy}
                     onClick={() => void handlePauseActiveWorkflow()}
                   >
-                    {workflowActionBusy ? "..." : "⏸ Tạm dừng Workflow"}
+                    {workflowActionBusy ? "..." : "⏸ Pause Workflow"}
                   </button>
                   <button
                     type="button"
                     className="btn btn--sm"
                     onClick={() => onOpenWorkflowRun(activeWorkflow.id)}
                   >
-                    Mở Workflow
+                    Open Workflow
                   </button>
                 </div>
               </div>
@@ -3409,7 +3409,7 @@ export function SessionDetail({
                 {skillModelHint && (
                   <div className="ext-composer-pill">
                     <span>
-                      Model từ <code>/{skillModelHint.skillName}</code>:{" "}
+                      Model from <code>/{skillModelHint.skillName}</code>:{" "}
                       <strong>
                         {extensionAgentLabel(skillModelHint.appliedAgent)}
                         {skillModelHint.appliedModel
@@ -3426,7 +3426,7 @@ export function SessionDetail({
                         setSkillModelHint(null);
                       }}
                     >
-                      Hoàn tác
+                      Undo
                     </button>
                   </div>
                 )}
@@ -3434,7 +3434,7 @@ export function SessionDetail({
                 {activeSubagentMention && (
                   <div className="ext-composer-pill ext-composer-pill--subagent">
                     <span>
-                      Chuyển tới{" "}
+                      Route to{" "}
                       <strong>
                         @{activeSubagentMention.subagent.handle}
                       </strong>{" "}
@@ -3449,7 +3449,7 @@ export function SessionDetail({
                       className="ext-chip-action"
                       onClick={() => setDismissedSubagentPrompt(draft)}
                     >
-                      Gửi dạng text thường
+                      Send as plain text
                     </button>
                   </div>
                 )}
@@ -3459,7 +3459,7 @@ export function SessionDetail({
                     ref={textareaRef}
                     rows={1}
                     className="composer-textarea composer-card-textarea"
-                    placeholder="Nhập yêu cầu cho agent..."
+                    placeholder="Message the agent..."
                     value={draft}
                     onChange={(e) => {
                       const next = e.target.value;
@@ -3483,9 +3483,9 @@ export function SessionDetail({
                             composerMenuOpen || attachDraft !== null ? " is-active" : ""
                           }`}
                           disabled={sending}
-                          aria-label="Thêm vào tin nhắn"
+                          aria-label="Add to message"
                           aria-expanded={composerMenuOpen}
-                          title="Đính kèm tệp, chèn skill (/), gắn workflow"
+                          title="Attach files, insert skill (/), attach workflow"
                           onClick={() => setComposerMenuOpen((prev) => !prev)}
                         >
                           <PlusIcon size={17} />
@@ -3495,7 +3495,7 @@ export function SessionDetail({
                           <div
                             className="composer-plus-popover"
                             role="menu"
-                            aria-label="Thao tác đính kèm"
+                            aria-label="Attachment actions"
                           >
                             <button
                               type="button"
@@ -3511,13 +3511,13 @@ export function SessionDetail({
                               <span className="composer-plus-item-text">
                                 <span className="composer-plus-item-title">
                                   {!targetSupportsImages
-                                    ? "Đính kèm tệp văn bản"
-                                    : "Đính kèm ảnh / tệp"}
+                                    ? "Attach text file"
+                                    : "Attach image / file"}
                                 </span>
                                 <span className="composer-plus-item-desc">
                                   {!targetSupportsImages
-                                    ? "Cline chỉ hỗ trợ tệp văn bản"
-                                    : "Tải ảnh, mã nguồn hoặc log"}
+                                    ? "Cline only supports text files"
+                                    : "Upload images, source code, or logs"}
                                 </span>
                               </span>
                             </button>
@@ -3535,10 +3535,10 @@ export function SessionDetail({
                               <FileTextIcon size={16} />
                               <span className="composer-plus-item-text">
                                 <span className="composer-plus-item-title">
-                                  Tham chiếu tệp (@)
+                                  Reference file (@)
                                 </span>
                                 <span className="composer-plus-item-desc">
-                                  Tìm và gắn tệp trong workspace
+                                  Search and attach a workspace file
                                 </span>
                               </span>
                             </button>
@@ -3555,10 +3555,10 @@ export function SessionDetail({
                               <CommandIcon size={16} />
                               <span className="composer-plus-item-text">
                                 <span className="composer-plus-item-title">
-                                  Chèn Skill (/)
+                                  Insert Skill (/)
                                 </span>
                                 <span className="composer-plus-item-desc">
-                                  Gọi nhanh skill hoặc lệnh slash
+                                  Quickly invoke a skill or slash command
                                 </span>
                               </span>
                             </button>
@@ -3588,13 +3588,13 @@ export function SessionDetail({
                               <span className="composer-plus-item-text">
                                 <span className="composer-plus-item-title">
                                   {attachDraft !== null
-                                    ? `Sửa chuỗi Workflow (${attachDraft.steps.length})`
-                                    : "Gắn chuỗi Workflow"}
+                                    ? `Edit Workflow chain (${attachDraft.steps.length})`
+                                    : "Attach Workflow chain"}
                                 </span>
                                 <span className="composer-plus-item-desc">
                                   {hasActiveWorkflow
-                                    ? "Phiên đang có workflow chạy"
-                                    : "Nối nhiều bước hoặc chọn mẫu"}
+                                    ? "Session already has a running workflow"
+                                    : "Chain multiple steps or pick a template"}
                                 </span>
                               </span>
                             </button>
@@ -3617,12 +3617,12 @@ export function SessionDetail({
                       {isModelLocked ? (
                         <span
                           className="composer-pill composer-pill--compact composer-pill--model"
-                          title={`Model hiện tại của phiên ${targetAgentName} (chỉ đọc)`}
+                          title={`Current model for ${targetAgentName} session (read-only)`}
                         >
                           <span className="composer-pill-truncate">
                             {targetAgent === session.agentType && session.model.trim()
                               ? session.model.trim()
-                              : `Mặc định ${targetAgentName}`}
+                              : `${targetAgentName} default`}
                           </span>
                         </span>
                       ) : (
@@ -3645,7 +3645,7 @@ export function SessionDetail({
                           className={`composer-action-icon-btn voice-mic-btn ${
                             voice.listening ? "is-listening" : ""
                           }`}
-                          aria-label={voice.listening ? "Dừng nghe" : "Nói prompt"}
+                          aria-label={voice.listening ? "Stop listening" : "Dictate prompt"}
                           aria-pressed={voice.listening}
                           disabled={sending}
                           onClick={() => {
@@ -3670,8 +3670,8 @@ export function SessionDetail({
                           className="composer-action-icon-btn composer-stop-btn"
                           disabled={stopping}
                           onClick={() => void handleStop()}
-                          aria-label="Dừng phiên"
-                          title="Dừng phiên"
+                          aria-label="Stop session"
+                          title="Stop session"
                         >
                           <StopSquareIcon size={12} />
                         </button>
@@ -3696,8 +3696,8 @@ export function SessionDetail({
                             })
                           }
                           onClick={() => void handleSend()}
-                          aria-label="Gửi prompt"
-                          title="Gửi prompt"
+                          aria-label="Send prompt"
+                          title="Send prompt"
                         >
                           <ArrowUpIcon size={17} />
                         </button>
@@ -3744,14 +3744,14 @@ export function SessionDetail({
             if (e.target === e.currentTarget) setAgentSheetOpen(false);
           }}
         >
-          <div className="sheet" role="dialog" aria-label="Chọn Agent">
+          <div className="sheet" role="dialog" aria-label="Select Agent">
             <div className="sheet-handle" />
             <div className="sheet-header">
-              <h3 className="sheet-title">Chọn Agent cho lượt gửi này</h3>
+              <h3 className="sheet-title">Select Agent for this turn</h3>
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Đóng"
+                aria-label="Close"
                 onClick={() => setAgentSheetOpen(false)}
               >
                 ×
@@ -3779,8 +3779,8 @@ export function SessionDetail({
                         <span className="option-name">{opt.label}</span>
                         <span className="option-desc">
                           {isCurrent
-                            ? "Agent hiện tại của phiên"
-                            : "Tự động bàn giao ngữ cảnh delta khi gửi"}
+                            ? "Current session agent"
+                            : "Automatically hands off delta context on send"}
                         </span>
                       </div>
                       {isSelected && <span className="option-check">✓</span>}
@@ -3800,10 +3800,10 @@ export function SessionDetail({
             if (e.target === e.currentTarget) setModelSheetOpen(false);
           }}
         >
-          <div className="sheet" role="dialog" aria-label="Chọn Model">
+          <div className="sheet" role="dialog" aria-label="Select Model">
             <div className="sheet-handle" />
             <div className="sheet-header">
-              <h3 className="sheet-title">Chọn Model · {targetAgentName}</h3>
+              <h3 className="sheet-title">Select Model · {targetAgentName}</h3>
               <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                 {onRefreshModels && (
                   <button
@@ -3812,13 +3812,13 @@ export function SessionDetail({
                     disabled={refreshingModels}
                     onClick={() => void onRefreshModels()}
                   >
-                    {refreshingModels ? "Đang tải..." : "Làm mới"}
+                    {refreshingModels ? "Loading..." : "Refresh"}
                   </button>
                 )}
                 <button
                   type="button"
                   className="icon-btn"
-                  aria-label="Đóng"
+                  aria-label="Close"
                   onClick={() => setModelSheetOpen(false)}
                 >
                   ×
@@ -3838,11 +3838,11 @@ export function SessionDetail({
                   }}
                 >
                   <div className="option-main">
-                    <span className="option-name">Mặc định máy chủ</span>
+                    <span className="option-name">Server default</span>
                     <span className="option-desc">
                       {agentDefaultModelId
-                        ? `Hiện tại: ${agentDefaultModelId}`
-                        : `Theo cấu hình ${targetAgentName}`}
+                        ? `Current: ${agentDefaultModelId}`
+                        : `Configured ${targetAgentName} default`}
                     </span>
                   </div>
                   {selectedModel === "" && <span>✓</span>}
@@ -3865,7 +3865,7 @@ export function SessionDetail({
                       <span className="option-desc mono">
                         {model.provider ? `${model.provider} · ` : ""}
                         {model.id}
-                        {model.isDefault ? " · mặc định" : ""}
+                        {model.isDefault ? " · default" : ""}
                       </span>
                     </div>
                     {selectedModel === model.id && <span>✓</span>}
@@ -3874,7 +3874,7 @@ export function SessionDetail({
 
                 {agentModels.length === 0 && (
                   <p className="empty-state-desc" style={{ margin: "6px 2px" }}>
-                    Chưa có danh sách model cho {targetAgentName}. Bấm Làm mới để tải danh sách từ CLI.
+                    No models loaded for {targetAgentName}. Click Refresh to fetch from CLI.
                   </p>
                 )}
               </div>
@@ -3890,14 +3890,14 @@ export function SessionDetail({
             if (e.target === e.currentTarget) setSkillSheetOpen(false);
           }}
         >
-          <div className="sheet" role="dialog" aria-label="Chèn Skill">
+          <div className="sheet" role="dialog" aria-label="Insert Skill">
             <div className="sheet-handle" />
             <div className="sheet-header">
-              <h3 className="sheet-title">Chèn Skill (/)</h3>
+              <h3 className="sheet-title">Insert Skill (/)</h3>
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Đóng"
+                aria-label="Close"
                 onClick={() => setSkillSheetOpen(false)}
               >
                 ×
@@ -3907,13 +3907,13 @@ export function SessionDetail({
               <input
                 type="search"
                 className="text-input"
-                placeholder="Tìm skill..."
+                placeholder="Search skills..."
                 value={skillSearch}
                 onChange={(e) => setSkillSearch(e.target.value)}
               />
 
               {loadingSkills && (
-                <p className="empty-state-desc">Đang quét skill...</p>
+                <p className="empty-state-desc">Scanning skills...</p>
               )}
               {skillsError && (
                 <div className="banner banner--error" style={{ margin: 0 }}>
@@ -3922,7 +3922,7 @@ export function SessionDetail({
               )}
 
               {!loadingSkills && !skillsError && filteredSkills.length === 0 && (
-                <p className="empty-state-desc">Không tìm thấy skill phù hợp.</p>
+                <p className="empty-state-desc">No matching skills found.</p>
               )}
 
               <div className="option-list">
@@ -3963,14 +3963,14 @@ export function SessionDetail({
             }
           }}
         >
-          <div className="sheet" role="dialog" aria-label="Thao tác phiên">
+          <div className="sheet" role="dialog" aria-label="Session actions">
             <div className="sheet-handle" />
             <div className="sheet-header">
-              <h3 className="sheet-title">Thao tác phiên</h3>
+              <h3 className="sheet-title">Session actions</h3>
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Đóng"
+                aria-label="Close"
                 disabled={actionBusy}
                 onClick={() => setActionsSheetOpen(false)}
               >
@@ -3984,7 +3984,7 @@ export function SessionDetail({
                 <button
                   type="button"
                   className="banner-dismiss"
-                  aria-label="Đóng thông báo lỗi"
+                  aria-label="Dismiss error"
                   onClick={() => setActionError(null)}
                 >
                   ×
@@ -3998,7 +3998,7 @@ export function SessionDetail({
                 <button
                   type="button"
                   className="banner-dismiss"
-                  aria-label="Đóng thông báo"
+                  aria-label="Dismiss notification"
                   onClick={() => setActionNotice(null)}
                 >
                   ×
@@ -4017,7 +4017,7 @@ export function SessionDetail({
                   onClick={() => void handleTogglePin(true)}
                 >
                   <span>
-                    {pinned ? "📌 Bỏ ghim phiên" : "📌 Ghim phiên lên đầu"}
+                    {pinned ? "📌 Unpin session" : "📌 Pin session to top"}
                   </span>
                 </button>
                 {canSendPrompt && !hasActiveWorkflow && (
@@ -4030,14 +4030,14 @@ export function SessionDetail({
                       onOpenRunWorkflow(session.id);
                     }}
                   >
-                    <span>▶ Chạy Workflow từ phiên này</span>
+                    <span>▶ Run Workflow from this session</span>
                   </button>
                 )}
               </div>
 
               <div className="action-section">
                 <div className="action-section-head">
-                  <span className="field-label">Đổi tên phiên</span>
+                  <span className="field-label">Rename session</span>
                   <span
                     className={`char-counter ${
                       renameTooLong ? "char-counter--error" : ""
@@ -4049,7 +4049,7 @@ export function SessionDetail({
                 <input
                   type="text"
                   className="text-input"
-                  placeholder="Nhập tiêu đề mới (để trống để khôi phục tên gốc)..."
+                  placeholder="Enter new title (leave blank to restore original)..."
                   value={renameDraft}
                   disabled={actionBusy}
                   onCompositionStart={() => {
@@ -4063,7 +4063,7 @@ export function SessionDetail({
                   }}
                   onKeyDown={handleRenameKeyDown}
                   onChange={(e) => setRenameDraft(e.target.value)}
-                  aria-label="Tên phiên"
+                  aria-label="Session title"
                 />
                 <div className="action-btn-row">
                   <button
@@ -4072,7 +4072,7 @@ export function SessionDetail({
                     disabled={actionBusy || renameTooLong}
                     onClick={() => void handleSaveTitle()}
                   >
-                    {actionBusy ? "Đang lưu..." : "Lưu tên"}
+                    {actionBusy ? "Saving..." : "Save title"}
                   </button>
                   <button
                     type="button"
@@ -4080,21 +4080,21 @@ export function SessionDetail({
                     disabled={actionBusy}
                     onClick={() => void handleSaveTitle("")}
                   >
-                    Khôi phục tên gốc
+                    Restore original
                   </button>
                 </div>
               </div>
 
               <div className="action-section" ref={lifecycleSectionRef}>
                 <div className="action-section-head">
-                  <span className="field-label">Tiến độ phiên (Lifecycle)</span>
+                  <span className="field-label">Session lifecycle</span>
                   <button
                     type="button"
                     className="inline-link-btn"
                     disabled={actionBusy}
                     onClick={() => void handleSelectLifecycle("")}
                   >
-                    Đặt mặc định
+                    Reset to default
                   </button>
                 </div>
                 <div className="lifecycle-grid">
@@ -4121,7 +4121,7 @@ export function SessionDetail({
 
               <div className="action-section" ref={labelsSectionRef}>
                 <div className="action-section-head">
-                  <span className="field-label">Nhãn phiên</span>
+                  <span className="field-label">Session labels</span>
                   <span className="char-counter">
                     {sessionLabels.length}/{MAX_LABELS_PER_SESSION}
                   </span>
@@ -4129,7 +4129,7 @@ export function SessionDetail({
 
                 {labels.length === 0 ? (
                   <p className="empty-state-desc">
-                    Chưa có nhãn nào. Tạo nhãn mới ngay bên dưới.
+                    No labels yet. Create one below.
                   </p>
                 ) : (
                   <div className="option-list">
@@ -4156,7 +4156,7 @@ export function SessionDetail({
                             <span>{label.name}</span>
                           </span>
                           <span className="label-picker-check">
-                            {assigned ? "✓" : atLimit ? "Tối đa" : ""}
+                            {assigned ? "✓" : atLimit ? "Max" : ""}
                           </span>
                         </button>
                       );
@@ -4174,12 +4174,12 @@ export function SessionDetail({
                       setActionError(null);
                     }}
                   >
-                    + Tạo nhãn mới
+                    + Create new label
                   </button>
                 ) : (
                   <div className="quick-label-card">
                     <div className="action-section-head">
-                      <span className="field-label">Tạo nhanh nhãn mới</span>
+                      <span className="field-label">Quick create label</span>
                       <span
                         className={`char-counter ${
                           quickLabelTooLong ? "char-counter--error" : ""
@@ -4191,7 +4191,7 @@ export function SessionDetail({
                     <input
                       type="text"
                       className="text-input"
-                      placeholder="Tên nhãn mới..."
+                      placeholder="New label name..."
                       value={quickLabelName}
                       disabled={actionBusy}
                       onCompositionStart={() => {
@@ -4205,7 +4205,7 @@ export function SessionDetail({
                       }}
                       onKeyDown={handleQuickLabelKeyDown}
                       onChange={(e) => setQuickLabelName(e.target.value)}
-                      aria-label="Tên nhãn mới"
+                      aria-label="New label name"
                     />
                     <LabelColorPicker
                       value={quickLabelColor}
@@ -4224,7 +4224,7 @@ export function SessionDetail({
                         }
                         onClick={() => void handleQuickCreateLabel()}
                       >
-                        Tạo nhãn
+                        Create label
                       </button>
                       <button
                         type="button"
@@ -4236,7 +4236,7 @@ export function SessionDetail({
                           setQuickLabelColor(null);
                         }}
                       >
-                        Hủy
+                        Cancel
                       </button>
                     </div>
                   </div>
@@ -4245,7 +4245,7 @@ export function SessionDetail({
 
               <div className="action-section" ref={groupSectionRef}>
                 <div className="action-section-head">
-                  <span className="field-label">Nhóm phiên</span>
+                  <span className="field-label">Session group</span>
                   {effectiveGroup && (
                     <span className="group-tag">◈ {effectiveGroup.name}</span>
                   )}
@@ -4253,9 +4253,9 @@ export function SessionDetail({
 
                 {isSubSession && (
                   <p className="setting-hint">
-                    Phiên con dùng chung nhóm với phiên gốc "
-                    {sessionDisplayTitle(rootSession)}". Chọn bên dưới sẽ cập
-                    nhật nhóm cho phiên gốc.
+                    Sub-sessions share the group of root session "
+                    {sessionDisplayTitle(rootSession)}". Changing it below
+                    updates the root session.
                   </p>
                 )}
 
@@ -4271,7 +4271,7 @@ export function SessionDetail({
                     disabled={actionBusy || rootSession.groupId.trim() === ""}
                     onClick={() => void handleSelectGroup("")}
                   >
-                    <span className="option-name">Không thuộc nhóm</span>
+                    <span className="option-name">No group</span>
                     {rootSession.groupId.trim() === "" && (
                       <span className="label-picker-check">✓</span>
                     )}
@@ -4304,14 +4304,14 @@ export function SessionDetail({
 
                 {eligibleGroups.length === 0 && (
                   <p className="empty-state-desc">
-                    Dự án này chưa có nhóm nào. Bạn có thể tạo nhóm trong Cài
-                    đặt → Quản lý Nhóm.
+                    This project has no groups yet. You can create groups in
+                    Settings → Manage Groups.
                   </p>
                 )}
               </div>
 
               <div className="action-section" ref={hierarchySectionRef}>
-                <span className="field-label">Phiên con &amp; Phiên cha</span>
+                <span className="field-label">Sub-sessions &amp; Parent</span>
 
                 <button
                   type="button"
@@ -4322,19 +4322,19 @@ export function SessionDetail({
                     onOpenSubSession(rootSession);
                   }}
                 >
-                  + Tạo phiên con mới
+                  + Create new sub-session
                 </button>
                 {isSubSession && canCreateSubSession && (
                   <p className="setting-hint">
-                    Sẽ tạo phiên con mới gắn dưới phiên gốc "
-                    {sessionDisplayTitle(rootSession)}" (tối đa 1 cấp).
+                    Will create a new sub-session under root session "
+                    {sessionDisplayTitle(rootSession)}" (max 1 level).
                   </p>
                 )}
 
                 {session.parentSessionId.trim().length > 0 ? (
                   <div className="quick-label-card">
                     <span className="field-label">
-                      Đang là phiên con của{" "}
+                      Sub-session of{" "}
                       <strong>
                         {parentSession
                           ? sessionDisplayTitle(parentSession)
@@ -4352,7 +4352,7 @@ export function SessionDetail({
                             onSelectSession(parentSession.id);
                           }}
                         >
-                          Mở phiên cha
+                          Open parent session
                         </button>
                       )}
                       <button
@@ -4361,15 +4361,15 @@ export function SessionDetail({
                         disabled={actionBusy}
                         onClick={() => void handleSetParent("")}
                       >
-                        Tách khỏi phiên cha
+                        Detach from parent
                       </button>
                     </div>
                   </div>
                 ) : childSessions.length > 0 ? (
                   <>
                     <p className="setting-hint">
-                      Phiên này đang có {childSessions.length} phiên con (không
-                      thể gắn vào phiên cha khác — tối đa 1 cấp).
+                      This session has {childSessions.length} sub-sessions
+                      (cannot attach to another parent — max 1 level).
                     </p>
                     <div className="option-list">
                       {childSessions.map((child) => (
@@ -4394,14 +4394,14 @@ export function SessionDetail({
                               </span>
                             )}
                           </div>
-                          <span className="project-tag">Mở →</span>
+                          <span className="project-tag">Open →</span>
                         </button>
                       ))}
                     </div>
                   </>
                 ) : parentCandidates.length === 0 ? (
                   <p className="empty-state-desc">
-                    Không có phiên gốc khác khả dụng để gắn làm phiên cha.
+                    No other root sessions available to attach as parent.
                   </p>
                 ) : !parentPickerOpen ? (
                   <button
@@ -4413,12 +4413,12 @@ export function SessionDetail({
                       setParentPickerOpen(true);
                     }}
                   >
-                    Gắn vào phiên cha...
+                    Attach to parent session...
                   </button>
                 ) : (
                   <div className="quick-label-card">
                     <div className="action-section-head">
-                      <span className="field-label">Chọn phiên cha (1 cấp)</span>
+                      <span className="field-label">Select parent session (1 level)</span>
                       <button
                         type="button"
                         className="inline-link-btn"
@@ -4428,21 +4428,21 @@ export function SessionDetail({
                           setParentSearch("");
                         }}
                       >
-                        Đóng
+                        Close
                       </button>
                     </div>
                     <input
                       type="search"
                       className="text-input"
-                      placeholder="Tìm phiên gốc..."
+                      placeholder="Search root sessions..."
                       value={parentSearch}
                       disabled={actionBusy}
                       onChange={(e) => setParentSearch(e.target.value)}
-                      aria-label="Tìm phiên cha"
+                      aria-label="Search parent sessions"
                     />
                     {filteredParentCandidates.length === 0 ? (
                       <p className="empty-state-desc">
-                        Không tìm thấy phiên gốc phù hợp.
+                        No matching root sessions found.
                       </p>
                     ) : (
                       <div className="option-list option-list--compact">
@@ -4464,7 +4464,7 @@ export function SessionDetail({
                                 </span>
                               )}
                             </div>
-                            <span className="project-tag">Chọn</span>
+                            <span className="project-tag">Select</span>
                           </button>
                         ))}
                       </div>
@@ -4474,23 +4474,23 @@ export function SessionDetail({
               </div>
 
               <div className="action-section" ref={projectSectionRef}>
-                <span className="field-label">Chuyển dự án</span>
+                <span className="field-label">Move project</span>
                 {hasActiveWorkflow ? (
                   <p className="setting-hint setting-hint--warn">
-                    Phiên đang gắn với workflow chưa kết thúc — hãy hoàn tất
-                    hoặc hủy workflow trước khi chuyển dự án.
+                    This session has an active workflow — finish or cancel it
+                    before moving projects.
                   </p>
                 ) : (
                   isBusyActive && (
                     <p className="setting-hint setting-hint--warn">
-                      Phiên đang chạy hoặc chờ duyệt — hãy dừng phiên trước khi
-                      chuyển dự án.
+                      This session is running or awaiting approval — stop it
+                      before moving projects.
                     </p>
                   )
                 )}
                 {projects.length === 0 ? (
                   <p className="empty-state-desc">
-                    Không có dự án nào khả dụng trong workspace.
+                    No projects available in the workspace.
                   </p>
                 ) : (
                   <div className="option-list">
@@ -4526,7 +4526,7 @@ export function SessionDetail({
                             <span className="option-desc mono">{proj.path}</span>
                           </div>
                           {isCurrent && (
-                            <span className="project-tag">Hiện tại</span>
+                            <span className="project-tag">Current</span>
                           )}
                         </button>
                       );
@@ -4536,22 +4536,22 @@ export function SessionDetail({
               </div>
 
               <div className="action-section action-section--danger" ref={deleteSectionRef}>
-                <span className="field-label">Xóa / Ẩn phiên</span>
+                <span className="field-label">Delete / Hide session</span>
                 <p className="setting-hint">
-                  Phiên sẽ bị ẩn khỏi Agent Desk (Desktop &amp; Mobile). Dữ liệu
-                  gốc của Antigravity và tệp trong thư mục dự án trên đĩa vẫn
-                  được giữ nguyên.
+                  The session will be hidden from Agent Desk (Desktop &amp;
+                  Mobile). Original Antigravity data and project files on disk
+                  are preserved.
                 </p>
                 {hasActiveWorkflow ? (
                   <p className="setting-hint setting-hint--warn">
-                    Phiên đang gắn với workflow chưa kết thúc — hãy hoàn tất
-                    hoặc hủy workflow trước khi xóa.
+                    This session has an active workflow — finish or cancel it
+                    before deleting.
                   </p>
                 ) : (
                   isBusyActive && (
                     <p className="setting-hint setting-hint--warn">
-                      Phiên đang chạy hoặc chờ duyệt — hãy dừng phiên trước khi
-                      xóa.
+                      This session is running or awaiting approval — stop it
+                      before deleting.
                     </p>
                   )
                 )}
@@ -4566,12 +4566,12 @@ export function SessionDetail({
                       setDeleteConfirmOpen(true);
                     }}
                   >
-                    Xóa phiên khỏi danh sách
+                    Remove session from list
                   </button>
                 ) : (
-                  <div className="inline-confirm-box" role="alertdialog" aria-label="Xác nhận xóa phiên">
+                  <div className="inline-confirm-box" role="alertdialog" aria-label="Confirm session deletion">
                     <span className="inline-confirm-title">
-                      Xác nhận ẩn phiên "{headerTitle}"?
+                      Hide session "{headerTitle}"?
                     </span>
                     <div className="action-btn-row">
                       <button
@@ -4580,7 +4580,7 @@ export function SessionDetail({
                         disabled={actionBusy}
                         onClick={() => void handleConfirmDeleteSession()}
                       >
-                        {actionBusy ? "Đang xóa..." : "Xác nhận xóa"}
+                        {actionBusy ? "Deleting..." : "Confirm delete"}
                       </button>
                       <button
                         type="button"
@@ -4588,7 +4588,7 @@ export function SessionDetail({
                         disabled={actionBusy}
                         onClick={() => setDeleteConfirmOpen(false)}
                       >
-                        Hủy
+                        Cancel
                       </button>
                     </div>
                   </div>
@@ -4608,14 +4608,14 @@ export function SessionDetail({
             }
           }}
         >
-          <div className="sheet" role="dialog" aria-label="Rẽ nhánh hội thoại">
+          <div className="sheet" role="dialog" aria-label="Branch conversation">
             <div className="sheet-handle" />
             <div className="sheet-header">
-              <h3 className="sheet-title">Rẽ nhánh hội thoại</h3>
+              <h3 className="sheet-title">Branch conversation</h3>
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Đóng"
+                aria-label="Close"
                 disabled={branchSubmitting}
                 onClick={closeBranchSheet}
               >
@@ -4633,7 +4633,7 @@ export function SessionDetail({
               <div className="branch-preview-card">
                 <div className="branch-preview-meta">
                   <span className="branch-badge">
-                    ⑂ Bước #{branchTargetMsg.stepIndex}
+                    ⑂ Step #{branchTargetMsg.stepIndex}
                   </span>
                   <span className="detail-header-hint">
                     {(() => {
@@ -4641,8 +4641,8 @@ export function SessionDetail({
                         (m) => m.stepIndex <= branchTargetMsg.stepIndex
                       ).length;
                       return hasMore
-                        ? `Ít nhất ${count} tin nhắn ngữ cảnh`
-                        : `${count} tin nhắn ngữ cảnh`;
+                        ? `At least ${count} context messages`
+                        : `${count} context messages`;
                     })()}
                   </span>
                 </div>
@@ -4650,8 +4650,8 @@ export function SessionDetail({
                   {branchPreviewSnippet(branchTargetMsg)}
                 </p>
                 <p className="detail-header-hint" style={{ margin: 0 }}>
-                  Nhánh mới sẽ giữ lại ngữ cảnh tới bước này, chạy bằng
-                  Antigravity và gắn làm phiên con của "
+                  The new branch keeps context up to this step, runs with
+                  Antigravity, and attaches as a sub-session of "
                   {sessionDisplayTitle(rootSession)}".
                 </p>
               </div>
@@ -4659,7 +4659,7 @@ export function SessionDetail({
               {availableModels.length > 0 && (
                 <div className="field-group">
                   <label className="field-label" htmlFor="branch-model-select">
-                    Model cho nhánh mới (tùy chọn)
+                    Model for new branch (optional)
                   </label>
                   <select
                     id="branch-model-select"
@@ -4669,7 +4669,7 @@ export function SessionDetail({
                     disabled={branchSubmitting}
                   >
                     <option value="">
-                      Mặc định{defaultModelId ? ` (${defaultModelId})` : ""}
+                      Default{defaultModelId ? ` (${defaultModelId})` : ""}
                     </option>
                     {availableModels.map((m) => (
                       <option key={m.id} value={m.id}>
@@ -4686,7 +4686,7 @@ export function SessionDetail({
                 onDrop={handleBranchDrop}
               >
                 <label className="field-label" htmlFor="branch-prompt-input">
-                  Prompt cho nhánh mới
+                  Prompt for new branch
                 </label>
                 <AttachmentStrip
                   items={branchAttItems}
@@ -4727,16 +4727,16 @@ export function SessionDetail({
                     type="button"
                     className="composer-pill"
                     disabled={branchSubmitting}
-                    title="Đính kèm ảnh hoặc tệp"
+                    title="Attach images or files"
                     onClick={() => branchFileInputRef.current?.click()}
                   >
-                    <span>📎 Ảnh/Tệp</span>
+                    <span>📎 Image/File</span>
                   </button>
                   <button
                     type="button"
                     className="composer-pill"
                     disabled={branchSubmitting}
-                    title="Chèn tham chiếu tệp workspace (@)"
+                    title="Insert workspace file reference (@)"
                     onClick={insertBranchAtTrigger}
                   >
                     <span>@ File</span>
@@ -4759,7 +4759,7 @@ export function SessionDetail({
                   ref={branchTextareaRef}
                   className="text-area"
                   rows={4}
-                  placeholder="Mô tả hướng thử nghiệm mới từ bước này..."
+                  placeholder="Describe the new direction to explore from this step..."
                   value={branchPrompt}
                   disabled={branchSubmitting}
                   onCompositionStart={() => {
@@ -4791,7 +4791,7 @@ export function SessionDetail({
                   disabled={branchSubmitting}
                   onClick={closeBranchSheet}
                 >
-                  Hủy
+                  Cancel
                 </button>
                 <button
                   type="button"
@@ -4804,7 +4804,7 @@ export function SessionDetail({
                   }
                   onClick={() => void handleSubmitBranch()}
                 >
-                  {branchSubmitting ? "Đang rẽ nhánh..." : "Tạo nhánh mới"}
+                  {branchSubmitting ? "Branching..." : "Create new branch"}
                 </button>
               </div>
             </div>

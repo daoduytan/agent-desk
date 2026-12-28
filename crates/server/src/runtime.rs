@@ -205,7 +205,7 @@ impl EmbeddedServerHandle {
                 let path = std::path::PathBuf::from(raw);
                 if !path.is_dir() {
                     return Err(format!(
-                        "Thư mục workspace không tồn tại hoặc không phải thư mục: {raw}"
+                        "Workspace path does not exist or is not a directory: {raw}"
                     ));
                 }
                 paths.push(path);
@@ -216,7 +216,7 @@ impl EmbeddedServerHandle {
         if let Some(store) = self.settings_store.as_deref() {
             store
                 .set_remote_server_settings(&normalized)
-                .map_err(|err| format!("Không thể lưu cấu hình server: {err}"))?;
+                .map_err(|err| format!("Failed to save server config: {err}"))?;
         }
 
         let node_name = if normalized.node_name.is_empty() {
@@ -358,7 +358,7 @@ impl EmbeddedServerHandle {
                     }
                     Ok(None) => {
                         return Err(ProjectFsError::NotFound(format!(
-                            "Không tìm thấy tài khoản Git '{acc_id}'"
+                            "Git account '{acc_id}' not found"
                         )));
                     }
                     Err(err) => {
@@ -395,7 +395,7 @@ impl EmbeddedServerHandle {
         if let Some(store) = self.settings_store.as_deref() {
             store
                 .set_default_editor(clean)
-                .map_err(|err| format!("Không thể lưu editor mặc định: {err}"))?;
+                .map_err(|err| format!("Failed to save default editor: {err}"))?;
         }
         let snap = self.editors_snapshot();
         emit_ui_event_to(
@@ -1193,6 +1193,7 @@ fn start_inner(
         home_dir: config.home_dir.clone(),
         settings_store: settings_store.clone(),
         acp: Arc::clone(&acp),
+        auto_approve: Arc::clone(&auto_approve),
         hook_bridge: Arc::clone(&hook_bridge),
         live: Arc::clone(&live),
         queued_sessions: Arc::clone(&queued_sessions),

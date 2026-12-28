@@ -15719,7 +15719,7 @@ mod tests {
         );
         assert!(!state.effective_waiting_subagents(hint_stopped));
         assert_eq!(hint_stopped.subagents[0].status, SessionStatus::Idle);
-        assert_eq!(hint_stopped.subagents[0].summary, "Đã dừng bởi người dùng");
+        assert_eq!(hint_stopped.subagents[0].summary, "Stopped by user");
 
         assert_eq!(
             state.effective_session_status(raw_stopped),

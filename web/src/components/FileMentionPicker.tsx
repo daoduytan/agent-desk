@@ -35,12 +35,12 @@ export function FileMentionPicker({
     <div
       className="file-mention-picker"
       role="listbox"
-      aria-label="Chọn subagent hoặc tệp workspace"
+      aria-label="Select subagent or workspace file"
       data-testid="file-mention-picker"
     >
       <div className="file-mention-picker-head">
         <span className="file-mention-picker-title">
-          {hasSubagents ? "@ Subagent & Tệp" : "@ Tệp workspace"}
+          {hasSubagents ? "@ Subagents & Files" : "@ Workspace files"}
         </span>
         {query !== undefined && query.length > 0 && (
           <span className="file-mention-picker-query" title={query}>
@@ -87,11 +87,11 @@ export function FileMentionPicker({
           </>
         )}
         {loading && files.length === 0 && (
-          <div className="file-mention-picker-status">Đang tìm tệp…</div>
+          <div className="file-mention-picker-status">Searching files…</div>
         )}
         {error && <div className="file-mention-picker-status file-mention-picker-error">{error}</div>}
         {showEmpty && (
-          <div className="file-mention-picker-status">Không tìm thấy tệp phù hợp.</div>
+          <div className="file-mention-picker-status">No matching files found.</div>
         )}
         {files.map((file, index) => {
           const relPath = file.relPath || file.name;
@@ -124,7 +124,7 @@ export function FileMentionPicker({
           );
         })}
         {truncated && (
-          <div className="file-mention-picker-status">Kết quả bị cắt bớt — hãy gõ thêm để thu hẹp.</div>
+          <div className="file-mention-picker-status">Results truncated — keep typing to narrow down.</div>
         )}
       </div>
     </div>

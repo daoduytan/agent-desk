@@ -373,7 +373,7 @@ export function WorkflowStepEditor({
     if (attachmentMode === "workspace_only") {
       e.preventDefault();
       setAttNotice(
-        "Template chỉ hỗ trợ @ tệp workspace — không đính kèm tệp tải lên."
+        "Templates only support @ workspace files — uploaded files are not attached."
       );
       return;
     }
@@ -396,7 +396,7 @@ export function WorkflowStepEditor({
     e.preventDefault();
     if (attachmentMode === "workspace_only") {
       setAttNotice(
-        "Template chỉ hỗ trợ @ tệp workspace — không đính kèm tệp tải lên."
+        "Templates only support @ workspace files — uploaded files are not attached."
       );
       return;
     }
@@ -421,7 +421,7 @@ export function WorkflowStepEditor({
         <div className="wf-locked-steps">
           <div className="wf-locked-steps-head">
             <span className="field-label">Locked steps ({lockedCount})</span>
-            <span className="wf-locked-steps-note">Đã khóa</span>
+            <span className="wf-locked-steps-note">Locked</span>
           </div>
           <div className="wf-locked-steps-list" role="list">
             {lockedSteps.map((step, idx) => (
@@ -445,17 +445,17 @@ export function WorkflowStepEditor({
       <div className="wf-step-editor-head">
         <span className="field-label">
           {lockedCount > 0
-            ? `Bước có thể sửa (${steps.length})`
+            ? `Editable steps (${steps.length})`
             : maxSteps !== undefined
-              ? `Danh sách bước (${steps.length}/${maxSteps})`
-              : `Danh sách bước (${steps.length})`}
+              ? `Steps (${steps.length}/${maxSteps})`
+              : `Steps (${steps.length})`}
         </span>
       </div>
 
       {steps.length === 0 ? (
         <div className="wf-step-empty">
           {emptyHint ??
-            "Chưa có bước phía sau — chọn nút thêm bước ở bên dưới để tạo bước mới."}
+            "No follow-up steps yet — choose a button below to add a step."}
         </div>
       ) : (
         <div className="wf-step-list" role="list">
@@ -531,7 +531,7 @@ export function WorkflowStepEditor({
                       <button
                         type="button"
                         className="wf-step-mini-btn"
-                        aria-label={`Di chuyển bước ${stepNum} lên`}
+                        aria-label={`Move step ${stepNum} up`}
                         disabled={disabled || idx === 0}
                         onClick={() => moveStep(idx, -1)}
                       >
@@ -540,7 +540,7 @@ export function WorkflowStepEditor({
                       <button
                         type="button"
                         className="wf-step-mini-btn"
-                        aria-label={`Di chuyển bước ${stepNum} xuống`}
+                        aria-label={`Move step ${stepNum} down`}
                         disabled={disabled || idx >= steps.length - 1}
                         onClick={() => moveStep(idx, 1)}
                       >
@@ -549,7 +549,7 @@ export function WorkflowStepEditor({
                       <button
                         type="button"
                         className="wf-step-mini-btn wf-step-mini-btn--danger"
-                        aria-label={`Xóa bước ${stepNum}`}
+                        aria-label={`Delete step ${stepNum}`}
                         disabled={disabled || steps.length <= minSteps}
                         onClick={() => removeStep(idx)}
                       >
@@ -569,7 +569,7 @@ export function WorkflowStepEditor({
                           className="field-label"
                           htmlFor={`${idPrefix}-step-title`}
                         >
-                          Tiêu đề bước (tùy chọn)
+                          Step title (optional)
                         </label>
                         <input
                           id={`${idPrefix}-step-title`}
@@ -577,8 +577,8 @@ export function WorkflowStepEditor({
                           className="text-input"
                           placeholder={
                             activeStep.kind === "checkpoint"
-                              ? "Ví dụ: Duyệt kế hoạch trước khi code"
-                              : "Ví dụ: Triển khai & chạy test"
+                              ? "e.g. Approve plan before coding"
+                              : "e.g. Implement & run tests"
                           }
                           value={activeStep.title ?? ""}
                           disabled={disabled}
@@ -592,11 +592,11 @@ export function WorkflowStepEditor({
                       {activeStep.kind === "agent_prompt" ? (
                         <>
                           <div className="field-group">
-                            <span className="field-label">Chế độ phiên</span>
+                            <span className="field-label">Session mode</span>
                             <div
                               className="wf-mode-segmented"
                               role="group"
-                              aria-label="Chế độ phiên"
+                              aria-label="Session mode"
                             >
                               {(allowExistingSession
                                 ? EXISTING_SESSION_MODES
@@ -633,7 +633,7 @@ export function WorkflowStepEditor({
                                   className="field-label"
                                   htmlFor={`${idPrefix}-step-target-session`}
                                 >
-                                  Phiên đích *
+                                  Target session *
                                 </label>
                                 <select
                                   id={`${idPrefix}-step-target-session`}
@@ -646,7 +646,7 @@ export function WorkflowStepEditor({
                                     })
                                   }
                                 >
-                                  <option value="">-- Chọn phiên đích --</option>
+                                  <option value="">-- Select target session --</option>
                                   {targetSessions.map((item) => {
                                     const label = sessionDisplayTitle(
                                       item.session
@@ -675,14 +675,14 @@ export function WorkflowStepEditor({
                                         value={activeStep.targetSessionId?.trim()}
                                       >
                                         {activeStep.targetSessionId?.trim()}{" "}
-                                        (Không rõ trạng thái)
+                                        (Unknown status)
                                       </option>
                                     )}
                                 </select>
                                 {targetSessions.length === 0 && (
                                   <p className="setting-hint">
-                                    Chưa có phiên Antigravity hợp lệ để chuyển
-                                    tiếp.
+                                    No eligible Antigravity session available to
+                                    hand off to.
                                   </p>
                                 )}
                               </div>
@@ -697,7 +697,7 @@ export function WorkflowStepEditor({
                                   className="field-label"
                                   htmlFor={`${idPrefix}-step-model`}
                                 >
-                                  Model (tùy chọn)
+                                  Model (optional)
                                 </label>
                                 <select
                                   id={`${idPrefix}-step-model`}
@@ -709,7 +709,7 @@ export function WorkflowStepEditor({
                                   }
                                 >
                                   <option value="">
-                                    Mặc định
+                                    Default
                                     {defaultModelId
                                       ? ` (${defaultModelId})`
                                       : ""}
@@ -729,7 +729,7 @@ export function WorkflowStepEditor({
                             )}
 
                           <div className="field-group">
-                            <span className="field-label">Chèn nhanh biến</span>
+                            <span className="field-label">Insert variable</span>
                             <div className="chip-row">
                               {WORKFLOW_TEMPLATE_VARIABLES.map((token) => (
                                 <button
@@ -751,15 +751,15 @@ export function WorkflowStepEditor({
                               htmlFor={`${idPrefix}-step-prompt`}
                             >
                               {canAttachStep
-                                ? "Prompt cho Agent (hoặc chỉ đính kèm tệp)"
-                                : "Prompt cho Agent *"}
+                                ? "Agent prompt (or attach files only)"
+                                : "Agent prompt *"}
                             </label>
                             <textarea
                               ref={promptRef}
                               id={`${idPrefix}-step-prompt`}
                               className="text-area"
                               rows={4}
-                              placeholder="Nhập prompt... có thể dùng {{title}}, {{description}}, {{prev_output}}, {{checkpoint_note}}"
+                              placeholder="Enter prompt... supports {{title}}, {{description}}, {{prev_output}}, {{checkpoint_note}}"
                               value={activeStep.prompt ?? ""}
                               disabled={disabled}
                               onChange={(e) => {
@@ -780,7 +780,7 @@ export function WorkflowStepEditor({
 
                           {canAttachStep && (
                             <div className="field-group wf-step-attachments">
-                              <span className="field-label">Tệp đính kèm</span>
+                              <span className="field-label">Attachments</span>
                               <div className="chip-row">
                                 {attachmentMode === "full" && (
                                   <>
@@ -792,7 +792,7 @@ export function WorkflowStepEditor({
                                         stepFileInputRef.current?.click()
                                       }
                                     >
-                                      + Tệp
+                                      + File
                                     </button>
                                     <input
                                       ref={stepFileInputRef}
@@ -814,17 +814,17 @@ export function WorkflowStepEditor({
                                   disabled={disabled || !effectiveWorkspacePath}
                                   title={
                                     effectiveWorkspacePath
-                                      ? "Chèn tham chiếu tệp workspace (@)"
-                                      : "Chọn dự án để gợi ý @ tệp"
+                                      ? "Insert workspace file reference (@)"
+                                      : "Select a project to suggest @ files"
                                   }
                                   onClick={insertStepMentionTrigger}
                                 >
-                                  @ Tệp
+                                  @ File
                                 </button>
                               </div>
                               {!effectiveWorkspacePath && (
                                 <p className="setting-hint">
-                                  Chọn dự án để gợi ý @ tệp workspace.
+                                  Select a project to suggest @ workspace files.
                                 </p>
                               )}
                               <AttachmentStrip
@@ -892,15 +892,15 @@ export function WorkflowStepEditor({
                         </>
                       ) : activeStep.kind === "update_task_status" ? (
                         <p className="setting-hint">
-                          Bước này sẽ chuyển Task liên kết sang trạng thái “
-                          {activeStep.targetStatus?.trim() || "review"}” (tự bỏ
-                          qua nếu không có Task liên kết).
+                          Moves the linked Task to status “
+                          {activeStep.targetStatus?.trim() || "review"}”
+                          (automatically skipped if no Task is linked).
                         </p>
                       ) : (
                         <p className="setting-hint">
-                          Bước Checkpoint sẽ tạm dừng workflow tại đây để bạn
-                          duyệt kết quả, nhập ghi chú hoặc chọn chạy lại bước
-                          trước.
+                          A Checkpoint step pauses the workflow here so you can
+                          review results, add a note, or retry the previous
+                          step.
                         </p>
                       )}
                     </div>
@@ -921,7 +921,7 @@ export function WorkflowStepEditor({
       <div
         className="wf-step-add-bar"
         role="group"
-        aria-label="Thêm bước mới"
+        aria-label="Add new step"
       >
         <button
           type="button"
@@ -1032,7 +1032,7 @@ export function WorkflowTemplateSheet({
     setSteps(cleaned);
     setAttStripNotice(
       strippedUploadCount > 0
-        ? `Đã loại ${strippedUploadCount} tệp tải lên — template chỉ hỗ trợ @ tệp workspace.`
+        ? `Removed ${strippedUploadCount} uploaded file(s) — templates only support @ workspace files.`
         : null
     );
   };
@@ -1097,7 +1097,7 @@ export function WorkflowTemplateSheet({
       steps,
     });
     if (built.error || !built.input) {
-      setError(built.error ?? "Dữ liệu template không hợp lệ.");
+      setError(built.error ?? "Invalid template data.");
       return;
     }
 
@@ -1111,7 +1111,7 @@ export function WorkflowTemplateSheet({
       await onSaved(saved);
       onClose();
     } catch (err) {
-      setError(formatApiError(err, "Không thể lưu Workflow Template."));
+      setError(formatApiError(err, "Failed to save workflow template."));
     } finally {
       setSubmitting(false);
     }
@@ -1128,18 +1128,18 @@ export function WorkflowTemplateSheet({
         className="sheet sheet--tall"
         role="dialog"
         aria-label={
-          isEditing ? "Sửa Workflow Template" : "Tạo Workflow Template"
+          isEditing ? "Edit Workflow Template" : "New Workflow Template"
         }
       >
         <div className="sheet-handle" />
         <div className="sheet-header">
           <h3 className="sheet-title">
-            {isEditing ? "Sửa Workflow Template" : "Tạo Workflow Template"}
+            {isEditing ? "Edit Workflow Template" : "New Workflow Template"}
           </h3>
           <button
             type="button"
             className="icon-btn"
-            aria-label="Đóng"
+            aria-label="Close"
             disabled={submitting}
             onClick={onClose}
           >
@@ -1162,7 +1162,7 @@ export function WorkflowTemplateSheet({
           <div className="field-group">
             <div className="action-section-head">
               <label className="field-label" htmlFor="wf-tpl-name">
-                Tên Template *
+                Template Name *
               </label>
               <span
                 className={`char-counter ${
@@ -1176,7 +1176,7 @@ export function WorkflowTemplateSheet({
               id="wf-tpl-name"
               type="text"
               className="text-input"
-              placeholder="Ví dụ: Code → Review phiên mới → Duyệt"
+              placeholder="e.g. Code → Review in new session → Approve"
               value={name}
               disabled={submitting}
               onCompositionStart={() => {
@@ -1195,13 +1195,13 @@ export function WorkflowTemplateSheet({
 
           <div className="field-group">
             <label className="field-label" htmlFor="wf-tpl-desc">
-              Mô tả (tùy chọn)
+              Description (optional)
             </label>
             <input
               id="wf-tpl-desc"
               type="text"
               className="text-input"
-              placeholder="Mô tả ngắn gọn mục đích của quy trình..."
+              placeholder="Brief description of this workflow..."
               value={description}
               disabled={submitting}
               onKeyDown={guardImeEnterKeyDown}
@@ -1210,7 +1210,7 @@ export function WorkflowTemplateSheet({
           </div>
 
           <div className="field-group">
-            <span className="field-label">Dự án mặc định</span>
+            <span className="field-label">Default project</span>
             <div className="chip-row">
               <button
                 type="button"
@@ -1220,7 +1220,7 @@ export function WorkflowTemplateSheet({
                 disabled={submitting}
                 onClick={() => setDefaultProjectName("")}
               >
-                Không cố định
+                Any project
               </button>
               {projectOptions.map((opt) => {
                 const picked =
@@ -1243,16 +1243,17 @@ export function WorkflowTemplateSheet({
 
           <div className="setting-card">
             <div className="option-main">
-              <span className="option-name">Tự duyệt mặc định (Auto-Approve)</span>
+              <span className="option-name">Default Auto-Approve</span>
               <span className="option-desc">
-                Tự động duyệt các yêu cầu quyền của agent khi chạy template này.
+                Automatically approve agent permission requests when running
+                this template.
               </span>
             </div>
             <button
               type="button"
               role="switch"
               aria-checked={autoApprove}
-              aria-label="Tự duyệt mặc định"
+              aria-label="Default Auto-Approve"
               className={`toggle-switch ${
                 autoApprove ? "toggle-switch--on" : ""
               }`}
@@ -1287,7 +1288,7 @@ export function WorkflowTemplateSheet({
               disabled={submitting}
               onClick={onClose}
             >
-              Hủy
+              Cancel
             </button>
             <button
               type="submit"
@@ -1295,10 +1296,10 @@ export function WorkflowTemplateSheet({
               disabled={submitting || nameTooLong}
             >
               {submitting
-                ? "Đang lưu..."
+                ? "Saving..."
                 : isEditing
-                  ? "Lưu thay đổi"
-                  : "Tạo Template"}
+                  ? "Save Changes"
+                  : "Create Template"}
             </button>
           </div>
         </form>

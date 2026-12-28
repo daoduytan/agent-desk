@@ -279,17 +279,17 @@ pub fn parse_ngrok_api_tunnels_json(body: &str) -> Option<String> {
 pub fn format_ngrok_error_hint(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return "ngrok thoát bất thường không kèm thông báo lỗi.".to_string();
+        return "ngrok exited unexpectedly without an error message.".to_string();
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower.contains("err_ngrok_4018")
         || lower.contains("authtoken")
         || lower.contains("authentication failed")
     {
-        return "ngrok chưa cấu hình authtoken. Chạy `ngrok config add-authtoken <TOKEN>` trong Terminal rồi thử bật lại.".to_string();
+        return "ngrok authtoken is not configured. Run `ngrok config add-authtoken <TOKEN>` in Terminal and try again.".to_string();
     }
     if lower.contains("err_ngrok_108") || lower.contains("simultaneous agent sessions") {
-        return "Tài khoản ngrok đang đạt giới hạn phiên đồng thời (ERR_NGROK_108). Hãy tắt phiên ngrok khác rồi thử lại.".to_string();
+        return "Your ngrok account has reached the concurrent session limit (ERR_NGROK_108). Stop another ngrok session and try again.".to_string();
     }
     trimmed.to_string()
 }
@@ -379,7 +379,7 @@ impl TunnelBackend for NgrokProcessBackend {
         self.stop();
 
         let ngrok_bin = resolve_ngrok_binary(self.home_dir.as_deref()).ok_or_else(|| {
-            "Không tìm thấy `ngrok`. Cài đặt bằng `brew install ngrok/ngrok/ngrok` rồi chạy `ngrok config add-authtoken <TOKEN>`."
+            "`ngrok` not found. Install it with `brew install ngrok/ngrok/ngrok` and run `ngrok config add-authtoken <TOKEN>`."
                 .to_string()
         })?;
 
@@ -402,7 +402,7 @@ impl TunnelBackend for NgrokProcessBackend {
 
         let mut child = cmd
             .spawn()
-            .map_err(|err| format!("Không thể khởi chạy ngrok: {err}"))?;
+            .map_err(|err| format!("Failed to start ngrok: {err}"))?;
         let pid = child.id();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -728,10 +728,7 @@ mod tests {
         assert!(auth.contains("ngrok config add-authtoken"), "got: {auth}");
 
         let limit = format_ngrok_error_hint("ERR_NGROK_108 simultaneous agent sessions");
-        assert!(
-            limit.contains("phien") || limit.contains("phiên"),
-            "got: {limit}"
-        );
+        assert!(limit.contains("session limit"), "got: {limit}");
 
         let other = format_ngrok_error_hint("connection reset by peer");
         assert_eq!(other, "connection reset by peer");

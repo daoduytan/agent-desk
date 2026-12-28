@@ -33,21 +33,21 @@ function formatThinkingHeader(
   text: string
 ): string {
   if (expanded) {
-    return isLast ? "Đang suy nghĩ..." : "Suy nghĩ";
+    return isLast ? "Thinking..." : "Thinking";
   }
   const preview = truncateChars(collapseOneLine(text), THINKING_PREVIEW_MAX_CHARS);
-  return preview ? `Suy nghĩ — ${preview}` : "Suy nghĩ";
+  return preview ? `Thinking — ${preview}` : "Thinking";
 }
 
 function formatToolGroupHeader(calls: readonly StreamingToolCall[]): string {
   const total = calls.length;
   const running = calls.filter((c) => c.status === "running").length;
   if (running > 0) {
-    if (total === 1) return "Đang chạy 1 công cụ...";
+    if (total === 1) return "Running 1 tool...";
     const done = Math.max(0, total - running);
-    return `Đang chạy công cụ (${done}/${total})`;
+    return `Running tools (${done}/${total})`;
   }
-  return total === 1 ? "Đã chạy 1 bước công cụ" : `Đã chạy ${total} bước công cụ`;
+  return total === 1 ? "Ran 1 tool step" : `Ran ${total} tool steps`;
 }
 
 function hasAnyRunningTool(blocks: readonly StreamingBlock[]): boolean {
@@ -118,7 +118,7 @@ export function StreamingTurnView({
               </span>
             </span>
           ) : (
-            <span>Agent đang phản hồi</span>
+            <span>Agent is responding</span>
           )}
           <span className="streaming-dots">
             <span />
@@ -134,7 +134,7 @@ export function StreamingTurnView({
         )}
 
         {blocks.length === 0 ? (
-          <div className="streaming-placeholder">Đang suy nghĩ...</div>
+          <div className="streaming-placeholder">Thinking...</div>
         ) : (
           <div className="streaming-blocks">
             {blocks.map((block, idx) => {
@@ -250,14 +250,14 @@ export function StreamingTurnView({
                                     ) : call.status === "failed" ? (
                                       <span
                                         className="streaming-tool-status streaming-tool-status--failed"
-                                        aria-label="Lỗi"
+                                        aria-label="Failed"
                                       >
                                         ✕
                                       </span>
                                     ) : (
                                       <span
                                         className="streaming-tool-status streaming-tool-status--completed"
-                                        aria-label="Hoàn thành"
+                                        aria-label="Completed"
                                       >
                                         ✓
                                       </span>
@@ -281,14 +281,14 @@ export function StreamingTurnView({
                                     ) : call.status === "failed" ? (
                                       <span
                                         className="streaming-tool-status streaming-tool-status--failed"
-                                        aria-label="Lỗi"
+                                        aria-label="Failed"
                                       >
                                         ✕
                                       </span>
                                     ) : (
                                       <span
                                         className="streaming-tool-status streaming-tool-status--completed"
-                                        aria-label="Hoàn thành"
+                                        aria-label="Completed"
                                       >
                                         ✓
                                       </span>

@@ -100,7 +100,7 @@ export function expandSkipDateRange(
 ): { dates?: string[]; error?: string } {
   const fromParsed = parseSkipDateString(fromRaw);
   if (!fromParsed) {
-    return { error: "Vui lòng nhập ngày bắt đầu hợp lệ (YYYY-MM-DD)." };
+    return { error: "Please enter a valid start date (YYYY-MM-DD)." };
   }
   const toTrim = String(toRaw ?? "").trim();
   if (!toTrim || toTrim === fromParsed.formatted) {
@@ -108,17 +108,17 @@ export function expandSkipDateRange(
   }
   const toParsed = parseSkipDateString(toTrim);
   if (!toParsed) {
-    return { error: "Vui lòng nhập ngày kết thúc hợp lệ (YYYY-MM-DD)." };
+    return { error: "Please enter a valid end date (YYYY-MM-DD)." };
   }
   if (fromParsed.formatted > toParsed.formatted) {
-    return { error: "Ngày kết thúc phải lớn hơn hoặc bằng ngày bắt đầu." };
+    return { error: "End date must be on or after the start date." };
   }
   const out: string[] = [];
   const cursor = new Date(fromParsed.year, fromParsed.month - 1, fromParsed.day);
   while (true) {
     if (out.length >= MAX_AUTOMATION_SKIP_DATE_RANGE_DAYS) {
       return {
-        error: `Mỗi lần thêm khoảng ngày tối đa ${MAX_AUTOMATION_SKIP_DATE_RANGE_DAYS} ngày.`,
+        error: `You can add at most ${MAX_AUTOMATION_SKIP_DATE_RANGE_DAYS} days per range.`,
       };
     }
     const formatted = formatLocalDateISO(cursor);
@@ -302,7 +302,7 @@ function formatSkipSuffix(schedule: AutomationSchedule): string {
   }
   const { skipWeekdays, skipDates } = getSkipSets(schedule);
   const count = skipWeekdays.size + skipDates.size;
-  return count > 0 ? ` (bỏ qua ${count} ngày)` : "";
+  return count > 0 ? ` (skip ${count} day${count === 1 ? "" : "s"})` : "";
 }
 
 /**
@@ -313,13 +313,13 @@ function formatSkipSuffix(schedule: AutomationSchedule): string {
 export function formatAutomationSchedule(
   schedule?: AutomationSchedule | null
 ): string {
-  if (!schedule) return "Chưa lên lịch";
+  if (!schedule) return "Unscheduled";
   const skipSuffix = formatSkipSuffix(schedule);
   switch (schedule.kind) {
     case "daily": {
       const slots = getEffectiveTimesOfDay(schedule);
       const timeText = formatTimeList(slots, schedule.timeOfDay);
-      return `Hàng ngày · ${timeText}${skipSuffix}`;
+      return `Daily · ${timeText}${skipSuffix}`;
     }
     case "weekly": {
       const slots = getEffectiveTimesOfDay(schedule);
@@ -333,7 +333,7 @@ export function formatAutomationSchedule(
         .sort((a, b) => a - b)
         .map((d) => WEEKDAY_LABEL_BY_VALUE[d] ?? "?");
       const base =
-        labels.length > 0 ? `${labels.join(", ")} · ${timeText}` : `Hàng tuần · ${timeText}`;
+        labels.length > 0 ? `${labels.join(", ")} · ${timeText}` : `Weekly · ${timeText}`;
       return `${base}${skipSuffix}`;
     }
     case "monthly": {
@@ -352,34 +352,34 @@ export function formatAutomationSchedule(
           : `${days.slice(0, 3).join(", ")} +${days.length - 3}`;
       const base =
         days.length > 0
-          ? `Hàng tháng (ngày ${daysLabel}) · ${timeText}`
-          : `Hàng tháng · ${timeText}`;
+          ? `Monthly (day ${daysLabel}) · ${timeText}`
+          : `Monthly · ${timeText}`;
       return `${base}${skipSuffix}`;
     }
     case "interval": {
       const mins = Number(schedule.intervalMinutes ?? 0);
       if (!Number.isInteger(mins) || mins < 1) {
-        return `Theo khoảng${skipSuffix}`;
+        return `Interval${skipSuffix}`;
       }
       const base =
         mins >= 60 && mins % 60 === 0
-          ? `Mỗi ${mins / 60} giờ`
-          : `Mỗi ${mins} phút`;
+          ? `Every ${mins / 60}h`
+          : `Every ${mins}m`;
       return `${base}${skipSuffix}`;
     }
     case "once": {
       const runAts = getEffectiveRunAts(schedule);
       if (runAts.length === 0) {
-        return "Một lần";
+        return "Once";
       }
       const firstLabel = formatAutomationDateTime(runAts[0]);
       if (runAts.length === 1) {
-        return `Một lần · ${firstLabel}`;
+        return `Once · ${firstLabel}`;
       }
-      return `Một lần · ${firstLabel} (+${runAts.length - 1} mốc)`;
+      return `Once · ${firstLabel} (+${runAts.length - 1} more)`;
     }
     default:
-      return "Chưa lên lịch";
+      return "Unscheduled";
   }
 }
 
@@ -631,14 +631,14 @@ function parseTimeSlotList(
         ? [singleTime]
         : [];
   if (rawList.length === 0) {
-    return { error: "Vui lòng nhập giờ hợp lệ (HH:MM)." };
+    return { error: "Please enter a valid time (HH:MM)." };
   }
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of rawList) {
     const parsed = parseAutomationTimeOfDay(raw);
     if (!parsed) {
-      return { error: "Vui lòng nhập giờ hợp lệ (HH:MM)." };
+      return { error: "Please enter a valid time (HH:MM)." };
     }
     if (!seen.has(parsed.formatted)) {
       seen.add(parsed.formatted);
@@ -646,7 +646,7 @@ function parseTimeSlotList(
     }
   }
   if (out.length > MAX_AUTOMATION_TIMES_OF_DAY) {
-    return { error: `Tối đa ${MAX_AUTOMATION_TIMES_OF_DAY} khung giờ trong ngày.` };
+    return { error: `Maximum of ${MAX_AUTOMATION_TIMES_OF_DAY} times per day.` };
   }
   out.sort();
   return { times: out };
@@ -683,7 +683,7 @@ export function buildAutomationSchedule(
       ).sort((a, b) => a - b)
     : [];
   if (cleanSkipWeekdays.length >= MAX_AUTOMATION_SKIP_WEEKDAYS) {
-    return { error: "Không thể loại trừ cả 7 ngày trong tuần." };
+    return { error: "Cannot skip all 7 days of the week." };
   }
   const allowSkipDates = params.kind !== "once";
   const cleanSkipDates = allowSkipDates
@@ -696,7 +696,7 @@ export function buildAutomationSchedule(
       ).sort()
     : [];
   if (cleanSkipDates.length > MAX_AUTOMATION_SKIP_DATES) {
-    return { error: `Tổng số ngày loại trừ tối đa ${MAX_AUTOMATION_SKIP_DATES} ngày.` };
+    return { error: `Maximum of ${MAX_AUTOMATION_SKIP_DATES} skip dates total.` };
   }
   const skipFields: Partial<AutomationSchedule> = {
     ...(cleanSkipWeekdays.length > 0 ? { skipWeekdays: cleanSkipWeekdays } : {}),
@@ -724,7 +724,7 @@ export function buildAutomationSchedule(
         return { error: parsed.error };
       }
       if (cleanWeekdays.length === 0) {
-        return { error: "Vui lòng chọn ít nhất một thứ trong tuần." };
+        return { error: "Please select at least one day of the week." };
       }
       return {
         schedule: {
@@ -742,7 +742,7 @@ export function buildAutomationSchedule(
         return { error: parsed.error };
       }
       if (cleanDays.length === 0) {
-        return { error: "Vui lòng chọn ít nhất một ngày trong tháng." };
+        return { error: "Please select at least one day of the month." };
       }
       return {
         schedule: {
@@ -762,7 +762,7 @@ export function buildAutomationSchedule(
         mins > MAX_AUTOMATION_INTERVAL_MINUTES
       ) {
         return {
-          error: `Khoảng cách phải từ 1 đến ${MAX_AUTOMATION_INTERVAL_MINUTES.toLocaleString("vi-VN")} phút.`,
+          error: `Interval must be between 1 and ${MAX_AUTOMATION_INTERVAL_MINUTES.toLocaleString("en-US")} minutes.`,
         };
       }
       return {
@@ -777,14 +777,14 @@ export function buildAutomationSchedule(
             ? [params.onceDateTimeInput]
             : [];
       if (rawInputs.length === 0) {
-        return { error: "Vui lòng chọn ngày giờ hợp lệ cho lịch chạy một lần." };
+        return { error: "Please choose a valid date and time for the one-time schedule." };
       }
       const seenSec = new Set<number>();
       const runAts: number[] = [];
       for (const raw of rawInputs) {
         const ms = localDateTimeInputToMs(raw);
         if (ms === null) {
-          return { error: "Vui lòng chọn ngày giờ hợp lệ cho lịch chạy một lần." };
+          return { error: "Please choose a valid date and time for the one-time schedule." };
         }
         const secMs = Math.floor(ms / 1000) * 1000;
         if (!seenSec.has(secMs)) {
@@ -794,7 +794,7 @@ export function buildAutomationSchedule(
       }
       if (runAts.length > MAX_AUTOMATION_RUN_ATS) {
         return {
-          error: `Tối đa ${MAX_AUTOMATION_RUN_ATS} mốc thời gian cho lịch một lần.`,
+          error: `Maximum of ${MAX_AUTOMATION_RUN_ATS} timestamps for a one-time schedule.`,
         };
       }
       runAts.sort((a, b) => a - b);
@@ -803,7 +803,7 @@ export function buildAutomationSchedule(
       };
     }
     default:
-      return { error: "Loại lịch không hợp lệ." };
+      return { error: "Invalid schedule type." };
   }
 }
 
@@ -901,32 +901,32 @@ function buildAutomationJobPayloadInternal(
 ): BuildAutomationPayloadResult {
   const cleanName = params.name.trim();
   if (!cleanName) {
-    return { error: "Vui lòng nhập tên lịch tự động." };
+    return { error: "Please enter an automation name." };
   }
   if (cleanName.includes("\0")) {
-    return { error: "Tên lịch không được chứa ký tự rỗng (NUL)." };
+    return { error: "Automation name must not contain NUL characters." };
   }
   if (countUnicodeChars(cleanName) > MAX_AUTOMATION_NAME_CHARS) {
     return {
-      error: `Tên lịch tối đa ${MAX_AUTOMATION_NAME_CHARS} ký tự.`,
+      error: `Automation name must be at most ${MAX_AUTOMATION_NAME_CHARS} characters.`,
     };
   }
 
   const schedule = params.schedule;
   if (!schedule || !schedule.kind) {
-    return { error: "Cấu hình lịch không hợp lệ." };
+    return { error: "Invalid schedule configuration." };
   }
 
   const action = params.action;
   if (!action || !action.kind) {
-    return { error: "Hành động của lịch không hợp lệ." };
+    return { error: "Invalid automation action." };
   }
 
   const cleanAction: AutomationAction = { ...action };
   if (action.kind === "session") {
     const prompt = String(action.prompt ?? "").trim();
     if (!prompt) {
-      return { error: "Vui lòng nhập prompt cho phiên làm việc." };
+      return { error: "Please enter a prompt for the session." };
     }
     cleanAction.prompt = prompt;
     const mode: AutomationSessionMode =
@@ -935,25 +935,25 @@ function buildAutomationJobPayloadInternal(
     if (mode === "existing") {
       const sid = String(action.sessionId ?? "").trim();
       if (!sid) {
-        return { error: "Vui lòng chọn phiên đích cho lịch chạy." };
+        return { error: "Please select a target session for this schedule." };
       }
       cleanAction.sessionId = sid;
     } else {
       const ws = String(action.workspacePath ?? "").trim();
       if (!ws) {
-        return { error: "Vui lòng chọn dự án cho phiên mới." };
+        return { error: "Please select a project for the new session." };
       }
       cleanAction.workspacePath = ws;
     }
   } else {
     const templateId = String(action.templateId ?? "").trim();
     if (!templateId) {
-      return { error: "Vui lòng chọn workflow template để chạy." };
+      return { error: "Please select a workflow template to run." };
     }
     cleanAction.templateId = templateId;
     const ws = String(action.workspacePath ?? "").trim();
     if (!ws) {
-      return { error: "Vui lòng chọn dự án cho workflow." };
+      return { error: "Please select a project for the workflow." };
     }
     cleanAction.workspacePath = ws;
   }
@@ -964,7 +964,7 @@ function buildAutomationJobPayloadInternal(
     const runAts = getEffectiveRunAts(schedule);
     if (runAts.length === 0 || runAts.every((ms) => ms <= nowMs)) {
       return {
-        error: "Lịch chạy một lần phải có ít nhất một mốc thời gian trong tương lai.",
+        error: "One-time schedule must have at least one timestamp in the future.",
       };
     }
   }
@@ -1063,7 +1063,7 @@ export function formatFollowUpChainPreview(
       byId.set(tpl.id, label);
     }
   }
-  const parts = [primaryLabel.trim() || "Bước chính"];
+  const parts = [primaryLabel.trim() || "Primary step"];
   for (let i = 0; i < followUpTemplateIds.length; i++) {
     const id = followUpTemplateIds[i].trim();
     if (!id) continue;
@@ -1071,9 +1071,9 @@ export function formatFollowUpChainPreview(
     parts.push(label);
   }
   if (followUpStepsCount > 0) {
-    parts.push(`+${followUpStepsCount} bước tùy chỉnh`);
+    parts.push(`+${followUpStepsCount} custom step${followUpStepsCount === 1 ? "" : "s"}`);
   }
-  return `Chuỗi chạy: ${parts.join(" → ")}`;
+  return `Run chain: ${parts.join(" → ")}`;
 }
 
 /** True when the job carries 4D-2-only configuration the core form cannot edit. */
@@ -1113,13 +1113,13 @@ export function countEnabledAutomations(
 export function automationRunStatusLabel(status: AutomationRunStatus): string {
   switch (status) {
     case "dispatching":
-      return "Đang xử lý";
+      return "Dispatching";
     case "triggered":
-      return "Đã chạy";
+      return "Triggered";
     case "skipped":
-      return "Đã bỏ qua";
+      return "Skipped";
     case "failed":
-      return "Thất bại";
+      return "Failed";
     default:
       return String(status ?? "");
   }
@@ -1128,19 +1128,19 @@ export function automationRunStatusLabel(status: AutomationRunStatus): string {
 export function automationRunTriggerLabel(
   source: AutomationTriggerSource | string | null | undefined
 ): string {
-  return source === "manual" ? "Thủ công" : "Định kỳ";
+  return source === "manual" ? "Manual" : "Scheduled";
 }
 
 export function automationSessionModeLabel(
   mode?: AutomationSessionMode | string | null
 ): string {
-  return mode === "existing" ? "Phiên có sẵn" : "Phiên mới";
+  return mode === "existing" ? "Existing session" : "New session";
 }
 
 export function automationActionKindLabel(
   kind?: AutomationActionKind | string | null
 ): string {
-  return kind === "workflow" ? "Workflow" : "Phiên";
+  return kind === "workflow" ? "Workflow" : "Session";
 }
 
 /** "Chạy tới DD/MM/YYYY HH:MM" style label for a job card. */
@@ -1149,20 +1149,20 @@ export function formatAutomationNextRunLabel(
   now: Date = new Date()
 ): string {
   if (!job.enabled) {
-    return "Đã tắt";
+    return "Disabled";
   }
   const nextMs = job.nextRunAt;
   if (typeof nextMs === "number" && Number.isFinite(nextMs) && nextMs > 0) {
     const formatted = formatAutomationDateTime(nextMs);
     if (formatted) {
-      return `Chạy tới ${formatted}`;
+      return `Next run ${formatted}`;
     }
   }
   const preview = computeNextAutomationPreview(job.schedule, now);
   if (preview) {
-    return `Chạy tới ${formatAutomationDateTime(preview.getTime())}`;
+    return `Next run ${formatAutomationDateTime(preview.getTime())}`;
   }
-  return "Không có lịch chạy";
+  return "No upcoming run";
 }
 
 /**

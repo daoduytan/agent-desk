@@ -257,7 +257,7 @@ export function WorkflowsView({
 
     const cleanWs = editWorkspacePath.trim();
     if (!cleanWs) {
-      setSyncedEditError("Vui lòng chọn hoặc nhập đường dẫn workspace.");
+      setSyncedEditError("Please select or enter a workspace path.");
       return;
     }
 
@@ -321,8 +321,8 @@ export function WorkflowsView({
         formatApiError(
           err,
           savedStepsRun
-            ? "Đã lưu các bước nhưng không thể cập nhật dự án thực thi."
-            : "Không thể cập nhật các bước của workflow."
+            ? "Steps saved, but failed to update execution project."
+            : "Failed to update workflow steps."
         )
       );
     } finally {
@@ -364,7 +364,7 @@ export function WorkflowsView({
       setConfirmModal(null);
       await onRefresh();
     } catch (err) {
-      setActionError(formatApiError(err, "Thao tác thất bại."));
+      setActionError(formatApiError(err, "Action failed."));
       setConfirmModal(null);
     } finally {
       setActionBusy(false);
@@ -408,7 +408,7 @@ export function WorkflowsView({
             className="btn btn--sm"
             onClick={() => onSelectRun(null)}
           >
-            ← Tất cả Runs
+            ← All Runs
           </button>
           <button
             type="button"
@@ -416,7 +416,7 @@ export function WorkflowsView({
             disabled={loading || controlsBusy}
             onClick={() => void onRefresh()}
           >
-            ↻ Làm mới
+            ↻ Refresh
           </button>
         </div>
 
@@ -437,7 +437,7 @@ export function WorkflowsView({
             )}
             <span className="wf-meta-text">{workflowRunProgressLabel(run)}</span>
             {run.autoApprove && (
-              <span className="wf-pill wf-pill--completed">Tự duyệt: Bật</span>
+              <span className="wf-pill wf-pill--completed">Auto-Approve: On</span>
             )}
           </div>
 
@@ -448,15 +448,15 @@ export function WorkflowsView({
           {run.waitingCurrentTurn && (
             <div className="banner banner--info" style={{ margin: 0 }}>
               <span>
-                Đang chờ lượt hiện tại của phiên gắn kèm kết thúc trước khi chạy
-                Bước 1.
+                Waiting for the attached session&apos;s current turn to finish
+                before starting Step 1.
               </span>
             </div>
           )}
 
           {run.pauseReason && (
             <div className="banner banner--warn" style={{ margin: 0 }}>
-              <span>Lý do tạm dừng: {run.pauseReason}</span>
+              <span>Pause reason: {run.pauseReason}</span>
             </div>
           )}
 
@@ -473,7 +473,7 @@ export function WorkflowsView({
                 className="btn btn--subagent btn--sm"
                 onClick={() => onOpenSession(targetSessionId)}
               >
-                Mở phiên →
+                Open Session →
               </button>
             )}
 
@@ -487,11 +487,11 @@ export function WorkflowsView({
                 onClick={() =>
                   void runAction(
                     () => setWorkflowRunAutoApprove(run.id, !run.autoApprove),
-                    "Không thể cập nhật Tự duyệt."
+                    "Failed to update Auto-Approve."
                   )
                 }
               >
-                {run.autoApprove ? "Tự duyệt: Bật" : "Tự duyệt: Tắt"}
+                {run.autoApprove ? "Auto-Approve: On" : "Auto-Approve: Off"}
               </button>
             )}
 
@@ -503,11 +503,11 @@ export function WorkflowsView({
                 onClick={() =>
                   void runAction(
                     () => pauseWorkflowRun(run.id),
-                    "Không thể tạm dừng Workflow."
+                    "Failed to pause workflow."
                   )
                 }
               >
-                ⏸ Tạm dừng
+                ⏸ Pause
               </button>
             )}
 
@@ -523,11 +523,11 @@ export function WorkflowsView({
                         action: "retry",
                         retrySessionMode: "reuse",
                       }),
-                    "Không thể tiếp tục Workflow."
+                    "Failed to resume workflow."
                   )
                 }
               >
-                ▶ Tiếp tục
+                ▶ Resume
               </button>
             )}
 
@@ -544,11 +544,11 @@ export function WorkflowsView({
                           action: "retry",
                           retrySessionMode: "reuse",
                         }),
-                      "Không thể thử lại bước."
+                      "Failed to retry step."
                     )
                   }
                 >
-                  ↺ Thử lại (Dùng lại phiên)
+                  ↺ Retry (Reuse session)
                 </button>
                 <button
                   type="button"
@@ -561,11 +561,11 @@ export function WorkflowsView({
                           action: "retry",
                           retrySessionMode: "new",
                         }),
-                      "Không thể thử lại bước với phiên mới."
+                      "Failed to retry step with new session."
                     )
                   }
                 >
-                  ↺ Thử lại (Phiên mới)
+                  ↺ Retry (New session)
                 </button>
               </>
             )}
@@ -578,11 +578,11 @@ export function WorkflowsView({
                 onClick={() =>
                   void runAction(
                     () => resumeWorkflowRun(run.id, { action: "skip" }),
-                    "Không thể bỏ qua bước."
+                    "Failed to skip step."
                   )
                 }
               >
-                ⏭ Bỏ qua bước
+                ⏭ Skip step
               </button>
             )}
 
@@ -596,7 +596,7 @@ export function WorkflowsView({
                   isEditingRun ? closeRunEditor() : openRunEditor(run)
                 }
               >
-                Sửa bước
+                Edit steps
               </button>
             )}
 
@@ -613,7 +613,7 @@ export function WorkflowsView({
                   })
                 }
               >
-                ■ Hủy Workflow
+                ■ Cancel Workflow
               </button>
             ) : (
               <button
@@ -622,7 +622,7 @@ export function WorkflowsView({
                 disabled={controlsBusy}
                 onClick={() => setConfirmModal({ kind: "delete_run", run })}
               >
-                Xóa Run
+                Delete Run
               </button>
             )}
           </div>
@@ -639,16 +639,16 @@ export function WorkflowsView({
         {isEditingRun && canEdit && (
           <section
             className="wf-run-editor"
-            aria-label="Chỉnh sửa bước và dự án"
+            aria-label="Edit steps and project"
           >
             <div className="wf-run-editor-head">
               <h3 className="wf-run-editor-title">
-                Chỉnh sửa bước &amp; Dự án
+                Edit steps &amp; Project
               </h3>
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Đóng trình sửa"
+                aria-label="Close editor"
                 disabled={controlsBusy}
                 onClick={closeRunEditor}
               >
@@ -696,7 +696,7 @@ export function WorkflowsView({
                 type="text"
                 className="text-input mono"
                 placeholder="/Users/.../my-project"
-                aria-label="Đường dẫn Execution project"
+                aria-label="Execution project path"
                 value={editWorkspacePath}
                 disabled={controlsBusy}
                 onChange={(e) => {
@@ -734,7 +734,7 @@ export function WorkflowsView({
                 disabled={controlsBusy}
                 onClick={closeRunEditor}
               >
-                Huỷ
+                Cancel
               </button>
               <button
                 type="button"
@@ -742,7 +742,7 @@ export function WorkflowsView({
                 disabled={controlsBusy}
                 onClick={() => void handleSaveRunEdit(run)}
               >
-                {editSaving ? "Đang lưu..." : "Lưu thay đổi"}
+                {editSaving ? "Saving..." : "Save Changes"}
               </button>
             </div>
           </section>
@@ -750,7 +750,7 @@ export function WorkflowsView({
 
         <div className="wf-timeline-section">
           <div className="inbox-section-header">
-            <span>Các bước</span>
+            <span>Steps</span>
             <span className="inbox-section-count">{run.steps.length}</span>
           </div>
 
@@ -786,7 +786,7 @@ export function WorkflowsView({
                       {workflowStepKindLabel(step)}
                     </span>
                     {step.attempts > 1 && (
-                      <span className="wf-meta-badge">Lần {step.attempts}</span>
+                      <span className="wf-meta-badge">Attempt {step.attempts}</span>
                     )}
                     {step.model && (
                       <span className="wf-meta-badge mono">{step.model}</span>
@@ -797,7 +797,7 @@ export function WorkflowsView({
                         className="inline-link-btn"
                         onClick={() => onOpenSession(stepSid)}
                       >
-                        Mở phiên →
+                        Open Session →
                       </button>
                     )}
                   </div>
@@ -823,7 +823,7 @@ export function WorkflowsView({
                               type="button"
                               className="wf-step-att-thumb"
                               title={attName}
-                              aria-label={`Xem trước ${attName}`}
+                              aria-label={`Preview ${attName}`}
                               onClick={() =>
                                 setLightboxImage({ src: attSrc, name: attName })
                               }
@@ -847,7 +847,7 @@ export function WorkflowsView({
                   )}
 
                   {step.note && (
-                    <div className="wf-step-note">Ghi chú: {step.note}</div>
+                    <div className="wf-step-note">Note: {step.note}</div>
                   )}
 
                   {step.errorMessage && (
@@ -865,8 +865,8 @@ export function WorkflowsView({
                           onClick={() => toggleKey(setExpandedRendered, stepKey)}
                         >
                           {showRendered
-                            ? "Ẩn prompt đã gửi ▾"
-                            : "Xem prompt đã gửi ▸"}
+                            ? "Hide sent prompt ▾"
+                            : "View sent prompt ▸"}
                         </button>
                       )}
                       {hasOutput && (
@@ -875,7 +875,7 @@ export function WorkflowsView({
                           className="btn btn--sm"
                           onClick={() => toggleKey(setExpandedOutput, stepKey)}
                         >
-                          {showOutput ? "Ẩn kết quả ▾" : "Xem kết quả ▸"}
+                          {showOutput ? "Hide output ▾" : "View output ▸"}
                         </button>
                       )}
                     </div>
@@ -906,7 +906,7 @@ export function WorkflowsView({
           <button
             type="button"
             className="icon-btn"
-            aria-label={isViewingRunDetail ? "Quay lại Runs" : "Quay lại danh sách phiên"}
+            aria-label={isViewingRunDetail ? "Back to Runs" : "Back to sessions"}
             onClick={handleBackButton}
           >
             ←
@@ -915,15 +915,15 @@ export function WorkflowsView({
           <div className="detail-title-group">
             <span className="detail-title">Workflows</span>
             <span className="detail-subtitle">
-              <span>{activeRunsCount} đang chạy</span>
+              <span>{activeRunsCount} running</span>
               {checkpointCount > 0 && (
                 <>
                   <span>·</span>
-                  <span>{checkpointCount} chờ duyệt</span>
+                  <span>{checkpointCount} awaiting approval</span>
                 </>
               )}
               <span>·</span>
-              <span>{templates.length} mẫu</span>
+              <span>{templates.length} templates</span>
             </span>
           </div>
 
@@ -933,7 +933,7 @@ export function WorkflowsView({
               className="btn btn--sm"
               onClick={onOpenCreateTemplate}
             >
-              + Mẫu
+              + Template
             </button>
             <button
               type="button"
@@ -944,13 +944,13 @@ export function WorkflowsView({
                 )
               }
             >
-              ▶ Chạy
+              ▶ Run
             </button>
           </div>
         </div>
 
         <div className="wf-header-tabs">
-          <div className="segmented" role="tablist" aria-label="Tab Workflows">
+          <div className="segmented" role="tablist" aria-label="Workflows tabs">
             <button
               type="button"
               role="tab"
@@ -982,7 +982,7 @@ export function WorkflowsView({
               }`}
               onClick={() => onChangeTab("schedules")}
             >
-              Lịch ({countEnabledAutomations(automationJobs)}/
+              Schedules ({countEnabledAutomations(automationJobs)}/
               {automationJobs.length})
             </button>
           </div>
@@ -995,7 +995,7 @@ export function WorkflowsView({
           <button
             type="button"
             className="banner-dismiss"
-            aria-label="Đóng thông báo lỗi"
+            aria-label="Dismiss error"
             onClick={() => setActionError(null)}
           >
             ×
@@ -1006,20 +1006,20 @@ export function WorkflowsView({
       {tab === "runs" && selectedRunId === null && (
         <div className="inbox-controls">
           <div className="wf-runs-filter-row">
-            <div className="chip-row" role="group" aria-label="Lọc workflow runs">
+            <div className="chip-row" role="group" aria-label="Filter workflow runs">
               <button
                 type="button"
                 className={`chip ${runFilter === "active" ? "chip--active" : ""}`}
                 onClick={() => setRunFilter("active")}
               >
-                Đang chạy <span className="chip-count">{activeRunsCount}</span>
+                Running <span className="chip-count">{activeRunsCount}</span>
               </button>
               <button
                 type="button"
                 className={`chip ${runFilter === "all" ? "chip--active" : ""}`}
                 onClick={() => setRunFilter("all")}
               >
-                Tất cả <span className="chip-count">{runs.length}</span>
+                All <span className="chip-count">{runs.length}</span>
               </button>
             </div>
             <button
@@ -1053,21 +1053,21 @@ export function WorkflowsView({
               renderRunDetail(selectedRun)
             ) : loading && runs.length === 0 ? (
               <div className="empty-state">
-                <p className="empty-state-title">Đang tải workflow run...</p>
+                <p className="empty-state-title">Loading workflow run...</p>
               </div>
             ) : (
               <div className="empty-state">
-                <p className="empty-state-title">Không tìm thấy Workflow Run</p>
+                <p className="empty-state-title">Workflow Run Not Found</p>
                 <p className="empty-state-desc">
-                  Run này có thể đã bị xóa hoặc vượt quá giới hạn lịch sử gần
-                  đây.
+                  This run may have been deleted or exceeded the recent history
+                  limit.
                 </p>
                 <button
                   type="button"
                   className="btn btn--sm"
                   onClick={() => onSelectRun(null)}
                 >
-                  ← Quay lại danh sách Runs
+                  ← Back to Runs
                 </button>
               </div>
             )
@@ -1075,13 +1075,13 @@ export function WorkflowsView({
             <div className="empty-state">
               <p className="empty-state-title">
                 {runFilter === "active"
-                  ? "Không có workflow nào đang chạy"
-                  : "Chưa có workflow run nào"}
+                  ? "No active workflows"
+                  : "No workflow runs yet"}
               </p>
               <p className="empty-state-desc">
                 {runFilter === "active" && runs.length > 0
-                  ? `Hiện có ${runs.length} run trong lịch sử.`
-                  : "Bấm \"▶ Chạy\" để khởi chạy một workflow mới hoặc chọn từ Template."}
+                  ? `${runs.length} run(s) in history.`
+                  : "Tap \"▶ Run\" to start a new workflow or pick a Template."}
               </p>
               <div className="action-btn-row" style={{ justifyContent: "center" }}>
                 {runFilter === "active" && runs.length > 0 && (
@@ -1090,7 +1090,7 @@ export function WorkflowsView({
                     className="btn btn--sm"
                     onClick={() => setRunFilter("all")}
                   >
-                    Xem tất cả ({runs.length})
+                    View all ({runs.length})
                   </button>
                 )}
                 <button
@@ -1098,7 +1098,7 @@ export function WorkflowsView({
                   className="btn btn--primary btn--sm"
                   onClick={() => onOpenStartRun()}
                 >
-                  ▶ Chạy Workflow
+                  ▶ Run Workflow
                 </button>
               </div>
             </div>
@@ -1132,7 +1132,7 @@ export function WorkflowsView({
                     <span className="wf-meta-badge">{run.templateName}</span>
                   )}
                   {run.autoApprove && (
-                    <span className="wf-pill wf-pill--completed">Tự duyệt</span>
+                    <span className="wf-pill wf-pill--completed">Auto-Approve</span>
                   )}
                 </div>
 
@@ -1151,17 +1151,17 @@ export function WorkflowsView({
           )
         ) : templates.length === 0 ? (
           <div className="empty-state">
-            <p className="empty-state-title">Chưa có Workflow Template nào</p>
+            <p className="empty-state-title">No workflow templates yet</p>
             <p className="empty-state-desc">
-              Tạo template nhiều bước để tái sử dụng quy trình làm việc với
-              Antigravity và các điểm Checkpoint duyệt.
+              Create multi-step templates to reuse Antigravity workflows with
+              Checkpoint approvals.
             </p>
             <button
               type="button"
               className="btn btn--primary btn--sm"
               onClick={onOpenCreateTemplate}
             >
-              + Tạo Template mới
+              + New Template
             </button>
           </div>
         ) : (
@@ -1169,7 +1169,9 @@ export function WorkflowsView({
             <article key={tpl.id} className="wf-card">
               <div className="wf-card-head">
                 <h3 className="wf-card-title">{tpl.name}</h3>
-                <span className="wf-meta-badge">{tpl.steps.length} bước</span>
+                <span className="wf-meta-badge">
+                  {tpl.steps.length} {tpl.steps.length === 1 ? "step" : "steps"}
+                </span>
               </div>
 
               {tpl.description && (
@@ -1182,7 +1184,7 @@ export function WorkflowsView({
                 )}
                 {tpl.autoApprove && (
                   <span className="wf-pill wf-pill--completed">
-                    Tự duyệt mặc định
+                    Default Auto-Approve
                   </span>
                 )}
               </div>
@@ -1202,7 +1204,7 @@ export function WorkflowsView({
                   disabled={actionBusy}
                   onClick={() => onOpenStartRun(tpl.id)}
                 >
-                  ▶ Chạy ngay
+                  ▶ Run Now
                 </button>
                 {onScheduleTemplate && (
                   <button
@@ -1211,7 +1213,7 @@ export function WorkflowsView({
                     disabled={actionBusy}
                     onClick={() => onScheduleTemplate(tpl)}
                   >
-                    Lập lịch
+                    Schedule
                   </button>
                 )}
                 <button
@@ -1220,7 +1222,7 @@ export function WorkflowsView({
                   disabled={actionBusy}
                   onClick={() => onOpenEditTemplate(tpl)}
                 >
-                  Sửa
+                  Edit
                 </button>
                 <button
                   type="button"
@@ -1230,7 +1232,7 @@ export function WorkflowsView({
                     setConfirmModal({ kind: "delete_template", template: tpl })
                   }
                 >
-                  Xóa
+                  Delete
                 </button>
               </div>
             </article>
@@ -1252,25 +1254,25 @@ export function WorkflowsView({
             role="alertdialog"
             aria-label={
               confirmModal.kind === "cancel_run"
-                ? "Xác nhận hủy Workflow"
+                ? "Confirm cancel workflow"
                 : confirmModal.kind === "delete_run"
-                  ? "Xác nhận xóa Workflow Run"
-                  : "Xác nhận xóa Workflow Template"
+                  ? "Confirm delete workflow run"
+                  : "Confirm delete workflow template"
             }
           >
             <div className="sheet-handle" />
             <div className="sheet-header">
               <h3 className="sheet-title">
                 {confirmModal.kind === "cancel_run"
-                  ? "Hủy Workflow?"
+                  ? "Cancel Workflow?"
                   : confirmModal.kind === "delete_run"
-                    ? "Xóa Workflow Run?"
-                    : "Xóa Workflow Template?"}
+                    ? "Delete Workflow Run?"
+                    : "Delete Workflow Template?"}
               </h3>
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Đóng"
+                aria-label="Close"
                 disabled={actionBusy}
                 onClick={() => setConfirmModal(null)}
               >
@@ -1286,25 +1288,26 @@ export function WorkflowsView({
                     <strong>
                       "{confirmModal.run.name || confirmModal.run.id}"
                     </strong>{" "}
-                    sẽ dừng ngay và các bước chưa chạy sẽ được đánh dấu bỏ qua.
+                    will stop immediately and remaining steps will be marked as
+                    skipped.
                   </p>
 
                   {confirmModal.run.currentSessionId?.trim() && (
                     <div className="setting-card">
                       <div className="option-main">
                         <span className="option-name">
-                          Dừng phiên đang chạy
+                          Stop active session
                         </span>
                         <span className="option-desc">
-                          Gửi lệnh dừng tới phiên hiện tại của workflow nếu
-                          agent vẫn đang xử lý.
+                          Send a stop command to the workflow&apos;s current
+                          session if the agent is still running.
                         </span>
                       </div>
                       <button
                         type="button"
                         role="switch"
                         aria-checked={confirmModal.stopActiveSession}
-                        aria-label="Dừng phiên đang chạy"
+                        aria-label="Stop active session"
                         className={`toggle-switch ${
                           confirmModal.stopActiveSession
                             ? "toggle-switch--on"
@@ -1329,17 +1332,17 @@ export function WorkflowsView({
                 </>
               ) : confirmModal.kind === "delete_run" ? (
                 <p className="setting-hint" style={{ margin: 0 }}>
-                  Xác nhận xóa workflow run{" "}
+                  Delete workflow run{" "}
                   <strong>
                     "{confirmModal.run.name || confirmModal.run.id}"
                   </strong>{" "}
-                  khỏi danh sách lịch sử?
+                  from history?
                 </p>
               ) : (
                 <p className="setting-hint" style={{ margin: 0 }}>
-                  Xác nhận xóa template{" "}
-                  <strong>"{confirmModal.template.name}"</strong>? Các workflow
-                  run đã chạy trước đó vẫn được giữ lại.
+                  Delete template{" "}
+                  <strong>"{confirmModal.template.name}"</strong>? Previous
+                  workflow runs will be kept.
                 </p>
               )}
 
@@ -1350,7 +1353,7 @@ export function WorkflowsView({
                   disabled={actionBusy}
                   onClick={() => setConfirmModal(null)}
                 >
-                  Quay lại
+                  Back
                 </button>
                 <button
                   type="button"
@@ -1359,10 +1362,10 @@ export function WorkflowsView({
                   onClick={() => void handleConfirmModalSubmit()}
                 >
                   {actionBusy
-                    ? "Đang xử lý..."
+                    ? "Processing..."
                     : confirmModal.kind === "cancel_run"
-                      ? "Xác nhận hủy Workflow"
-                      : "Xác nhận xóa"}
+                      ? "Cancel Workflow"
+                      : "Delete"}
                 </button>
               </div>
             </div>

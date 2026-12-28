@@ -148,7 +148,7 @@ export function useFileMentionPicker({
             if (seq !== seqRef.current) return;
             setFiles([]);
             setTruncated(false);
-            const msg = formatApiError(err, "Không thể tải danh sách tệp.");
+            const msg = formatApiError(err, "Failed to load file list.");
             setError(msg);
             onErrorRef.current?.(msg);
           })

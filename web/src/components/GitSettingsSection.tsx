@@ -74,7 +74,7 @@ export function GitSettingsSection({
 
   const handleAddAccount = async () => {
     if (!token.trim()) {
-      setError("Vui lòng nhập Personal Access Token (PAT).");
+      setError("Please enter a Personal Access Token (PAT).");
       return;
     }
     setBusy(true);
@@ -92,12 +92,12 @@ export function GitSettingsSection({
       setLabel("");
       setBaseUrl("");
       setNotice(
-        `Đã kết nối ${providerDisplayName(created.provider)} (@${created.username}).`
+        `Connected ${providerDisplayName(created.provider)} (@${created.username}).`
       );
       await onChanged();
     } catch (err) {
       setToken("");
-      setError(formatApiError(err, "Không thể kết nối tài khoản Git."));
+      setError(formatApiError(err, "Failed to connect Git account."));
     } finally {
       setBusy(false);
     }
@@ -114,11 +114,11 @@ export function GitSettingsSection({
       });
       setEditToken("");
       setEditingAccountId(null);
-      setNotice(`Đã cập nhật tài khoản "${updated.label}".`);
+      setNotice(`Updated account "${updated.label}".`);
       await onChanged();
     } catch (err) {
       setEditToken("");
-      setError(formatApiError(err, "Không thể cập nhật tài khoản."));
+      setError(formatApiError(err, "Failed to update account."));
     } finally {
       setBusy(false);
     }
@@ -130,10 +130,10 @@ export function GitSettingsSection({
     setNotice(null);
     try {
       await deleteGitAccount(acc.id);
-      setNotice(`Đã xóa tài khoản "${acc.label}" và các repo đi kèm.`);
+      setNotice(`Deleted account "${acc.label}" and its watched repos.`);
       await onChanged();
     } catch (err) {
-      setError(formatApiError(err, "Không thể xóa tài khoản."));
+      setError(formatApiError(err, "Failed to delete account."));
     } finally {
       setBusy(false);
     }
@@ -149,7 +149,7 @@ export function GitSettingsSection({
         const list = await listRemoteRepos(targetId, repoQuery);
         setRemoteRepos(list);
       } catch (err) {
-        setError(formatApiError(err, "Không thể tải danh sách repository."));
+        setError(formatApiError(err, "Failed to load repositories."));
       } finally {
         setLoadingRemote(false);
       }
@@ -165,7 +165,7 @@ export function GitSettingsSection({
       const list = await listGitNamespaces(accId);
       setNamespaces(list);
     } catch (err) {
-      setError(formatApiError(err, "Không thể tải danh sách namespace/org/group."));
+      setError(formatApiError(err, "Failed to load namespaces/orgs/groups."));
     } finally {
       setLoadingNamespaces(false);
     }
@@ -174,7 +174,7 @@ export function GitSettingsSection({
   const handleCreateRepo = async () => {
     if (!pickerAccountId) return;
     if (!createRepoName.trim()) {
-      setError("Vui lòng nhập tên repository.");
+      setError("Please enter a repository name.");
       return;
     }
     setBusy(true);
@@ -199,12 +199,12 @@ export function GitSettingsSection({
       );
       setNotice(
         created.watchedRepo
-          ? `Đã tạo repo ${created.fullName} và tự theo dõi PR/MR.`
-          : `Đã tạo repo ${created.fullName}.`
+          ? `Created ${created.fullName} and started watching PRs/MRs.`
+          : `Created ${created.fullName}.`
       );
       await onChanged();
     } catch (err) {
-      setError(formatApiError(err, "Không thể tạo repository mới."));
+      setError(formatApiError(err, "Failed to create repository."));
     } finally {
       setBusy(false);
     }
@@ -221,7 +221,7 @@ export function GitSettingsSection({
         fullName,
         notifyNewPr: true,
       });
-      setNotice(`Đã theo dõi repo ${fullName}.`);
+      setNotice(`Now watching ${fullName}.`);
       await onChanged();
       setRemoteRepos((prev) =>
         prev.map((r) =>
@@ -231,7 +231,7 @@ export function GitSettingsSection({
         )
       );
     } catch (err) {
-      setError(formatApiError(err, "Không thể thêm repo theo dõi."));
+      setError(formatApiError(err, "Failed to watch repository."));
     } finally {
       setBusy(false);
     }
@@ -244,7 +244,7 @@ export function GitSettingsSection({
       await updateWatchedRepo(repo.id, !repo.notifyNewPr);
       await onChanged();
     } catch (err) {
-      setError(formatApiError(err, "Không thể đổi cấu hình thông báo."));
+      setError(formatApiError(err, "Failed to update notification setting."));
     } finally {
       setBusy(false);
     }
@@ -256,10 +256,10 @@ export function GitSettingsSection({
     setNotice(null);
     try {
       await deleteWatchedRepo(repo.id);
-      setNotice(`Đã bỏ theo dõi ${repo.fullName}.`);
+      setNotice(`Unwatched ${repo.fullName}.`);
       await onChanged();
     } catch (err) {
-      setError(formatApiError(err, "Không thể bỏ theo dõi repo."));
+      setError(formatApiError(err, "Failed to unwatch repository."));
     } finally {
       setBusy(false);
     }
@@ -269,9 +269,9 @@ export function GitSettingsSection({
     <section className="settings-section gitforge-settings">
       <div className="settings-section-title">GitHub &amp; GitLab (PR / MR)</div>
       <p className="settings-hint">
-        Kết nối Personal Access Token (PAT) lưu cục bộ trên máy Mac để xem, duyệt,
-        merge, cherry-pick PR/MR và dùng khi Clone repo riêng tư. Token không bao
-        giờ gửi lại trình duyệt.
+        Connect a Personal Access Token (PAT) stored locally on your Mac to view,
+        approve, merge, cherry-pick PRs/MRs, and clone private repos. Tokens are
+        never sent back to the browser.
       </p>
 
       {error && <div className="settings-error-banner">{error}</div>}
@@ -302,7 +302,7 @@ export function GitSettingsSection({
           <input
             type="text"
             className="text-input"
-            placeholder="Tên gợi nhớ (VD: GitHub cá nhân, GitLab Công ty)"
+            placeholder="Display name (e.g. Personal GitHub, Work GitLab)"
             value={label}
             onChange={(e) => setLabel(e.target.value)}
             disabled={busy}
@@ -314,8 +314,8 @@ export function GitSettingsSection({
             className="text-input"
             placeholder={
               provider === "gitlab"
-                ? "Base URL (mặc định https://gitlab.com hoặc domain tự host)"
-                : "Base URL (để trống cho github.com hoặc URL GitHub Enterprise)"
+                ? "Base URL (defaults to https://gitlab.com or self-hosted URL)"
+                : "Base URL (leave blank for github.com or GitHub Enterprise URL)"
             }
             value={baseUrl}
             onChange={(e) => setBaseUrl(e.target.value)}
@@ -328,8 +328,8 @@ export function GitSettingsSection({
             className="text-input"
             placeholder={
               provider === "gitlab"
-                ? "GitLab PAT (cần quyền api)"
-                : "GitHub PAT (Classic: repo, hoặc Fine-grained PR/Contents/Checks)"
+                ? "GitLab PAT (requires api scope)"
+                : "GitHub PAT (Classic: repo, or Fine-grained PR/Contents/Checks)"
             }
             value={token}
             onChange={(e) => setToken(e.target.value)}
@@ -343,14 +343,14 @@ export function GitSettingsSection({
           onClick={() => void handleAddAccount()}
           disabled={busy || !token.trim()}
         >
-          {busy ? "Đang xác thực..." : "Kết nối tài khoản"}
+          {busy ? "Verifying..." : "Connect Account"}
         </button>
       </div>
 
       {accounts.length > 0 && (
         <div className="git-subblock">
           <div className="git-subblock-title">
-            Tài khoản đã kết nối ({accounts.length})
+            Connected Accounts ({accounts.length})
           </div>
           <div className="git-list">
             {accounts.map((acc) => {
@@ -367,21 +367,21 @@ export function GitSettingsSection({
                     </div>
                     <div className="git-muted-small">{acc.webUrl || acc.baseUrl}</div>
                     {acc.lastError && (
-                      <div className="git-error-inline">Lỗi: {acc.lastError}</div>
+                      <div className="git-error-inline">Error: {acc.lastError}</div>
                     )}
                     {isEditing && (
                       <div className="git-inline-edit">
                         <input
                           type="text"
                           className="text-input"
-                          placeholder="Tên mới"
+                          placeholder="New label"
                           value={editLabel}
                           onChange={(e) => setEditLabel(e.target.value)}
                         />
                         <input
                           type="password"
                           className="text-input"
-                          placeholder="PAT mới (để trống nếu giữ nguyên)"
+                          placeholder="New PAT (leave blank to keep current)"
                           value={editToken}
                           onChange={(e) => setEditToken(e.target.value)}
                           autoComplete="off"
@@ -393,7 +393,7 @@ export function GitSettingsSection({
                             onClick={() => void handleSaveEditAccount(acc.id)}
                             disabled={busy}
                           >
-                            Lưu
+                            Save
                           </button>
                           <button
                             type="button"
@@ -403,7 +403,7 @@ export function GitSettingsSection({
                               setEditToken("");
                             }}
                           >
-                            Hủy
+                            Cancel
                           </button>
                         </div>
                       </div>
@@ -420,7 +420,7 @@ export function GitSettingsSection({
                       }}
                       disabled={busy}
                     >
-                      Sửa
+                      Edit
                     </button>
                     <button
                       type="button"
@@ -428,7 +428,7 @@ export function GitSettingsSection({
                       onClick={() => void handleDeleteAccount(acc)}
                       disabled={busy}
                     >
-                      Xóa
+                      Delete
                     </button>
                   </div>
                 </div>
@@ -440,7 +440,7 @@ export function GitSettingsSection({
 
       {accounts.length > 0 && (
         <div className="git-subblock">
-          <div className="git-subblock-title">Tìm &amp; thêm Repo theo dõi</div>
+          <div className="git-subblock-title">Find &amp; Watch Repositories</div>
           <div className="git-search-bar">
             <select
               className="select-input"
@@ -465,7 +465,7 @@ export function GitSettingsSection({
             <input
               type="text"
               className="text-input"
-              placeholder="Lọc tên repo..."
+              placeholder="Filter repo name..."
               value={repoQuery}
               onChange={(e) => setRepoQuery(e.target.value)}
               onKeyDown={(e) => {
@@ -478,7 +478,7 @@ export function GitSettingsSection({
               onClick={() => void handleSearchRemoteRepos()}
               disabled={loadingRemote || !pickerAccountId}
             >
-              {loadingRemote ? "Đang tải..." : "Tải repo"}
+              {loadingRemote ? "Loading..." : "Load repos"}
             </button>
             <button
               type="button"
@@ -492,14 +492,14 @@ export function GitSettingsSection({
               }}
               disabled={!pickerAccountId}
             >
-              {showCreateRepo ? "Đóng form" : "+ Tạo repo mới"}
+              {showCreateRepo ? "Close form" : "+ New Repo"}
             </button>
           </div>
 
           {showCreateRepo && (
             <div className="git-form-card">
               <div className="git-subblock-title">
-                Tạo repository mới{loadingNamespaces ? " (đang tải namespace...)" : ""}
+                Create new repository{loadingNamespaces ? " (loading namespaces...)" : ""}
               </div>
               <div className="git-form-row">
                 <select
@@ -508,7 +508,7 @@ export function GitSettingsSection({
                   onChange={(e) => setCreateNamespace(e.target.value)}
                   disabled={busy}
                 >
-                  <option value="">Mặc định (Tài khoản cá nhân)</option>
+                  <option value="">Default (Personal account)</option>
                   {namespaces.map((ns) => (
                     <option key={ns.id} value={ns.id}>
                       {ns.fullPath} ({ns.kind})
@@ -520,7 +520,7 @@ export function GitSettingsSection({
                 <input
                   type="text"
                   className="text-input"
-                  placeholder="Tên repository mới (VD: my-service)"
+                  placeholder="Repository name (e.g. my-service)"
                   value={createRepoName}
                   onChange={(e) => setCreateRepoName(e.target.value)}
                   disabled={busy}
@@ -530,7 +530,7 @@ export function GitSettingsSection({
                 <input
                   type="text"
                   className="text-input"
-                  placeholder="Mô tả (tuỳ chọn)"
+                  placeholder="Description (optional)"
                   value={createRepoDesc}
                   onChange={(e) => setCreateRepoDesc(e.target.value)}
                   disabled={busy}
@@ -553,7 +553,7 @@ export function GitSettingsSection({
                     onChange={(e) => setCreateRepoAutoInit(e.target.checked)}
                     disabled={busy}
                   />
-                  Khởi tạo README
+                  Initialize README
                 </label>
                 <label className="git-checkbox-label">
                   <input
@@ -562,7 +562,7 @@ export function GitSettingsSection({
                     onChange={(e) => setCreateRepoWatch(e.target.checked)}
                     disabled={busy}
                   />
-                  Tự theo dõi PR/MR
+                  Auto-watch PR/MR
                 </label>
               </div>
               <div className="git-inline-actions">
@@ -572,7 +572,7 @@ export function GitSettingsSection({
                   onClick={() => void handleCreateRepo()}
                   disabled={busy || !createRepoName.trim()}
                 >
-                  {busy ? "Đang tạo..." : "Tạo repository"}
+                  {busy ? "Creating..." : "Create Repository"}
                 </button>
                 {lastCreatedUrl && (
                   <a
@@ -581,7 +581,7 @@ export function GitSettingsSection({
                     rel="noreferrer"
                     className="ghost-btn small"
                   >
-                    Mở trên trình duyệt
+                    Open in browser
                   </a>
                 )}
               </div>
@@ -597,15 +597,15 @@ export function GitSettingsSection({
                       <strong>{cand.fullName}</strong>
                       {cand.localProjectName && (
                         <span className="git-local-badge">
-                          Có trên Mac ({cand.localProjectName})
+                          On Mac ({cand.localProjectName})
                         </span>
                       )}
-                      {cand.private && <span className="git-muted-small">Riêng tư</span>}
+                      {cand.private && <span className="git-muted-small">Private</span>}
                     </div>
                   </div>
                   <div className="git-list-item-actions">
                     {cand.alreadyWatched ? (
-                      <span className="git-muted-small">Đang theo dõi</span>
+                      <span className="git-muted-small">Watching</span>
                     ) : (
                       <button
                         type="button"
@@ -613,7 +613,7 @@ export function GitSettingsSection({
                         onClick={() => void handleWatchRepo(cand.fullName)}
                         disabled={busy}
                       >
-                        + Theo dõi
+                        + Watch
                       </button>
                     )}
                   </div>
@@ -627,7 +627,7 @@ export function GitSettingsSection({
       {watchedRepos.length > 0 && (
         <div className="git-subblock">
           <div className="git-subblock-title">
-            Repo đang theo dõi ({watchedRepos.length})
+            Watched Repositories ({watchedRepos.length})
           </div>
           <div className="git-list">
             {watchedRepos.map((repo) => (
@@ -639,7 +639,7 @@ export function GitSettingsSection({
                     </span>
                     <strong>{repo.fullName}</strong>
                     {(repo.openPrCount ?? 0) > 0 && (
-                      <span className="badge-pill">{repo.openPrCount} mở</span>
+                      <span className="badge-pill">{repo.openPrCount} open</span>
                     )}
                   </div>
                 </div>
@@ -649,9 +649,9 @@ export function GitSettingsSection({
                     className={`ghost-btn small${repo.notifyNewPr ? " active" : ""}`}
                     onClick={() => void handleToggleNotify(repo)}
                     disabled={busy}
-                    title="Bật/tắt Web Push khi có PR/MR mới"
+                    title="Toggle Web Push for new PRs/MRs"
                   >
-                    {repo.notifyNewPr ? "Push: Bật" : "Push: Tắt"}
+                    {repo.notifyNewPr ? "Push: On" : "Push: Off"}
                   </button>
                   <button
                     type="button"
@@ -659,7 +659,7 @@ export function GitSettingsSection({
                     onClick={() => void handleRemoveRepo(repo)}
                     disabled={busy}
                   >
-                    Gỡ
+                    Remove
                   </button>
                 </div>
               </div>

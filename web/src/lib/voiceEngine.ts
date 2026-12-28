@@ -124,12 +124,12 @@ const DEFAULT_MAX_QUEUE_SIZE = 5;
 const MAX_SPEECH_CHUNK_CHARS = 180;
 
 const STT_ERROR_MESSAGES: Record<string, string> = {
-  "not-allowed": "Trình duyệt chưa cấp quyền micro. Vui lòng cho phép truy cập micro.",
-  "service-not-allowed": "Trình duyệt không cho phép dịch vụ nhận diện giọng nói.",
-  "no-speech": "Không nghe thấy giọng nói. Vui lòng thử lại.",
-  "audio-capture": "Không tìm thấy micro hoặc micro đang được ứng dụng khác sử dụng.",
-  network: "Lỗi mạng khi nhận diện giọng nói. Vui lòng thử lại.",
-  aborted: "Đã dừng nghe.",
+  "not-allowed": "Microphone permission denied. Please allow microphone access.",
+  "service-not-allowed": "Browser does not allow speech recognition service.",
+  "no-speech": "No speech detected. Please try again.",
+  "audio-capture": "No microphone found or microphone is in use by another app.",
+  network: "Network error during speech recognition. Please try again.",
+  aborted: "Stopped listening.",
 };
 
 function defaultChunkWatchdogMs(chunk: string, rate: number): number {
@@ -148,7 +148,7 @@ function resolveNavigator(nav?: unknown): BrowserNavigatorLike | undefined {
 }
 
 function mapRecognitionError(code: string): string {
-  return STT_ERROR_MESSAGES[code] ?? "Không thể nhận diện giọng nói. Vui lòng thử lại.";
+  return STT_ERROR_MESSAGES[code] ?? "Could not recognize speech. Please try again.";
 }
 
 function scoreVoiceForLang(voice: SpeechSynthesisVoice, lang: VoiceLang): number {
@@ -613,7 +613,7 @@ export function createVoiceEngine(deps?: CreateVoiceEngineDeps): VoiceEngine {
     if (!getCapabilities().sttSupported) {
       callbacks.onError?.(
         "stt-unsupported",
-        "Trình duyệt hoặc kết nối hiện tại không hỗ trợ nhận diện giọng nói."
+        "Current browser or connection does not support speech recognition."
       );
       return false;
     }
@@ -624,7 +624,7 @@ export function createVoiceEngine(deps?: CreateVoiceEngineDeps): VoiceEngine {
 
     const RecogCtor = win?.SpeechRecognition || win?.webkitSpeechRecognition;
     if (!RecogCtor) {
-      callbacks.onError?.("stt-unsupported", "Trình duyệt không hỗ trợ nhận diện giọng nói.");
+      callbacks.onError?.("stt-unsupported", "Browser does not support speech recognition.");
       return false;
     }
 
@@ -694,7 +694,7 @@ export function createVoiceEngine(deps?: CreateVoiceEngineDeps): VoiceEngine {
       if (activeRecognition?.token === token) {
         activeRecognition = null;
       }
-      callbacks.onError?.("start-failed", "Không thể khởi động micro.");
+      callbacks.onError?.("start-failed", "Could not start microphone.");
       return false;
     }
   }

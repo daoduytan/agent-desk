@@ -123,7 +123,7 @@ export function AutomationSchedulesTab({
       await onRefresh();
     } catch (err) {
       setActionError(
-        formatApiError(err, "Không thể cập nhật trạng thái lịch.")
+        formatApiError(err, "Failed to update schedule status.")
       );
     } finally {
       setBusyJobId(null);
@@ -138,7 +138,7 @@ export function AutomationSchedulesTab({
       await runAutomationNow(job.id);
       await onRefresh();
     } catch (err) {
-      setActionError(formatApiError(err, "Không thể chạy lịch ngay bây giờ."));
+      setActionError(formatApiError(err, "Failed to run schedule now."));
     } finally {
       setBusyJobId(null);
     }
@@ -153,7 +153,7 @@ export function AutomationSchedulesTab({
       setConfirmJob(null);
       await onRefresh();
     } catch (err) {
-      setActionError(formatApiError(err, "Không thể xóa lịch tự động."));
+      setActionError(formatApiError(err, "Failed to delete schedule."));
       setConfirmJob(null);
     } finally {
       setDeleting(false);
@@ -176,7 +176,7 @@ export function AutomationSchedulesTab({
           </span>
         </div>
         {run.skipReason && (
-          <div className="auto-run-note">Bỏ qua: {run.skipReason}</div>
+          <div className="auto-run-note">Skipped: {run.skipReason}</div>
         )}
         {run.message && (
           <div className="auto-run-note auto-run-note--muted">
@@ -190,7 +190,7 @@ export function AutomationSchedulesTab({
               className="inline-link-btn"
               onClick={() => onOpenSession(run.sessionId as string)}
             >
-              Mở phiên →
+              Open Session →
             </button>
           )}
           {run.workflowRunId && (
@@ -201,7 +201,7 @@ export function AutomationSchedulesTab({
                 onOpenWorkflowRun(run.workflowRunId as string)
               }
             >
-              Xem workflow →
+              View Workflow →
             </button>
           )}
           {!run.sessionId &&
@@ -209,7 +209,7 @@ export function AutomationSchedulesTab({
             !run.skipReason &&
             !run.message &&
             <span className="auto-run-note auto-run-note--muted">
-              Không có chi tiết bổ sung.
+              No additional details.
             </span>}
         </div>
         <span className="auto-run-job-id">job: {job.id.slice(0, 8)}</span>
@@ -222,12 +222,12 @@ export function AutomationSchedulesTab({
       <div className="auto-schedules">
         <div className="empty-state">
           <div className="empty-state-title">
-            Bộ lập lịch chưa khả dụng
+            Scheduler Unavailable
           </div>
           <div className="empty-state-desc">
-            Máy chủ nội bộ chưa khởi tạo AutomationEngine (thiếu cấu hình
-            database). Các lịch đã tạo trước đó vẫn được lưu trong cơ sở dữ
-            liệu và sẽ chạy lại khi engine được bật.
+            The local server has not initialized AutomationEngine (database
+            configuration missing). Existing schedules remain stored in the
+            database and will resume once the engine is enabled.
           </div>
           <div className="action-btn-row" style={{ justifyContent: "center" }}>
             <button
@@ -235,7 +235,7 @@ export function AutomationSchedulesTab({
               className="btn"
               onClick={() => void onRefresh()}
             >
-              Thử lại
+              Retry
             </button>
           </div>
         </div>
@@ -248,15 +248,15 @@ export function AutomationSchedulesTab({
       {showKeepAwakeBanner && (
         <div className="banner banner--warn auto-keep-awake-banner">
           <span>
-            {countEnabledAutomations(jobs)} lịch đang bật nhưng Keep-Awake đang
-            tắt — máy có thể ngủ và làm trễ các lần chạy theo lịch.
+            {countEnabledAutomations(jobs)} schedule(s) enabled while Keep-Awake
+            is off — your Mac may sleep and delay scheduled runs.
           </span>
           <button
             type="button"
             className="btn btn--sm btn--primary"
             onClick={onEnableKeepAwake}
           >
-            Bật Keep-Awake
+            Enable Keep-Awake
           </button>
         </div>
       )}
@@ -273,13 +273,13 @@ export function AutomationSchedulesTab({
           className="btn btn--primary"
           onClick={onCreateJob}
         >
-          + Tạo lịch mới
+          + New Schedule
         </button>
         <button
           type="button"
           className="icon-btn"
-          aria-label="Làm mới"
-          title="Làm mới"
+          aria-label="Refresh"
+          title="Refresh"
           onClick={() => void onRefresh()}
         >
           ↻
@@ -288,11 +288,11 @@ export function AutomationSchedulesTab({
 
       {sortedJobs.length === 0 ? (
         <div className="empty-state">
-          <div className="empty-state-title">Chưa có lịch tự động nào</div>
+          <div className="empty-state-title">No automation schedules yet</div>
           <div className="empty-state-desc">
-            Tạo lịch để agent tự động chạy một phiên hoặc workflow theo giờ đã
-            định — ví dụ kiểm tra pull request mỗi sáng hoặc tổng hợp công việc
-            định kỳ.
+            Create a schedule to automatically run a session or workflow on a
+            timer — e.g. check pull requests every morning or summarize periodic
+            tasks.
           </div>
           <div className="action-btn-row" style={{ justifyContent: "center" }}>
             <button
@@ -300,7 +300,7 @@ export function AutomationSchedulesTab({
               className="btn btn--primary"
               onClick={onCreateJob}
             >
-              + Tạo lịch đầu tiên
+              + Create First Schedule
             </button>
           </div>
         </div>
@@ -321,8 +321,8 @@ export function AutomationSchedulesTab({
               job.action?.kind === "workflow"
                 ? `Workflow: ${job.action.templateName || job.action.templateId || "?"}`
                 : job.action?.sessionMode === "existing"
-                  ? "Phiên có sẵn"
-                  : "Phiên mới";
+                  ? "Existing session"
+                  : "New session";
 
             return (
               <li key={job.id} className="wf-card auto-job-card">
@@ -335,7 +335,7 @@ export function AutomationSchedulesTab({
                     type="button"
                     role="switch"
                     aria-checked={Boolean(job.enabled)}
-                    aria-label={`Bật/tắt lịch ${job.name}`}
+                    aria-label={`Toggle schedule ${job.name}`}
                     className={`toggle-switch ${
                       job.enabled ? "toggle-switch--on" : ""
                     }`}
@@ -359,11 +359,11 @@ export function AutomationSchedulesTab({
                   <span className="auto-job-next">
                     {job.enabled
                       ? nextRunLabel
-                      : "Đã tắt — lịch tạm dừng."}
+                      : "Disabled — schedule paused."}
                   </span>
                   {lastRun && (
                     <span className="auto-job-last">
-                      Lần cuối:{" "}
+                      Last run:{" "}
                       <span
                         className={`wf-pill ${runStatusPillClass(
                           lastRun.status
@@ -391,7 +391,7 @@ export function AutomationSchedulesTab({
                         onOpenSession(lastRun.sessionId as string)
                       }
                     >
-                      Mở phiên →
+                      Open Session →
                     </button>
                   )}
                   {lastRun?.workflowRunId && (
@@ -402,7 +402,7 @@ export function AutomationSchedulesTab({
                         onOpenWorkflowRun(lastRun.workflowRunId as string)
                       }
                     >
-                      Xem workflow →
+                      View Workflow →
                     </button>
                   )}
                   {jobRuns.length > 0 && (
@@ -414,8 +414,8 @@ export function AutomationSchedulesTab({
                       }
                     >
                       {expanded
-                        ? "Ẩn lịch sử"
-                        : `Lịch sử (${jobRuns.length})`}
+                        ? "Hide history"
+                        : `History (${jobRuns.length})`}
                     </button>
                   )}
                 </div>
@@ -433,7 +433,7 @@ export function AutomationSchedulesTab({
                     disabled={busy}
                     onClick={() => void handleRunNow(job)}
                   >
-                    {busy ? "Đang xử lý..." : "Chạy ngay"}
+                    {busy ? "Running..." : "Run Now"}
                   </button>
                   <button
                     type="button"
@@ -441,7 +441,7 @@ export function AutomationSchedulesTab({
                     disabled={busy}
                     onClick={() => onEditJob(job)}
                   >
-                    Sửa
+                    Edit
                   </button>
                   <button
                     type="button"
@@ -449,7 +449,7 @@ export function AutomationSchedulesTab({
                     disabled={busy}
                     onClick={() => setConfirmJob(job)}
                   >
-                    Xóa
+                    Delete
                   </button>
                 </div>
               </li>
@@ -471,15 +471,15 @@ export function AutomationSchedulesTab({
             className="sheet"
             role="dialog"
             aria-modal="true"
-            aria-label="Xác nhận xóa lịch"
+            aria-label="Confirm delete schedule"
           >
             <div className="sheet-handle" />
             <div className="sheet-header">
-              <h3 className="sheet-title">Xóa lịch tự động?</h3>
+              <h3 className="sheet-title">Delete Schedule?</h3>
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Đóng"
+                aria-label="Close"
                 disabled={deleting}
                 onClick={() => setConfirmJob(null)}
               >
@@ -488,8 +488,8 @@ export function AutomationSchedulesTab({
             </div>
             <div className="sheet-body">
               <p className="setting-hint" style={{ margin: 0 }}>
-                Lịch “{confirmJob.name}” sẽ bị xóa vĩnh viễn. Các lần chạy đã
-                ghi nhận vẫn được giữ lại trong lịch sử.
+                Schedule “{confirmJob.name}” will be permanently deleted. Past
+                run records will remain in history.
               </p>
               <div className="action-btn-row">
                 <button
@@ -498,7 +498,7 @@ export function AutomationSchedulesTab({
                   disabled={deleting}
                   onClick={() => setConfirmJob(null)}
                 >
-                  Hủy
+                  Cancel
                 </button>
                 <button
                   type="button"
@@ -506,7 +506,7 @@ export function AutomationSchedulesTab({
                   disabled={deleting}
                   onClick={() => void handleConfirmDelete()}
                 >
-                  {deleting ? "Đang xóa..." : "Xóa lịch"}
+                  {deleting ? "Deleting..." : "Delete Schedule"}
                 </button>
               </div>
             </div>

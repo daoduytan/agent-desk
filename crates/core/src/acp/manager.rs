@@ -48,24 +48,24 @@ const DEVIN_SESSION_PREFIX: &str = "devin-";
 const OPENCODE_SESSION_PREFIX: &str = "opencode-";
 const CODEX_SESSION_PREFIX: &str = "codex-";
 const CLINE_MISSING_BINARY_MESSAGE: &str =
-    "Không tìm thấy cline CLI. Cài bằng `npm install -g cline` rồi chạy `cline auth`.";
-const CLINE_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "Cline CLI không tương thích ACP";
+    "Cline CLI not found. Install with `npm install -g cline` and run `cline auth`.";
+const CLINE_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "Cline CLI is not ACP-compatible";
 const CLINE_AUTH_REQUIRED_MESSAGE: &str =
-    "Cline chưa đăng nhập. Chạy `cline auth` trong terminal rồi thử lại.";
+    "Cline is not signed in. Run `cline auth` in Terminal and try again.";
 const CURSOR_MISSING_BINARY_MESSAGE: &str =
-    "Không tìm thấy Grok Build/Cursor CLI. Cài `grok` (hoặc `cursor-agent`) rồi chạy `grok login`.";
-const CURSOR_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "Grok Build/Cursor CLI không tương thích ACP";
-const CURSOR_AUTH_REQUIRED_MESSAGE: &str = "Grok Build chưa đăng nhập. Chạy `grok login` (hoặc `cursor-agent login`) trong terminal rồi thử lại.";
+    "Grok Build/Cursor CLI not found. Install `grok` (or `cursor-agent`) and run `grok login`.";
+const CURSOR_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "Grok Build/Cursor CLI is not ACP-compatible";
+const CURSOR_AUTH_REQUIRED_MESSAGE: &str = "Grok Build is not signed in. Run `grok login` (or `cursor-agent login`) in Terminal and try again.";
 const DEVIN_MISSING_BINARY_MESSAGE: &str =
-    "Không tìm thấy Devin CLI. Cài `devin` rồi chạy `devin auth login`.";
-const DEVIN_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "Devin CLI không tương thích ACP";
+    "Devin CLI not found. Install `devin` and run `devin auth login`.";
+const DEVIN_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "Devin CLI is not ACP-compatible";
 const DEVIN_AUTH_REQUIRED_MESSAGE: &str =
-    "Devin chưa đăng nhập. Chạy `devin auth login` trong terminal rồi thử lại.";
+    "Devin is not signed in. Run `devin auth login` in Terminal and try again.";
 const OPENCODE_MISSING_BINARY_MESSAGE: &str =
-    "Không tìm thấy OpenCode CLI. Cài `opencode` rồi chạy `opencode auth login`.";
-const OPENCODE_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "OpenCode CLI không tương thích ACP";
+    "OpenCode CLI not found. Install `opencode` and run `opencode auth login`.";
+const OPENCODE_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "OpenCode CLI is not ACP-compatible";
 const OPENCODE_AUTH_REQUIRED_MESSAGE: &str =
-    "OpenCode chưa đăng nhập. Chạy `opencode auth login` trong terminal rồi thử lại.";
+    "OpenCode is not signed in. Run `opencode auth login` in Terminal and try again.";
 
 /// Configuration for [`AcpManager`].
 #[derive(Clone)]
@@ -574,7 +574,7 @@ impl AcpManager {
             && options.attachments.iter().any(|a| a.attachment.is_image)
         {
             return Err(CoreError::Acp(format!(
-                "{CLINE_IMAGE_UNSUPPORTED_CODE}: Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh."
+                "{CLINE_IMAGE_UNSUPPORTED_CODE}: Cline only supports text files, not images."
             )));
         }
 
@@ -687,7 +687,7 @@ impl AcpManager {
             && options.attachments.iter().any(|a| a.attachment.is_image)
         {
             return Err(CoreError::Acp(format!(
-                "{CLINE_IMAGE_UNSUPPORTED_CODE}: Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh."
+                "{CLINE_IMAGE_UNSUPPORTED_CODE}: Cline only supports text files, not images."
             )));
         }
 
@@ -7712,7 +7712,7 @@ mod tests {
         .expect("event");
         match ev {
             AcpEvent::SessionCreateFailed { error, .. } => {
-                assert!(error.contains("Không tìm thấy cline CLI"), "{error}");
+                assert!(error.contains("Cline CLI not found"), "{error}");
                 assert!(error.contains("cline auth"), "{error}");
             }
             other => panic!("unexpected: {other:?}"),
@@ -7802,7 +7802,7 @@ mod tests {
         .expect("event");
         match ev {
             AcpEvent::SessionCreateFailed { error, .. } => {
-                assert!(error.contains("Cline chưa đăng nhập"), "{error}");
+                assert!(error.contains("Cline is not signed in"), "{error}");
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -7978,8 +7978,8 @@ mod tests {
         let idle = ScriptedAcpStarter::new(|_| Ok(Box::new(|_, _, _| {})));
 
         for (agent, missing_needle) in [
-            (AgentType::Cursor, "Không tìm thấy Grok Build/Cursor CLI"),
-            (AgentType::Devin, "Không tìm thấy Devin CLI"),
+            (AgentType::Cursor, "Grok Build/Cursor CLI not found"),
+            (AgentType::Devin, "Devin CLI not found"),
         ] {
             let (mgr, rx) = AcpManager::new(AcpConfig {
                 home_dir: None,
@@ -8036,7 +8036,7 @@ mod tests {
         .expect("event");
         match ev {
             AcpEvent::SessionCreateFailed { error, .. } => {
-                assert!(error.contains("Grok Build chưa đăng nhập"), "{error}");
+                assert!(error.contains("Grok Build is not signed in"), "{error}");
                 assert!(error.contains("grok login"), "{error}");
             }
             other => panic!("unexpected: {other:?}"),
@@ -8075,7 +8075,7 @@ mod tests {
         .expect("event");
         match ev {
             AcpEvent::SessionCreateFailed { error, .. } => {
-                assert!(error.contains("Devin CLI không tương thích ACP"), "{error}");
+                assert!(error.contains("Devin CLI is not ACP-compatible"), "{error}");
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -8122,7 +8122,7 @@ mod tests {
         .expect("event");
         match ev {
             AcpEvent::SessionCreateFailed { error, .. } => {
-                assert!(error.contains("Devin chưa đăng nhập"), "{error}");
+                assert!(error.contains("Devin is not signed in"), "{error}");
                 assert!(error.contains("devin auth login"), "{error}");
             }
             other => panic!("unexpected: {other:?}"),
@@ -8275,7 +8275,7 @@ mod tests {
         .expect("event");
         match ev {
             AcpEvent::SessionCreateFailed { error, .. } => {
-                assert!(error.contains("Không tìm thấy OpenCode CLI"), "{error}");
+                assert!(error.contains("OpenCode CLI not found"), "{error}");
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -8312,7 +8312,7 @@ mod tests {
         .expect("event");
         match ev {
             AcpEvent::SessionCreateFailed { error, .. } => {
-                assert!(error.contains("OpenCode chưa đăng nhập"), "{error}");
+                assert!(error.contains("OpenCode is not signed in"), "{error}");
                 assert!(error.contains("opencode auth login"), "{error}");
             }
             other => panic!("unexpected: {other:?}"),
@@ -8352,7 +8352,7 @@ mod tests {
         match ev {
             AcpEvent::SessionCreateFailed { error, .. } => {
                 assert!(
-                    error.contains("OpenCode CLI không tương thích ACP"),
+                    error.contains("OpenCode CLI is not ACP-compatible"),
                     "{error}"
                 );
             }

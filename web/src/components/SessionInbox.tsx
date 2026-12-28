@@ -99,13 +99,13 @@ interface SessionInboxProps {
 function wsLabel(status: WsConnectionStatus): string {
   switch (status) {
     case "connected":
-      return "Đã kết nối";
+      return "Connected";
     case "reconnecting":
-      return "Đang kết nối lại...";
+      return "Reconnecting...";
     case "connecting":
-      return "Đang kết nối...";
+      return "Connecting...";
     case "disconnected":
-      return "Mất kết nối";
+      return "Disconnected";
   }
 }
 
@@ -131,14 +131,14 @@ function agentDisplayName(agent: AgentType): string {
 function formatRelativeTime(epochMs: number): string {
   if (!epochMs || epochMs <= 0) return "";
   const diffSec = Math.max(0, Math.floor((Date.now() - epochMs) / 1000));
-  if (diffSec < 60) return "vừa xong";
+  if (diffSec < 60) return "just now";
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin} phút trước`;
+  if (diffMin < 60) return `${diffMin}m ago`;
   const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr} giờ trước`;
+  if (diffHr < 24) return `${diffHr}h ago`;
   const diffDay = Math.floor(diffHr / 24);
-  if (diffDay < 30) return `${diffDay} ngày trước`;
-  return new Date(epochMs).toLocaleDateString("vi-VN");
+  if (diffDay < 30) return `${diffDay}d ago`;
+  return new Date(epochMs).toLocaleDateString("en-US");
 }
 
 function effectiveStatus(
@@ -482,7 +482,7 @@ export function SessionInbox({
       : null;
 
   const headerTitle =
-    selectedProject !== "all" ? selectedProject : "Tất cả phiên";
+    selectedProject !== "all" ? selectedProject : "All Sessions";
 
   const visibleSessions = useMemo(() => {
     const filtered = sessions.filter((sess) => {
@@ -823,8 +823,8 @@ export function SessionInbox({
                 <button
                   type="button"
                   className={`session-lc-icon-btn session-lc-icon-btn--${session.lifecycleState}`}
-                  aria-label={`Trạng thái phiên: ${getLifecycleLabel(session.lifecycleState)}`}
-                  title={`Trạng thái: ${getLifecycleLabel(session.lifecycleState)} — Nhấn để đổi`}
+                  aria-label={`Session status: ${getLifecycleLabel(session.lifecycleState)}`}
+                  title={`Status: ${getLifecycleLabel(session.lifecycleState)} — Click to change`}
                   disabled={lifecycleBusyId === session.id}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -844,7 +844,7 @@ export function SessionInbox({
                     <div
                       className="session-lc-popover"
                       role="menu"
-                      aria-label="Chọn trạng thái phiên"
+                      aria-label="Select session status"
                       onClick={(e) => e.stopPropagation()}
                     >
                       {SESSION_LIFECYCLE_ORDER.map((lc) => {
@@ -894,7 +894,7 @@ export function SessionInbox({
                         <span className="session-lc-option-glyph" aria-hidden="true">
                           ×
                         </span>
-                        <span>Bỏ trạng thái (None)</span>
+                        <span>Clear status (None)</span>
                       </button>
                     </div>
                   )}
@@ -902,8 +902,8 @@ export function SessionInbox({
             ) : opts.isChild && session.lifecycleState ? (
               <span
                 className={`session-lc-static-icon session-lc-icon-btn--${session.lifecycleState}`}
-                title={`Trạng thái: ${getLifecycleLabel(session.lifecycleState)}`}
-                aria-label={`Trạng thái: ${getLifecycleLabel(session.lifecycleState)}`}
+                title={`Status: ${getLifecycleLabel(session.lifecycleState)}`}
+                aria-label={`Status: ${getLifecycleLabel(session.lifecycleState)}`}
               >
                 {lifecycleGlyph(session.lifecycleState)}
               </span>
@@ -925,8 +925,8 @@ export function SessionInbox({
                 aria-expanded={!opts.childrenCollapsed}
                 aria-label={
                   opts.childrenCollapsed
-                    ? `Mở rộng ${opts.childCount} phiên con`
-                    : `Thu gọn ${opts.childCount} phiên con`
+                    ? `Expand ${opts.childCount} sub-sessions`
+                    : `Collapse ${opts.childCount} sub-sessions`
                 }
                 onClick={() => toggleParentCollapsed(session.id)}
               >
@@ -942,7 +942,7 @@ export function SessionInbox({
                 }`}
               >
                 <span className="session-done-dot" aria-hidden="true" />
-                Vừa xong
+                Just finished
               </span>
             )}
             {!opts.isChild && (
@@ -950,13 +950,13 @@ export function SessionInbox({
                 <button
                   type="button"
                   className="session-card-menu-btn"
-                  aria-label={`Tác vụ cho ${title}`}
+                  aria-label={`Actions for ${title}`}
                   aria-haspopup="menu"
                   aria-expanded={
                     lifecyclePopover?.sessionId === session.id &&
                     lifecyclePopover.mode === "menu"
                   }
-                  title="Tác vụ phiên"
+                  title="Session actions"
                   onClick={(e) => {
                     e.stopPropagation();
                     setLifecyclePopover((prev) =>
@@ -973,10 +973,10 @@ export function SessionInbox({
                     <div
                       className="session-lc-popover session-lc-popover--right"
                       role="menu"
-                      aria-label="Trạng thái phiên"
+                      aria-label="Session status"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <div className="session-lc-popover-heading">Trạng thái</div>
+                      <div className="session-lc-popover-heading">Status</div>
                       {SESSION_LIFECYCLE_ORDER.map((lc) => {
                         const active = session.lifecycleState === lc;
                         return (
@@ -1026,7 +1026,7 @@ export function SessionInbox({
                             <span className="session-lc-option-glyph" aria-hidden="true">
                               ×
                             </span>
-                            <span>Bỏ trạng thái (None)</span>
+                            <span>Clear status (None)</span>
                           </button>
                         </>
                       )}
@@ -1049,14 +1049,14 @@ export function SessionInbox({
           {pinned && (
             <span className="pin-badge">
               <PinIcon size={11} />
-              Đã ghim
+              Pinned
             </span>
           )}
           {isBranch ? (
-            <span className="branch-badge">⑂ Nhánh</span>
+            <span className="branch-badge">⑂ Branch</span>
           ) : (
             isSubOrPromotedChild && (
-              <span className="subsession-badge">↳ Phiên con</span>
+              <span className="subsession-badge">↳ Sub-session</span>
             )
           )}
           {groupName && (
@@ -1140,7 +1140,7 @@ export function SessionInbox({
         {perms.length > 0 && (
           <div className="perm-alert-strip">
             <span>
-              ⚠ {perms.length} quyền chờ duyệt:{" "}
+              ⚠ {perms.length} pending {perms.length === 1 ? "approval" : "approvals"}:{" "}
               {firstPermSubagent ? `[${firstPermSubagent}] ` : ""}
               {perms[0].summary}
             </span>
@@ -1218,7 +1218,7 @@ export function SessionInbox({
         <button
           type="button"
           className="home-topbar-icon-btn"
-          aria-label="Mở menu điều hướng"
+          aria-label="Open navigation menu"
           aria-controls="mobile-nav-drawer"
           aria-expanded={drawerOpen}
           title="Menu"
@@ -1236,7 +1236,7 @@ export function SessionInbox({
         <button
           type="button"
           className="home-topbar-title-btn"
-          title={selectedProject !== "all" ? "Bấm để xem tất cả phiên" : headerTitle}
+          title={selectedProject !== "all" ? "Click to view all sessions" : headerTitle}
           onClick={() => {
             if (selectedProject !== "all") {
               setSelectedProject("all");
@@ -1257,9 +1257,9 @@ export function SessionInbox({
             className={`home-topbar-icon-btn${
               searchOpen || search.length > 0 ? " is-active" : ""
             }`}
-            aria-label={searchOpen ? "Ẩn tìm kiếm" : "Tìm kiếm phiên"}
+            aria-label={searchOpen ? "Hide search" : "Search sessions"}
             aria-expanded={searchOpen || search.length > 0}
-            title="Tìm kiếm"
+            title="Search"
             onClick={() => {
               if (searchOpen && search.length === 0) {
                 setSearchOpen(false);
@@ -1279,9 +1279,9 @@ export function SessionInbox({
               className={`home-topbar-icon-btn${
                 filtersOpen || totalActiveFilterCount > 0 ? " is-active" : ""
               }`}
-              aria-label="Bộ lọc phiên"
+              aria-label="Filter sessions"
               aria-expanded={filtersOpen}
-              title="Bộ lọc"
+              title="Filters"
               onClick={() => setFiltersOpen((prev) => !prev)}
             >
               <SlidersIcon size={17} />
@@ -1296,10 +1296,10 @@ export function SessionInbox({
               <div
                 className="inbox-filter-popover-wrap"
                 role="dialog"
-                aria-label="Bộ lọc phiên"
+                aria-label="Filter sessions"
               >
                 <div className="inbox-filter-popover-head">
-                  <span className="inbox-filter-popover-title">Bộ lọc</span>
+                  <span className="inbox-filter-popover-title">Filters</span>
                   <div className="inbox-filter-popover-head-actions">
                     {totalActiveFilterCount > 0 && (
                       <button
@@ -1307,13 +1307,13 @@ export function SessionInbox({
                         className="inbox-clear-filters-btn"
                         onClick={clearAllFilters}
                       >
-                        Xóa lọc
+                        Clear
                       </button>
                     )}
                     <button
                       type="button"
                       className="drawer-icon-btn drawer-icon-btn--sm"
-                      aria-label="Đóng bộ lọc"
+                      aria-label="Close filters"
                       onClick={() => setFiltersOpen(false)}
                     >
                       <CloseIcon size={15} />
@@ -1322,14 +1322,14 @@ export function SessionInbox({
                 </div>
 
                 <div className="inbox-filter-field">
-                  <span className="inbox-filter-field-label">Trạng thái</span>
-                  <div className="inbox-status-grid" role="group" aria-label="Lọc trạng thái">
+                  <span className="inbox-filter-field-label">Status</span>
+                  <div className="inbox-status-grid" role="group" aria-label="Filter by status">
                     <button
                       type="button"
                       className={`chip ${quickFilter === "all" ? "chip--active" : ""}`}
                       onClick={() => setQuickFilter("all")}
                     >
-                      <span>Tất cả</span>
+                      <span>All</span>
                       <span className="chip-count tabular">{sessions.length}</span>
                     </button>
                     <button
@@ -1339,7 +1339,7 @@ export function SessionInbox({
                       }`}
                       onClick={() => setQuickFilter("attention")}
                     >
-                      <span>Cần duyệt</span>
+                      <span>Needs approval</span>
                       <span className="chip-count tabular">{counts.attention}</span>
                     </button>
                     <button
@@ -1347,7 +1347,7 @@ export function SessionInbox({
                       className={`chip ${quickFilter === "running" ? "chip--active" : ""}`}
                       onClick={() => setQuickFilter("running")}
                     >
-                      <span>Đang chạy</span>
+                      <span>Running</span>
                       <span className="chip-count tabular">{counts.running}</span>
                     </button>
                     <button
@@ -1357,7 +1357,7 @@ export function SessionInbox({
                       }`}
                       onClick={() => setQuickFilter("finished")}
                     >
-                      <span>Vừa xong</span>
+                      <span>Just finished</span>
                       <span className="chip-count tabular">{counts.finished}</span>
                     </button>
                   </div>
@@ -1365,14 +1365,14 @@ export function SessionInbox({
 
                 {projectNames.length > 0 && (
                   <label className="inbox-filter-field">
-                    <span className="inbox-filter-field-label">Dự án</span>
+                    <span className="inbox-filter-field-label">Project</span>
                     <select
                       className="inbox-filter-select"
-                      aria-label="Lọc theo dự án"
+                      aria-label="Filter by project"
                       value={selectedProject}
                       onChange={(e) => setSelectedProject(e.target.value)}
                     >
-                      <option value="all">Tất cả dự án</option>
+                      <option value="all">All projects</option>
                       {projectNames.map((name) => (
                         <option key={name} value={name}>
                           {name}
@@ -1384,14 +1384,14 @@ export function SessionInbox({
 
                 {selectedProject !== "all" && selectedProjectGroups.length > 0 && (
                   <label className="inbox-filter-field">
-                    <span className="inbox-filter-field-label">Nhóm</span>
+                    <span className="inbox-filter-field-label">Group</span>
                     <select
                       className="inbox-filter-select"
-                      aria-label="Lọc theo nhóm"
+                      aria-label="Filter by group"
                       value={selectedGroupId}
                       onChange={(e) => setSelectedGroupId(e.target.value)}
                     >
-                      <option value="all">Tất cả nhóm</option>
+                      <option value="all">All groups</option>
                       {selectedProjectGroups.map((grp) => (
                         <option key={grp.id} value={grp.id}>
                           {grp.name}
@@ -1402,8 +1402,8 @@ export function SessionInbox({
                 )}
 
                 <div className="inbox-filter-field">
-                  <span className="inbox-filter-field-label">Tiến độ</span>
-                  <div className="inbox-filter-chip-wrap" aria-label="Lọc theo tiến độ">
+                  <span className="inbox-filter-field-label">Lifecycle</span>
+                  <div className="inbox-filter-chip-wrap" aria-label="Filter by lifecycle">
                     {SESSION_LIFECYCLE_ORDER.map((lc) => (
                       <button
                         key={lc}
@@ -1424,8 +1424,8 @@ export function SessionInbox({
 
                 {labels.length > 0 && (
                   <div className="inbox-filter-field">
-                    <span className="inbox-filter-field-label">Nhãn</span>
-                    <div className="inbox-filter-chip-wrap" aria-label="Lọc theo nhãn">
+                    <span className="inbox-filter-field-label">Label</span>
+                    <div className="inbox-filter-chip-wrap" aria-label="Filter by label">
                       {labels.map((label) => (
                         <button
                           key={label.id}
@@ -1453,8 +1453,8 @@ export function SessionInbox({
           <button
             type="button"
             className="home-topbar-icon-btn home-topbar-icon-btn--primary"
-            aria-label="Tạo phiên mới"
-            title="Tạo phiên mới"
+            aria-label="New session"
+            title="New session"
             onClick={handleOpenCreateSession}
           >
             <PlusIcon size={19} />
@@ -1468,7 +1468,7 @@ export function SessionInbox({
           <button
             type="button"
             className="banner-dismiss"
-            aria-label="Đóng thông báo"
+            aria-label="Dismiss notification"
             onClick={onDismissError}
           >
             ×
@@ -1483,10 +1483,10 @@ export function SessionInbox({
               ref={searchInputRef}
               type="search"
               className="search-input"
-              placeholder="Tìm phiên, dự án, nhóm, nhãn..."
+              placeholder="Search sessions, projects, groups, labels..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              aria-label="Tìm kiếm phiên"
+              aria-label="Search sessions"
               onKeyDown={(e) => {
                 if (e.key === "Escape") {
                   if (search.length > 0) {
@@ -1500,7 +1500,7 @@ export function SessionInbox({
             <button
               type="button"
               className="search-clear"
-              aria-label={search.length > 0 ? "Xóa tìm kiếm" : "Đóng tìm kiếm"}
+              aria-label={search.length > 0 ? "Clear search" : "Close search"}
               onClick={() => {
                 if (search.length > 0) {
                   setSearch("");
@@ -1517,20 +1517,20 @@ export function SessionInbox({
       )}
 
       {totalActiveFilterCount > 0 && (
-        <div className="home-active-filters" aria-label="Bộ lọc đang bật">
+        <div className="home-active-filters" aria-label="Active filters">
           {quickFilter !== "all" && (
             <span className="home-active-pill">
               <span>
                 {quickFilter === "attention"
-                  ? "Cần duyệt"
+                  ? "Needs approval"
                   : quickFilter === "running"
-                    ? "Đang chạy"
-                    : "Vừa xong"}
+                    ? "Running"
+                    : "Just finished"}
               </span>
               <button
                 type="button"
                 className="home-active-pill-clear"
-                aria-label="Bỏ lọc trạng thái"
+                aria-label="Remove status filter"
                 onClick={() => setQuickFilter("all")}
               >
                 ×
@@ -1543,7 +1543,7 @@ export function SessionInbox({
               <button
                 type="button"
                 className="home-active-pill-clear"
-                aria-label="Bỏ lọc dự án"
+                aria-label="Remove project filter"
                 onClick={() => {
                   setSelectedProject("all");
                   setSelectedGroupId("all");
@@ -1555,11 +1555,11 @@ export function SessionInbox({
           )}
           {selectedGroupId !== "all" && (
             <span className="home-active-pill">
-              <span>{groupsById.get(selectedGroupId)?.name ?? "Nhóm"}</span>
+              <span>{groupsById.get(selectedGroupId)?.name ?? "Group"}</span>
               <button
                 type="button"
                 className="home-active-pill-clear"
-                aria-label="Bỏ lọc nhóm"
+                aria-label="Remove group filter"
                 onClick={() => setSelectedGroupId("all")}
               >
                 ×
@@ -1572,7 +1572,7 @@ export function SessionInbox({
               <button
                 type="button"
                 className="home-active-pill-clear"
-                aria-label="Bỏ lọc tiến độ"
+                aria-label="Remove lifecycle filter"
                 onClick={() => setSelectedLifecycle("all")}
               >
                 ×
@@ -1581,11 +1581,11 @@ export function SessionInbox({
           )}
           {selectedLabelId !== "all" && (
             <span className="home-active-pill">
-              <span>{labelsById.get(selectedLabelId)?.name ?? "Nhãn"}</span>
+              <span>{labelsById.get(selectedLabelId)?.name ?? "Label"}</span>
               <button
                 type="button"
                 className="home-active-pill-clear"
-                aria-label="Bỏ lọc nhãn"
+                aria-label="Remove label filter"
                 onClick={() => setSelectedLabelId("all")}
               >
                 ×
@@ -1597,7 +1597,7 @@ export function SessionInbox({
             className="inbox-clear-filters-btn"
             onClick={clearAllFilters}
           >
-            Xóa hết
+            Clear all
           </button>
         </div>
       )}
@@ -1611,23 +1611,23 @@ export function SessionInbox({
           >
             <span className="inbox-attention-banner-left">
               <span className="home-menu-dot-inline" aria-hidden="true" />
-              <span>{counts.attention} phiên đang chờ duyệt</span>
+              <span>{counts.attention} {counts.attention === 1 ? "session needs" : "sessions need"} approval</span>
             </span>
-            <span className="inbox-attention-banner-cta">Xem</span>
+            <span className="inbox-attention-banner-cta">View</span>
           </button>
         )}
 
         {loading && sessions.length === 0 ? (
           <div className="empty-state">
-            <p className="empty-state-title">Đang tải danh sách phiên...</p>
+            <p className="empty-state-title">Loading sessions...</p>
           </div>
         ) : visibleSessions.length === 0 ? (
           <div className="empty-state">
-            <p className="empty-state-title">Không có phiên phù hợp</p>
+            <p className="empty-state-title">No matching sessions</p>
             <p className="empty-state-desc">
               {sessions.length === 0
-                ? "Bấm nút + ở góc phải trên để bắt đầu phiên mới."
-                : "Thử xóa bộ lọc hoặc từ khóa tìm kiếm."}
+                ? "Tap the + button in the top right to start a new session."
+                : "Try clearing filters or your search query."}
             </p>
             <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
               {sessions.length > 0 ? (
@@ -1636,7 +1636,7 @@ export function SessionInbox({
                   className="btn btn--sm"
                   onClick={clearAllFilters}
                 >
-                  Xóa bộ lọc
+                  Clear filters
                 </button>
               ) : (
                 <button
@@ -1644,11 +1644,11 @@ export function SessionInbox({
                   className="btn btn--primary btn--sm"
                   onClick={handleOpenCreateSession}
                 >
-                  + Tạo phiên mới
+                  + New session
                 </button>
               )}
               <button type="button" className="btn btn--sm" onClick={onRefresh}>
-                Làm mới
+                Refresh
               </button>
             </div>
           </div>
@@ -1657,7 +1657,7 @@ export function SessionInbox({
             <div className="inbox-section-header">
               <span className="inbox-section-label">
                 <PinIcon size={12} />
-                Đã ghim
+                Pinned
               </span>
               <span className="inbox-section-count">{pinnedSessionCount}</span>
             </div>
@@ -1665,7 +1665,7 @@ export function SessionInbox({
             {unpinnedThreads.length > 0 && (
               <>
                 <div className="inbox-section-header">
-                  <span>Phiên khác</span>
+                  <span>Other sessions</span>
                   <span className="inbox-section-count">
                     {unpinnedSessionCount}
                   </span>

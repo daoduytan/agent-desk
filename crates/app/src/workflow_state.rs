@@ -224,7 +224,7 @@ impl WorkflowStepDraft {
     pub fn checkpoint() -> Self {
         Self {
             id: String::new(),
-            title: "Chờ duyệt".to_string(),
+            title: "Checkpoint".to_string(),
             kind: WorkflowStepKind::Checkpoint,
             prompt: String::new(),
             attachments: Vec::new(),
@@ -552,7 +552,7 @@ impl WorkflowTemplateEditorDraft {
         draft.stripped_upload_count = stripped_upload_count;
         if stripped_upload_count > 0 {
             draft.notice = Some(format!(
-                "Đã loại {stripped_upload_count} tệp tải lên — template chỉ hỗ trợ tệp đính kèm @ workspace."
+                "Removed {stripped_upload_count} uploaded file(s) — templates only support @ workspace attachments."
             ));
         }
         draft.active_step_index = 0;

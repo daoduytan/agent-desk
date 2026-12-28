@@ -645,7 +645,7 @@ impl ExtensionsUiState {
 
 pub fn format_model_binding_label(b: &ExtensionModelBinding) -> String {
     match b.mode {
-        ExtensionModelMode::Inherit => "Kế thừa".to_string(),
+        ExtensionModelMode::Inherit => "Inherit".to_string(),
         ExtensionModelMode::Pinned => {
             let agent = b
                 .pinned_agent
@@ -654,14 +654,14 @@ pub fn format_model_binding_label(b: &ExtensionModelBinding) -> String {
                 .unwrap_or("Pinned");
             let model = b.pinned_model.trim();
             if model.is_empty() {
-                format!("Cố định: {agent}")
+                format!("Pinned: {agent}")
             } else {
-                format!("Cố định: {agent} ({model})")
+                format!("Pinned: {agent} ({model})")
             }
         }
         ExtensionModelMode::PerAgent => {
             if b.models_by_agent.is_empty() {
-                "Theo CLI (Kế thừa)".to_string()
+                "CLI Default (Inherit)".to_string()
             } else {
                 let mut labels: Vec<&str> = b
                     .models_by_agent
@@ -671,7 +671,7 @@ pub fn format_model_binding_label(b: &ExtensionModelBinding) -> String {
                     .collect();
                 labels.sort_unstable();
                 if labels.is_empty() {
-                    "Theo CLI (Kế thừa)".to_string()
+                    "CLI Default (Inherit)".to_string()
                 } else {
                     format!("Theo CLI ({})", labels.join(", "))
                 }

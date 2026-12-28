@@ -32,7 +32,7 @@ import {
 
 const AUTO_LISTEN_ECHO_GUARD_MS = 400;
 
-export const TAP_MIC_REPLY_HINT = "Chạm mic để trả lời.";
+export const TAP_MIC_REPLY_HINT = "Tap the mic to reply.";
 
 export interface VoiceViewContext {
   screen: "chat" | "subagent" | "other";
@@ -270,7 +270,7 @@ export function VoiceRuntimeProvider({
             return;
           }
           if (code === "aborted") return;
-          setStatusHint(message || "Không thể nhận diện giọng nói. Vui lòng thử lại.");
+          setStatusHint(message || "Could not recognize speech. Please try again.");
         },
       });
       if (started && !settled && !isAutoListen) {

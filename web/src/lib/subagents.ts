@@ -84,18 +84,18 @@ export function subagentDisplayName(
 export function subagentStatusLabel(
   sub?: Pick<SubagentInfo, "status" | "hasPendingPermission"> | null
 ): string {
-  if (!sub) return "Rảnh";
+  if (!sub) return "Idle";
   if (sub.hasPendingPermission || sub.status === "waiting_permission") {
-    return "Cần duyệt";
+    return "Needs approval";
   }
   switch (sub.status) {
     case "running":
-      return "Đang chạy";
+      return "Running";
     case "error":
-      return "Lỗi";
+      return "Error";
     case "idle":
     default:
-      return "Rảnh";
+      return "Idle";
   }
 }
 

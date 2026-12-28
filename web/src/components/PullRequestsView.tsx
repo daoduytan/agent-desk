@@ -117,7 +117,7 @@ export function PullRequestsView({
         });
         setPrs(items);
       } catch (err) {
-        setListError(formatApiError(err, "Không thể tải danh sách PR / MR."));
+        setListError(formatApiError(err, "Failed to load PR / MR list."));
       } finally {
         if (!silent) setListLoading(false);
       }
@@ -134,7 +134,7 @@ export function PullRequestsView({
       const data = await getPullRequestDetail(repoId, num);
       setDetail(data);
     } catch (err) {
-      setDetailError(formatApiError(err, "Không thể tải chi tiết PR / MR."));
+      setDetailError(formatApiError(err, "Failed to load PR / MR details."));
     } finally {
       setDetailLoading(false);
     }
@@ -217,7 +217,7 @@ export function PullRequestsView({
       const firstEligible = list.find((b) => b.name !== pr.targetBranch);
       if (firstEligible) setSelectedBranch(firstEligible.name);
     } catch (err) {
-      setCherryPickError(formatApiError(err, "Không thể tải danh sách nhánh."));
+      setCherryPickError(formatApiError(err, "Failed to load branches."));
     } finally {
       setBranchesLoading(false);
     }
@@ -230,12 +230,12 @@ export function PullRequestsView({
     try {
       await reviewPullRequest(pr.watchedRepoId, pr.number, { action: "approve" });
       setApprovedLocal((prev) => ({ ...prev, [key]: true }));
-      setToast(`Đã duyệt ${prNumberPrefix(pr.provider)}${pr.number}.`);
+      setToast(`Approved ${prNumberPrefix(pr.provider)}${pr.number}.`);
       if (detail && detail.watchedRepoId === pr.watchedRepoId && detail.number === pr.number) {
         await loadDetail(pr.watchedRepoId, pr.number);
       }
     } catch (err) {
-      setListError(formatApiError(err, "Không thể duyệt PR / MR."));
+      setListError(formatApiError(err, "Failed to approve PR / MR."));
     } finally {
       setQuickBusyKey(null);
     }
@@ -256,8 +256,8 @@ export function PullRequestsView({
       setMergeTarget(null);
       setToast(
         res.warning
-          ? `Đã merge ${prNumberPrefix(pr.provider)}${pr.number} (${res.warning})`
-          : `Đã merge ${prNumberPrefix(pr.provider)}${pr.number}.`
+          ? `Merged ${prNumberPrefix(pr.provider)}${pr.number} (${res.warning})`
+          : `Merged ${prNumberPrefix(pr.provider)}${pr.number}.`
       );
       await onStateChanged();
       if (selectedRepoId && selectedNumber) {
@@ -266,7 +266,7 @@ export function PullRequestsView({
         await loadList(true, false);
       }
     } catch (err) {
-      setMergeError(formatApiError(err, "Merge thất bại."));
+      setMergeError(formatApiError(err, "Merge failed."));
     } finally {
       setMergeBusy(false);
     }
@@ -288,8 +288,8 @@ export function PullRequestsView({
       setCherryPickTarget(null);
       setToast(
         res.mergeRequestNumber
-          ? `Đã tạo Cherry-pick MR !${res.mergeRequestNumber} vào ${res.targetBranch}.`
-          : `Đã cherry-pick vào nhánh ${res.targetBranch}.`
+          ? `Created cherry-pick MR !${res.mergeRequestNumber} targeting ${res.targetBranch}.`
+          : `Cherry-picked onto branch ${res.targetBranch}.`
       );
       await onStateChanged();
       if (selectedRepoId && selectedNumber) {
@@ -298,7 +298,7 @@ export function PullRequestsView({
         await loadList(true, false);
       }
     } catch (err) {
-      setCherryPickError(formatApiError(err, "Cherry-pick thất bại."));
+      setCherryPickError(formatApiError(err, "Cherry-pick failed."));
     } finally {
       setCherryPickBusy(false);
     }
@@ -314,20 +314,20 @@ export function PullRequestsView({
           action: "request_changes",
           body: commentBody.trim(),
         });
-        setToast("Đã gửi yêu cầu chỉnh sửa.");
+        setToast("Requested changes.");
       } else {
         await commentPullRequest(
           detail.watchedRepoId,
           detail.number,
           commentBody.trim()
         );
-        setToast("Đã gửi bình luận.");
+        setToast("Comment posted.");
       }
       setCommentBody("");
       setReviewAction("comment");
       await loadDetail(detail.watchedRepoId, detail.number);
     } catch (err) {
-      setDetailError(formatApiError(err, "Không thể gửi phản hồi."));
+      setDetailError(formatApiError(err, "Failed to submit response."));
     } finally {
       setSubmittingAction(false);
     }
@@ -349,7 +349,7 @@ export function PullRequestsView({
       );
       setFileDiffs((prev) => ({ ...prev, [path]: diff }));
     } catch (err) {
-      setDetailError(formatApiError(err, `Không thể tải diff cho ${path}.`));
+      setDetailError(formatApiError(err, `Failed to load diff for ${path}.`));
     } finally {
       setLoadingFilePath(null);
     }
@@ -383,7 +383,7 @@ export function PullRequestsView({
                 void handleQuickApprove(pr);
               }}
             >
-              {isBusy ? "..." : isApproved ? "Đã duyệt" : "Approve"}
+              {isBusy ? "..." : isApproved ? "Approved" : "Approve"}
             </button>
             <button
               type="button"
@@ -419,7 +419,7 @@ export function PullRequestsView({
             className="ghost-btn small"
             onClick={(e) => e.stopPropagation()}
           >
-            Mở gốc
+            Open original
           </a>
         )}
       </div>
@@ -432,7 +432,7 @@ export function PullRequestsView({
         <div className="pr-detail-shell">
           <header className="top-bar">
             <button type="button" className="ghost-btn" onClick={onBackToList}>
-              ← Danh sách
+              ← List
             </button>
             <div className="top-bar-title">
               {detail
@@ -445,7 +445,7 @@ export function PullRequestsView({
               onClick={() => void loadDetail(selectedRepoId, selectedNumber)}
               disabled={detailLoading}
             >
-              {detailLoading ? "..." : "Tải lại"}
+              {detailLoading ? "..." : "Reload"}
             </button>
           </header>
 
@@ -457,7 +457,7 @@ export function PullRequestsView({
           {detailError && <div className="error-banner">{detailError}</div>}
 
           {detailLoading && !detail ? (
-            <div className="empty-state">Đang tải chi tiết PR / MR...</div>
+            <div className="empty-state">Loading PR / MR details...</div>
           ) : detail ? (
             <div className="pr-detail-body">
               <div className="pr-detail-summary-card">
@@ -469,10 +469,10 @@ export function PullRequestsView({
                     {detail.draft
                       ? "Draft"
                       : detail.state === "merged"
-                        ? "Đã merge"
+                        ? "Merged"
                         : detail.state === "closed"
-                          ? "Đã đóng"
-                          : "Đang mở"}
+                          ? "Closed"
+                          : "Open"}
                   </span>
                   <span className="git-muted-small">{detail.repoFullName}</span>
                 </div>
@@ -486,14 +486,14 @@ export function PullRequestsView({
                 <div className="pr-branch-line">
                   <code>{detail.sourceBranch}</code> → <code>{detail.targetBranch}</code>
                   <span className="git-muted-small">
-                    · bởi @{detail.author} · {formatShortTimestamp(detail.updatedAt)}
+                    · by @{detail.author} · {formatShortTimestamp(detail.updatedAt)}
                   </span>
                 </div>
 
                 <div className="pr-status-strip">
                   <span className="pr-stat-chip">
-                    Duyệt: {detail.approvedCount}
-                    {detail.approvedByMe ? " (Bạn đã duyệt)" : ""}
+                    Approvals: {detail.approvedCount}
+                    {detail.approvedByMe ? " (Approved by you)" : ""}
                   </span>
                   {ciStatusLabel(detail.ciStatus) && (
                     <span className={`pr-stat-chip ci-${detail.ciStatus}`}>
@@ -506,7 +506,7 @@ export function PullRequestsView({
                     </span>
                   )}
                   <span className="pr-stat-chip">
-                    +{detail.totalAdditions} / -{detail.totalDeletions} ({detail.totalFiles} tệp)
+                    +{detail.totalAdditions} / -{detail.totalDeletions} ({detail.totalFiles} files)
                   </span>
                 </div>
 
@@ -533,7 +533,7 @@ export function PullRequestsView({
                         disabled={quickBusyKey !== null}
                         onClick={() => void handleQuickApprove(detail)}
                       >
-                        {detail.approvedByMe ? "Đã Approve" : "Approve"}
+                        {detail.approvedByMe ? "Approved" : "Approve"}
                       </button>
                       <button
                         type="button"
@@ -569,7 +569,7 @@ export function PullRequestsView({
                       rel="noopener noreferrer"
                       className="ghost-btn"
                     >
-                      Mở trên {providerDisplayName(detail.provider)}
+                      Open on {providerDisplayName(detail.provider)}
                     </a>
                   )}
                 </div>
@@ -580,7 +580,7 @@ export function PullRequestsView({
                 (detail.siblingCherryPicks &&
                   detail.siblingCherryPicks.length > 0)) && (
                 <div className="pr-lineage-card">
-                  <div className="pr-lineage-title">Liên kết Cherry-pick</div>
+                  <div className="pr-lineage-title">Cherry-pick Lineage</div>
                   {detail.parentPr && (
                     <button
                       type="button"
@@ -592,7 +592,7 @@ export function PullRequestsView({
                         )
                       }
                     >
-                      <span className="git-muted-small">MR/PR gốc:</span>
+                      <span className="git-muted-small">Source MR/PR:</span>
                       <strong>
                         {prNumberPrefix(detail.parentPr.provider)}
                         {detail.parentPr.number} {detail.parentPr.title}
@@ -629,7 +629,7 @@ export function PullRequestsView({
                       onClick={() => onSelectPr(sib.watchedRepoId, sib.number)}
                     >
                       <span className="git-muted-small">
-                        Cùng gốc → {sib.targetBranch}
+                        Same source → {sib.targetBranch}
                       </span>
                       <strong>
                         {prNumberPrefix(sib.provider)}
@@ -649,7 +649,7 @@ export function PullRequestsView({
                   className={`chip-btn${detailTab === "overview" ? " active" : ""}`}
                   onClick={() => setDetailTab("overview")}
                 >
-                  Tổng quan &amp; Bình luận ({detail.comments.length})
+                  Overview &amp; Comments ({detail.comments.length})
                 </button>
                 <button
                   type="button"
@@ -694,7 +694,7 @@ export function PullRequestsView({
                               rel="noopener noreferrer"
                               className="git-muted-small"
                             >
-                              Xem
+                              View
                             </a>
                           )}
                         </div>
@@ -704,10 +704,10 @@ export function PullRequestsView({
 
                   <div className="pr-comments-list">
                     <div className="git-subblock-title">
-                      Trao đổi ({detail.comments.length})
+                      Discussion ({detail.comments.length})
                     </div>
                     {detail.comments.length === 0 ? (
-                      <div className="git-muted-small">Chưa có bình luận nào.</div>
+                      <div className="git-muted-small">No comments yet.</div>
                     ) : (
                       detail.comments.map((c) => (
                         <div key={c.id} className="pr-comment-card">
@@ -718,7 +718,7 @@ export function PullRequestsView({
                             )}
                             {c.kind === "changes_requested" && (
                               <span className="pr-state-pill closed">
-                                Yêu cầu sửa
+                                Changes requested
                               </span>
                             )}
                             <span className="git-muted-small">
@@ -738,14 +738,14 @@ export function PullRequestsView({
                         className={`chip-btn${reviewAction === "comment" ? " active" : ""}`}
                         onClick={() => setReviewAction("comment")}
                       >
-                        Bình luận
+                        Comment
                       </button>
                       <button
                         type="button"
                         className={`chip-btn${reviewAction === "request_changes" ? " active" : ""}`}
                         onClick={() => setReviewAction("request_changes")}
                       >
-                        Yêu cầu chỉnh sửa
+                        Request changes
                       </button>
                     </div>
                     <textarea
@@ -753,8 +753,8 @@ export function PullRequestsView({
                       rows={3}
                       placeholder={
                         reviewAction === "request_changes"
-                          ? "Nhập nội dung cần chỉnh sửa..."
-                          : "Viết bình luận cho PR / MR..."
+                          ? "Describe requested changes..."
+                          : "Write a comment on this PR / MR..."
                       }
                       value={commentBody}
                       onChange={(e) => setCommentBody(e.target.value)}
@@ -767,10 +767,10 @@ export function PullRequestsView({
                       onClick={() => void handleSubmitCommentOrReview()}
                     >
                       {submittingAction
-                        ? "Đang gửi..."
+                        ? "Sending..."
                         : reviewAction === "request_changes"
-                          ? "Gửi yêu cầu sửa"
-                          : "Gửi bình luận"}
+                          ? "Request changes"
+                          : "Post comment"}
                     </button>
                   </div>
                 </div>
@@ -779,7 +779,7 @@ export function PullRequestsView({
               {detailTab === "commits" && (
                 <div className="pr-commits-list">
                   {detail.commits.length === 0 ? (
-                    <div className="empty-state">Không có commit nào.</div>
+                    <div className="empty-state">No commits.</div>
                   ) : (
                     detail.commits.map((c) => (
                       <div key={c.sha} className="pr-commit-row">
@@ -804,11 +804,11 @@ export function PullRequestsView({
                 <div className="pr-files-list">
                   {detail.diffTruncated && (
                     <div className="settings-hint">
-                      PR/MR có nhiều tệp thay đổi — chỉ hiển thị tối đa 500 tệp đầu tiên.
+                      This PR/MR has many changed files — showing up to the first 500 files.
                     </div>
                   )}
                   {detail.files.length === 0 ? (
-                    <div className="empty-state">Không có thay đổi tệp nào.</div>
+                    <div className="empty-state">No file changes.</div>
                   ) : (
                     detail.files.map((file) => {
                       const isExpanded = expandedFile === file.path;
@@ -832,9 +832,9 @@ export function PullRequestsView({
                           {isExpanded && (
                             <div className="pr-diff-file-body">
                               {loadingFilePath === file.path && !loaded ? (
-                                <div className="git-muted-small">Đang tải diff...</div>
+                                <div className="git-muted-small">Loading diff...</div>
                               ) : loaded?.isBinary ? (
-                                <div className="git-muted-small">Tệp nhị phân.</div>
+                                <div className="git-muted-small">Binary file.</div>
                               ) : loaded && loaded.hunks.length > 0 ? (
                                 loaded.hunks.map((hunk, hi) => (
                                   <div key={hi} className="diff-hunk">
@@ -864,7 +864,7 @@ export function PullRequestsView({
                                 ))
                               ) : (
                                 <div className="git-muted-small">
-                                  Không có nội dung patch để hiển thị.
+                                  No patch content to display.
                                 </div>
                               )}
                             </div>
@@ -882,7 +882,7 @@ export function PullRequestsView({
         <div className="pr-list-shell">
           <header className="top-bar">
             <button type="button" className="ghost-btn" onClick={onBackToInbox}>
-              ← Phiên
+              ← Sessions
             </button>
             <div className="top-bar-title">GitHub &amp; GitLab PR / MR</div>
             <div className="top-bar-actions">
@@ -892,14 +892,14 @@ export function PullRequestsView({
                 onClick={() => void loadList(true, false)}
                 disabled={listLoading}
               >
-                {listLoading ? "..." : "Làm mới"}
+                {listLoading ? "..." : "Refresh"}
               </button>
               <button
                 type="button"
                 className="ghost-btn small"
                 onClick={onOpenGitSettings}
               >
-                Tài khoản
+                Accounts
               </button>
             </div>
           </header>
@@ -918,21 +918,21 @@ export function PullRequestsView({
                 className={`chip-btn${stateTab === "open" ? " active" : ""}`}
                 onClick={() => setStateTab("open")}
               >
-                Đang mở
+                Open
               </button>
               <button
                 type="button"
                 className={`chip-btn${stateTab === "merged" ? " active" : ""}`}
                 onClick={() => setStateTab("merged")}
               >
-                Đã merge
+                Merged
               </button>
               <button
                 type="button"
                 className={`chip-btn${stateTab === "all" ? " active" : ""}`}
                 onClick={() => setStateTab("all")}
               >
-                Tất cả
+                All
               </button>
             </div>
 
@@ -942,7 +942,7 @@ export function PullRequestsView({
                 value={repoFilter}
                 onChange={(e) => setRepoFilter(e.target.value)}
               >
-                <option value="">Tất cả repo ({watchedRepos.length})</option>
+                <option value="">All repos ({watchedRepos.length})</option>
                 {watchedRepos.map((r) => (
                   <option key={r.id} value={r.id}>
                     {providerDisplayName(r.provider)} · {r.fullName}
@@ -956,22 +956,22 @@ export function PullRequestsView({
             <div className="empty-state pr-empty-setup">
               <p>
                 {accounts.length === 0
-                  ? "Chưa kết nối tài khoản GitHub hoặc GitLab nào."
-                  : "Chưa chọn repository nào để theo dõi PR / MR."}
+                  ? "No GitHub or GitLab accounts connected yet."
+                  : "No repositories selected to watch PRs / MRs yet."}
               </p>
               <button
                 type="button"
                 className="primary-btn"
                 onClick={onOpenGitSettings}
               >
-                Cấu hình Tài khoản &amp; Repo
+                Configure Accounts &amp; Repos
               </button>
             </div>
           ) : listLoading && prs.length === 0 ? (
-            <div className="empty-state">Đang tải danh sách PR / MR...</div>
+            <div className="empty-state">Loading PR / MR list...</div>
           ) : prs.length === 0 ? (
             <div className="empty-state">
-              Không có PR / MR nào khớp bộ lọc hiện tại.
+              No PRs / MRs match the current filter.
             </div>
           ) : (
             <div className="pr-list">
@@ -1003,7 +1003,7 @@ export function PullRequestsView({
                       </span>
                       {pr.draft && <span className="pr-state-pill closed">Draft</span>}
                       {pr.isContextParent && (
-                        <span className="pr-state-pill merged">Gốc (Đã merge)</span>
+                        <span className="pr-state-pill merged">Source (Merged)</span>
                       )}
                       {ciStatusLabel(pr.ciStatus) && (
                         <span className={`pr-stat-chip ci-${pr.ciStatus}`}>
@@ -1082,7 +1082,7 @@ export function PullRequestsView({
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <strong>
-                Xác nhận Merge {prNumberPrefix(mergeTarget.pr.provider)}
+                Confirm Merge {prNumberPrefix(mergeTarget.pr.provider)}
                 {mergeTarget.pr.number}
               </strong>
               <button
@@ -1105,17 +1105,17 @@ export function PullRequestsView({
               </div>
               {mergeTarget.pr.ciStatus === "failed" && (
                 <div className="settings-error-banner">
-                  Cảnh báo: CI / Pipeline hiện đang thất bại!
+                  Warning: CI / Pipeline is currently failing!
                 </div>
               )}
               {mergeTarget.pr.ciStatus === "pending" && (
                 <div className="settings-hint">
-                  Lưu ý: CI / Pipeline vẫn đang chạy.
+                  Note: CI / Pipeline is still running.
                 </div>
               )}
               {mergeError && <div className="settings-error-banner">{mergeError}</div>}
               <label className="field-label">
-                Kiểu merge
+                Merge method
                 <select
                   className="select-input"
                   value={mergeMethod}
@@ -1141,13 +1141,13 @@ export function PullRequestsView({
                     onChange={(e) => setMergeDeleteBranch(e.target.checked)}
                     disabled={mergeBusy}
                   />
-                  <span>Xóa nhánh nguồn sau khi merge</span>
+                  <span>Delete source branch after merge</span>
                 </label>
               )}
               <input
                 type="text"
                 className="text-input"
-                placeholder="Commit message tùy chọn..."
+                placeholder="Optional commit message..."
                 value={mergeCommitMsg}
                 onChange={(e) => setMergeCommitMsg(e.target.value)}
                 disabled={mergeBusy}
@@ -1160,7 +1160,7 @@ export function PullRequestsView({
                 disabled={mergeBusy}
                 onClick={() => setMergeTarget(null)}
               >
-                Hủy
+                Cancel
               </button>
               <button
                 type="button"
@@ -1168,7 +1168,7 @@ export function PullRequestsView({
                 disabled={mergeBusy}
                 onClick={() => void handleConfirmMerge()}
               >
-                {mergeBusy ? "Đang merge..." : "Xác nhận Merge"}
+                {mergeBusy ? "Merging..." : "Confirm Merge"}
               </button>
             </div>
           </div>
@@ -1203,13 +1203,13 @@ export function PullRequestsView({
               <input
                 type="text"
                 className="text-input"
-                placeholder="Tìm nhánh đích..."
+                placeholder="Search target branch..."
                 value={branchSearch}
                 onChange={(e) => setBranchSearch(e.target.value)}
                 disabled={cherryPickBusy}
               />
               {branchesLoading ? (
-                <div className="git-muted-small">Đang tải danh sách nhánh...</div>
+                <div className="git-muted-small">Loading branches...</div>
               ) : (
                 <div className="pr-branch-picker">
                   {filteredBranches.slice(0, 40).map((b) => {
@@ -1225,7 +1225,7 @@ export function PullRequestsView({
                         <span>{b.name}</span>
                         <span className="git-muted-small">
                           {isSameTarget
-                            ? "Nhánh gốc"
+                            ? "Source branch"
                             : b.default
                               ? "default"
                               : b.protected
@@ -1244,7 +1244,7 @@ export function PullRequestsView({
                   onChange={(e) => setCreateMr(e.target.checked)}
                   disabled={cherryPickBusy}
                 />
-                <span>Tạo Merge Request mới với thay đổi này</span>
+                <span>Create a new Merge Request with this change</span>
               </label>
             </div>
             <div className="modal-footer">
@@ -1254,7 +1254,7 @@ export function PullRequestsView({
                 disabled={cherryPickBusy}
                 onClick={() => setCherryPickTarget(null)}
               >
-                Hủy
+                Cancel
               </button>
               <button
                 type="button"
@@ -1262,7 +1262,7 @@ export function PullRequestsView({
                 disabled={cherryPickBusy || !selectedBranch}
                 onClick={() => void handleConfirmCherryPick()}
               >
-                {cherryPickBusy ? "Đang xử lý..." : "Cherry-pick"}
+                {cherryPickBusy ? "Processing..." : "Cherry-pick"}
               </button>
             </div>
           </div>

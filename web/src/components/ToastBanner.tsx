@@ -10,11 +10,11 @@ interface ToastBannerProps {
 function toastKindLabel(kind: ToastNotice["kind"]): string {
   switch (kind) {
     case "done":
-      return "Hoàn tất";
+      return "Done";
     case "warn":
-      return "Cần duyệt";
+      return "Approval needed";
     case "error":
-      return "Gặp lỗi";
+      return "Error";
   }
 }
 
@@ -56,8 +56,8 @@ export function ToastBanner({ toast, onOpen, onDismiss }: ToastBannerProps) {
       <button
         type="button"
         className="toast-close"
-        aria-label="Đóng thông báo"
-        title="Đóng"
+        aria-label="Dismiss notification"
+        title="Close"
         onClick={onDismiss}
       >
         ×

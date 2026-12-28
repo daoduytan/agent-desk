@@ -106,22 +106,22 @@ pub fn validate_project_name(raw: &str) -> Result<String, ProjectFsError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(ProjectFsError::InvalidProjectName(
-            "Tên dự án không được để trống".to_string(),
+            "Project name cannot be empty".to_string(),
         ));
     }
     if trimmed.chars().count() > MAX_PROJECT_NAME_CHARS {
         return Err(ProjectFsError::InvalidProjectName(format!(
-            "Tên dự án tối đa {MAX_PROJECT_NAME_CHARS} ký tự"
+            "Project name must be at most {MAX_PROJECT_NAME_CHARS} characters"
         )));
     }
     if trimmed == "." || trimmed == ".." {
         return Err(ProjectFsError::InvalidProjectName(
-            "Tên dự án không hợp lệ".to_string(),
+            "Invalid project name".to_string(),
         ));
     }
     if trimmed.starts_with('.') || trimmed.starts_with('-') {
         return Err(ProjectFsError::InvalidProjectName(
-            "Tên dự án không được bắt đầu bằng '.' hoặc '-'".to_string(),
+            "Project name cannot start with '.' or '-'".to_string(),
         ));
     }
     if trimmed
@@ -129,7 +129,7 @@ pub fn validate_project_name(raw: &str) -> Result<String, ProjectFsError> {
         .any(|ch| matches!(ch, '/' | '\\' | ':' | '\0') || ch.is_control())
     {
         return Err(ProjectFsError::InvalidProjectName(
-            "Tên dự án chứa ký tự không hợp lệ".to_string(),
+            "Project name contains invalid characters".to_string(),
         ));
     }
     Ok(trimmed.to_string())
@@ -149,12 +149,12 @@ pub fn parse_and_validate_clone_url(raw: &str) -> Result<ParsedGitCloneUrl, Proj
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(ProjectFsError::InvalidRemoteUrl(
-            "Git URL không được để trống".to_string(),
+            "Git URL cannot be empty".to_string(),
         ));
     }
     if trimmed.starts_with('-') {
         return Err(ProjectFsError::InvalidRemoteUrl(
-            "Git URL không được bắt đầu bằng '-'".to_string(),
+            "Git URL cannot start with '-'".to_string(),
         ));
     }
     if trimmed
@@ -162,52 +162,50 @@ pub fn parse_and_validate_clone_url(raw: &str) -> Result<ParsedGitCloneUrl, Proj
         .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\0' || ch == '\\')
     {
         return Err(ProjectFsError::InvalidRemoteUrl(
-            "Git URL chứa khoảng trắng hoặc ký tự không hợp lệ".to_string(),
+            "Git URL contains whitespace or invalid characters".to_string(),
         ));
     }
     if trimmed.contains("ext::") || trimmed.starts_with("file:") {
         return Err(ProjectFsError::InvalidRemoteUrl(
-            "Giao thức Git này không được hỗ trợ".to_string(),
+            "This Git protocol is not supported".to_string(),
         ));
     }
 
     if trimmed.contains("://") {
-        let parsed = Url::parse(trimmed).map_err(|err| {
-            ProjectFsError::InvalidRemoteUrl(format!("Git URL không hợp lệ: {err}"))
-        })?;
+        let parsed = Url::parse(trimmed)
+            .map_err(|err| ProjectFsError::InvalidRemoteUrl(format!("Invalid Git URL: {err}")))?;
         let scheme = parsed.scheme();
         if !matches!(scheme, "https" | "http" | "ssh") {
             return Err(ProjectFsError::InvalidRemoteUrl(format!(
-                "Chỉ hỗ trợ giao thức https, http, ssh (nhận '{scheme}')"
+                "Only https, http, and ssh protocols are supported (got '{scheme}')"
             )));
         }
         if parsed.password().is_some() {
             return Err(ProjectFsError::InvalidRemoteUrl(
-                "Git URL không được chứa mật khẩu hoặc token nhúng sẵn".to_string(),
+                "Git URL must not contain an embedded password or token".to_string(),
             ));
         }
         if matches!(scheme, "https" | "http") && !parsed.username().is_empty() {
             return Err(ProjectFsError::InvalidRemoteUrl(
-                "Git HTTPS/HTTP URL không được chứa thông tin đăng nhập nhúng sẵn".to_string(),
+                "Git HTTPS/HTTP URL must not contain embedded credentials".to_string(),
             ));
         }
         if parsed.query().is_some() || parsed.fragment().is_some() {
             return Err(ProjectFsError::InvalidRemoteUrl(
-                "Git URL không được chứa query hoặc fragment".to_string(),
+                "Git URL must not contain query or fragment components".to_string(),
             ));
         }
         let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
             return Err(ProjectFsError::InvalidRemoteUrl(
-                "Git URL thiếu tên máy chủ (host)".to_string(),
+                "Git URL is missing a hostname".to_string(),
             ));
         };
         let raw_path = parsed.path().trim_start_matches('/');
         let segments = validate_remote_path_segments(raw_path)?;
         let remote_full_name = segments.join("/");
-        let default_folder_name = segments
-            .last()
-            .cloned()
-            .ok_or_else(|| ProjectFsError::InvalidRemoteUrl("Thiếu tên repository".to_string()))?;
+        let default_folder_name = segments.last().cloned().ok_or_else(|| {
+            ProjectFsError::InvalidRemoteUrl("Missing repository name".to_string())
+        })?;
         let provider = detect_provider_from_host(host);
         let mut normalized = trimmed.trim_end_matches('/').to_string();
         if !normalized.ends_with(".git") {
@@ -224,23 +222,23 @@ pub fn parse_and_validate_clone_url(raw: &str) -> Result<ParsedGitCloneUrl, Proj
     // SCP-like syntax: git@host:owner/repo[.git]
     let Some((user_host, path_part)) = trimmed.split_once(':') else {
         return Err(ProjectFsError::InvalidRemoteUrl(
-            "Git URL phải dùng định dạng https://..., ssh://..., hoặc git@host:owner/repo.git"
+            "Git URL must use https://..., ssh://..., or git@host:owner/repo.git format"
                 .to_string(),
         ));
     };
     if user_host.starts_with('/') || path_part.starts_with('/') {
         return Err(ProjectFsError::InvalidRemoteUrl(
-            "Đường dẫn local hoặc SCP path bắt đầu bằng '/' không được hỗ trợ".to_string(),
+            "Local paths or SCP paths starting with '/' are not supported".to_string(),
         ));
     }
     if path_part.contains('?') || path_part.contains('#') {
         return Err(ProjectFsError::InvalidRemoteUrl(
-            "Git URL không được chứa query hoặc fragment".to_string(),
+            "Git URL must not contain query or fragment components".to_string(),
         ));
     }
     let Some((user, host)) = user_host.split_once('@') else {
         return Err(ProjectFsError::InvalidRemoteUrl(
-            "SCP Git URL phải có dạng user@host:owner/repo.git".to_string(),
+            "SCP Git URL must use user@host:owner/repo.git format".to_string(),
         ));
     };
     if user.is_empty()
@@ -250,7 +248,7 @@ pub fn parse_and_validate_clone_url(raw: &str) -> Result<ParsedGitCloneUrl, Proj
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
     {
         return Err(ProjectFsError::InvalidRemoteUrl(
-            "Tên user trong SCP Git URL không hợp lệ".to_string(),
+            "Invalid username in SCP Git URL".to_string(),
         ));
     }
     if host.is_empty()
@@ -260,7 +258,7 @@ pub fn parse_and_validate_clone_url(raw: &str) -> Result<ParsedGitCloneUrl, Proj
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-'))
     {
         return Err(ProjectFsError::InvalidRemoteUrl(
-            "Tên host trong SCP Git URL không hợp lệ".to_string(),
+            "Invalid hostname in SCP Git URL".to_string(),
         ));
     }
 
@@ -269,7 +267,7 @@ pub fn parse_and_validate_clone_url(raw: &str) -> Result<ParsedGitCloneUrl, Proj
     let default_folder_name = segments
         .last()
         .cloned()
-        .ok_or_else(|| ProjectFsError::InvalidRemoteUrl("Thiếu tên repository".to_string()))?;
+        .ok_or_else(|| ProjectFsError::InvalidRemoteUrl("Missing repository name".to_string()))?;
     let provider = detect_provider_from_host(host);
     let normalized_url = format!("{user}@{host}:{remote_full_name}.git");
 
@@ -285,30 +283,30 @@ fn validate_remote_path_segments(raw_path: &str) -> Result<Vec<String>, ProjectF
     let trimmed = raw_path.trim_end_matches('/');
     if trimmed.is_empty() {
         return Err(ProjectFsError::InvalidRemoteUrl(
-            "Đường dẫn repository không được để trống".to_string(),
+            "Repository path cannot be empty".to_string(),
         ));
     }
     if trimmed.starts_with('/') {
         return Err(ProjectFsError::InvalidRemoteUrl(
-            "Đường dẫn repository không hợp lệ".to_string(),
+            "Invalid repository path".to_string(),
         ));
     }
     let clean = trimmed.strip_suffix(".git").unwrap_or(trimmed);
     let segments: Vec<String> = clean.split('/').map(ToString::to_string).collect();
     if segments.len() < 2 {
         return Err(ProjectFsError::InvalidRemoteUrl(
-            "Đường dẫn repository phải gồm ít nhất owner/repo".to_string(),
+            "Repository path must include at least owner/repo".to_string(),
         ));
     }
     for seg in &segments {
         if seg.is_empty() || seg == "." || seg == ".." {
             return Err(ProjectFsError::InvalidRemoteUrl(
-                "Đường dẫn repository chứa segment không hợp lệ".to_string(),
+                "Repository path contains an invalid segment".to_string(),
             ));
         }
         if seg.starts_with('-') {
             return Err(ProjectFsError::InvalidRemoteUrl(
-                "Tên segment repository không được bắt đầu bằng '-'".to_string(),
+                "Repository path segment cannot start with '-'".to_string(),
             ));
         }
         if !seg
@@ -316,7 +314,7 @@ fn validate_remote_path_segments(raw_path: &str) -> Result<Vec<String>, ProjectF
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
         {
             return Err(ProjectFsError::InvalidRemoteUrl(format!(
-                "Đường dẫn repository chứa ký tự không hợp lệ trong '{seg}'"
+                "Repository path contains invalid characters in '{seg}'"
             )));
         }
     }
@@ -601,13 +599,13 @@ impl ProjectFsService {
                     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
                     let detail = if !stderr.is_empty() { stderr } else { stdout };
                     return Err(ProjectFsError::GitFailed(format!(
-                        "git init thất bại: {detail}"
+                        "git init failed: {detail}"
                     )));
                 }
                 Err(err) => {
                     let _ = fs::remove_dir_all(&target);
                     return Err(ProjectFsError::GitFailed(format!(
-                        "Không thể chạy git init: {err}"
+                        "Failed to run git init: {err}"
                     )));
                 }
             }
@@ -840,7 +838,7 @@ impl GitCloneRunner for DefaultGitCloneRunner {
 
         let mut child = cmd
             .spawn()
-            .map_err(|err| format!("Không thể chạy git clone: {err}"))?;
+            .map_err(|err| format!("Failed to run git clone: {err}"))?;
         let pid = child.id();
 
         let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -859,12 +857,12 @@ impl GitCloneRunner for DefaultGitCloneRunner {
             if cancel.load(Ordering::SeqCst) {
                 kill_process_group(pid);
                 let _ = child.wait();
-                break Err("Đã hủy quá trình clone".to_string());
+                break Err("Clone was cancelled".to_string());
             }
             if Instant::now() >= deadline {
                 kill_process_group(pid);
                 let _ = child.wait();
-                break Err("Quá thời gian chờ git clone".to_string());
+                break Err("git clone timed out".to_string());
             }
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
@@ -872,7 +870,7 @@ impl GitCloneRunner for DefaultGitCloneRunner {
                 Err(err) => {
                     kill_process_group(pid);
                     let _ = child.wait();
-                    break Err(format!("Lỗi theo dõi git clone: {err}"));
+                    break Err(format!("Error monitoring git clone: {err}"));
                 }
             }
         };
@@ -892,9 +890,9 @@ impl GitCloneRunner for DefaultGitCloneRunner {
         let stdout = buffer_to_trimmed_string(&stdout_buf);
         let detail = if !stderr.is_empty() { stderr } else { stdout };
         if detail.is_empty() {
-            Err(format!("git clone thất bại (mã thoát {status})"))
+            Err(format!("git clone failed (exit code {status})"))
         } else {
-            Err(format!("git clone thất bại: {detail}"))
+            Err(format!("git clone failed: {detail}"))
         }
     }
 }
@@ -973,15 +971,15 @@ impl AskpassScriptGuard {
                 Ok(mut file) => {
                     if let Err(err) = file.write_all(script.as_bytes()) {
                         let _ = fs::remove_file(&path);
-                        return Err(format!("Không thể ghi askpass script: {err}"));
+                        return Err(format!("Failed to write askpass script: {err}"));
                     }
                     return Ok(Self { path });
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(format!("Không thể tạo askpass script: {err}")),
+                Err(err) => return Err(format!("Failed to create askpass script: {err}")),
             }
         }
-        Err("Không thể tạo tên askpass script duy nhất".to_string())
+        Err("Failed to generate a unique askpass script name".to_string())
     }
 }
 
@@ -1217,7 +1215,7 @@ fn run_clone_worker(
         finish_job_failed(
             &jobs,
             &job.id,
-            sanitize(format!("Không thể tạo thư mục cha: {err}")),
+            sanitize(format!("Failed to create parent directory: {err}")),
             on_change.as_ref(),
         );
         return;

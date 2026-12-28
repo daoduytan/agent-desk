@@ -65,7 +65,7 @@ export function CodingAgentsSettingsSection({
       const res = await updateCodingAgentSettings(patch);
       onSettingsUpdated(res.settings, res.statuses);
     } catch (err) {
-      setError(formatApiError(err, "Không thể cập nhật cài đặt agent."));
+      setError(formatApiError(err, "Unable to update agent settings."));
     } finally {
       setBusyKey(null);
     }
@@ -90,7 +90,7 @@ export function CodingAgentsSettingsSection({
               disabled={refreshingQuotas}
               onClick={() => void onRefreshQuotas()}
             >
-              {refreshingQuotas ? "Đang tải quota..." : "Làm mới quota"}
+              {refreshingQuotas ? "Loading quota..." : "Refresh quota"}
             </button>
           )}
           <button
@@ -99,7 +99,7 @@ export function CodingAgentsSettingsSection({
             disabled={refreshingModels}
             onClick={() => void onRefreshModels()}
           >
-            {refreshingModels ? "Đang quét..." : "Làm mới tất cả"}
+            {refreshingModels ? "Scanning..." : "Refresh all"}
           </button>
         </div>
       </div>
@@ -139,13 +139,13 @@ export function CodingAgentsSettingsSection({
                       <span className="option-name">{opt.label}</span>
                       {isDefault && (
                         <span className="option-desc" style={{ fontWeight: 600 }}>
-                          Mặc định
+                          Default
                         </span>
                       )}
                     </div>
                     <div className="option-desc">
-                      {installed ? "Đã cài" : "Chưa tìm thấy CLI"} ·{" "}
-                      {models.length > 0 ? `${models.length} model` : "Chưa có model"}
+                      {installed ? "Installed" : "CLI not found"} ·{" "}
+                      {models.length > 0 ? `${models.length} models` : "No models"}
                     </div>
                   </div>
                 </div>
@@ -160,7 +160,7 @@ export function CodingAgentsSettingsSection({
                         void runUpdate(`default:${agent}`, { defaultAgent: agent })
                       }
                     >
-                      Đặt mặc định
+                      Set default
                     </button>
                   )}
                   <button
@@ -169,7 +169,7 @@ export function CodingAgentsSettingsSection({
                     disabled={refreshingModels}
                     onClick={() => void onRefreshModels(agent)}
                   >
-                    Làm mới
+                    Refresh
                   </button>
                   <button
                     type="button"
@@ -181,7 +181,7 @@ export function CodingAgentsSettingsSection({
                       })
                     }
                   >
-                    {enabled ? "Bật" : "Tắt"}
+                    {enabled ? "On" : "Off"}
                   </button>
                 </div>
               </div>
@@ -201,7 +201,7 @@ export function CodingAgentsSettingsSection({
                   fontSize: "12px",
                 }}
               >
-                <span className="option-desc">Model mặc định</span>
+                <span className="option-desc">Default model</span>
                 <select
                   className="field-input"
                   style={{ maxWidth: "220px" }}
@@ -216,9 +216,9 @@ export function CodingAgentsSettingsSection({
                     })
                   }
                 >
-                  <option value="">Tự động (mặc định của agent)</option>
+                  <option value="">Auto (agent default)</option>
                   {hasSavedMissing && (
-                    <option value={savedDefault}>{savedDefault} (đã lưu)</option>
+                    <option value={savedDefault}>{savedDefault} (saved)</option>
                   )}
                   {models.map((m) => (
                     <option key={m.id} value={m.id}>
@@ -343,7 +343,7 @@ export function CodingAgentsSettingsSection({
                         <span className="option-desc">
                           {quota?.summary ||
                             quota?.error ||
-                            (installed ? "Chưa có dữ liệu quota" : "CLI chưa được cài đặt")}
+                            (installed ? "No quota data yet" : "CLI not installed")}
                         </span>
                         {onRefreshQuotas && (
                           <button

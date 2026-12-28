@@ -528,7 +528,7 @@ pub fn build_cline_prompt_blocks(
 ) -> Result<Vec<Value>, CoreError> {
     if attachments.iter().any(|item| item.attachment.is_image) {
         return Err(CoreError::Acp(format!(
-            "{CLINE_IMAGE_UNSUPPORTED_CODE}: Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh."
+            "{CLINE_IMAGE_UNSUPPORTED_CODE}: Cline only supports text files, not images."
         )));
     }
     let mut text = build_acp_prompt_text(prompt, attachments);
@@ -2643,7 +2643,7 @@ mod tests {
         );
         let err = build_cline_prompt_blocks("look", &[img_att]).expect_err("image rejected");
         assert!(err.to_string().contains(CLINE_IMAGE_UNSUPPORTED_CODE));
-        assert!(err.to_string().contains("Cline chỉ hỗ trợ tệp văn bản"));
+        assert!(err.to_string().contains("Cline only supports text files"));
 
         let _ = fs::remove_dir_all(&dir);
     }

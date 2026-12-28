@@ -32,22 +32,22 @@ use crate::workflow_view::{workflow_action_button, workflow_badge};
 
 /// Offline notice shown when the embedded local server / `AutomationEngine` failed to start.
 pub(crate) fn automation_offline_banner_text() -> &'static str {
-    "Máy chủ nội bộ chưa khởi động — Lịch tự động tạm thời không khả dụng"
+    "Embedded server is not running — Automation schedules are temporarily unavailable"
 }
 
 /// Formats an [`AutomationError`] into a concise Vietnamese user-facing message.
 pub(crate) fn format_automation_error(err: &AutomationError) -> String {
     match err.code() {
         Some("automation_not_found") | Some("job_not_found") => {
-            "Không tìm thấy lịch tự động (có thể đã bị xóa).".to_string()
+            "Automation schedule not found (it may have been deleted).".to_string()
         }
         Some(_) => err.to_string(),
         None => match err {
             AutomationError::RunnerUnavailable(msg) => {
-                format!("Bộ lập lịch tạm thời chưa sẵn sàng: {msg}")
+                format!("Scheduler is temporarily unavailable: {msg}")
             }
             AutomationError::Storage(core_err) => {
-                format!("Lỗi lưu trữ lịch tự động: {core_err}")
+                format!("Automation schedule storage error: {core_err}")
             }
             _ => err.to_string(),
         },
@@ -65,11 +65,11 @@ fn run_status_badge_color(status: AutomationRunStatus) -> u32 {
 
 fn schedule_kind_label(kind: AutomationScheduleKind) -> &'static str {
     match kind {
-        AutomationScheduleKind::Once => "Một lần",
-        AutomationScheduleKind::Daily => "Hàng ngày",
-        AutomationScheduleKind::Weekly => "Hàng tuần",
-        AutomationScheduleKind::Monthly => "Hàng tháng",
-        AutomationScheduleKind::Interval => "Theo khoảng",
+        AutomationScheduleKind::Once => "Once",
+        AutomationScheduleKind::Daily => "Daily",
+        AutomationScheduleKind::Weekly => "Weekly",
+        AutomationScheduleKind::Monthly => "Monthly",
+        AutomationScheduleKind::Interval => "Interval",
     }
 }
 
@@ -730,20 +730,20 @@ impl AgentDeskView {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
-                                    .child("Bộ lập lịch chưa khả dụng"),
+                                    .child("Scheduler Unavailable"),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(p.text_muted)
                                     .child(
-                                        "Máy chủ nội bộ chưa khởi tạo AutomationEngine. Các lịch đã tạo trước đó vẫn được lưu trong cơ sở dữ liệu và sẽ chạy lại khi engine được bật.",
+                                        "The embedded server has not initialized AutomationEngine. Existing schedules are preserved in the database and will resume once the engine is enabled.",
                                     ),
                             )
                             .child(
                                 workflow_action_button(
                                     "aut-retry-engine-btn",
-                                    "Thử lại",
+                                    "Retry",
                                     0x2563eb,
                                     0x1d4ed8,
                                     0xffffff,
@@ -778,14 +778,14 @@ impl AgentDeskView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
                             .child(format!(
-                                "{} lịch đang bật nhưng Keep-Awake đang tắt — máy có thể ngủ và làm trễ các lần chạy theo lịch.",
+                                "{} schedule(s) enabled while Keep-Awake is off — your Mac may sleep and delay scheduled runs.",
                                 ui.enabled_count()
                             )),
                     )
                     .child(
                         workflow_action_button(
                             "aut-enable-keep-awake-btn",
-                            "Bật Keep-Awake",
+                            "Enable Keep-Awake",
                             0x2563eb,
                             0x1d4ed8,
                             0xffffff,
@@ -840,7 +840,7 @@ impl AgentDeskView {
             .child(
                 workflow_action_button(
                     "aut-new-job-btn",
-                    "+ Tạo lịch mới",
+                    "+ New Schedule",
                     0x2563eb,
                     0x1d4ed8,
                     0xffffff,
@@ -873,7 +873,7 @@ impl AgentDeskView {
 
         if ui.jobs.is_empty() {
             return list.child(empty_state_card(
-                "Chưa có lịch tự động nào. Bấm \"+ Tạo lịch mới\" để tạo lịch chạy phiên hoặc workflow theo giờ đã định.",
+                "No automation schedules yet. Click \"+ New Schedule\" to schedule a session or workflow run.",
             ));
         }
 
@@ -902,11 +902,15 @@ impl AgentDeskView {
 
         let mut badges = div().flex().flex_wrap().items_center().gap(px(6.0));
         if job.enabled {
-            badges = badges.child(workflow_badge("Đang bật", 0x22c55e, p));
+            badges = badges.child(workflow_badge("Enabled", 0x22c55e, p));
         } else {
-            badges = badges.child(workflow_badge("Đang tắt", 0x71717a, p));
+            badges = badges.child(workflow_badge("Disabled", 0x71717a, p));
             if job.imported_from_hub {
-                badges = badges.child(workflow_badge("Từ hub.db — bật để kích hoạt", 0xf59e0b, p));
+                badges = badges.child(workflow_badge(
+                    "From hub.db — enable to activate",
+                    0xf59e0b,
+                    p,
+                ));
             }
         }
         if job.auto_approve {
@@ -1048,17 +1052,17 @@ impl AgentDeskView {
 
         let run_count = ui.runs_for_job(&job.id).len();
         let history_label = if expanded {
-            "Ẩn lịch sử".to_string()
+            "Hide History".to_string()
         } else {
-            format!("Lịch sử ({run_count})")
+            format!("History ({run_count})")
         };
 
         let toggle_label = if busy_toggle {
-            "Đang xử lý...".to_string()
+            "Processing...".to_string()
         } else if job.enabled {
-            "Tắt".to_string()
+            "Disable".to_string()
         } else {
-            "Bật".to_string()
+            "Enable".to_string()
         };
         let toggle_id = job_id.clone();
         let run_id = job_id.clone();
@@ -1086,11 +1090,7 @@ impl AgentDeskView {
         controls = controls.child(
             workflow_action_button(
                 ("aut-run-now-btn", idx),
-                if busy_run {
-                    "Đang chạy..."
-                } else {
-                    "Chạy ngay"
-                },
+                if busy_run { "Running..." } else { "Run Now" },
                 0x2563eb,
                 0x1d4ed8,
                 0xffffff,
@@ -1106,7 +1106,7 @@ impl AgentDeskView {
         controls = controls.child(
             workflow_action_button(
                 ("aut-edit-btn", idx),
-                "Sửa",
+                "Edit",
                 0x27272a,
                 0x3f3f46,
                 0xe4e4e7,
@@ -1122,7 +1122,7 @@ impl AgentDeskView {
         controls = controls.child(
             workflow_action_button(
                 ("aut-delete-btn", idx),
-                "Xóa",
+                "Delete",
                 0xdc2626,
                 0xb91c1c,
                 0xffffff,
@@ -1196,7 +1196,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
-                    .child(format!("Bỏ qua: {}", run.skip_reason.trim())),
+                    .child(format!("Skipped: {}", run.skip_reason.trim())),
             );
         }
         if !run.message.trim().is_empty() {
@@ -1227,7 +1227,7 @@ impl AgentDeskView {
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.handle_automation_open_session(sid.clone(), window, cx);
                     }))
-                    .child("Mở phiên →"),
+                    .child("Open Session →"),
             );
         }
         let workflow_run_id = run.workflow_run_id.trim().to_string();
@@ -1255,7 +1255,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .text_color(p.text_muted)
-                    .child("Không có chi tiết bổ sung."),
+                    .child("No additional details."),
             );
         }
         row.child(links)
@@ -1296,9 +1296,9 @@ impl AgentDeskView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_primary)
                     .child(if is_editing {
-                        "Sửa Lịch tự động"
+                        "Edit Schedule"
                     } else {
-                        "Tạo Lịch tự động"
+                        "New Schedule"
                     }),
             )
             .child(
@@ -1341,7 +1341,7 @@ impl AgentDeskView {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_secondary)
-                            .child("Tên lịch *"),
+                            .child("Schedule Name *"),
                     )
                     .child(self.aut_name_input.clone()),
             )
@@ -1350,9 +1350,9 @@ impl AgentDeskView {
                     header_button(
                         "aut-enabled-toggle",
                         if draft.enabled {
-                            "☑ Lịch đang bật"
+                            "☑ Schedule enabled"
                         } else {
-                            "☐ Lịch đang tắt"
+                            "☐ Schedule disabled"
                         },
                         draft.enabled,
                         p,
@@ -1392,7 +1392,7 @@ impl AgentDeskView {
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_secondary)
-                        .child("Lịch chạy"),
+                        .child("Schedule"),
                 )
                 .child(kind_row),
         );
@@ -1420,7 +1420,7 @@ impl AgentDeskView {
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_secondary)
-                                .child("Ngày trong tháng (phân tách bởi dấu phẩy, VD: 1, 15)"),
+                                .child("Days of month (comma-separated, e.g. 1, 15)"),
                         )
                         .child(self.aut_days_of_month_input.clone()),
                 );
@@ -1436,7 +1436,7 @@ impl AgentDeskView {
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_secondary)
-                                .child("Khoảng cách (số phút, 1–43200)"),
+                                .child("Interval (minutes, 1–43200)"),
                         )
                         .child(self.aut_interval_minutes_input.clone()),
                 );
@@ -1471,7 +1471,7 @@ impl AgentDeskView {
             .child(
                 automation_chip_button(
                     "aut-action-session",
-                    "Phiên làm việc",
+                    "Session",
                     draft.action_kind == AutomationActionKind::Session,
                     p,
                 )
@@ -1521,7 +1521,7 @@ impl AgentDeskView {
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_secondary)
-                        .child("Hành động khi đến giờ"),
+                        .child("Action on Trigger"),
                 )
                 .child(action_kind_row),
         );
@@ -1534,7 +1534,7 @@ impl AgentDeskView {
                 .child(
                     automation_chip_button(
                         "aut-mode-new",
-                        "Phiên mới",
+                        "New Session",
                         draft.session_mode == AutomationSessionMode::New,
                         p,
                     )
@@ -1548,7 +1548,7 @@ impl AgentDeskView {
                 .child(
                     automation_chip_button(
                         "aut-mode-existing",
-                        "Phiên có sẵn",
+                        "Existing Session",
                         draft.session_mode == AutomationSessionMode::Existing,
                         p,
                     )
@@ -1569,7 +1569,7 @@ impl AgentDeskView {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_secondary)
-                            .child("Chế độ phiên"),
+                            .child("Session Mode"),
                     )
                     .child(mode_row),
             );
@@ -1592,7 +1592,7 @@ impl AgentDeskView {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_secondary)
-                            .child("Prompt gửi cho agent *"),
+                            .child("Agent Prompt *"),
                     )
                     .child(self.aut_prompt_input.clone()),
             );
@@ -1611,7 +1611,7 @@ impl AgentDeskView {
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_secondary)
-                                .child("Tiêu đề workflow ({{title}}, tùy chọn)"),
+                                .child("Workflow title ({{title}}, optional)"),
                         )
                         .child(self.aut_input_title_input.clone()),
                 )
@@ -1625,7 +1625,7 @@ impl AgentDeskView {
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_secondary)
-                                .child("Mô tả workflow ({{description}}, tùy chọn)"),
+                                .child("Workflow description ({{description}}, optional)"),
                         )
                         .child(self.aut_input_desc_input.clone()),
                 );
@@ -1667,15 +1667,13 @@ impl AgentDeskView {
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.text_secondary)
-                    .child("Chọn script (0-token)"),
+                    .child("Select script (0-token)"),
             );
             if scripts.is_empty() {
-                script_box = script_box.child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .child("Chưa có script nào. Mở Cmd+K → Scripts (0-token) để tạo trước."),
-                );
+                script_box =
+                    script_box.child(div().text_xs().text_color(p.text_muted).child(
+                        "No scripts yet. Open Cmd+K → Scripts (0-token) to create one first.",
+                    ));
             } else {
                 script_box = script_box.child(script_chips);
             }
@@ -1705,9 +1703,9 @@ impl AgentDeskView {
                     header_button(
                         "aut-auto-approve-toggle",
                         if draft.auto_approve {
-                            "☑ Auto-Approve: Bật"
+                            "☑ Auto-Approve: On"
                         } else {
-                            "☐ Auto-Approve: Tắt"
+                            "☐ Auto-Approve: Off"
                         },
                         draft.auto_approve,
                         p,
@@ -1725,9 +1723,9 @@ impl AgentDeskView {
                     header_button(
                         "aut-title-ts-toggle",
                         if draft.title_timestamp {
-                            "☑ Gắn thời gian vào tiêu đề"
+                            "☑ Append timestamp to title"
                         } else {
-                            "☐ Gắn thời gian vào tiêu đề"
+                            "☐ Append timestamp to title"
                         },
                         draft.title_timestamp,
                         p,
@@ -1758,7 +1756,7 @@ impl AgentDeskView {
             .child(
                 workflow_action_button(
                     "aut-submit-cancel-btn",
-                    "Hủy",
+                    "Cancel",
                     0x27272a,
                     0x3f3f46,
                     0xe4e4e7,
@@ -1773,11 +1771,11 @@ impl AgentDeskView {
                 workflow_action_button(
                     "aut-submit-btn",
                     if submitting {
-                        "Đang lưu..."
+                        "Saving..."
                     } else if is_editing {
-                        "Lưu thay đổi"
+                        "Save Changes"
                     } else {
-                        "Tạo lịch"
+                        "Create Schedule"
                     },
                     0x2563eb,
                     0x1d4ed8,
@@ -1835,7 +1833,7 @@ impl AgentDeskView {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.text_secondary)
                 .child(format!(
-                    "Ngày giờ chạy (YYYY-MM-DD HH:MM, tối đa {MAX_AUTOMATION_RUN_ATS} mốc)"
+                    "Run timestamps (YYYY-MM-DD HH:MM, max {MAX_AUTOMATION_RUN_ATS})"
                 )),
         );
         if !slots.is_empty() {
@@ -1867,7 +1865,7 @@ impl AgentDeskView {
                 .child(
                     workflow_action_button(
                         "aut-once-add-btn",
-                        "+ Thêm mốc",
+                        "+ Add Time",
                         0x27272a,
                         0x3f3f46,
                         0xe4e4e7,
@@ -1918,7 +1916,7 @@ impl AgentDeskView {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.text_secondary)
                 .child(format!(
-                    "Khung giờ chạy (HH:MM, tối đa {MAX_AUTOMATION_TIMES_OF_DAY} khung giờ)"
+                    "Times of day (HH:MM, max {MAX_AUTOMATION_TIMES_OF_DAY})"
                 )),
         );
         if !slots.is_empty() {
@@ -1950,7 +1948,7 @@ impl AgentDeskView {
                 .child(
                     workflow_action_button(
                         "aut-time-add-btn",
-                        "+ Thêm giờ",
+                        "+ Add Hour",
                         0x27272a,
                         0x3f3f46,
                         0xe4e4e7,
@@ -2025,7 +2023,7 @@ impl AgentDeskView {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_secondary)
-                    .child("Ngày loại trừ (tùy chọn)"),
+                    .child("Excluded Dates (optional)"),
             );
 
         if show_weekdays {
@@ -2053,7 +2051,7 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .text_color(p.text_muted)
-                            .child("Bỏ qua các thứ"),
+                            .child("Skip Days of Week"),
                     )
                     .child(wd_chips),
             );
@@ -2069,14 +2067,14 @@ impl AgentDeskView {
                     .items_center()
                     .justify_between()
                     .child(div().text_xs().text_color(p.text_muted).child(format!(
-                        "Bỏ qua ngày cụ thể ({}/{MAX_AUTOMATION_SKIP_DATES})",
+                        "Skip specific dates ({}/{MAX_AUTOMATION_SKIP_DATES})",
                         skip_dates.len()
                     )))
                     .when(skip_dates.len() > 1, |row| {
                         row.child(
                             workflow_action_button(
                                 "aut-skip-dates-clear",
-                                "Xóa tất cả",
+                                "Clear All",
                                 0x27272a,
                                 0x3f3f46,
                                 0xfca5a5,
@@ -2114,7 +2112,7 @@ impl AgentDeskView {
                     .child(
                         workflow_action_button(
                             "aut-skip-date-add-btn",
-                            "+ Thêm",
+                            "+ Add",
                             0x27272a,
                             0x3f3f46,
                             0xe4e4e7,
@@ -2218,13 +2216,13 @@ impl AgentDeskView {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_secondary)
-                    .child("Chuỗi tiếp nối (Follow-up, tùy chọn)"),
+                    .child("Follow-up Chain (optional)"),
             );
 
         // Selected follow-up workflow templates.
         let mut tpl_block = div().flex().flex_col().gap(px(6.0)).child(
             div().text_xs().text_color(p.text_muted).child(format!(
-                "Workflow templates tiếp nối ({}/{MAX_AUTOMATION_FOLLOW_UP_TEMPLATES})",
+                "Follow-up workflow templates ({}/{MAX_AUTOMATION_FOLLOW_UP_TEMPLATES})",
                 selected_ids.len()
             )),
         );
@@ -2436,7 +2434,7 @@ impl AgentDeskView {
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.text_secondary)
-                    .child("Chạy vào các thứ"),
+                    .child("Run on Days"),
             )
             .child(chips)
     }
@@ -2466,7 +2464,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
-                    .child("Chưa có thư mục dự án khả dụng."),
+                    .child("No project directories available."),
             );
         } else {
             for (pidx, proj) in projects.iter().enumerate() {
@@ -2507,7 +2505,7 @@ impl AgentDeskView {
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.text_secondary)
-                    .child("Dự án (Workspace) *"),
+                    .child("Project (Workspace) *"),
             )
             .child(chips)
             .when(!selected_ws.trim().is_empty(), |el| {
@@ -2550,7 +2548,7 @@ impl AgentDeskView {
         let mut chips = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
             header_button(
                 "aut-group-none",
-                "Không nhóm",
+                "No group",
                 self.state
                     .automations
                     .editor
@@ -2596,7 +2594,7 @@ impl AgentDeskView {
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.text_secondary)
-                    .child("Nhóm phiên (tùy chọn)"),
+                    .child("Session Group (optional)"),
             )
             .child(chips)
     }
@@ -2641,7 +2639,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
-                    .child("Không có phiên Antigravity nào phù hợp."),
+                    .child("No matching Antigravity sessions."),
             );
         } else {
             for (sidx, sess) in sessions.iter().take(24).enumerate() {
@@ -2686,7 +2684,7 @@ impl AgentDeskView {
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.text_secondary)
-                    .child("Phiên đích *"),
+                    .child("Target Session *"),
             )
             .child(chips)
     }
@@ -2715,7 +2713,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
-                    .child("Chưa có workflow template nào — hãy tạo Template trước."),
+                    .child("No workflow templates yet — create a Template first."),
             );
         } else {
             for (tidx, tpl) in templates.iter().enumerate() {
@@ -2776,7 +2774,7 @@ impl AgentDeskView {
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_primary)
-                    .child("Xóa lịch tự động?"),
+                    .child("Delete Schedule?"),
             )
             .child(
                 div()
@@ -2807,7 +2805,7 @@ impl AgentDeskView {
                     .text_xs()
                     .text_color(p.text_secondary)
                     .child(format!(
-                        "Lịch “{job_name}” sẽ bị xóa vĩnh viễn. Các lần chạy đã ghi nhận vẫn được giữ lại trong lịch sử."
+                        "Schedule “{job_name}” will be permanently deleted. Past run records will remain in history."
                     )),
             );
 
@@ -2825,7 +2823,7 @@ impl AgentDeskView {
             .child(
                 workflow_action_button(
                     "aut-del-cancel-btn",
-                    "Hủy",
+                    "Cancel",
                     0x27272a,
                     0x3f3f46,
                     0xe4e4e7,
@@ -2842,9 +2840,9 @@ impl AgentDeskView {
                 workflow_action_button(
                     "aut-del-confirm-btn",
                     if deleting {
-                        "Đang xóa..."
+                        "Deleting..."
                     } else {
-                        "Xóa lịch"
+                        "Delete Schedule"
                     },
                     0xdc2626,
                     0xb91c1c,

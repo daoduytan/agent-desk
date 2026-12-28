@@ -7,23 +7,23 @@ import type {
 } from "../lib/voiceSettings.ts";
 
 const COMPLETION_VERBOSITY_OPTIONS: Array<{ value: VoiceCompletionVerbosity; label: string }> = [
-  { value: "short", label: "Chỉ báo xong" },
-  { value: "brief", label: "Tóm tắt" },
-  { value: "full", label: "Đầy đủ" },
+  { value: "short", label: "Done only" },
+  { value: "brief", label: "Brief" },
+  { value: "full", label: "Full" },
 ];
 
 const ANNOUNCE_SCOPE_OPTIONS: Array<{ value: VoiceAnnounceScope; label: string }> = [
-  { value: "active_chat", label: "Phiên đang mở" },
-  { value: "all_sessions", label: "Tất cả phiên" },
+  { value: "active_chat", label: "Active session" },
+  { value: "all_sessions", label: "All sessions" },
 ];
 
 const INPUT_MODE_OPTIONS: Array<{ value: VoiceInputMode; label: string }> = [
-  { value: "tap_to_talk", label: "Chạm để nói" },
-  { value: "auto_listen", label: "Tự nghe sau khi đọc" },
+  { value: "tap_to_talk", label: "Tap to talk" },
+  { value: "auto_listen", label: "Auto-listen after speaking" },
 ];
 
 const LANG_OPTIONS: Array<{ value: VoiceLang; label: string }> = [
-  { value: "vi-VN", label: "Tiếng Việt (vi-VN)" },
+  { value: "vi-VN", label: "Vietnamese (vi-VN)" },
   { value: "en-US", label: "English (en-US)" },
 ];
 
@@ -70,15 +70,15 @@ export function VoiceSettingsPanel({
         <span>
           {!capabilities.secureContext ? (
             <>
-              Cần kết nối <strong>HTTPS</strong> để bật micro và nhận diện giọng nói trên điện thoại.
-              Hãy bật HTTPS tunnel (ngrok hoặc Tailscale HTTPS) trong phần{" "}
-              <strong>Truy cập từ xa</strong> của Agent Desk trên máy Mac rồi mở lại đường dẫn{" "}
-              <code>https://...</code>.
+              An <strong>HTTPS</strong> connection is required to enable the microphone and speech
+              recognition on mobile. Enable an HTTPS tunnel (ngrok or Tailscale HTTPS) under{" "}
+              <strong>Remote Access</strong> in Agent Desk on your Mac, then reopen the{" "}
+              <code>https://...</code> URL.
             </>
           ) : (
             <>
-              Trình duyệt này chưa hỗ trợ nhận diện giọng nói (SpeechRecognition). Bạn vẫn có thể
-              dùng tính năng tự động đọc (TTS) nếu thiết bị hỗ trợ.
+              This browser does not support speech recognition (SpeechRecognition). You can still
+              use auto-speak (TTS) if your device supports it.
             </>
           )}
         </span>
@@ -87,36 +87,36 @@ export function VoiceSettingsPanel({
 
   const generalRows = (
     <div className="voice-group">
-      <div className="voice-group-label">Chung</div>
+      <div className="voice-group-label">General</div>
 
       <div className="voice-setting-row">
         <div className="voice-setting-info">
-          <div className="voice-setting-title">Chế độ Voice</div>
+          <div className="voice-setting-title">Voice mode</div>
           <div className="voice-setting-desc">
             {voiceSettings.enabled
-              ? "Đang bật: Nghe phản hồi và nói lệnh trực tiếp trong phiên."
-              : "Đang tắt: Bật để trao đổi 2 chiều bằng giọng nói với agent."}
+              ? "Enabled: Hear responses and speak commands directly in the session."
+              : "Disabled: Enable to talk two-way with the agent using your voice."}
           </div>
         </div>
         <button
           type="button"
           className={`voice-toggle-btn ${voiceSettings.enabled ? "is-on" : ""}`}
           aria-pressed={voiceSettings.enabled}
-          aria-label="Chế độ Voice"
+          aria-label="Voice mode"
           onClick={handleToggleMaster}
         >
-          {voiceSettings.enabled ? "Bật" : "Tắt"}
+          {voiceSettings.enabled ? "On" : "Off"}
         </button>
       </div>
 
       <div className="voice-setting-row">
         <div className="voice-setting-info">
-          <div className="voice-setting-title">Ngôn ngữ đọc &amp; nhận diện</div>
+          <div className="voice-setting-title">Speech &amp; recognition language</div>
           <div className="voice-setting-desc">
-            Áp dụng cho giọng đọc, câu thông báo và nhận diện micro.
+            Applies to speech voice, announcements, and microphone recognition.
           </div>
         </div>
-        <div className="voice-segment" role="group" aria-label="Ngôn ngữ">
+        <div className="voice-segment" role="group" aria-label="Language">
           {LANG_OPTIONS.map((opt) => (
             <button
               key={opt.value}
@@ -133,11 +133,11 @@ export function VoiceSettingsPanel({
 
       <div className="voice-setting-row">
         <div className="voice-setting-info">
-          <div className="voice-setting-title">Giữ sáng màn hình khi dùng Voice</div>
+          <div className="voice-setting-title">Keep screen awake in Voice mode</div>
           <div className="voice-setting-desc">
             {capabilities.wakeLockSupported
-              ? "Ngăn màn hình tự khóa khi đang mở Chat/Subagent ở chế độ Voice."
-              : "Trình duyệt hiện tại không hỗ trợ Screen Wake Lock."}
+              ? "Prevents the screen from auto-locking while Chat/Subagent is open in Voice mode."
+              : "This browser does not support Screen Wake Lock."}
           </div>
         </div>
         <button
@@ -146,7 +146,7 @@ export function VoiceSettingsPanel({
           aria-pressed={voiceSettings.keepScreenAwake}
           onClick={() => updateVoiceSettings({ keepScreenAwake: !voiceSettings.keepScreenAwake })}
         >
-          {voiceSettings.keepScreenAwake ? "Bật" : "Tắt"}
+          {voiceSettings.keepScreenAwake ? "On" : "Off"}
         </button>
       </div>
     </div>
@@ -154,13 +154,13 @@ export function VoiceSettingsPanel({
 
   const ttsRows = (
     <div className="voice-group">
-      <div className="voice-group-label">Đọc văn bản (TTS)</div>
+      <div className="voice-group-label">Text-to-speech (TTS)</div>
 
       <div className="voice-setting-row">
         <div className="voice-setting-info">
-          <div className="voice-setting-title">Tự động đọc thông báo &amp; phản hồi</div>
+          <div className="voice-setting-title">Auto-speak alerts &amp; responses</div>
           <div className="voice-setting-desc">
-            Tự đọc khi agent trả lời xong, cần duyệt lệnh, đặt câu hỏi hoặc gặp lỗi.
+            Automatically reads aloud when the agent finishes, needs approval, asks a question, or errors.
           </div>
         </div>
         <button
@@ -169,18 +169,18 @@ export function VoiceSettingsPanel({
           aria-pressed={voiceSettings.autoSpeak}
           onClick={() => updateVoiceSettings({ autoSpeak: !voiceSettings.autoSpeak })}
         >
-          {voiceSettings.autoSpeak ? "Bật" : "Tắt"}
+          {voiceSettings.autoSpeak ? "On" : "Off"}
         </button>
       </div>
 
       <div className="voice-setting-row">
         <div className="voice-setting-info">
-          <div className="voice-setting-title">Mức độ đọc khi hoàn tất</div>
+          <div className="voice-setting-title">Completion verbosity</div>
           <div className="voice-setting-desc">
-            Chọn chỉ báo tên dự án đã xong, tóm tắt ngắn hoặc bản đầy đủ đã lọc bỏ code.
+            Choose to announce only the project name, a brief summary, or the full reply without code.
           </div>
         </div>
-        <div className="voice-segment" role="group" aria-label="Mức độ đọc khi hoàn tất">
+        <div className="voice-segment" role="group" aria-label="Completion verbosity">
           {COMPLETION_VERBOSITY_OPTIONS.map((opt) => (
             <button
               key={opt.value}
@@ -199,12 +199,12 @@ export function VoiceSettingsPanel({
 
       <div className="voice-setting-row">
         <div className="voice-setting-info">
-          <div className="voice-setting-title">Phạm vi thông báo</div>
+          <div className="voice-setting-title">Announcement scope</div>
           <div className="voice-setting-desc">
-            Khi ở ngoài màn hình chat, chỉ đọc gọn số phiên đã xong theo tên dự án.
+            When outside the chat screen, only read a short count of finished sessions per project.
           </div>
         </div>
-        <div className="voice-segment" role="group" aria-label="Phạm vi thông báo">
+        <div className="voice-segment" role="group" aria-label="Announcement scope">
           {ANNOUNCE_SCOPE_OPTIONS.map((opt) => (
             <button
               key={opt.value}
@@ -223,19 +223,19 @@ export function VoiceSettingsPanel({
 
       <div className="voice-setting-row">
         <div className="voice-setting-info">
-          <div className="voice-setting-title">Giọng đọc</div>
+          <div className="voice-setting-title">Voice</div>
           <div className="voice-setting-desc">
-            Chọn giọng có sẵn trên thiết bị hoặc tự động chọn theo ngôn ngữ.
+            Choose an available device voice or auto-select by language.
           </div>
         </div>
         <select
-          aria-label="Giọng đọc"
+          aria-label="Voice"
           className="voice-select"
           value={voiceSettings.voiceURI}
           disabled={!capabilities.ttsSupported}
           onChange={(e) => updateVoiceSettings({ voiceURI: e.target.value })}
         >
-          <option value="">Mặc định theo ngôn ngữ</option>
+          <option value="">Default for language</option>
           {voiceSettings.voiceURI && !hasSelectedVoice && (
             <option value={voiceSettings.voiceURI}>{voiceSettings.voiceURI}</option>
           )}
@@ -249,8 +249,8 @@ export function VoiceSettingsPanel({
 
       <div className="voice-setting-row">
         <div className="voice-setting-info">
-          <div className="voice-setting-title">Tốc độ đọc</div>
-          <div className="voice-setting-desc">Điều chỉnh từ 0.8x đến 1.5x và bấm Nghe thử.</div>
+          <div className="voice-setting-title">Speech rate</div>
+          <div className="voice-setting-desc">Adjust from 0.8x to 1.5x and tap Test.</div>
         </div>
         <div className="voice-rate-control">
           <input
@@ -259,7 +259,7 @@ export function VoiceSettingsPanel({
             max={1.5}
             step={0.05}
             value={voiceSettings.rate}
-            aria-label="Tốc độ đọc"
+            aria-label="Speech rate"
             className="voice-rate-slider"
             onChange={(e) => updateVoiceSettings({ rate: Number(e.target.value) })}
           />
@@ -270,7 +270,7 @@ export function VoiceSettingsPanel({
             disabled={!capabilities.ttsSupported}
             onClick={() => testVoice()}
           >
-            Nghe thử
+            Test
           </button>
         </div>
       </div>
@@ -279,16 +279,16 @@ export function VoiceSettingsPanel({
 
   const sttRows = (
     <div className="voice-group">
-      <div className="voice-group-label">Nhập giọng nói (STT)</div>
+      <div className="voice-group-label">Speech-to-text (STT)</div>
 
       <div className="voice-setting-row">
         <div className="voice-setting-info">
-          <div className="voice-setting-title">Cách bật micro</div>
+          <div className="voice-setting-title">Microphone activation</div>
           <div className="voice-setting-desc">
-            Trên iOS Safari, nếu trình duyệt chặn tự bật micro bạn chỉ cần chạm nút Mic.
+            On iOS Safari, if auto-listen is blocked, simply tap the Mic button.
           </div>
         </div>
-        <div className="voice-segment" role="group" aria-label="Cách bật micro">
+        <div className="voice-segment" role="group" aria-label="Microphone activation">
           {INPUT_MODE_OPTIONS.map((opt) => (
             <button
               key={opt.value}
@@ -307,9 +307,9 @@ export function VoiceSettingsPanel({
 
       <div className="voice-setting-row">
         <div className="voice-setting-info">
-          <div className="voice-setting-title">Tự gửi sau khi nói xong</div>
+          <div className="voice-setting-title">Auto-send after speaking</div>
           <div className="voice-setting-desc">
-            Tắt để điền chữ vào ô nhập cho bạn kiểm tra và chỉnh sửa trước khi gửi.
+            Turn off to insert transcribed text into the input so you can review and edit before sending.
           </div>
         </div>
         <button
@@ -318,17 +318,17 @@ export function VoiceSettingsPanel({
           aria-pressed={voiceSettings.autoSend}
           onClick={() => updateVoiceSettings({ autoSend: !voiceSettings.autoSend })}
         >
-          {voiceSettings.autoSend ? "Bật" : "Tắt"}
+          {voiceSettings.autoSend ? "On" : "Off"}
         </button>
       </div>
 
       <div className="voice-setting-row">
         <div className="voice-setting-info">
-          <div className="voice-setting-title">Lệnh thoại duyệt &amp; trả lời</div>
+          <div className="voice-setting-title">Approval &amp; reply voice commands</div>
           <div className="voice-setting-desc">
-            Nhận diện các lệnh ngắn như &ldquo;duyệt&rdquo; / &ldquo;1&rdquo;, &ldquo;bỏ qua&rdquo; /
-            &ldquo;2&rdquo;, &ldquo;chọn 1&rdquo;, &ldquo;chọn đề xuất&rdquo;, &ldquo;gửi&rdquo;,
-            &ldquo;đọc lại&rdquo;, &ldquo;dừng đọc&rdquo;.
+            Recognize short commands like &ldquo;approve&rdquo; / &ldquo;1&rdquo;, &ldquo;skip&rdquo; /
+            &ldquo;2&rdquo;, &ldquo;pick 1&rdquo;, &ldquo;pick recommended&rdquo;, &ldquo;send&rdquo;,
+            &ldquo;repeat&rdquo;, &ldquo;stop speaking&rdquo;.
           </div>
         </div>
         <button
@@ -337,7 +337,7 @@ export function VoiceSettingsPanel({
           aria-pressed={voiceSettings.voiceCommands}
           onClick={() => updateVoiceSettings({ voiceCommands: !voiceSettings.voiceCommands })}
         >
-          {voiceSettings.voiceCommands ? "Bật" : "Tắt"}
+          {voiceSettings.voiceCommands ? "On" : "Off"}
         </button>
       </div>
     </div>
@@ -347,11 +347,11 @@ export function VoiceSettingsPanel({
     <section className={`voice-settings-panel ${standalone ? "is-standalone" : ""}`}>
       {!standalone && (
         <div className="voice-panel-head">
-          <span className="voice-panel-title">Cài đặt Voice</span>
+          <span className="voice-panel-title">Voice settings</span>
           <button
             type="button"
             className="icon-btn"
-            aria-label="Đóng cài đặt Voice"
+            aria-label="Close voice settings"
             onClick={handleClose}
           >
             ×

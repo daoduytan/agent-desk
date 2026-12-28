@@ -18,8 +18,8 @@ export function StatusSpinner({
       <span
         className={`status-spinner status-spinner-warn${sizeClass}`}
         role="status"
-        aria-label="Cần duyệt"
-        title="Cần duyệt"
+        aria-label="Needs approval"
+        title="Needs approval"
         data-status="waiting_permission"
       />
     );
@@ -31,8 +31,8 @@ export function StatusSpinner({
         <span
           className={`status-spinner status-spinner-subagent${sizeClass}`}
           role="status"
-          aria-label="Chờ subagent"
-          title="Chờ subagent"
+          aria-label="Waiting for subagents"
+          title="Waiting for subagents"
           data-status="waiting_subagent"
         />
       );
@@ -41,8 +41,8 @@ export function StatusSpinner({
       <span
         className={`status-spinner status-spinner-run${sizeClass}`}
         role="status"
-        aria-label="Đang chạy"
-        title="Đang chạy"
+        aria-label="Running"
+        title="Running"
         data-status="running"
       />
     );
@@ -52,7 +52,7 @@ export function StatusSpinner({
     return (
       <span className="status-pill status-pill--error" role="status">
         <span className="status-dot" />
-        <span>Lỗi</span>
+        <span>Error</span>
       </span>
     );
   }

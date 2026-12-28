@@ -74,7 +74,7 @@ export function DiffPanel({
         line,
       });
     } catch (err) {
-      setEditorError(formatApiError(err, "Không thể mở file trong editor."));
+      setEditorError(formatApiError(err, "Unable to open file in editor."));
     }
   };
 
@@ -92,7 +92,7 @@ export function DiffPanel({
         setScope("all");
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Không thể tải Git Diff.");
+      setError(err instanceof Error ? err.message : "Unable to load Git Diff.");
     } finally {
       setLoading(false);
     }
@@ -134,7 +134,7 @@ export function DiffPanel({
         ...prev,
         [path]: {
           loading: false,
-          error: err instanceof Error ? err.message : "Không thể tải diff file.",
+          error: err instanceof Error ? err.message : "Unable to load file diff.",
           data: null,
         },
       }));
@@ -144,7 +144,7 @@ export function DiffPanel({
   if (loading && !summary) {
     return (
       <div className="empty-state">
-        <p className="empty-state-title">Đang tính Git Diff...</p>
+        <p className="empty-state-title">Calculating Git Diff...</p>
       </div>
     );
   }
@@ -152,10 +152,10 @@ export function DiffPanel({
   if (error && !summary) {
     return (
       <div className="empty-state">
-        <p className="empty-state-title">Không thể tải Diff</p>
+        <p className="empty-state-title">Unable to load Diff</p>
         <p className="empty-state-desc">{error}</p>
         <button type="button" className="btn btn--sm" onClick={loadSummary}>
-          Thử lại
+          Retry
         </button>
       </div>
     );
@@ -164,9 +164,9 @@ export function DiffPanel({
   if (!summary || !summary.isGitRepo) {
     return (
       <div className="empty-state">
-        <p className="empty-state-title">Không phải kho Git</p>
+        <p className="empty-state-title">Not a Git repository</p>
         <p className="empty-state-desc">
-          Thư mục workspace của phiên này chưa khởi tạo Git repository.
+          This session&apos;s workspace directory has not been initialized as a Git repository.
         </p>
       </div>
     );
@@ -184,7 +184,7 @@ export function DiffPanel({
 
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           {summary.hasTaskFilter && (
-            <div className="segmented" role="tablist" aria-label="Phạm vi diff">
+            <div className="segmented" role="tablist" aria-label="Diff scope">
               <button
                 type="button"
                 className={`segmented-btn ${
@@ -192,7 +192,7 @@ export function DiffPanel({
                 }`}
                 onClick={() => setScope("task")}
               >
-                Phiên này
+                This session
               </button>
               <button
                 type="button"
@@ -201,7 +201,7 @@ export function DiffPanel({
                 }`}
                 onClick={() => setScope("all")}
               >
-                Toàn repo
+                Whole repo
               </button>
             </div>
           )}
@@ -218,7 +218,7 @@ export function DiffPanel({
 
       {summary.truncated && (
         <div className="banner banner--warn">
-          <span>Danh sách file diff đã được rút gọn do vượt ngưỡng tối đa.</span>
+          <span>Diff file list was truncated because it exceeded the maximum limit.</span>
         </div>
       )}
 
@@ -228,7 +228,7 @@ export function DiffPanel({
           <button
             type="button"
             className="banner-dismiss"
-            aria-label="Đóng thông báo lỗi"
+            aria-label="Dismiss error"
             onClick={() => setEditorError(null)}
           >
             ×
@@ -239,11 +239,11 @@ export function DiffPanel({
       <div className="scroll-area">
         {visibleFiles.length === 0 ? (
           <div className="empty-state">
-            <p className="empty-state-title">Không có thay đổi</p>
+            <p className="empty-state-title">No changes</p>
             <p className="empty-state-desc">
               {summary.hasTaskFilter && scope === "task"
-                ? "Chưa phát hiện file nào phiên này chỉnh sửa. Thử chuyển sang Toàn repo."
-                : "Working tree đang sạch."}
+                ? "No files modified by this session yet. Try switching to Whole repo."
+                : "Working tree is clean."}
             </p>
           </div>
         ) : (
@@ -297,13 +297,13 @@ export function DiffPanel({
                       <button
                         type="button"
                         className="diff-open-btn"
-                        title="Mở file trong editor"
+                        title="Open file in editor"
                         onClick={(e) => {
                           e.stopPropagation();
                           void handleOpenFileInEditor(file.path);
                         }}
                       >
-                        Mở
+                        Open
                       </button>
                     )}
                     <span>{isOpen ? "▴" : "▾"}</span>
@@ -313,7 +313,7 @@ export function DiffPanel({
                 {isOpen && (
                   <div className="diff-hunks-wrap">
                     {fileState?.loading && (
-                      <div className="diff-notice">Đang tải nội dung diff...</div>
+                      <div className="diff-notice">Loading diff content...</div>
                     )}
                     {fileState?.error && (
                       <div className="diff-notice" style={{ color: "var(--status-negative-ink)" }}>
@@ -322,19 +322,19 @@ export function DiffPanel({
                     )}
                     {fileState?.data && fileState.data.isBinary && (
                       <div className="diff-notice">
-                        File nhị phân — không hiển thị chi tiết từng dòng.
+                        Binary file — line-by-line diff is not available.
                       </div>
                     )}
                     {fileState?.data && !fileState.data.isBinary && (
                       <>
                         {fileState.data.truncated && (
                           <div className="diff-notice">
-                            Nội dung diff quá lớn và đã được cắt ngắn.
+                            Diff content is too large and was truncated.
                           </div>
                         )}
                         {fileState.data.hunks.length === 0 ? (
                           <div className="diff-notice">
-                            Không có thay đổi nội dung (chỉ đổi quyền hoặc file rỗng).
+                            No content changes (permissions changed or empty file).
                           </div>
                         ) : (
                           fileState.data.hunks.map((hunk, hunkIdx) => (
@@ -369,7 +369,7 @@ export function DiffPanel({
                                             defaultEditorSupportsLineJump &&
                                             file.status !== "deleted" &&
                                             line.newLine > 0
-                                              ? `Mở dòng ${line.newLine} trong editor`
+                                              ? `Open line ${line.newLine} in editor`
                                               : undefined
                                           }
                                           onClick={

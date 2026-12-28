@@ -2360,9 +2360,9 @@ impl AgentDeskView {
                     .text_xs()
                     .text_color(p.text_muted)
                     .child(if self.state.scripts.scripts.is_empty() {
-                        "Chưa có script nào. Bấm “+ New Script” để thêm tác vụ nhanh 0-token."
+                        "No scripts yet. Click “+ New Script” to add a 0-token quick action."
                     } else {
-                        "Không có script nào khớp bộ lọc hoặc từ khóa tìm kiếm hiện tại."
+                        "No scripts match the current filter or search query."
                     }),
             );
         } else {
@@ -2484,7 +2484,7 @@ impl AgentDeskView {
                                         } else {
                                             p.btn_primary_ink
                                         })
-                                        .child(if is_running { "..." } else { "Chạy" })
+                                        .child(if is_running { "..." } else { "Run" })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.handle_scripts_run(def_run.clone(), cx);
                                         })),
@@ -2505,7 +2505,7 @@ impl AgentDeskView {
                                         .cursor_pointer()
                                         .text_xs()
                                         .text_color(p.text_secondary)
-                                        .child("Sửa")
+                                        .child("Edit")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.handle_scripts_begin_edit(
                                                 id_edit.clone(),
@@ -2529,7 +2529,7 @@ impl AgentDeskView {
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(0xffffff))
-                                            .child("Xác nhận xoá")
+                                            .child("Confirm Delete")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.handle_scripts_delete(
                                                     id_del_confirm.clone(),
@@ -2550,7 +2550,7 @@ impl AgentDeskView {
                                             .cursor_pointer()
                                             .text_xs()
                                             .text_color(p.text_secondary)
-                                            .child("Hủy")
+                                            .child("Cancel")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.state.extensions.pending_delete = None;
                                                 cx.notify();
@@ -2572,7 +2572,7 @@ impl AgentDeskView {
                                             .cursor_pointer()
                                             .text_xs()
                                             .text_color(p.status_negative)
-                                            .child("Xoá")
+                                            .child("Delete")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.state.extensions.pending_delete = Some(
                                                     PendingExtensionDelete::Script(id_del.clone()),

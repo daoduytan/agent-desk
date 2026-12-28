@@ -836,7 +836,7 @@ pub fn dispatch_session_prompt(
         && req.attachments.iter().any(|item| item.attachment.is_image)
     {
         return Err(CoreError::Acp(format!(
-            "{CLINE_IMAGE_UNSUPPORTED_CODE}: Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh."
+            "{CLINE_IMAGE_UNSUPPORTED_CODE}: Cline only supports text files, not images."
         )));
     }
 

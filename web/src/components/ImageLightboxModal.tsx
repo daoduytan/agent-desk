@@ -31,7 +31,7 @@ export function ImageLightboxModal({ image, onClose }: ImageLightboxModalProps) 
 
   if (!image) return null;
 
-  const displayName = image.name || "Hình ảnh";
+  const displayName = image.name || "Image";
 
   const modalNode = (
     <div
@@ -59,8 +59,8 @@ export function ImageLightboxModal({ image, onClose }: ImageLightboxModalProps) 
               className="image-lightbox-download"
               href={image.src}
               download={displayName}
-              title={`Tải xuống ${displayName}`}
-              aria-label={`Tải xuống ${displayName}`}
+              title={`Download ${displayName}`}
+              aria-label={`Download ${displayName}`}
             >
               ⬇
             </a>
@@ -68,8 +68,8 @@ export function ImageLightboxModal({ image, onClose }: ImageLightboxModalProps) 
               type="button"
               className="image-lightbox-close"
               data-action="close-image-lightbox"
-              title="Đóng (Esc)"
-              aria-label="Đóng xem trước ảnh"
+              title="Close (Esc)"
+              aria-label="Close image preview"
               onClick={onClose}
             >
               ×

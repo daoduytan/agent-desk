@@ -54,7 +54,7 @@ use crate::workflow_state::{
 
 /// Offline notice shown when the embedded local server / `WorkflowEngine` failed to start.
 pub(crate) fn workflow_offline_banner_text() -> &'static str {
-    "Máy chủ nội bộ chưa khởi động — Workflows tạm thời không khả dụng"
+    "Embedded server is not running — Workflows are temporarily unavailable"
 }
 
 /// Synchronizes [`WorkflowUiState::offline_unavailable`] with embedded server availability.
@@ -66,36 +66,36 @@ pub(crate) fn apply_workflow_engine_availability(ui: &mut WorkflowUiState, has_e
 pub(crate) fn format_workflow_error(err: &WorkflowError) -> String {
     match err.code() {
         Some("session_locked_by_workflow") => {
-            "Workflow đang chạy bước trên phiên này — hãy Tạm dừng workflow trước khi gửi tin nhắn tay."
+            "A workflow step is running on this session — pause the workflow before sending a manual message."
                 .to_string()
         }
         Some("session_in_workflow") => {
-            "Phiên đang gắn với workflow chưa kết thúc — hãy hoàn tất hoặc hủy workflow trước."
+            "This session is attached to an active workflow — finish or cancel the workflow first."
                 .to_string()
         }
         Some("session_has_queue") => {
-            "Phiên vẫn còn tin nhắn trong hàng chờ — hãy gửi hết hoặc xóa hàng chờ trước."
+            "This session still has queued messages — send or clear the queue first."
                 .to_string()
         }
         Some("session_active") => {
-            "Phiên đang chạy ở Antigravity IDE ngoài — vui lòng đợi hoàn tất trước khi gắn workflow."
+            "This session is running in an external Antigravity IDE — wait for it to finish before attaching a workflow."
                 .to_string()
         }
         Some("workflow_template_not_found") => {
-            "Không tìm thấy template workflow (có thể đã bị xóa).".to_string()
+            "Workflow template not found (it may have been deleted).".to_string()
         }
         Some("workflow_run_not_found") => {
-            "Không tìm thấy workflow run (có thể đã bị xóa).".to_string()
+            "Workflow run not found (it may have been deleted).".to_string()
         }
         Some("invalid_transition") => {
-            "Trạng thái workflow hiện tại không cho phép thực hiện thao tác này.".to_string()
+            "The current workflow status does not allow this action.".to_string()
         }
-        Some("invalid_workspace") => "Thư mục dự án (workspace) không hợp lệ hoặc không tồn tại.".to_string(),
-        Some("invalid_step") => format!("Cấu hình bước workflow không hợp lệ: {err}"),
+        Some("invalid_workspace") => "Invalid or missing workspace directory.".to_string(),
+        Some("invalid_step") => format!("Invalid workflow step configuration: {err}"),
         Some(_) => err.to_string(),
         None => match err {
-            WorkflowError::RunnerUnavailable(msg) => format!("Workflow engine tạm thời chưa sẵn sàng: {msg}"),
-            WorkflowError::Storage(core_err) => format!("Lỗi lưu trữ workflow: {core_err}"),
+            WorkflowError::RunnerUnavailable(msg) => format!("Workflow engine is temporarily unavailable: {msg}"),
+            WorkflowError::Storage(core_err) => format!("Workflow storage error: {core_err}"),
             _ => err.to_string(),
         },
     }
@@ -211,15 +211,15 @@ pub(crate) fn collect_workflow_attachable_sessions(
             let is_external = state.has_external_running_status(sess);
 
             let (status_hint, disabled_reason) = if in_wf {
-                ("Đang trong workflow", Some("Đang gắn workflow khác"))
+                ("In workflow", Some("Attached to another workflow"))
             } else if has_queue {
-                ("Có hàng chờ", Some("Phiên đang có tin nhắn chờ"))
+                ("Has queue", Some("Session has queued messages"))
             } else if is_external {
-                ("Đang chạy IDE ngoài", Some("Đang chạy ở IDE ngoài"))
+                ("External IDE running", Some("Running in external IDE"))
             } else if is_local {
-                ("Đang chạy (sẽ đợi xong)", None)
+                ("Running (will wait)", None)
             } else {
-                ("Sẵn sàng", None)
+                ("Ready", None)
             };
 
             let ws_matches = target_norm.as_deref().is_some_and(|target| {
@@ -2013,7 +2013,7 @@ impl AgentDeskView {
             let popup = &mut self.state.workflows.step_attachment_ui.mention_popup;
             if popup.request_seq == seq {
                 popup.loading = false;
-                popup.error = Some("Không có workspace hợp lệ để liệt kê tệp.".to_string());
+                popup.error = Some("No valid workspace available to list files.".to_string());
             }
             cx.notify();
             return;
@@ -2197,7 +2197,7 @@ impl AgentDeskView {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Chọn tệp đính kèm".into()),
+            prompt: Some("Select attachment".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let picked = cx.background_executor().spawn(rx).await;
@@ -2205,7 +2205,7 @@ impl AgentDeskView {
                 Ok(Ok(Some(paths))) => view.queue_wf_step_uploads(paths, cx),
                 Ok(Err(err)) => {
                     view.state.workflows.step_attachment_ui.error =
-                        Some(format!("Không thể mở hộp thoại chọn tệp: {err}"));
+                        Some(format!("Failed to open file picker: {err}"));
                     cx.notify();
                 }
                 _ => {}
@@ -2251,7 +2251,7 @@ impl AgentDeskView {
             Some(WorkflowStepAttachmentMode::Full) => self.queue_wf_step_uploads(paths, cx),
             Some(WorkflowStepAttachmentMode::WorkspaceOnly) => {
                 self.state.workflows.step_attachment_ui.notice = Some(
-                    "Template chỉ hỗ trợ đính kèm tệp @ trong workspace — kéo thả tệp sẽ không được tải lên."
+                    "Templates only support @ workspace file attachments — dropped files will not be uploaded."
                         .to_string(),
                 );
                 cx.notify();
@@ -2282,8 +2282,7 @@ impl AgentDeskView {
             ImageFormat::Gif => "clipboard-image.gif",
             _ => {
                 self.state.workflows.step_attachment_ui.error = Some(
-                    "Định dạng ảnh trong clipboard không được hỗ trợ (chỉ PNG/JPEG/WebP/GIF)."
-                        .to_string(),
+                    "Unsupported clipboard image format (only PNG/JPEG/WebP/GIF).".to_string(),
                 );
                 cx.notify();
                 return;
@@ -2291,7 +2290,7 @@ impl AgentDeskView {
         };
         if mode == WorkflowStepAttachmentMode::WorkspaceOnly {
             self.state.workflows.step_attachment_ui.notice = Some(
-                "Template chỉ hỗ trợ đính kèm tệp @ trong workspace — ảnh dán sẽ không được tải lên."
+                "Templates only support @ workspace file attachments — pasted images will not be uploaded."
                     .to_string(),
             );
             cx.notify();
@@ -2321,7 +2320,7 @@ impl AgentDeskView {
     ) {
         let Some(store) = self.settings_store.clone() else {
             self.state.workflows.step_attachment_ui.error =
-                Some("Kho lưu trữ đính kèm không khả dụng.".to_string());
+                Some("Attachment storage is unavailable.".to_string());
             cx.notify();
             return;
         };
@@ -2352,13 +2351,13 @@ impl AgentDeskView {
                         let bytes = match &source {
                             WfStepUploadSource::File(path) => {
                                 let file = std::fs::File::open(path).map_err(|err| {
-                                    format!("Không thể đọc tệp {:?}: {err}", path.display())
+                                    format!("Failed to read file {:?}: {err}", path.display())
                                 })?;
                                 let mut buf = Vec::new();
                                 file.take(MAX_IMAGE_ATTACHMENT_BYTES as u64 + 1)
                                     .read_to_end(&mut buf)
                                     .map_err(|err| {
-                                        format!("Không thể đọc tệp {:?}: {err}", path.display())
+                                        format!("Failed to read file {:?}: {err}", path.display())
                                     })?;
                                 buf
                             }
@@ -2853,9 +2852,8 @@ impl AgentDeskView {
             let ws = editor.workspace_path.trim().to_string();
             if ws.is_empty() {
                 if let Some(ed) = self.state.workflows.run_editor.as_mut() {
-                    ed.error = Some(
-                        "Vui lòng chọn hoặc nhập đường dẫn thư mục dự án (workspace).".to_string(),
-                    );
+                    ed.error =
+                        Some("Please select or enter a workspace directory path.".to_string());
                 }
                 cx.notify();
                 return;
@@ -4216,7 +4214,7 @@ impl AgentDeskView {
                             name: IconName::Activity,
                             accent: None,
                         }),
-                        "Đang chạy",
+                        "Running",
                         (active_count == 0).then_some(0),
                         active_only,
                         active_trailing,
@@ -4235,7 +4233,7 @@ impl AgentDeskView {
                             name: IconName::CheckCircle,
                             accent: None,
                         }),
-                        "Tất cả",
+                        "All",
                         Some(total_runs),
                         !active_only,
                         None,
@@ -4255,7 +4253,7 @@ impl AgentDeskView {
                 name: IconName::Plus,
                 accent: Some(p.accent_primary),
             }),
-            "Chạy Workflow",
+            "Run Workflow",
             None,
             false,
             None,
@@ -4282,7 +4280,7 @@ impl AgentDeskView {
                 name: IconName::Layers,
                 accent: None,
             }),
-            "Tạo Template",
+            "New Template",
             None,
             false,
             None,
@@ -4319,9 +4317,9 @@ impl AgentDeskView {
         let disabled = ui.offline_unavailable || ui.action_pending;
 
         let (header_title, header_icon) = if active_only {
-            ("Đang chạy", IconName::Activity)
+            ("Running", IconName::Activity)
         } else {
-            ("Tất cả", IconName::CheckCircle)
+            ("All", IconName::CheckCircle)
         };
 
         let new_run_btn = ui_kit::with_tooltip(
@@ -4334,9 +4332,9 @@ impl AgentDeskView {
                 p,
             ),
             if ui.offline_unavailable {
-                "Chạy Workflow (offline)"
+                "Run Workflow (offline)"
             } else {
-                "Chạy Workflow"
+                "Run Workflow"
             },
             p,
         )
@@ -4396,9 +4394,9 @@ impl AgentDeskView {
 
         if filtered_runs.is_empty() {
             let msg = if active_only {
-                "Không có workflow nào đang chạy."
+                "No running workflows."
             } else {
-                "Chưa có workflow run nào."
+                "No workflow runs yet."
             };
             runs_list = runs_list.p(px(10.0)).child(empty_state_card(msg));
         } else {
@@ -4577,13 +4575,13 @@ impl AgentDeskView {
                                     .text_size(px(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
-                                    .child("Chọn hoặc chạy Workflow"),
+                                    .child("Select or run a Workflow"),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(p.text_muted)
-                                    .child("Chọn một workflow run bên trái hoặc bấm \"Chạy Workflow\" ở sidebar."),
+                                    .child("Select a workflow run on the left or click \"Run Workflow\" in the sidebar."),
                             ),
                     ),
             });
@@ -4631,7 +4629,7 @@ impl AgentDeskView {
                 false,
                 p,
             ),
-            "Tạo Template",
+            "New Template",
             p,
         )
         .when(!disabled, |btn| {
@@ -4708,7 +4706,7 @@ impl AgentDeskView {
                 div()
                     .text_size(px(11.5))
                     .text_color(p.text_muted)
-                    .child(format!("{enabled_count} đang bật")),
+                    .child(format!("{enabled_count} enabled")),
             );
 
         div()
@@ -4761,49 +4759,58 @@ impl AgentDeskView {
 
         if let Some(sid) = target_session_id {
             header_actions = header_actions.child(
-                wf_compact_button("wf-detail-open-session", "Mở phiên", false, false, false, p)
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.state.workflows.detail_menu_open = false;
-                        this.handle_open_workflow_session(&sid, window, cx);
-                    })),
+                wf_compact_button(
+                    "wf-detail-open-session",
+                    "Open Session",
+                    false,
+                    false,
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.state.workflows.detail_menu_open = false;
+                    this.handle_open_workflow_session(&sid, window, cx);
+                })),
             );
         }
 
         if run.status == WorkflowRunStatus::Running {
             let pause_id = run.id.clone();
-            header_actions =
-                header_actions.child(
-                    wf_compact_button("wf-detail-pause", "Tạm dừng", false, false, disabled, p)
-                        .when(!disabled, |btn| {
-                            btn.bg(p.accent_amber_surface)
-                                .border_color(p.accent_amber_border)
-                                .text_color(p.accent_amber_ink)
-                                .on_click(cx.listener(move |this, _event, _window, cx| {
-                                    this.state.workflows.detail_menu_open = false;
-                                    this.handle_wf_pause_run(pause_id.clone(), cx);
-                                }))
-                        }),
-                );
+            header_actions = header_actions.child(
+                wf_compact_button("wf-detail-pause", "Pause", false, false, disabled, p).when(
+                    !disabled,
+                    |btn| {
+                        btn.bg(p.accent_amber_surface)
+                            .border_color(p.accent_amber_border)
+                            .text_color(p.accent_amber_ink)
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.state.workflows.detail_menu_open = false;
+                                this.handle_wf_pause_run(pause_id.clone(), cx);
+                            }))
+                    },
+                ),
+            );
         } else if let Some(actions) = detail_actions
             && actions.can_direct_resume
             && !actions.can_retry_modes
         {
             let rid = run.id.clone();
-            header_actions =
-                header_actions.child(
-                    wf_compact_button("wf-detail-resume", "Tiếp tục", true, false, disabled, p)
-                        .when(!disabled, |btn| {
-                            btn.on_click(cx.listener(move |this, _event, _window, cx| {
-                                this.state.workflows.detail_menu_open = false;
-                                this.handle_wf_resume_run(
-                                    rid.clone(),
-                                    ResumeRunAction::Retry,
-                                    WorkflowRetrySessionMode::Reuse,
-                                    cx,
-                                );
-                            }))
-                        }),
-                );
+            header_actions = header_actions.child(
+                wf_compact_button("wf-detail-resume", "Resume", true, false, disabled, p).when(
+                    !disabled,
+                    |btn| {
+                        btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.state.workflows.detail_menu_open = false;
+                            this.handle_wf_resume_run(
+                                rid.clone(),
+                                ResumeRunAction::Retry,
+                                WorkflowRetrySessionMode::Reuse,
+                                cx,
+                            );
+                        }))
+                    },
+                ),
+            );
         }
 
         let menu_open = ui.detail_menu_open;
@@ -4816,7 +4823,7 @@ impl AgentDeskView {
                 menu_open,
                 p,
             ),
-            "Thao tác khác",
+            "More Actions",
             p,
         )
         .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
@@ -4902,9 +4909,9 @@ impl AgentDeskView {
                 let aa_run_id = run.id.clone();
                 let next_aa = !run.auto_approve;
                 let aa_label = if run.auto_approve {
-                    "Tự duyệt: Bật"
+                    "Auto-Approve: On"
                 } else {
-                    "Tự duyệt: Tắt"
+                    "Auto-Approve: Off"
                 };
                 menu = menu.child(
                     div()
@@ -4982,7 +4989,7 @@ impl AgentDeskView {
                         })
                         .when(disabled, |el| el.opacity(0.45))
                         .child(icon(IconName::Pencil, p.text_muted, px(14.0)))
-                        .child("Sửa bước"),
+                        .child("Edit Steps"),
                 );
             }
 
@@ -5014,7 +5021,7 @@ impl AgentDeskView {
                                 cx.notify();
                             }))
                             .child(if stop_on { "☑" } else { "☐" })
-                            .child("Dừng phiên đang chạy"),
+                            .child("Stop Running Session"),
                     );
                 }
                 let cancel_id = run.id.clone();
@@ -5041,7 +5048,7 @@ impl AgentDeskView {
                         })
                         .when(disabled, |el| el.opacity(0.45))
                         .child(icon(IconName::Square, p.status_negative_ink, px(13.0)))
-                        .child("Hủy Workflow"),
+                        .child("Cancel Workflow"),
                 );
             } else {
                 let pending_del = ui.pending_delete_run_id.as_deref() == Some(run.id.as_str());
@@ -5063,7 +5070,7 @@ impl AgentDeskView {
                                     this.state.workflows.detail_menu_open = false;
                                     this.handle_wf_delete_run(del_id.clone(), cx);
                                 }))
-                                .child("Xác nhận xóa"),
+                                .child("Confirm Delete"),
                         )
                         .child(
                             div()
@@ -5079,7 +5086,7 @@ impl AgentDeskView {
                                     this.state.workflows.pending_delete_run_id = None;
                                     cx.notify();
                                 }))
-                                .child("Hủy"),
+                                .child("Cancel"),
                         );
                 } else {
                     let req_del = run.id.clone();
@@ -5105,7 +5112,7 @@ impl AgentDeskView {
                             })
                             .when(disabled, |el| el.opacity(0.45))
                             .child(icon(IconName::Trash, p.status_negative_ink, px(13.0)))
-                            .child("Xóa Workflow"),
+                            .child("Delete Workflow"),
                     );
                 }
             }
@@ -5143,7 +5150,7 @@ impl AgentDeskView {
                     .child(
                         wf_compact_button(
                             "wf-detail-retry-reuse",
-                            "Dùng lại phiên",
+                            "Reuse Session",
                             true,
                             false,
                             disabled,
@@ -5163,7 +5170,7 @@ impl AgentDeskView {
                     .child(
                         wf_compact_button(
                             "wf-detail-retry-new",
-                            "Phiên mới",
+                            "New Session",
                             false,
                             false,
                             disabled,
@@ -5186,7 +5193,7 @@ impl AgentDeskView {
                 has_recovery = true;
                 recovery_btns =
                     recovery_btns.child(
-                        wf_compact_button("wf-detail-skip", "Bỏ qua", false, false, disabled, p)
+                        wf_compact_button("wf-detail-skip", "Skip", false, false, disabled, p)
                             .when(!disabled, |btn| {
                                 btn.on_click(cx.listener(move |this, _event, _window, cx| {
                                     this.handle_wf_resume_run(
@@ -5219,7 +5226,7 @@ impl AgentDeskView {
                     .text_size(px(12.0))
                     .text_color(p.text_primary)
                     .child(
-                        "Đang chờ lượt hiện tại của phiên gắn kèm kết thúc trước khi chạy Bước 1.",
+                        "Waiting for the attached session's current turn to finish before starting Step 1.",
                     ),
             );
         }
@@ -5298,7 +5305,7 @@ impl AgentDeskView {
                         div()
                             .text_size(px(12.0))
                             .text_color(p.text_secondary)
-                            .child("Chọn cách tiếp tục bước hiện tại:"),
+                            .child("Choose how to resume the current step:"),
                     )
                     .child(recovery_btns),
             );
@@ -5322,7 +5329,7 @@ impl AgentDeskView {
                 .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text_muted)
-                .child(format!("CÁC BƯỚC ({total_steps})")),
+                .child(format!("STEPS ({total_steps})")),
         );
 
         let shown_banner_reason = banner_reason.map(|(r, _)| r);
@@ -5351,7 +5358,7 @@ impl AgentDeskView {
                 WorkflowStepKind::RunScript => "Script".to_string(),
                 WorkflowStepKind::UpdateTaskStatus => {
                     if step.spec.target_status.trim().is_empty() {
-                        "Cập nhật Task".to_string()
+                        "Update Task".to_string()
                     } else {
                         format!("Task → {}", step.spec.target_status)
                     }
@@ -5360,7 +5367,7 @@ impl AgentDeskView {
 
             let mut meta_parts = vec![kind_tag];
             if step.attempts > 1 {
-                meta_parts.push(format!("Lần {}", step.attempts));
+                meta_parts.push(format!("Attempt {}", step.attempts));
             }
             if !step.spec.model.trim().is_empty() {
                 meta_parts.push(step.spec.model.clone());
@@ -5526,7 +5533,7 @@ impl AgentDeskView {
                     div()
                         .text_size(px(12.0))
                         .text_color(p.accent_primary)
-                        .child(format!("Ghi chú: {}", step.note)),
+                        .child(format!("Note: {}", step.note)),
                 );
             }
 
@@ -5576,7 +5583,7 @@ impl AgentDeskView {
                             .on_click(cx.listener(move |this, _event, window, cx| {
                                 this.handle_open_workflow_session(&step_sid, window, cx);
                             }))
-                            .child("Mở phiên"),
+                            .child("Open Session"),
                     );
                 }
                 if has_rendered {
@@ -5593,9 +5600,9 @@ impl AgentDeskView {
                                 cx.notify();
                             }))
                             .child(if show_rendered {
-                                "Ẩn prompt ▾"
+                                "Hide Prompt ▾"
                             } else {
-                                "Xem prompt ▸"
+                                "View Prompt ▸"
                             }),
                     );
                 }
@@ -5613,9 +5620,9 @@ impl AgentDeskView {
                                 cx.notify();
                             }))
                             .child(if show_output {
-                                "Ẩn kết quả ▾"
+                                "Hide Output ▾"
                             } else {
-                                "Xem kết quả ▸"
+                                "View Output ▸"
                             }),
                     );
                 }
@@ -5718,7 +5725,7 @@ impl AgentDeskView {
 
         if ui.templates.is_empty() {
             return list.child(empty_state_card(
-                "Chưa có Workflow Template nào. Bấm \"+ Tạo Template\" để tạo mẫu quy trình tái sử dụng.",
+                "No Workflow Templates yet. Click \"+ New Template\" to create a reusable workflow.",
             ));
         }
 
@@ -5734,20 +5741,20 @@ impl AgentDeskView {
                     .items_center()
                     .gap(px(6.0))
                     .child(wf_compact_pill(
-                        format!("{} bước", tpl.steps.len()),
+                        format!("{} steps", tpl.steps.len()),
                         WorkflowTone::Accent,
                         p,
                     ));
             if !tpl.default_project_name.trim().is_empty() {
                 badges = badges.child(wf_compact_pill(
-                    format!("Dự án: {}", tpl.default_project_name),
+                    format!("Project: {}", tpl.default_project_name),
                     WorkflowTone::Neutral,
                     p,
                 ));
             }
             if tpl.auto_approve {
                 badges = badges.child(wf_compact_pill(
-                    "Tự duyệt mặc định",
+                    "Auto-Approve Default",
                     WorkflowTone::Positive,
                     p,
                 ));
@@ -5760,7 +5767,7 @@ impl AgentDeskView {
                     .child(
                         wf_compact_button(
                             ("wf-tpl-del-confirm", idx),
-                            "Xác nhận xóa",
+                            "Confirm Delete",
                             false,
                             true,
                             disabled,
@@ -5776,7 +5783,7 @@ impl AgentDeskView {
                     .child(
                         wf_compact_button(
                             ("wf-tpl-del-cancel", idx),
-                            "Hủy",
+                            "Cancel",
                             false,
                             false,
                             false,
@@ -5797,30 +5804,23 @@ impl AgentDeskView {
                 let req_del_tid = tpl.id.clone();
                 actions = actions
                     .child(
-                        wf_compact_button(
-                            ("wf-tpl-run", idx),
-                            "Chạy ngay",
-                            true,
-                            false,
-                            disabled,
-                            p,
-                        )
-                        .when(!disabled, |btn| {
-                            btn.on_click(cx.listener(move |this, _event, window, cx| {
-                                cx.stop_propagation();
-                                this.open_workflow_run_modal(
-                                    Some(run_tid.clone()),
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            }))
-                        }),
+                        wf_compact_button(("wf-tpl-run", idx), "Run Now", true, false, disabled, p)
+                            .when(!disabled, |btn| {
+                                btn.on_click(cx.listener(move |this, _event, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_workflow_run_modal(
+                                        Some(run_tid.clone()),
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                            }),
                     )
                     .child(
                         wf_compact_button(
                             ("wf-tpl-schedule", idx),
-                            "Lập lịch",
+                            "Schedule",
                             false,
                             false,
                             disabled,
@@ -5838,7 +5838,7 @@ impl AgentDeskView {
                         }),
                     )
                     .child(
-                        wf_compact_button(("wf-tpl-edit", idx), "Sửa", false, false, disabled, p)
+                        wf_compact_button(("wf-tpl-edit", idx), "Edit", false, false, disabled, p)
                             .when(!disabled, |btn| {
                                 btn.on_click(cx.listener(move |this, _event, window, cx| {
                                     cx.stop_propagation();
@@ -5851,7 +5851,7 @@ impl AgentDeskView {
                             }),
                     )
                     .child(
-                        wf_compact_button(("wf-tpl-del", idx), "Xóa", false, true, disabled, p)
+                        wf_compact_button(("wf-tpl-del", idx), "Delete", false, true, disabled, p)
                             .when(!disabled, |btn| {
                                 btn.on_click(cx.listener(move |this, _event, _window, cx| {
                                     cx.stop_propagation();
@@ -6442,9 +6442,9 @@ impl AgentDeskView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_primary)
                     .child(if is_editing {
-                        "Sửa Workflow Template"
+                        "Edit Workflow Template"
                     } else {
-                        "Tạo Workflow Template"
+                        "New Workflow Template"
                     }),
             )
             .child(
@@ -6466,7 +6466,7 @@ impl AgentDeskView {
         let mut project_chips = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
             header_button(
                 "wf-tpl-proj-none",
-                "Không cố định",
+                "Not pinned",
                 draft.default_project_name.trim().is_empty(),
                 p,
             )
@@ -6535,7 +6535,7 @@ impl AgentDeskView {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_secondary)
-                            .child("Tên Template *"),
+                            .child("Template Name *"),
                     )
                     .child(self.wf_tpl_name_input.clone()),
             )
@@ -6549,7 +6549,7 @@ impl AgentDeskView {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_secondary)
-                            .child("Mô tả (tùy chọn)"),
+                            .child("Description (optional)"),
                     )
                     .child(self.wf_tpl_desc_input.clone()),
             )
@@ -6563,7 +6563,7 @@ impl AgentDeskView {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_secondary)
-                            .child("Dự án mặc định"),
+                            .child("Default Project"),
                     )
                     .child(project_chips),
             )
@@ -6572,9 +6572,9 @@ impl AgentDeskView {
                     header_button(
                         "wf-tpl-auto-approve",
                         if draft.auto_approve {
-                            "☑ Tự duyệt mặc định: Bật"
+                            "☑ Auto-Approve Default: On"
                         } else {
-                            "☐ Tự duyệt mặc định: Tắt"
+                            "☐ Auto-Approve Default: Off"
                         },
                         draft.auto_approve,
                         p,
@@ -6606,7 +6606,7 @@ impl AgentDeskView {
             .child(
                 workflow_action_button(
                     "wf-tpl-cancel-btn",
-                    "Hủy",
+                    "Cancel",
                     0x27272a,
                     0x3f3f46,
                     0xe4e4e7,
@@ -6621,11 +6621,11 @@ impl AgentDeskView {
                 workflow_action_button(
                     "wf-tpl-submit-btn",
                     if submitting {
-                        "Đang lưu..."
+                        "Saving..."
                     } else if is_editing {
-                        "Lưu thay đổi"
+                        "Save Changes"
                     } else {
-                        "Tạo Template"
+                        "Create Template"
                     },
                     0x2563eb,
                     0x1d4ed8,
@@ -6694,7 +6694,7 @@ impl AgentDeskView {
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_primary)
-                    .child("Chạy Workflow"),
+                    .child("Run Workflow"),
             )
             .child(
                 div()
@@ -6719,7 +6719,7 @@ impl AgentDeskView {
             .child(
                 header_button(
                     "wf-run-mode-tpl",
-                    "Từ Template",
+                    "From Template",
                     draft.mode == WorkflowRunLauncherMode::FromTemplate,
                     p,
                 )
@@ -6735,7 +6735,7 @@ impl AgentDeskView {
             .child(
                 header_button(
                     "wf-run-mode-custom",
-                    "Tạo bước nhanh",
+                    "Quick Steps",
                     draft.mode == WorkflowRunLauncherMode::Custom,
                     p,
                 )
@@ -6762,12 +6762,9 @@ impl AgentDeskView {
         if draft.mode == WorkflowRunLauncherMode::FromTemplate {
             let mut tpl_chips = div().flex().flex_wrap().items_center().gap(px(6.0));
             if templates.is_empty() {
-                tpl_chips = tpl_chips.child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .child("Chưa có template nào — hãy chuyển sang \"Tạo bước nhanh\" hoặc tạo Template trước."),
-                );
+                tpl_chips = tpl_chips.child(div().text_xs().text_color(p.text_muted).child(
+                    "No templates yet — switch to \"Quick Steps\" or create a Template first.",
+                ));
             } else {
                 for (idx, tpl) in templates.iter().enumerate() {
                     let picked = draft.template_id.as_deref() == Some(tpl.id.as_str());
@@ -6794,7 +6791,7 @@ impl AgentDeskView {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_secondary)
-                            .child("Chọn Template"),
+                            .child("Select Template"),
                     )
                     .child(tpl_chips),
             );
@@ -6806,7 +6803,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
-                    .child("Chưa có thư mục dự án khả dụng."),
+                    .child("No project directories available."),
             );
         } else {
             let selected_ws_norm = normalize_project_path_for_compare(&draft.workspace_path);
@@ -6842,7 +6839,7 @@ impl AgentDeskView {
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_secondary)
-                        .child("Dự án (Workspace) *"),
+                        .child("Project (Workspace) *"),
                 )
                 .child(proj_chips)
                 .when(!draft.workspace_path.trim().is_empty(), |el| {
@@ -6859,7 +6856,7 @@ impl AgentDeskView {
         let mut attach_chips = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
             header_button(
                 "wf-run-attach-none",
-                "Không gắn (chạy độc lập)",
+                "Unattached (standalone)",
                 draft.attach_session_id.is_none(),
                 p,
             )
@@ -6918,7 +6915,7 @@ impl AgentDeskView {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_secondary)
-                            .child("Tên Run (tùy chọn)"),
+                            .child("Run Name (optional)"),
                     )
                     .child(self.wf_run_name_input.clone()),
             )
@@ -6932,7 +6929,7 @@ impl AgentDeskView {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_secondary)
-                            .child("Gắn vào phiên hiện có (tùy chọn — tự đợi nếu phiên đang chạy)"),
+                            .child("Attach to existing session (optional — waits if running)"),
                     )
                     .child(attach_chips),
             )
@@ -6946,7 +6943,7 @@ impl AgentDeskView {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_secondary)
-                            .child("Tiêu đề phiên mới (tùy chọn)"),
+                            .child("New Session Title (optional)"),
                     )
                     .child(self.wf_run_session_title_input.clone()),
             )
@@ -6975,10 +6972,10 @@ impl AgentDeskView {
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.text_secondary)
-                                    .child("Biến đầu vào {{title}} & {{description}}"),
+                                    .child("Input variables {{title}} & {{description}}"),
                             )
                             .when(uses_vars, |el| {
-                                el.child(workflow_badge("Đang dùng trong prompt", 0x3b82f6, p))
+                                el.child(workflow_badge("Used in prompt", 0x3b82f6, p))
                             }),
                     )
                     .child(self.wf_run_input_title_input.clone())
@@ -6989,9 +6986,9 @@ impl AgentDeskView {
                     header_button(
                         "wf-run-auto-approve",
                         if draft.auto_approve {
-                            "☑ Tự duyệt (Auto-Approve): Bật"
+                            "☑ Auto-Approve: On"
                         } else {
-                            "☐ Tự duyệt (Auto-Approve): Tắt"
+                            "☐ Auto-Approve: Off"
                         },
                         draft.auto_approve,
                         p,
@@ -7026,7 +7023,7 @@ impl AgentDeskView {
             .child(
                 workflow_action_button(
                     "wf-run-cancel-btn",
-                    "Hủy",
+                    "Cancel",
                     0x27272a,
                     0x3f3f46,
                     0xe4e4e7,
@@ -7041,9 +7038,9 @@ impl AgentDeskView {
                 workflow_action_button(
                     "wf-run-submit-btn",
                     if submitting {
-                        "Đang khởi chạy..."
+                        "Starting..."
                     } else {
-                        "▶ Bắt đầu chạy"
+                        "▶ Start Run"
                     },
                     0x2563eb,
                     0x1d4ed8,
@@ -7250,7 +7247,7 @@ impl AgentDeskView {
             .child(
                 workflow_action_button(
                     "wf-attach-cancel-btn",
-                    "Huỷ",
+                    "Cancel",
                     0x27272a,
                     0x3f3f46,
                     0xe4e4e7,
@@ -7394,7 +7391,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .text_color(p.text_muted)
-                    .child("Chưa có bước nào bị khoá."),
+                    .child("No locked steps yet."),
             );
         } else {
             for (idx, locked) in editor.locked_steps.iter().enumerate() {
@@ -7468,7 +7465,7 @@ impl AgentDeskView {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .child("Sửa bước & Dự án thực thi"),
+                            .child("Edit Steps & Workspace"),
                     )
                     .child(
                         workflow_action_button(
@@ -7510,7 +7507,7 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
-                            .child("Sẽ cập nhật sau khi lưu bước"),
+                            .child("Will update after saving steps"),
                     )
                 }),
         );
@@ -7546,7 +7543,7 @@ impl AgentDeskView {
             .child(
                 workflow_action_button(
                     "wf-run-editor-cancel",
-                    "Huỷ",
+                    "Cancel",
                     0x27272a,
                     0x3f3f46,
                     0xe4e4e7,
@@ -7563,9 +7560,9 @@ impl AgentDeskView {
                 workflow_action_button(
                     "wf-run-editor-save",
                     if submitting {
-                        "Đang lưu..."
+                        "Saving..."
                     } else {
-                        "Lưu thay đổi"
+                        "Save Changes"
                     },
                     0x2563eb,
                     0x1d4ed8,
@@ -7634,7 +7631,7 @@ impl AgentDeskView {
                             div()
                                 .text_xs()
                                 .text_color(p.text_muted)
-                                .child("Tiêu đề bước (tùy chọn)"),
+                                .child("Step Title (optional)"),
                         )
                         .child(self.wf_step_title_input.clone()),
                 );
@@ -7718,7 +7715,7 @@ impl AgentDeskView {
                                 .py(px(6.0))
                                 .text_xs()
                                 .text_color(p.text_muted)
-                                .child("Không có phiên Antigravity đơn có workspace phù hợp."),
+                                .child("No single Antigravity sessions match this workspace."),
                         );
                     } else {
                         for (s_idx, sess_opt) in attachable.iter().enumerate() {
@@ -7854,7 +7851,7 @@ impl AgentDeskView {
                             div()
                                 .text_xs()
                                 .text_color(p.text_muted)
-                                .child("Chọn phiên đích *"),
+                                .child("Target Session *"),
                         )
                         .child(list);
                     if active_step.target_session_id.trim().is_empty() {
@@ -7862,7 +7859,9 @@ impl AgentDeskView {
                             div()
                                 .text_xs()
                                 .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
-                                .child("Vui lòng chọn một phiên đích cho bước Phiên chỉ định."),
+                                .child(
+                                    "Please select a target session for the Existing Session step.",
+                                ),
                         );
                     }
                     Some(box_div)
@@ -7870,12 +7869,12 @@ impl AgentDeskView {
                     None
                 };
 
-                let mut var_chips = div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(div().text_xs().text_color(p.text_muted).child("Chèn biến:"));
+                let mut var_chips = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child("Insert variable:"),
+                );
                 for (v_idx, var_token) in WORKFLOW_TEMPLATE_VARIABLES.iter().enumerate() {
                     let token = (*var_token).to_string();
                     var_chips = var_chips.child(
@@ -7907,12 +7906,12 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .text_color(p.text_muted)
-                            .child("Model (tùy chọn):"),
+                            .child("Model (optional):"),
                     )
                     .child(
                         header_button(
                             "wf-step-model-default",
-                            "Mặc định",
+                            "Default",
                             active_step.model.trim().is_empty(),
                             p,
                         )
@@ -7987,7 +7986,7 @@ impl AgentDeskView {
                                 div()
                                     .text_xs()
                                     .text_color(p.text_muted)
-                                    .child("Chế độ phiên"),
+                                    .child("Session Mode"),
                             )
                             .child(mode_chips),
                     )
@@ -7996,7 +7995,7 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .text_color(p.text_muted)
-                            .child("Bước Phiên chỉ định sẽ tiếp tục dùng model hiện có của phiên đích.")
+                            .child("Existing Session steps continue using the target session's current model.")
                     } else {
                         model_chips
                     })
@@ -8045,7 +8044,7 @@ impl AgentDeskView {
                         .text_xs()
                         .text_color(p.text_muted)
                         .child(format!(
-                            "Bước này sẽ chuyển Task liên kết sang trạng thái \"{target_status}\" (tự bỏ qua nếu không có Task liên kết)."
+                            "This step transitions the linked Task to \"{target_status}\" (skipped if no Task is linked)."
                         )),
                 );
             } else if active_step.kind == WorkflowStepKind::RunScript {
@@ -8086,10 +8085,9 @@ impl AgentDeskView {
                     );
                 }
                 if scripts.is_empty() {
-                    inspector =
-                        inspector.child(div().text_xs().text_color(p.text_muted).child(
-                            "Chưa có script nào. Mở Cmd+K → Scripts (0-token) để tạo trước.",
-                        ));
+                    inspector = inspector.child(div().text_xs().text_color(p.text_muted).child(
+                        "No scripts yet. Open Cmd+K → Scripts (0-token) to create one first.",
+                    ));
                 } else {
                     inspector = inspector.child(
                         div()
@@ -8100,7 +8098,7 @@ impl AgentDeskView {
                                 div()
                                     .text_xs()
                                     .text_color(p.text_secondary)
-                                    .child("Chọn script (0-token):"),
+                                    .child("Select script (0-token):"),
                             )
                             .child(chips),
                     );
@@ -8132,7 +8130,7 @@ impl AgentDeskView {
                     div()
                         .text_xs()
                         .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
-                        .child("Bước Checkpoint sẽ tạm dừng workflow để bạn duyệt hoặc nhập ghi chú cho các bước sau."),
+                        .child("A Checkpoint step pauses the workflow for your review or notes before continuing."),
                 );
             }
 
@@ -8151,9 +8149,7 @@ impl AgentDeskView {
                     .bg(p.bg_raised)
                     .text_xs()
                     .text_color(p.text_muted)
-                    .child(
-                        "Chưa có bước phía sau — chọn nút thêm bước ở bên dưới để tạo bước mới.",
-                    ),
+                    .child("No subsequent steps yet — use the add button below to add a step."),
             );
         }
 
@@ -8163,10 +8159,10 @@ impl AgentDeskView {
             let (primary_preview, secondary_preview, is_incomplete) = step_card_preview_texts(step);
             let (kind_badge, kind_color) = match step.kind {
                 WorkflowStepKind::AgentPrompt => match step.session_mode {
-                    WorkflowSessionMode::Continue => ("Tiếp tục phiên", 0x3b82f6),
-                    WorkflowSessionMode::New => ("Phiên mới", 0x8b5cf6),
-                    WorkflowSessionMode::NewSub => ("Phiên con", 0x06b6d4),
-                    WorkflowSessionMode::Existing => ("Phiên chỉ định", 0x10b981),
+                    WorkflowSessionMode::Continue => ("Continue Session", 0x3b82f6),
+                    WorkflowSessionMode::New => ("New Session", 0x8b5cf6),
+                    WorkflowSessionMode::NewSub => ("Sub-session", 0x06b6d4),
+                    WorkflowSessionMode::Existing => ("Existing Session", 0x10b981),
                 },
                 WorkflowStepKind::Checkpoint => ("Checkpoint", 0xf59e0b),
                 WorkflowStepKind::UpdateTaskStatus => ("Task", 0x64748b),
@@ -8515,12 +8511,12 @@ impl AgentDeskView {
                     .text_color(p.text_secondary)
                     .child(if target == WorkflowStepEditorTarget::AutomationFollowUp {
                         format!(
-                            "Bước tùy chỉnh tiếp nối ({}/{})",
+                            "Custom follow-up steps ({}/{})",
                             steps.len(),
                             MAX_AUTOMATION_FOLLOW_UP_STEPS
                         )
                     } else {
-                        format!("Danh sách bước ({})", steps.len())
+                        format!("Steps ({})", steps.len())
                     }),
             )
             .child(step_list)
@@ -8554,7 +8550,7 @@ impl AgentDeskView {
                     .py(px(8.0))
                     .text_xs()
                     .text_color(p.text_muted)
-                    .child("Đang tải tệp…"),
+                    .child("Loading files…"),
             );
         } else if let Some(err) = &popup.error {
             box_el = box_el.child(
@@ -8572,7 +8568,7 @@ impl AgentDeskView {
                     .py(px(8.0))
                     .text_xs()
                     .text_color(p.text_muted)
-                    .child(format!("Không có tệp phù hợp với \"@{}\"", query.query)),
+                    .child(format!("No files matching \"@{}\"", query.query)),
             );
         } else {
             for (ix, entry) in popup.items.iter().enumerate() {
@@ -8632,7 +8628,7 @@ impl AgentDeskView {
                         .py(px(4.0))
                         .text_xs()
                         .text_color(p.text_muted)
-                        .child("Kết quả bị cắt bớt — gõ thêm để lọc."),
+                        .child("Results truncated — keep typing to filter."),
                 );
             }
         }
@@ -8671,7 +8667,7 @@ impl AgentDeskView {
             .flex_wrap()
             .items_center()
             .gap(px(6.0))
-            .child(div().text_xs().text_color(p.text_muted).child("Đính kèm:"));
+            .child(div().text_xs().text_color(p.text_muted).child("Attach:"));
         if mode == WorkflowStepAttachmentMode::Full {
             let file_disabled = busy;
             let image_disabled = busy;
@@ -8679,7 +8675,7 @@ impl AgentDeskView {
                 .child(
                     workflow_action_button(
                         "wf-step-attach-file",
-                        "+ Tệp",
+                        "+ File",
                         0x1e3a8a,
                         0x1d4ed8,
                         0xdbeafe,
@@ -8695,7 +8691,7 @@ impl AgentDeskView {
                 .child(
                     workflow_action_button(
                         "wf-step-attach-image",
-                        "📷 Ảnh",
+                        "📷 Image",
                         0x1e3a8a,
                         0x1d4ed8,
                         0xdbeafe,
@@ -8713,7 +8709,7 @@ impl AgentDeskView {
         buttons = buttons.child(
             workflow_action_button(
                 "wf-step-attach-at",
-                "@ Tệp",
+                "@ File",
                 0x14532d,
                 0x166534,
                 0xbbf7d0,
@@ -8731,7 +8727,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .text_color(p.text_muted)
-                    .child("Chọn project để gợi ý @ tệp"),
+                    .child("Select a project for @ file suggestions"),
             );
         }
         section = section.child(buttons);
@@ -8741,7 +8737,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .text_color(p.text_muted)
-                    .child(format!("Đang tải lên… ({uploading})")),
+                    .child(format!("Uploading… ({uploading})")),
             );
         }
         if let Some(err) = error {
@@ -8930,7 +8926,7 @@ mod tests {
         assert!(ui.offline_unavailable);
         assert_eq!(
             super::workflow_offline_banner_text(),
-            "Máy chủ nội bộ chưa khởi động — Workflows tạm thời không khả dụng"
+            "Embedded server is not running — Workflows are temporarily unavailable"
         );
 
         super::apply_workflow_engine_availability(&mut ui, true);
@@ -8944,7 +8940,7 @@ mod tests {
                 code: "session_has_queue",
                 message: "queued".into(),
             })
-            .contains("hàng chờ")
+            .contains("queued messages")
         );
         assert!(
             super::format_workflow_error(&WorkflowError::Conflict {
@@ -8958,7 +8954,7 @@ mod tests {
                 code: "session_locked_by_workflow",
                 message: "locked".into(),
             })
-            .contains("Tạm dừng")
+            .contains("pause")
         );
         assert_ne!(
             super::workflow_run_status_color(WorkflowRunStatus::Running),

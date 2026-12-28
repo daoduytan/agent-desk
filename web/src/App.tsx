@@ -163,7 +163,7 @@ function turnsArrayToMap(
 
 function titleFromPrompt(prompt: string): string {
   const line = prompt.trim().split("\n")[0]?.trim() ?? "";
-  if (line.length <= 60) return line || "Phiên mới";
+  if (line.length <= 60) return line || "New session";
   return `${line.slice(0, 57)}...`;
 }
 
@@ -536,7 +536,7 @@ export function App() {
         return false;
       }
       setGlobalError(
-        err instanceof Error ? err.message : "Không thể tải dữ liệu máy chủ."
+        err instanceof Error ? err.message : "Failed to load server data."
       );
       return false;
     } finally {
@@ -572,8 +572,8 @@ export function App() {
               if (!cancelled) {
                 setAuthError(
                   err instanceof ApiError && err.status === 401
-                    ? "Liên kết chứa mã PIN không hợp lệ."
-                    : "Không thể xác thực bằng liên kết."
+                    ? "Link contains an invalid PIN."
+                    : "Failed to authenticate with link."
                 );
               }
             }
@@ -592,7 +592,7 @@ export function App() {
           setGlobalError(
             err instanceof Error
               ? err.message
-              : "Không thể kết nối máy chủ Agent Desk."
+              : "Cannot connect to Agent Desk server."
           );
         }
       } finally {
@@ -1028,7 +1028,7 @@ export function App() {
           pendingPermissionsRef.current = nextPerms;
           setPendingPermissions(nextPerms);
           if (event.data.reason) {
-            setGlobalError(`Tiến trình ACP đã thoát: ${event.data.reason}`);
+            setGlobalError(`ACP process exited: ${event.data.reason}`);
           }
           void loadState();
           break;
@@ -1181,7 +1181,7 @@ export function App() {
         setGlobalError(
           err instanceof Error
             ? err.message
-            : "Không thể làm mới danh sách model."
+            : "Failed to refresh model list."
         );
       } finally {
         setRefreshingModels(false);
@@ -1548,7 +1548,7 @@ export function App() {
       setGlobalError(
         err instanceof ApiError
           ? err.message
-          : "Không thể bật Keep-Awake lúc này."
+          : "Cannot enable Keep-Awake right now."
       );
     }
   };
@@ -1574,12 +1574,12 @@ export function App() {
         }
         setPushEndpoint(null);
         setPushSubscribed(false);
-        setPushMessage("Đã tắt thông báo đẩy trên thiết bị này.");
+        setPushMessage("Push notifications disabled on this device.");
       } catch (err) {
         setPushMessage(
           err instanceof Error
             ? err.message
-            : "Không thể tắt thông báo đẩy."
+            : "Failed to disable push notifications."
         );
       } finally {
         setPushBusy(false);
@@ -1588,7 +1588,7 @@ export function App() {
     }
 
     if (!browserSupportsPush()) {
-      setPushMessage("Trình duyệt hiện tại chưa hỗ trợ Web Push.");
+      setPushMessage("This browser does not support Web Push.");
       return;
     }
 
@@ -1601,7 +1601,7 @@ export function App() {
           ? "granted"
           : await Notification.requestPermission();
       if (permission !== "granted") {
-        setPushMessage("Quyền thông báo đã bị từ chối trong trình duyệt.");
+        setPushMessage("Notification permission was denied in the browser.");
         return;
       }
 
@@ -1622,7 +1622,7 @@ export function App() {
       const auth = json.keys?.auth?.trim() ?? "";
       if (!sub.endpoint || !p256dh || !auth) {
         throw new Error(
-          "Trình duyệt không cung cấp đủ khóa Web Push (p256dh/auth)."
+          "Browser did not provide required Web Push keys (p256dh/auth)."
         );
       }
 
@@ -1634,10 +1634,10 @@ export function App() {
 
       setPushEndpoint(sub.endpoint);
       setPushSubscribed(true);
-      setPushMessage("Đã bật thông báo đẩy trên thiết bị này.");
+      setPushMessage("Push notifications enabled on this device.");
     } catch (err) {
       setPushMessage(
-        err instanceof Error ? err.message : "Không thể bật thông báo đẩy."
+        err instanceof Error ? err.message : "Failed to enable push notifications."
       );
     } finally {
       setPushBusy(false);
@@ -1653,17 +1653,17 @@ export function App() {
       if (res.sent > 0) {
         setPushMessage(
           res.error
-            ? `Đã gửi thử tới ${res.sent} thiết bị (lỗi: ${res.error})`
-            : `Đã gửi thử tới ${res.sent} thiết bị`
+            ? `Test sent to ${res.sent} device(s) (error: ${res.error})`
+            : `Test sent to ${res.sent} device(s)`
         );
       } else if (res.error) {
-        setPushMessage(`Không thể gửi thử: ${res.error}`);
+        setPushMessage(`Failed to send test: ${res.error}`);
       } else {
-        setPushMessage("Chưa có thiết bị nào đăng ký nhận thông báo.");
+        setPushMessage("No devices are subscribed to notifications.");
       }
     } catch (err) {
       setPushMessage(
-        err instanceof Error ? err.message : "Không thể gửi thông báo thử."
+        err instanceof Error ? err.message : "Failed to send test notification."
       );
     } finally {
       setPushBusy(false);
@@ -1742,7 +1742,7 @@ export function App() {
         <div className="center-screen">
           <img className="pin-logo" src="/favicon.svg" alt={appInfo.name} />
           <p className="pin-subtitle" style={{ marginTop: 12 }}>
-            Đang kết nối {appInfo.name}...
+            Connecting to {appInfo.name}...
           </p>
         </div>
       </div>

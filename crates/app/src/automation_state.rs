@@ -333,7 +333,7 @@ impl AutomationJobEditorState {
         }
         if self.times_of_day.len() >= MAX_AUTOMATION_TIMES_OF_DAY {
             return Err(format!(
-                "Tối đa {MAX_AUTOMATION_TIMES_OF_DAY} khung giờ trong ngày."
+                "Maximum {MAX_AUTOMATION_TIMES_OF_DAY} time slots per day."
             ));
         }
         self.times_of_day.push(formatted);
@@ -375,7 +375,7 @@ impl AutomationJobEditorState {
         }
         if entries.len() >= MAX_AUTOMATION_RUN_ATS {
             return Err(format!(
-                "Tối đa {MAX_AUTOMATION_RUN_ATS} mốc thời gian cho lịch một lần."
+                "Maximum {MAX_AUTOMATION_RUN_ATS} timestamps for a one-time schedule."
             ));
         }
         entries.push((new_ms, format_local_naive(new_ms, calendar)));
@@ -415,7 +415,7 @@ impl AutomationJobEditorState {
             }
         }
         if merged.len() > MAX_AUTOMATION_SKIP_DATES {
-            let err = format!("Tổng số ngày loại trừ tối đa {MAX_AUTOMATION_SKIP_DATES} ngày.");
+            let err = format!("Maximum {MAX_AUTOMATION_SKIP_DATES} excluded dates in total.");
             self.skip_date_error = Some(err.clone());
             return Err(err);
         }
@@ -454,7 +454,7 @@ impl AutomationJobEditorState {
     ) -> Result<(), String> {
         let id = template_id.trim();
         if id.is_empty() {
-            return Err("Template không hợp lệ.".to_string());
+            return Err("Invalid template.".to_string());
         }
         if self
             .follow_up_template_ids
@@ -465,7 +465,7 @@ impl AutomationJobEditorState {
         }
         if self.follow_up_template_ids.len() >= MAX_AUTOMATION_FOLLOW_UP_TEMPLATES {
             return Err(format!(
-                "Tối đa {MAX_AUTOMATION_FOLLOW_UP_TEMPLATES} workflow template tiếp nối."
+                "Maximum {MAX_AUTOMATION_FOLLOW_UP_TEMPLATES} follow-up workflow templates."
             ));
         }
         self.follow_up_template_ids.push(id.to_string());

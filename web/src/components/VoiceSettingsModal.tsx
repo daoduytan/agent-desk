@@ -31,7 +31,7 @@ export function VoiceSettingsModal() {
         className="voice-modal-card"
         role="dialog"
         aria-modal="true"
-        aria-label="Cài đặt Voice"
+        aria-label="Voice settings"
       >
         <VoiceSettingsPanel onClose={() => setVoiceSettingsModalOpen(false)} />
       </div>

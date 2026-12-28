@@ -12,19 +12,19 @@ use crate::models::{AgentType, ChatMessage, CoreError, Session, SessionStatus};
 use crate::settings_store::SettingsStore;
 
 /// Summary shown when a user stops/cancels an active turn.
-pub const SESSION_STOPPED_SUMMARY: &str = "Đã dừng bởi người dùng";
+pub const SESSION_STOPPED_SUMMARY: &str = "Stopped by user";
 
 /// Formats an error string into a concise single-line session summary.
 pub fn format_error_summary(err: &str) -> String {
     let cleaned = clean_session_summary(err);
     if cleaned.is_empty() {
-        return "Lỗi xử lý".to_string();
+        return "Processing error".to_string();
     }
     let lower = cleaned.to_ascii_lowercase();
     if lower.starts_with("error:") || lower.starts_with("lỗi:") {
         cleaned
     } else {
-        clean_session_summary(&format!("Lỗi: {cleaned}"))
+        clean_session_summary(&format!("Error: {cleaned}"))
     }
 }
 
@@ -74,7 +74,7 @@ fn title_from_prompt(prompt: &str, agent_type: &AgentType) -> String {
         .find(|line| !line.is_empty())
         .unwrap_or("");
     if first_line.is_empty() {
-        return format!("Phiên {}", agent_type.display_name());
+        return format!("{} session", agent_type.display_name());
     }
     let mut title: String = first_line.chars().take(80).collect();
     if first_line.chars().count() > 80 {
@@ -857,7 +857,7 @@ mod tests {
             .find(|s| s.id == "devin-1")
             .expect("devin session");
         assert_eq!(devin.agent_type, AgentType::Devin);
-        assert_eq!(devin.title, "Phiên Devin");
+        assert_eq!(devin.title, "Devin session");
     }
 
     #[test]
@@ -958,7 +958,7 @@ mod tests {
             .find(|s| s.id == "opencode-1")
             .expect("opencode session");
         assert_eq!(opencode.agent_type, AgentType::OpenCode);
-        assert_eq!(opencode.title, "Phiên OpenCode");
+        assert_eq!(opencode.title, "OpenCode session");
         assert_eq!(opencode.workspace_path, "/ws/opencode-proj");
         assert_eq!(opencode.project_name, "opencode-proj");
 
@@ -1021,7 +1021,7 @@ mod tests {
             .find(|s| s.id == "codex-1")
             .expect("codex session");
         assert_eq!(codex.agent_type, AgentType::Codex);
-        assert_eq!(codex.title, "Phiên Codex");
+        assert_eq!(codex.title, "Codex session");
         assert_eq!(codex.workspace_path, "/ws/codex-proj");
         assert_eq!(codex.project_name, "codex-proj");
 
@@ -1105,7 +1105,7 @@ mod tests {
         .unwrap();
         let errored = load_session_opt(&store, "cline-sum-1").unwrap();
         assert_eq!(errored.status, SessionStatus::Error);
-        assert_eq!(errored.summary, "Lỗi: Process exited with code 1");
+        assert_eq!(errored.summary, "Error: Process exited with code 1");
 
         // Cancel on a session with no assistant message falls back to stopped summary.
         record_agent_session_created(
@@ -1129,7 +1129,7 @@ mod tests {
         )
         .unwrap();
         let cancelled = load_session_opt(&store, "codex-cancel-1").unwrap();
-        assert_eq!(cancelled.summary, "Đã dừng bởi người dùng");
+        assert_eq!(cancelled.summary, "Stopped by user");
     }
 
     #[test]

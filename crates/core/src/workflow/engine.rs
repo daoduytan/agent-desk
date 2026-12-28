@@ -7048,6 +7048,16 @@ pub fn is_tool_only_message_content(content: &str) -> bool {
     let trimmed = content.trim();
     trimmed.starts_with("Running command:")
         || trimmed.starts_with("Tool:")
+        || trimmed.starts_with("Running:")
+        || trimmed == "Running command..."
+        || trimmed.starts_with("Searching web:")
+        || trimmed == "Searching web..."
+        || trimmed.starts_with("Calling subagent:")
+        || trimmed == "Calling subagent..."
+        || trimmed.starts_with("Running workflow:")
+        || trimmed == "Running workflow..."
+        || trimmed == "Coordinating swarm..."
+        || trimmed == "Waiting for answer"
         || trimmed.starts_with("Chạy lệnh:")
         || trimmed.starts_with("Công cụ:")
         || trimmed.starts_with("Đang chạy:")
@@ -7866,7 +7876,7 @@ fn build_checkpoint_push_alert(run: &WorkflowRun, step_idx: usize) -> WorkflowPu
         kind: "warn".to_string(),
         tag: format!("wf-cp-{}-{}", run.id, step.spec.id),
         title: format!(
-            "⏸️ Workflow chờ duyệt • 📁 {}",
+            "⏸️ Workflow awaiting approval • 📁 {}",
             project_label(&run.project_name)
         ),
         body: format!("{} — {}", run.name, step_label),
@@ -7880,7 +7890,7 @@ fn build_completed_push_alert(run: &WorkflowRun) -> WorkflowPushAlert {
         kind: "done".to_string(),
         tag: format!("wf-done-{}", run.id),
         title: format!(
-            "✅ Workflow hoàn tất • 📁 {}",
+            "✅ Workflow completed • 📁 {}",
             project_label(&run.project_name)
         ),
         body: run.name.clone(),
@@ -7902,7 +7912,7 @@ fn build_error_push_alert(run: &WorkflowRun, err_msg: &str) -> WorkflowPushAlert
         kind: "error".to_string(),
         tag: format!("wf-err-{}", run.id),
         title: format!(
-            "❌ Workflow gặp lỗi • 📁 {}",
+            "❌ Workflow failed • 📁 {}",
             project_label(&run.project_name)
         ),
         body,
@@ -7924,7 +7934,7 @@ pub(crate) fn build_pause_push_alert(run: &WorkflowRun) -> WorkflowPushAlert {
         kind: "warn".to_string(),
         tag: format!("wf-pause-{}", run.id),
         title: format!(
-            "⚠️ Workflow tạm dừng • 📁 {}",
+            "⚠️ Workflow paused • 📁 {}",
             project_label(&run.project_name)
         ),
         body,

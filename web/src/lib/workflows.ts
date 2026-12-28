@@ -186,14 +186,14 @@ export function filterWorkflowTemplatesForProject(
 function formatSingleWorkflowStep(step: WorkflowStepSpec): string {
   const title = (step.title ?? "").trim();
   if (title) return title;
-  if (step.kind === "checkpoint") return "Cần duyệt";
+  if (step.kind === "checkpoint") return "Checkpoint";
   if (step.kind === "update_task_status") {
     const st = (step.targetStatus ?? "").trim();
-    return st ? `Task → ${st}` : "Cập nhật Task";
+    return st ? `Task → ${st}` : "Update task";
   }
-  if (step.sessionMode === "new") return "Phiên mới";
-  if (step.sessionMode === "new_sub") return "Phiên con";
-  if (step.sessionMode === "existing") return "Phiên chỉ định";
+  if (step.sessionMode === "new") return "New session";
+  if (step.sessionMode === "new_sub") return "Sub-session";
+  if (step.sessionMode === "existing") return "Existing session";
   return "Agent";
 }
 
@@ -232,14 +232,14 @@ export function getWorkflowStepPreviewTexts(
   const title = (step.title ?? "").trim();
   if (step.kind === "checkpoint") {
     return {
-      primary: title || "Chờ duyệt (Checkpoint)",
+      primary: title || "Checkpoint",
       isIncomplete: false,
     };
   }
   if (step.kind === "update_task_status") {
     const st = (step.targetStatus ?? "").trim();
     return {
-      primary: title || (st ? `Task → ${st}` : "Cập nhật trạng thái Task"),
+      primary: title || (st ? `Task → ${st}` : "Update task status"),
       isIncomplete: false,
     };
   }
@@ -250,7 +250,7 @@ export function getWorkflowStepPreviewTexts(
   const attCount = step.attachments?.length ?? 0;
   const contentPreview =
     (firstLine ? truncateUnicodeChars(firstLine, 72) : "") ||
-    (attCount > 0 ? `${attCount} tệp đính kèm` : "");
+    (attCount > 0 ? `${attCount} attachment${attCount === 1 ? "" : "s"}` : "");
   const missingContent = !(step.prompt ?? "").trim() && attCount === 0;
   const missingTarget =
     step.sessionMode === "existing" && !(step.targetSessionId ?? "").trim();
@@ -270,7 +270,7 @@ export function getWorkflowStepPreviewTexts(
     };
   }
   return {
-    primary: "Chưa nhập prompt...",
+    primary: "No prompt entered...",
     isIncomplete: true,
   };
 }
@@ -678,7 +678,7 @@ export function makeDefaultStepSpec(
   if (kind === "checkpoint") {
     return {
       id: "",
-      title: "Chờ duyệt",
+      title: "Checkpoint",
       kind: "checkpoint",
     };
   }
@@ -834,14 +834,14 @@ function validateStepAttachments(
 ): string | null {
   if (!attachments || attachments.length === 0) return null;
   if (attachments.length > MAX_PROMPT_ATTACHMENTS) {
-    return `Bước ${stepNum} tối đa ${MAX_PROMPT_ATTACHMENTS} tệp đính kèm.`;
+    return `Step ${stepNum} allows at most ${MAX_PROMPT_ATTACHMENTS} attachments.`;
   }
   for (let i = 0; i < attachments.length; i += 1) {
     const att = attachments[i];
     const attNum = i + 1;
     const kind = (att.kind ?? "").trim().toLowerCase();
     if (kind !== "upload" && kind !== "workspace") {
-      return `Bước ${stepNum} tệp đính kèm ${attNum} có loại không hợp lệ.`;
+      return `Step ${stepNum} attachment ${attNum} has an invalid type.`;
     }
     if (
       (att.id ?? "").includes("\0") ||
@@ -849,17 +849,17 @@ function validateStepAttachments(
       (att.relPath ?? "").includes("\0") ||
       (att.mimeType ?? "").includes("\0")
     ) {
-      return `Bước ${stepNum} tệp đính kèm ${attNum} chứa ký tự rỗng (NUL) không hợp lệ.`;
+      return `Step ${stepNum} attachment ${attNum} contains an invalid NUL character.`;
     }
     if (kind === "upload") {
       if (isTemplate) {
-        return `Bước ${stepNum}: template không hỗ trợ tệp tải lên — chỉ dùng @ tệp workspace.`;
+        return `Step ${stepNum}: templates do not support uploaded files — use @ workspace files only.`;
       }
       if (!(att.id ?? "").trim()) {
-        return `Bước ${stepNum} tệp đính kèm ${attNum} thiếu id.`;
+        return `Step ${stepNum} attachment ${attNum} is missing an id.`;
       }
     } else if (!isValidWorkspaceAttachmentPath(att.relPath ?? "")) {
-      return `Bước ${stepNum} tệp đính kèm ${attNum} có đường dẫn workspace không hợp lệ.`;
+      return `Step ${stepNum} attachment ${attNum} has an invalid workspace path.`;
     }
   }
   return null;
@@ -871,7 +871,7 @@ export function validateWorkflowSteps(
   allowEmpty = false
 ): string | null {
   if (!Array.isArray(steps) || steps.length === 0) {
-    return allowEmpty ? null : "Workflow cần có ít nhất 1 bước.";
+    return allowEmpty ? null : "Workflow must have at least 1 step.";
   }
   for (let i = 0; i < steps.length; i += 1) {
     const step = steps[i];
@@ -880,33 +880,33 @@ export function validateWorkflowSteps(
     const prompt = step.prompt ?? "";
     const attachments = step.attachments ?? [];
     if (title.includes("\0") || prompt.includes("\0")) {
-      return `Bước ${num} chứa ký tự rỗng (NUL) không hợp lệ.`;
+      return `Step ${num} contains an invalid NUL character.`;
     }
     if (countUnicodeChars(title.trim()) > MAX_WORKFLOW_STEP_TITLE_CHARS) {
-      return `Tiêu đề Bước ${num} tối đa ${MAX_WORKFLOW_STEP_TITLE_CHARS} ký tự.`;
+      return `Step ${num} title must be at most ${MAX_WORKFLOW_STEP_TITLE_CHARS} characters.`;
     }
     if (step.kind !== "agent_prompt") {
       if (attachments.length > 0) {
-        return `Bước ${num} chỉ hỗ trợ tệp đính kèm cho bước Agent.`;
+        return `Step ${num} only supports attachments on Agent steps.`;
       }
       continue;
     }
     if (prompt.trim().length === 0 && attachments.length === 0) {
-      return `Bước ${num} (Agent) cần có nội dung prompt hoặc tệp đính kèm.`;
+      return `Step ${num} (Agent) requires a prompt or attachment.`;
     }
     const attError = validateStepAttachments(attachments, num, isTemplate);
     if (attError) {
       return attError;
     }
     if (isTemplate && step.sessionMode === "existing") {
-      return `Bước ${num} không thể dùng chế độ 'existing' trong template tái sử dụng.`;
+      return `Step ${num} cannot use 'existing' mode in a reusable template.`;
     }
     if (
       !isTemplate &&
       step.sessionMode === "existing" &&
       !(step.targetSessionId?.trim())
     ) {
-      return `Bước ${num} cần chọn phiên đích.`;
+      return `Step ${num} requires a target session.`;
     }
   }
   return null;
@@ -921,18 +921,18 @@ export function buildWorkflowTemplateInput(params: {
 }): { input?: WorkflowTemplateInput; error?: string } {
   const cleanName = params.name.trim();
   if (!cleanName) {
-    return { error: "Tên template không được để trống." };
+    return { error: "Template name cannot be empty." };
   }
   if (
     cleanName.includes("\0") ||
     (params.description ?? "").includes("\0") ||
     (params.defaultProjectName ?? "").includes("\0")
   ) {
-    return { error: "Nội dung template không được chứa ký tự rỗng (NUL)." };
+    return { error: "Template content must not contain NUL characters." };
   }
   if (countUnicodeChars(cleanName) > MAX_WORKFLOW_NAME_CHARS) {
     return {
-      error: `Tên template tối đa ${MAX_WORKFLOW_NAME_CHARS} ký tự.`,
+      error: `Template name must be at most ${MAX_WORKFLOW_NAME_CHARS} characters.`,
     };
   }
   const stepError = validateWorkflowSteps(params.steps, true);
@@ -966,7 +966,7 @@ export function buildStartWorkflowRunInput(params: {
 }): { input?: StartWorkflowRunInput; error?: string } {
   const ws = params.workspacePath.trim();
   if (!ws) {
-    return { error: "Vui lòng chọn dự án (workspace) để chạy workflow." };
+    return { error: "Please select a project (workspace) to run the workflow." };
   }
   const cleanName = params.name?.trim() ?? "";
   if (
@@ -975,11 +975,11 @@ export function buildStartWorkflowRunInput(params: {
     (params.inputTitle ?? "").includes("\0") ||
     (params.inputDescription ?? "").includes("\0")
   ) {
-    return { error: "Dữ liệu đầu vào workflow không được chứa ký tự rỗng (NUL)." };
+    return { error: "Workflow input must not contain NUL characters." };
   }
   if (countUnicodeChars(cleanName) > MAX_WORKFLOW_NAME_CHARS) {
     return {
-      error: `Tên workflow run tối đa ${MAX_WORKFLOW_NAME_CHARS} ký tự.`,
+      error: `Workflow run name must be at most ${MAX_WORKFLOW_NAME_CHARS} characters.`,
     };
   }
 
@@ -989,10 +989,10 @@ export function buildStartWorkflowRunInput(params: {
   if (params.mode === "template") {
     const tid = params.templateId?.trim() ?? "";
     if (!tid) {
-      return { error: "Vui lòng chọn template workflow." };
+      return { error: "Please select a workflow template." };
     }
     if (!params.templates.some((tpl) => tpl.id === tid)) {
-      return { error: "Template workflow đã chọn không còn tồn tại." };
+      return { error: "The selected workflow template no longer exists." };
     }
     templateId = tid;
   } else {
@@ -1292,7 +1292,7 @@ export function formatAttachedWorkflowNumberedPreview(
     draft.combineMode === "append" &&
     (prompt.trim().length > 0 || hasComposerAttachments)
   ) {
-    labels.push("Yêu cầu của bạn");
+    labels.push("Your request");
   }
   for (const step of draft.steps ?? []) {
     labels.push(formatSingleWorkflowStep(step));
@@ -1312,7 +1312,7 @@ export function formatAttachedWorkflowPreviewSteps(
     draft.combineMode === "append" &&
     (prompt.trim().length > 0 || hasComposerAttachments)
   ) {
-    return ["Yêu cầu của bạn", ...baseSteps];
+    return ["Your request", ...baseSteps];
   }
   return baseSteps;
 }
@@ -1345,7 +1345,7 @@ export function buildAttachedWorkflowRunInput(
 ): { input?: StartWorkflowRunInput; error?: string } {
   const ws = params.workspacePath.trim();
   if (!ws) {
-    return { error: "Vui lòng chọn dự án (workspace) để chạy workflow." };
+    return { error: "Please select a project (workspace) to run the workflow." };
   }
 
   const promptText = params.prompt.trim();
@@ -1373,7 +1373,7 @@ export function buildAttachedWorkflowRunInput(
     if (targetIdx < 0) {
       return {
         error:
-          "Chuỗi workflow không có bước Agent nào để nhận tệp đính kèm từ Composer.",
+          "Workflow chain has no Agent step to receive attachments from Composer.",
       };
     }
     steps = steps.map((step, idx) => {
@@ -1416,7 +1416,7 @@ export function buildAttachedWorkflowRunInput(
     params.workspacePath.includes("\0") ||
     (params.projectName ?? "").includes("\0")
   ) {
-    return { error: "Dữ liệu đầu vào workflow không được chứa ký tự rỗng (NUL)." };
+    return { error: "Workflow input must not contain NUL characters." };
   }
 
   const name = truncateUnicodeChars(rawName, 80);
@@ -1538,16 +1538,16 @@ export function collectWorkflowTargetSessions(
     const localRunning = hasLocalTurn;
     const externalRunning = !inWorkflow && !hasLocalTurn && isRunning;
 
-    let statusHint = "Sẵn sàng";
+    let statusHint = "Ready";
     let disabledReason: string | null = null;
     if (inWorkflow) {
-      statusHint = "Đang trong workflow";
-      disabledReason = "Đang gắn workflow khác";
+      statusHint = "In workflow";
+      disabledReason = "Attached to another workflow";
     } else if (externalRunning) {
-      statusHint = "Đang chạy IDE ngoài";
-      disabledReason = "Đang chạy ở IDE ngoài";
+      statusHint = "Running in external IDE";
+      disabledReason = "Running in external IDE";
     } else if (localRunning) {
-      statusHint = "Đang chạy (sẽ đợi xong)";
+      statusHint = "Running (will wait to finish)";
     }
 
     const wsMatches =

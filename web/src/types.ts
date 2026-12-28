@@ -75,21 +75,21 @@ export const SESSION_LIFECYCLE_ORDER: readonly SessionLifecycleState[] = [
 ] as const;
 
 export const LIFECYCLE_LABELS: Record<SessionLifecycleState, string> = {
-  active: "Đang làm",
-  on_hold: "Tạm dừng",
-  complete: "Hoàn tất",
-  dropped: "Đã hủy",
+  active: "Active",
+  on_hold: "On hold",
+  complete: "Complete",
+  dropped: "Dropped",
 };
 
 export const LABEL_COLOR_NAMES: Record<LabelColor, string> = {
-  blue: "Xanh dương",
-  red: "Đỏ",
-  purple: "Tím",
-  amber: "Hổ phách",
-  green: "Xanh lá",
-  teal: "Xanh ngọc",
-  pink: "Hồng",
-  slate: "Xám",
+  blue: "Blue",
+  red: "Red",
+  purple: "Purple",
+  amber: "Amber",
+  green: "Green",
+  teal: "Teal",
+  pink: "Pink",
+  slate: "Slate",
 };
 
 export function normalizeLabelColor(color: string | undefined | null): LabelColor {
@@ -114,7 +114,7 @@ export function getLifecycleLabel(
     case "dropped":
       return LIFECYCLE_LABELS[state];
     default:
-      return "Chưa đặt";
+      return "Unset";
   }
 }
 
@@ -161,7 +161,7 @@ export function sessionDisplayTitle(
   return (
     session.title.trim() ||
     session.summary.trim() ||
-    `Phiên ${session.id.slice(0, 8)}`
+    `Session ${session.id.slice(0, 8)}`
   );
 }
 
@@ -264,8 +264,8 @@ export function formatBranchOriginBanner(origin: SessionBranchOrigin): string {
   const sourceTitle =
     origin.sourceSessionTitle.trim() ||
     origin.sourceSessionId.trim() ||
-    "phiên nguồn";
-  return `Nhánh từ ${sourceTitle} (bước #${origin.sourceStepIndex}, ${origin.snapshotCount} tin nhắn)`;
+    "source session";
+  return `Branched from ${sourceTitle} (step #${origin.sourceStepIndex}, ${origin.snapshotCount} messages)`;
 }
 
 export interface SpawnedSubagentRef {

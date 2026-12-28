@@ -73,11 +73,11 @@ const SCHEDULE_KIND_OPTIONS: readonly {
   value: AutomationScheduleKind;
   label: string;
 }[] = [
-  { value: "once", label: "Một lần" },
-  { value: "daily", label: "Hàng ngày" },
-  { value: "weekly", label: "Hàng tuần" },
-  { value: "monthly", label: "Hàng tháng" },
-  { value: "interval", label: "Theo khoảng" },
+  { value: "once", label: "Once" },
+  { value: "daily", label: "Daily" },
+  { value: "weekly", label: "Weekly" },
+  { value: "monthly", label: "Monthly" },
+  { value: "interval", label: "Interval" },
 ] as const;
 
 function guardImeEnterKeyDown(e: KeyboardEvent<HTMLInputElement>): void {
@@ -466,13 +466,13 @@ export function AutomationJobSheet({
         ? expandSkipDateRange(skipDateFrom)
         : expandSkipDateRange(skipDateFrom, skipDateTo);
     if (expanded.error || !expanded.dates) {
-      setSkipDateError(expanded.error ?? "Ngày không hợp lệ.");
+      setSkipDateError(expanded.error ?? "Invalid date.");
       return;
     }
     const merged = Array.from(new Set([...skipDates, ...expanded.dates])).sort();
     if (merged.length > MAX_AUTOMATION_SKIP_DATES) {
       setSkipDateError(
-        `Tổng số ngày loại trừ tối đa ${MAX_AUTOMATION_SKIP_DATES} ngày.`
+        `Maximum ${MAX_AUTOMATION_SKIP_DATES} excluded dates.`
       );
       return;
     }
@@ -526,8 +526,8 @@ export function AutomationJobSheet({
         job?.action?.templateName ||
         "Workflow"
       : sessionMode === "existing"
-        ? "Phiên có sẵn"
-        : "Phiên mới";
+        ? "Existing session"
+        : "New session";
   const chainPreview = formatFollowUpChainPreview(
     primaryChainLabel,
     followUpTemplateIds,
@@ -551,7 +551,7 @@ export function AutomationJobSheet({
       skipDates,
     });
     if (built.error || !built.schedule) {
-      setError(built.error ?? "Cấu hình lịch không hợp lệ.");
+      setError(built.error ?? "Invalid schedule configuration.");
       return;
     }
 
@@ -565,7 +565,7 @@ export function AutomationJobSheet({
     if (actionKind === "session" && sessionMode === "existing") {
       const sid = sessionId.trim();
       if (!sid) {
-        setError("Vui lòng chọn phiên đích cho lịch chạy.");
+        setError("Please select a target session for this schedule.");
         return;
       }
       const matchedSession = sessions.find((s) => s.id === sid);
@@ -585,7 +585,7 @@ export function AutomationJobSheet({
       };
     } else if (actionKind === "session") {
       if (!ws) {
-        setError("Vui lòng chọn dự án cho phiên mới.");
+        setError("Please select a project for the new session.");
         return;
       }
       action = {
@@ -607,11 +607,11 @@ export function AutomationJobSheet({
     } else {
       const tid = templateId.trim();
       if (!tid) {
-        setError("Vui lòng chọn workflow template để chạy.");
+        setError("Please select a workflow template to run.");
         return;
       }
       if (!ws) {
-        setError("Vui lòng chọn dự án cho workflow.");
+        setError("Please select a project for the workflow.");
         return;
       }
       const tpl = workflowTemplates.find((t) => t.id === tid);
@@ -658,7 +658,7 @@ export function AutomationJobSheet({
       action,
     });
     if (builtPayload.error || (!builtPayload.input && !builtPayload.patch)) {
-      setError(builtPayload.error ?? "Dữ liệu lịch không hợp lệ.");
+      setError(builtPayload.error ?? "Invalid schedule data.");
       return;
     }
 
@@ -677,8 +677,8 @@ export function AutomationJobSheet({
         formatApiError(
           err,
           isEditing
-            ? "Không thể cập nhật lịch tự động."
-            : "Không thể tạo lịch tự động."
+            ? "Failed to update automation schedule."
+            : "Failed to create automation schedule."
         )
       );
     } finally {
@@ -704,18 +704,18 @@ export function AutomationJobSheet({
         role="dialog"
         aria-modal="true"
         aria-label={
-          isEditing ? "Sửa lịch tự động" : "Tạo lịch tự động"
+          isEditing ? "Edit Automation" : "New Automation"
         }
       >
         <div className="sheet-handle" />
         <div className="sheet-header">
           <h3 className="sheet-title">
-            {isEditing ? "Sửa lịch tự động" : "Tạo lịch tự động"}
+            {isEditing ? "Edit Automation" : "New Automation"}
           </h3>
           <button
             type="button"
             className="icon-btn"
-            aria-label="Đóng"
+            aria-label="Close"
             disabled={submitting}
             onClick={onClose}
           >
@@ -733,7 +733,7 @@ export function AutomationJobSheet({
           <div className="field-group">
             <div className="action-section-head">
               <label className="field-label" htmlFor="auto-job-name">
-                Tên lịch *
+                Name *
               </label>
               <span
                 className={`char-counter ${
@@ -747,7 +747,7 @@ export function AutomationJobSheet({
               id="auto-job-name"
               type="text"
               className="text-input"
-              placeholder="Ví dụ: Kiểm tra PR mỗi sáng"
+              placeholder="e.g. Check PRs every morning"
               value={name}
               disabled={submitting}
               onCompositionStart={() => {
@@ -776,16 +776,16 @@ export function AutomationJobSheet({
 
           <div className="setting-card">
             <div className="option-main">
-              <span className="option-name">Bật lịch</span>
+              <span className="option-name">Enabled</span>
               <span className="option-desc">
-                Tắt lịch sẽ tạm dừng việc tự động chạy cho đến khi bật lại.
+                Disabling pauses automatic runs until re-enabled.
               </span>
             </div>
             <button
               type="button"
               role="switch"
               aria-checked={enabled}
-              aria-label="Bật lịch"
+              aria-label="Enable schedule"
               className={`toggle-switch ${enabled ? "toggle-switch--on" : ""}`}
               disabled={submitting}
               onClick={() => setEnabled((prev) => !prev)}
@@ -795,8 +795,8 @@ export function AutomationJobSheet({
           </div>
 
           <div className="field-group">
-            <span className="field-label">Tần suất chạy</span>
-            <div className="chip-row" role="group" aria-label="Loại lịch">
+            <span className="field-label">Frequency</span>
+            <div className="chip-row" role="group" aria-label="Schedule type">
               {SCHEDULE_KIND_OPTIONS.map((opt) => (
                 <button
                   key={opt.value}
@@ -820,7 +820,7 @@ export function AutomationJobSheet({
             <div className="field-group">
               <div className="action-section-head">
                 <span className="field-label">
-                  Ngày giờ chạy ({onceInputs.length}/{MAX_AUTOMATION_RUN_ATS}) *
+                  Run times ({onceInputs.length}/{MAX_AUTOMATION_RUN_ATS}) *
                 </span>
                 <button
                   type="button"
@@ -830,7 +830,7 @@ export function AutomationJobSheet({
                     setOnceInputs((prev) => [...prev, defaultOnceInputValue()])
                   }
                 >
-                  + Thêm mốc
+                  + Add time
                 </button>
               </div>
               <div className="auto-slot-list">
@@ -854,7 +854,7 @@ export function AutomationJobSheet({
                       <button
                         type="button"
                         className="icon-btn"
-                        aria-label={`Xóa mốc ${idx + 1}`}
+                        aria-label={`Remove slot ${idx + 1}`}
                         disabled={submitting}
                         onClick={() =>
                           setOnceInputs((prev) => prev.filter((_, i) => i !== idx))
@@ -875,7 +875,7 @@ export function AutomationJobSheet({
             <div className="field-group">
               <div className="action-section-head">
                 <span className="field-label">
-                  Khung giờ chạy ({timesOfDay.length}/{MAX_AUTOMATION_TIMES_OF_DAY}) *
+                  Times of day ({timesOfDay.length}/{MAX_AUTOMATION_TIMES_OF_DAY}) *
                 </span>
                 <button
                   type="button"
@@ -883,7 +883,7 @@ export function AutomationJobSheet({
                   disabled={submitting || timesOfDay.length >= MAX_AUTOMATION_TIMES_OF_DAY}
                   onClick={() => setTimesOfDay((prev) => [...prev, "09:00"])}
                 >
-                  + Thêm giờ
+                  + Add time
                 </button>
               </div>
               <div className="auto-slot-list">
@@ -907,7 +907,7 @@ export function AutomationJobSheet({
                       <button
                         type="button"
                         className="icon-btn"
-                        aria-label={`Xóa khung giờ ${idx + 1}`}
+                        aria-label={`Remove time slot ${idx + 1}`}
                         disabled={submitting}
                         onClick={() =>
                           setTimesOfDay((prev) => prev.filter((_, i) => i !== idx))
@@ -924,8 +924,8 @@ export function AutomationJobSheet({
 
           {scheduleKind === "weekly" && (
             <div className="field-group">
-              <span className="field-label">Chạy vào các thứ *</span>
-              <div className="chip-row" role="group" aria-label="Các thứ trong tuần">
+              <span className="field-label">Days of week *</span>
+              <div className="chip-row" role="group" aria-label="Days of week">
                 {AUTOMATION_WEEKDAY_OPTIONS.map((opt) => {
                   const picked = weekdays.includes(opt.value);
                   return (
@@ -948,13 +948,13 @@ export function AutomationJobSheet({
           {scheduleKind === "monthly" && (
             <div className="field-group">
               <label className="field-label" htmlFor="auto-job-days">
-                Ngày trong tháng (cách nhau bởi dấu phẩy) *
+                Days of month (comma-separated) *
               </label>
               <input
                 id="auto-job-days"
                 type="text"
                 className="text-input mono"
-                placeholder="Ví dụ: 1, 15"
+                placeholder="e.g. 1, 15"
                 value={daysOfMonthInput}
                 disabled={submitting}
                 onKeyDown={guardImeEnterKeyDown}
@@ -964,7 +964,7 @@ export function AutomationJobSheet({
                 }}
               />
               <p className="setting-hint">
-                Các tháng không có ngày đã chọn sẽ tự bỏ qua (VD: ngày 31).
+                Months without the selected day are automatically skipped (e.g. the 31st).
               </p>
             </div>
           )}
@@ -972,7 +972,7 @@ export function AutomationJobSheet({
           {scheduleKind === "interval" && (
             <div className="field-group">
               <label className="field-label" htmlFor="auto-job-interval">
-                Chạy lại sau mỗi (phút) *
+                Repeat every (minutes) *
               </label>
               <input
                 id="auto-job-interval"
@@ -991,9 +991,9 @@ export function AutomationJobSheet({
               />
               {intervalInvalid && (
                 <p className="setting-hint">
-                  Khoảng cách phải từ 1 đến{" "}
-                  {MAX_AUTOMATION_INTERVAL_MINUTES.toLocaleString("vi-VN")}{" "}
-                  phút.
+                  Interval must be between 1 and{" "}
+                  {MAX_AUTOMATION_INTERVAL_MINUTES.toLocaleString("en-US")}{" "}
+                  minutes.
                 </p>
               )}
             </div>
@@ -1001,11 +1001,11 @@ export function AutomationJobSheet({
 
           {scheduleKind !== "once" && (
             <div className="field-group">
-              <span className="field-label">Ngày loại trừ (tùy chọn)</span>
+              <span className="field-label">Excluded dates (optional)</span>
               {(scheduleKind === "daily" ||
                 scheduleKind === "monthly" ||
                 scheduleKind === "interval") && (
-                <div className="chip-row" role="group" aria-label="Bỏ qua các thứ">
+                <div className="chip-row" role="group" aria-label="Skip weekdays">
                   {AUTOMATION_WEEKDAY_OPTIONS.map((opt) => {
                     const picked = skipWeekdays.includes(opt.value);
                     return (
@@ -1024,7 +1024,7 @@ export function AutomationJobSheet({
                 </div>
               )}
               <div className="action-section-head">
-                <div className="chip-row" role="group" aria-label="Chế độ ngày loại trừ">
+                <div className="chip-row" role="group" aria-label="Excluded date mode">
                   <button
                     type="button"
                     className={`chip ${skipDateMode === "single" ? "chip--active" : ""}`}
@@ -1034,7 +1034,7 @@ export function AutomationJobSheet({
                       setSkipDateError(null);
                     }}
                   >
-                    1 ngày
+                    Single date
                   </button>
                   <button
                     type="button"
@@ -1045,7 +1045,7 @@ export function AutomationJobSheet({
                       setSkipDateError(null);
                     }}
                   >
-                    Khoảng ngày
+                    Date range
                   </button>
                 </div>
                 {skipDates.length > 1 && (
@@ -1055,7 +1055,7 @@ export function AutomationJobSheet({
                     disabled={submitting}
                     onClick={() => setSkipDates([])}
                   >
-                    Xóa tất cả ({skipDates.length})
+                    Clear all ({skipDates.length})
                   </button>
                 )}
               </div>
@@ -1063,7 +1063,7 @@ export function AutomationJobSheet({
                 <input
                   type="date"
                   className="text-input"
-                  aria-label="Ngày bắt đầu loại trừ"
+                  aria-label="Excluded start date"
                   value={skipDateFrom}
                   disabled={submitting}
                   onChange={(e) => {
@@ -1075,7 +1075,7 @@ export function AutomationJobSheet({
                   <input
                     type="date"
                     className="text-input"
-                    aria-label="Ngày kết thúc loại trừ"
+                    aria-label="Excluded end date"
                     value={skipDateTo}
                     disabled={submitting}
                     onChange={(e) => {
@@ -1090,7 +1090,7 @@ export function AutomationJobSheet({
                   disabled={submitting || skipDates.length >= MAX_AUTOMATION_SKIP_DATES}
                   onClick={handleAddSkipDates}
                 >
-                  + Thêm
+                  + Add
                 </button>
               </div>
               {skipDateError && <p className="auto-run-note">{skipDateError}</p>}
@@ -1102,7 +1102,7 @@ export function AutomationJobSheet({
                       type="button"
                       className="chip"
                       disabled={submitting}
-                      aria-label={`Bỏ ngày loại trừ ${d}`}
+                      aria-label={`Remove excluded date ${d}`}
                       onClick={() =>
                         setSkipDates((prev) => prev.filter((item) => item !== d))
                       }
@@ -1117,22 +1117,22 @@ export function AutomationJobSheet({
 
           <div className="setting-card">
             <div className="option-main">
-              <span className="option-name">Lần chạy kế tiếp</span>
+              <span className="option-name">Next run</span>
               <span className="option-desc">
                 {previewText
                   ? scheduleKind === "once"
-                    ? `Một lần · ${previewText}`
+                    ? `Once · ${previewText}`
                     : previewText
                   : candidateSchedule
-                    ? "Không tìm thấy mốc chạy phù hợp với cấu hình hiện tại."
-                    : "Nhập đủ thông tin lịch để xem trước."}
+                    ? "No matching run time found for the current configuration."
+                    : "Complete the schedule fields to preview."}
               </span>
             </div>
           </div>
 
           <div className="field-group">
-            <span className="field-label">Hành động khi đến giờ</span>
-            <div className="chip-row" role="group" aria-label="Loại hành động">
+            <span className="field-label">Action</span>
+            <div className="chip-row" role="group" aria-label="Action type">
               <button
                 type="button"
                 className={`chip ${
@@ -1144,7 +1144,7 @@ export function AutomationJobSheet({
                   setError(null);
                 }}
               >
-                Phiên làm việc
+                Session
               </button>
               <button
                 type="button"
@@ -1165,8 +1165,8 @@ export function AutomationJobSheet({
           {actionKind === "session" && (
             <>
               <div className="field-group">
-                <span className="field-label">Chế độ phiên</span>
-                <div className="chip-row" role="group" aria-label="Chế độ phiên">
+                <span className="field-label">Session mode</span>
+                <div className="chip-row" role="group" aria-label="Session mode">
                   <button
                     type="button"
                     className={`chip ${
@@ -1175,7 +1175,7 @@ export function AutomationJobSheet({
                     disabled={submitting}
                     onClick={() => setSessionMode("new")}
                   >
-                    Phiên mới
+                    New session
                   </button>
                   <button
                     type="button"
@@ -1185,7 +1185,7 @@ export function AutomationJobSheet({
                     disabled={submitting}
                     onClick={() => setSessionMode("existing")}
                   >
-                    Phiên có sẵn
+                    Existing session
                   </button>
                 </div>
               </div>
@@ -1193,7 +1193,7 @@ export function AutomationJobSheet({
               {sessionMode === "existing" ? (
                 <div className="field-group">
                   <label className="field-label" htmlFor="auto-job-session">
-                    Phiên đích *
+                    Target session *
                   </label>
                   <select
                     id="auto-job-session"
@@ -1202,7 +1202,7 @@ export function AutomationJobSheet({
                     disabled={submitting}
                     onChange={(e) => setSessionId(e.target.value)}
                   >
-                    <option value="">-- Chọn phiên --</option>
+                    <option value="">-- Select session --</option>
                     {selectableSessions.map((s) => (
                       <option key={s.id} value={s.id}>
                         {sessionDisplayTitle(s)}
@@ -1215,7 +1215,7 @@ export function AutomationJobSheet({
                 <>
                   <div className="field-group">
                     <label className="field-label" htmlFor="auto-job-project">
-                      Dự án *
+                      Project *
                     </label>
                     <select
                       id="auto-job-project"
@@ -1228,7 +1228,7 @@ export function AutomationJobSheet({
                         setError(null);
                       }}
                     >
-                      <option value="">-- Chọn dự án --</option>
+                      <option value="">-- Select project --</option>
                       {allProjectOptions.map((opt) => (
                         <option
                           key={opt.workspacePath}
@@ -1243,7 +1243,7 @@ export function AutomationJobSheet({
                   {projectGroups.length > 0 && (
                     <div className="field-group">
                       <label className="field-label" htmlFor="auto-job-group">
-                        Nhóm (tùy chọn)
+                        Group (optional)
                       </label>
                       <select
                         id="auto-job-group"
@@ -1252,7 +1252,7 @@ export function AutomationJobSheet({
                         disabled={submitting}
                         onChange={(e) => setGroupId(e.target.value)}
                       >
-                        <option value="">-- Không nhóm --</option>
+                        <option value="">-- No group --</option>
                         {projectGroups.map((g) => (
                           <option key={g.id} value={g.id}>
                             {g.name}
@@ -1266,13 +1266,13 @@ export function AutomationJobSheet({
 
               <div className="field-group">
                 <label className="field-label" htmlFor="auto-job-prompt">
-                  Prompt gửi cho agent *
+                  Prompt *
                 </label>
                 <textarea
                   id="auto-job-prompt"
                   className="text-area"
                   rows={4}
-                  placeholder="Ví dụ: Kiểm tra các pull request đang mở và tóm tắt trạng thái build..."
+                  placeholder="e.g. Check open pull requests and summarize build status..."
                   value={prompt}
                   disabled={submitting}
                   onChange={(e) => setPrompt(e.target.value)}
@@ -1312,7 +1312,7 @@ export function AutomationJobSheet({
                     setError(null);
                   }}
                 >
-                  <option value="">-- Chọn template --</option>
+                  <option value="">-- Select template --</option>
                   {workflowTemplates.map((tpl) => (
                     <option key={tpl.id} value={tpl.id}>
                       {tpl.name}
@@ -1321,7 +1321,7 @@ export function AutomationJobSheet({
                   {templateId &&
                     !workflowTemplates.some((t) => t.id === templateId) && (
                       <option value={templateId}>
-                        {job?.action?.templateName || templateId} (Không rõ)
+                        {job?.action?.templateName || templateId} (Unknown)
                       </option>
                     )}
                 </select>
@@ -1329,7 +1329,7 @@ export function AutomationJobSheet({
 
               <div className="field-group">
                 <label className="field-label" htmlFor="auto-job-wf-project">
-                  Dự án *
+                  Project *
                 </label>
                 <select
                   id="auto-job-wf-project"
@@ -1342,7 +1342,7 @@ export function AutomationJobSheet({
                     setError(null);
                   }}
                 >
-                  <option value="">-- Chọn dự án --</option>
+                  <option value="">-- Select project --</option>
                   {allProjectOptions.map((opt) => (
                     <option
                       key={opt.workspacePath}
@@ -1357,7 +1357,7 @@ export function AutomationJobSheet({
               {projectGroups.length > 0 && (
                 <div className="field-group">
                   <label className="field-label" htmlFor="auto-job-wf-group">
-                    Nhóm (tùy chọn)
+                    Group (optional)
                   </label>
                   <select
                     id="auto-job-wf-group"
@@ -1366,7 +1366,7 @@ export function AutomationJobSheet({
                     disabled={submitting}
                     onChange={(e) => setGroupId(e.target.value)}
                   >
-                    <option value="">-- Không nhóm --</option>
+                    <option value="">-- No group --</option>
                     {projectGroups.map((g) => (
                       <option key={g.id} value={g.id}>
                         {g.name}
@@ -1378,13 +1378,13 @@ export function AutomationJobSheet({
 
               <div className="field-group">
                 <label className="field-label" htmlFor="auto-job-input-title">
-                  Tiêu đề đầu vào (tùy chọn)
+                  Input title (optional)
                 </label>
                 <input
                   id="auto-job-input-title"
                   type="text"
                   className="text-input"
-                  placeholder="Tiêu đề hiển thị trên workflow run"
+                  placeholder="Title shown on the workflow run"
                   value={inputTitle}
                   disabled={submitting}
                   onKeyDown={guardImeEnterKeyDown}
@@ -1397,13 +1397,13 @@ export function AutomationJobSheet({
                   className="field-label"
                   htmlFor="auto-job-input-desc"
                 >
-                  Mô tả đầu vào (tùy chọn)
+                  Input description (optional)
                 </label>
                 <textarea
                   id="auto-job-input-desc"
                   className="text-area"
                   rows={3}
-                  placeholder="Ngữ cảnh bổ sung cho lần chạy workflow..."
+                  placeholder="Additional context for the workflow run..."
                   value={inputDescription}
                   disabled={submitting}
                   onChange={(e) => setInputDescription(e.target.value)}
@@ -1414,17 +1414,16 @@ export function AutomationJobSheet({
 
           <div className="setting-card">
             <div className="option-main">
-              <span className="option-name">Tự duyệt (Auto-Approve)</span>
+              <span className="option-name">Auto-Approve</span>
               <span className="option-desc">
-                Tự động duyệt các yêu cầu quyền của agent trong lượt chạy do
-                lịch này khởi tạo.
+                Automatically approve agent permission requests for runs started by this schedule.
               </span>
             </div>
             <button
               type="button"
               role="switch"
               aria-checked={autoApprove}
-              aria-label="Tự duyệt"
+              aria-label="Auto-Approve"
               className={`toggle-switch ${
                 autoApprove ? "toggle-switch--on" : ""
               }`}
@@ -1438,18 +1437,17 @@ export function AutomationJobSheet({
           <div className="setting-card">
             <div className="option-main">
               <span className="option-name">
-                Gắn thời gian vào tiêu đề
+                Append timestamp to title
               </span>
               <span className="option-desc">
-                Thêm hậu tố thời gian chạy (MM/DD HH:MM) vào tiêu đề phiên
-                hoặc workflow run mới.
+                Add the run time (MM/DD HH:MM) to the new session or workflow run title.
               </span>
             </div>
             <button
               type="button"
               role="switch"
               aria-checked={titleTimestamp}
-              aria-label="Gắn thời gian vào tiêu đề"
+              aria-label="Append timestamp to title"
               className={`toggle-switch ${
                 titleTimestamp ? "toggle-switch--on" : ""
               }`}
@@ -1462,7 +1460,7 @@ export function AutomationJobSheet({
 
           <div className="field-group">
             <span className="field-label">
-              Chuỗi tiếp nối — Templates ({followUpTemplateIds.length}/
+              Follow-up chain — Templates ({followUpTemplateIds.length}/
               {MAX_AUTOMATION_FOLLOW_UP_TEMPLATES})
             </span>
             {followUpTemplateIds.length > 0 && (
@@ -1476,7 +1474,7 @@ export function AutomationJobSheet({
                       <button
                         type="button"
                         className="btn btn--sm"
-                        aria-label="Di chuyển lên"
+                        aria-label="Move up"
                         disabled={submitting || idx === 0}
                         onClick={() => handleMoveFollowUpTemplate(idx, true)}
                       >
@@ -1485,7 +1483,7 @@ export function AutomationJobSheet({
                       <button
                         type="button"
                         className="btn btn--sm"
-                        aria-label="Di chuyển xuống"
+                        aria-label="Move down"
                         disabled={submitting || idx + 1 >= followUpTemplateIds.length}
                         onClick={() => handleMoveFollowUpTemplate(idx, false)}
                       >
@@ -1494,7 +1492,7 @@ export function AutomationJobSheet({
                       <button
                         type="button"
                         className="btn btn--sm btn--danger"
-                        aria-label="Xóa template tiếp nối"
+                        aria-label="Remove follow-up template"
                         disabled={submitting}
                         onClick={() => handleRemoveFollowUpTemplate(idx)}
                       >
@@ -1508,14 +1506,14 @@ export function AutomationJobSheet({
             {followUpTemplateIds.length < MAX_AUTOMATION_FOLLOW_UP_TEMPLATES && (
               <select
                 className="select-input"
-                aria-label="Thêm workflow template tiếp nối"
+                aria-label="Add follow-up workflow template"
                 value=""
                 disabled={submitting}
                 onChange={(e) => {
                   if (e.target.value) handleAddFollowUpTemplate(e.target.value);
                 }}
               >
-                <option value="">+ Chọn template tiếp nối...</option>
+                <option value="">+ Select follow-up template...</option>
                 {workflowTemplates
                   .filter((t) => !followUpTemplateIds.includes(t.id))
                   .map((t) => (
@@ -1544,7 +1542,7 @@ export function AutomationJobSheet({
             targetSessions={followUpTargetSessions}
             minSteps={0}
             maxSteps={MAX_AUTOMATION_FOLLOW_UP_STEPS}
-            emptyHint="Chưa có bước tùy chỉnh tiếp nối. Nhấn nút ở trên nếu muốn nối thêm bước sau bước chính."
+            emptyHint="No custom follow-up steps yet. Use the buttons above to chain steps after the primary action."
             attachmentMode="none"
           />
 
@@ -1559,7 +1557,7 @@ export function AutomationJobSheet({
               disabled={submitting}
               onClick={onClose}
             >
-              Hủy
+              Cancel
             </button>
             <button
               type="submit"
@@ -1567,10 +1565,10 @@ export function AutomationJobSheet({
               disabled={submitting || nameTooLong}
             >
               {submitting
-                ? "Đang lưu..."
+                ? "Saving..."
                 : isEditing
-                  ? "Lưu thay đổi"
-                  : "Tạo lịch"}
+                  ? "Save Changes"
+                  : "Create Schedule"}
             </button>
           </div>
         </form>

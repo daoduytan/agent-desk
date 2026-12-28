@@ -451,7 +451,7 @@ pub fn apply_live_subagent_overlay(
             }
             sub.status = SessionStatus::Idle;
             sub.has_pending_permission = false;
-            sub.summary = "Đã dừng bởi người dùng".to_string();
+            sub.summary = "Stopped by user".to_string();
             sub.activity.clear();
             had_recently_stopped_subagent = true;
         }
@@ -480,7 +480,7 @@ pub fn apply_live_subagent_overlay(
         let perm_display_summary = if perm_summary_trimmed.is_empty() {
             String::new()
         } else {
-            format!("Chờ duyệt: {perm_summary_trimmed}")
+            format!("Awaiting approval: {perm_summary_trimmed}")
         };
 
         if let Some(existing) = session
@@ -545,9 +545,9 @@ pub fn apply_live_subagent_overlay(
         && let Some((sub_name, perm_summary)) = first_waiting_summary
     {
         session.summary = if sub_name.is_empty() {
-            format!("Chờ duyệt: {perm_summary}")
+            format!("Awaiting approval: {perm_summary}")
         } else {
-            format!("Chờ duyệt ({sub_name}): {perm_summary}")
+            format!("Awaiting approval ({sub_name}): {perm_summary}")
         };
     }
 }
@@ -619,8 +619,7 @@ pub fn load_subagent_messages_for_parent(
     }
 
     let details = parse_subagent_transcript_details(&tx_path, sub_id)?;
-    if !details.summary.trim().is_empty() && sub_info.summary != "Đã dừng bởi người dùng"
-    {
+    if !details.summary.trim().is_empty() && sub_info.summary != "Stopped by user" {
         sub_info.summary = details.summary;
     }
     if matches!(
@@ -3569,7 +3568,7 @@ mod tests {
         assert!(!parent_wait.waiting_subagents);
         assert_eq!(parent_wait.subagents[0].status, SessionStatus::Idle);
         assert!(!parent_wait.subagents[0].has_pending_permission);
-        assert_eq!(parent_wait.subagents[0].summary, "Đã dừng bởi người dùng");
+        assert_eq!(parent_wait.subagents[0].summary, "Stopped by user");
         assert!(parent_wait.subagents[0].activity.is_empty());
 
         // Parent with base_status=Running keeps Running even after its last subagent stopped.

@@ -367,9 +367,9 @@ impl ManagerInner {
         decline_pending_permissions(&self.subscribers, pending);
         let tail = client.stderr_tail();
         let error = if tail.trim().is_empty() {
-            "codex app-server đã dừng".to_string()
+            "codex app-server stopped".to_string()
         } else {
-            format!("codex app-server đã dừng: {}", tail.trim())
+            format!("codex app-server stopped: {}", tail.trim())
         };
         for (session_id, cancelled) in turns {
             self.emit_event(AcpEvent::TurnCompleted {
@@ -920,7 +920,7 @@ impl CodexManager {
             None,
         );
         let write_res = if perm.client.is_closed() {
-            Err(CoreError::Acp("codex app-server đã dừng".to_string()))
+            Err(CoreError::Acp("codex app-server stopped".to_string()))
         } else {
             perm.client.respond_result(perm.req_id.clone(), resp)
         };
@@ -2181,7 +2181,7 @@ mod tests {
                 cancelled: false,
                 error: Some(error),
                 ..
-            } => assert!(error.contains("codex app-server đã dừng"), "{error}"),
+            } => assert!(error.contains("codex app-server stopped"), "{error}"),
             other => panic!("unexpected {other:?}"),
         }
         assert_eq!(starter.start_count(), 1);

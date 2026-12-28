@@ -6167,7 +6167,7 @@ async fn subagent_state_and_messages_api_enforces_auth_ownership_and_pagination(
     assert_eq!(outside_after_stop.json()["subagent"]["status"], "idle");
     assert_eq!(
         outside_after_stop.json()["subagent"]["summary"],
-        "Đã dừng bởi người dùng"
+        "Stopped by user"
     );
 
     // Verify conversation_summaries.db remained strictly read-only.
@@ -6389,10 +6389,7 @@ async fn stop_subagent_api_denies_hook_permission_demotes_parent_and_clears_409_
     assert_eq!(demoted_parent["status"], "idle");
     assert_ne!(demoted_parent["waitingSubagents"], true);
     assert_eq!(demoted_parent["subagents"][0]["status"], "idle");
-    assert_eq!(
-        demoted_parent["subagents"][0]["summary"],
-        "Đã dừng bởi người dùng"
-    );
+    assert_eq!(demoted_parent["subagents"][0]["summary"], "Stopped by user");
 
     // Immediately deleting parent-idle-wait succeeds 200 OK (no 409 session_active!).
     let del_ok = send_http(

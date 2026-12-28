@@ -222,7 +222,7 @@ export function FeatureCreateSheet({
       onCreated(finalFeature);
       onClose();
     } catch (err) {
-      setError(formatApiError(err, "Không thể tạo Feature mới."));
+      setError(formatApiError(err, "Failed to create feature."));
     } finally {
       setSubmitMode(null);
     }
@@ -241,15 +241,15 @@ export function FeatureCreateSheet({
         className="sheet sheet--tall"
         role="dialog"
         aria-modal="true"
-        aria-label="Tạo Feature mới"
+        aria-label="New Feature"
       >
         <div className="sheet-handle" />
         <div className="sheet-header">
-          <h3 className="sheet-title">Tạo Feature mới</h3>
+          <h3 className="sheet-title">New Feature</h3>
           <button
             type="button"
             className="icon-btn"
-            aria-label="Đóng"
+            aria-label="Close"
             disabled={busy}
             onClick={onClose}
           >
@@ -276,12 +276,12 @@ export function FeatureCreateSheet({
 
           <div className="field-group">
             <label className="field-label" htmlFor="feat-create-project">
-              Dự án *
+              Project *
             </label>
             {projects.length === 0 ? (
               <p className="feat-muted-hint">
-                Chưa có dự án nào được đăng ký. Vui lòng thêm dự án trước khi
-                tạo Feature.
+                No projects registered yet. Please add a project before creating
+                a feature.
               </p>
             ) : (
               <select
@@ -306,7 +306,7 @@ export function FeatureCreateSheet({
           <div className="field-group">
             <div className="feat-field-head">
               <label className="field-label" htmlFor="feat-create-title">
-                Tiêu đề (tùy chọn)
+                Title (optional)
               </label>
               <span
                 className={`feat-char-counter ${
@@ -320,7 +320,7 @@ export function FeatureCreateSheet({
               id="feat-create-title"
               type="text"
               className="text-input"
-              placeholder="Để trống sẽ tự đặt từ yêu cầu..."
+              placeholder="Leave blank to auto-name from requirement..."
               value={title}
               disabled={busy}
               onChange={(e) => {
@@ -332,13 +332,13 @@ export function FeatureCreateSheet({
 
           <div className="field-group">
             <label className="field-label" htmlFor="feat-create-req">
-              Yêu cầu Feature *
+              Feature Requirement *
             </label>
             <textarea
               id="feat-create-req"
               className="text-area feat-req-textarea"
               rows={4}
-              placeholder="Mô tả mục tiêu, phạm vi thay đổi, ràng buộc kỹ thuật hoặc tiêu chí nghiệm thu..."
+              placeholder="Describe goals, scope of changes, technical constraints, or acceptance criteria..."
               value={requirement}
               disabled={busy}
               onChange={(e) => {
@@ -351,7 +351,7 @@ export function FeatureCreateSheet({
           <div className="feat-form-grid">
             <div className="field-group">
               <label className="field-label" htmlFor="feat-create-agent">
-                Agent mặc định
+                Default Agent
               </label>
               <select
                 id="feat-create-agent"
@@ -373,7 +373,7 @@ export function FeatureCreateSheet({
 
             <div className="field-group">
               <label className="field-label" htmlFor="feat-create-model">
-                Model (tùy chọn)
+                Model (optional)
               </label>
               <select
                 id="feat-create-model"
@@ -384,8 +384,8 @@ export function FeatureCreateSheet({
               >
                 <option value="">
                   {resolvedDefaultModelId
-                    ? `Mặc định (${resolvedDefaultModelId})`
-                    : "Mặc định (theo hệ thống)"}
+                    ? `Default (${resolvedDefaultModelId})`
+                    : "System default"}
                 </option>
                 {agentModels.map((m) => (
                   <option key={m.id} value={m.id}>
@@ -397,12 +397,12 @@ export function FeatureCreateSheet({
           </div>
 
           <div className="field-group">
-            <span className="field-label">Mức độ tự chủ (Autonomy)</span>
+            <span className="field-label">Autonomy Level</span>
             <div
               className="feat-segmented"
               style={{ gridTemplateColumns: "repeat(3, minmax(0, 1fr))" }}
               role="radiogroup"
-              aria-label="Mức độ tự chủ"
+              aria-label="Autonomy level"
             >
               {AUTONOMY_LEVEL_OPTIONS.map((opt) => (
                 <button
@@ -430,7 +430,7 @@ export function FeatureCreateSheet({
           {effectiveTemplates.length > 0 && (
             <div className="field-group">
               <label className="field-label" htmlFor="feat-create-template">
-                Template workflow (tùy chọn)
+                Workflow template (optional)
               </label>
               <select
                 id="feat-create-template"
@@ -457,28 +457,28 @@ export function FeatureCreateSheet({
                   setAutoApprove(Boolean(tpl.autoApprove));
                 }}
               >
-                <option value="">Không dùng template (AI tự lập kế hoạch)</option>
+                <option value="">No template (AI plans automatically)</option>
                 {effectiveTemplates.map((tpl) => (
                   <option key={tpl.id} value={tpl.id}>
-                    {tpl.name} ({tpl.steps.length} bước)
+                    {tpl.name} ({tpl.steps.length} {tpl.steps.length === 1 ? "step" : "steps"})
                   </option>
                 ))}
               </select>
               {selectedTemplate && (
                 <p className="feat-muted-hint" style={{ fontSize: 12 }}>
-                  Áp dụng thiết lập từ template &ldquo;{selectedTemplate.name}&rdquo;
-                  ({selectedTemplate.steps.length} bước).
+                  Applies settings from template &ldquo;{selectedTemplate.name}&rdquo;
+                  ({selectedTemplate.steps.length} {selectedTemplate.steps.length === 1 ? "step" : "steps"}).
                 </p>
               )}
             </div>
           )}
 
           <div className="field-group">
-            <span className="field-label">Chế độ chuyển task</span>
+            <span className="field-label">Task advance mode</span>
             <div
               className="feat-segmented"
               role="radiogroup"
-              aria-label="Chế độ chuyển task"
+              aria-label="Task advance mode"
             >
               <button
                 type="button"
@@ -490,7 +490,7 @@ export function FeatureCreateSheet({
                 disabled={busy}
                 onClick={() => setAdvanceMode("auto")}
               >
-                Tự động
+                Auto
               </button>
               <button
                 type="button"
@@ -502,23 +502,24 @@ export function FeatureCreateSheet({
                 disabled={busy}
                 onClick={() => setAdvanceMode("confirm")}
               >
-                Xác nhận từng task
+                Confirm each task
               </button>
             </div>
           </div>
 
           <div className="setting-card">
             <div className="option-main">
-              <span className="option-name">Tự duyệt (Auto-Approve)</span>
+              <span className="option-name">Auto-Approve</span>
               <span className="option-desc">
-                Tự động duyệt quyền khi agent thực thi các task của Feature này.
+                Automatically approve permissions when the agent executes tasks
+                in this feature.
               </span>
             </div>
             <button
               type="button"
               role="switch"
               aria-checked={autoApprove}
-              aria-label="Tự duyệt cho Feature"
+              aria-label="Auto-Approve for Feature"
               className={`toggle-switch ${
                 autoApprove ? "toggle-switch--on" : ""
               }`}
@@ -536,7 +537,7 @@ export function FeatureCreateSheet({
               disabled={busy || projects.length === 0 || titleTooLong}
               onClick={() => void handleSubmit(false)}
             >
-              {submitMode === "draft" ? "Đang tạo nháp..." : "Tạo nháp"}
+              {submitMode === "draft" ? "Saving draft..." : "Save Draft"}
             </button>
             <button
               type="submit"
@@ -544,8 +545,8 @@ export function FeatureCreateSheet({
               disabled={busy || projects.length === 0 || titleTooLong}
             >
               {submitMode === "plan"
-                ? "Đang phân tích..."
-                : "Tạo & Phân tích AI"}
+                ? "Planning..."
+                : "Create & Plan with AI"}
             </button>
           </div>
         </form>

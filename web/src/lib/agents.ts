@@ -15,7 +15,7 @@ export type SelectableAgentType =
   | "codex";
 
 export const CLINE_IMAGE_UNSUPPORTED_MESSAGE =
-  "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.";
+  "Cline only supports text files, not images.";
 
 const IMAGE_ACCEPT_TOKENS = new Set([
   "image/*",
@@ -296,29 +296,29 @@ export function buildCreateSessionAgentFields(
 }
 
 const CLINE_PERMISSION_TOOL_LABELS: Record<string, string> = {
-  execute_command: "Chạy lệnh",
-  run_command: "Chạy lệnh",
-  read_file: "Đọc tệp",
-  write_to_file: "Ghi tệp",
-  write_file: "Ghi tệp",
-  replace_in_file: "Sửa tệp",
-  edit_file: "Sửa tệp",
-  apply_patch: "Sửa tệp",
-  search_files: "Tìm kiếm tệp",
-  find_files: "Tìm kiếm tệp",
-  list_files: "Tìm kiếm tệp",
-  list_dir: "Tìm kiếm tệp",
-  web_fetch: "Truy cập web",
-  web_search: "Truy cập web",
-  browser_action: "Truy cập web",
-  file_change: "Chỉnh sửa tệp",
-  request_permissions: "Cấp quyền bổ sung",
+  execute_command: "Run command",
+  run_command: "Run command",
+  read_file: "Read file",
+  write_to_file: "Write file",
+  write_file: "Write file",
+  replace_in_file: "Edit file",
+  edit_file: "Edit file",
+  apply_patch: "Edit file",
+  search_files: "Search files",
+  find_files: "Search files",
+  list_files: "Search files",
+  list_dir: "Search files",
+  web_fetch: "Web fetch",
+  web_search: "Web search",
+  browser_action: "Browser action",
+  file_change: "File change",
+  request_permissions: "Request permissions",
 };
 
 /** Returns a short Vietnamese label for common Cline permission tool names. */
 export function permissionToolLabel(toolName: string): string {
   const trimmed = String(toolName ?? "").trim();
-  if (!trimmed) return "Công cụ Cline";
+  if (!trimmed) return "Cline tool";
   const normalized = trimmed.toLowerCase().replace(/[\s-]+/g, "_");
   return CLINE_PERMISSION_TOOL_LABELS[normalized] ?? trimmed;
 }

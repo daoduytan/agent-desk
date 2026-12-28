@@ -80,7 +80,7 @@ export function ProjectsSheet({
       const next = await listFsDirs(targetPath);
       setListing(next);
     } catch (err) {
-      setError(formatApiError(err, "Không thể đọc danh sách thư mục."));
+      setError(formatApiError(err, "Unable to read directory listing."));
     } finally {
       setBrowsing(false);
     }
@@ -120,11 +120,11 @@ export function ProjectsSheet({
     setNotice(null);
     try {
       const res = await importLocalProject(path);
-      setNotice(`Đã thêm dự án "${res.project.name}".`);
+      setNotice(`Added project "${res.project.name}".`);
       await onMetadataUpdated();
       await loadDir(listing?.path);
     } catch (err) {
-      setError(formatApiError(err, "Không thể import dự án."));
+      setError(formatApiError(err, "Unable to import project."));
     } finally {
       setBusy(false);
     }
@@ -132,7 +132,7 @@ export function ProjectsSheet({
 
   const handleCreate = async () => {
     if (!createName.trim()) {
-      setError("Vui lòng nhập tên dự án.");
+      setError("Please enter a project name.");
       return;
     }
     setBusy(true);
@@ -145,10 +145,10 @@ export function ProjectsSheet({
         initGit: createInitGit,
       });
       setCreateName("");
-      setNotice(`Đã tạo dự án "${res.project.name}".`);
+      setNotice(`Created project "${res.project.name}".`);
       await onMetadataUpdated();
     } catch (err) {
-      setError(formatApiError(err, "Không thể tạo dự án."));
+      setError(formatApiError(err, "Unable to create project."));
     } finally {
       setBusy(false);
     }
@@ -156,7 +156,7 @@ export function ProjectsSheet({
 
   const handleClone = async () => {
     if (!cloneUrl.trim()) {
-      setError("Vui lòng nhập Git URL.");
+      setError("Please enter a Git URL.");
       return;
     }
     setBusy(true);
@@ -175,10 +175,10 @@ export function ProjectsSheet({
       setCloneUrl("");
       setCloneFolderName("");
       onCloneJobsUpdated([res.job, ...cloneJobs.filter((j) => j.id !== res.job.id)]);
-      setNotice(`Đã bắt đầu clone ${res.job.remoteFullName}.`);
+      setNotice(`Started cloning ${res.job.remoteFullName}.`);
     } catch (err) {
       setCloneToken("");
-      setError(formatApiError(err, "Không thể bắt đầu clone."));
+      setError(formatApiError(err, "Unable to start clone."));
     } finally {
       setBusy(false);
     }
@@ -192,10 +192,10 @@ export function ProjectsSheet({
     try {
       const res = await updateDefaultWorkspaceDir(defaultWsDraft.trim());
       setDefaultWsDraft(res.defaultWorkspaceDir);
-      setNotice("Đã lưu thư mục workspace mặc định.");
+      setNotice("Saved default workspace directory.");
       await onMetadataUpdated();
     } catch (err) {
-      setError(formatApiError(err, "Không thể lưu thư mục mặc định."));
+      setError(formatApiError(err, "Unable to save default directory."));
     } finally {
       setBusy(false);
     }
@@ -207,10 +207,10 @@ export function ProjectsSheet({
     setNotice(null);
     try {
       await unregisterProject(proj.id);
-      setNotice(`Đã gỡ đăng ký "${proj.name}" (không xóa file trên đĩa).`);
+      setNotice(`Unregistered "${proj.name}" (files on disk were kept).`);
       await onMetadataUpdated();
     } catch (err) {
-      setError(formatApiError(err, "Không thể gỡ đăng ký dự án."));
+      setError(formatApiError(err, "Unable to unregister project."));
     } finally {
       setBusy(false);
     }
@@ -222,10 +222,10 @@ export function ProjectsSheet({
     setNotice(null);
     try {
       await hideProject({ projectName: proj.name, workspacePath: proj.path });
-      setNotice(`Đã ẩn dự án "${proj.name}".`);
+      setNotice(`Hidden project "${proj.name}".`);
       await onMetadataUpdated();
     } catch (err) {
-      setError(formatApiError(err, "Không thể ẩn dự án."));
+      setError(formatApiError(err, "Unable to hide project."));
     } finally {
       setBusy(false);
     }
@@ -237,10 +237,10 @@ export function ProjectsSheet({
     setNotice(null);
     try {
       await unhideProject({ projectName: key });
-      setNotice(`Đã khôi phục "${key}".`);
+      setNotice(`Restored "${key}".`);
       await onMetadataUpdated();
     } catch (err) {
-      setError(formatApiError(err, "Không thể khôi phục dự án."));
+      setError(formatApiError(err, "Unable to restore project."));
     } finally {
       setBusy(false);
     }
@@ -252,10 +252,10 @@ export function ProjectsSheet({
     setNotice(null);
     try {
       const res = await cleanIdleProjects();
-      setNotice(`Đã dọn ${res.cleaned} mục nhàn rỗi.`);
+      setNotice(`Cleaned ${res.cleaned} idle items.`);
       await onMetadataUpdated();
     } catch (err) {
-      setError(formatApiError(err, "Không thể dọn dự án nhàn rỗi."));
+      setError(formatApiError(err, "Unable to clean idle projects."));
     } finally {
       setBusy(false);
     }
@@ -267,9 +267,9 @@ export function ProjectsSheet({
     try {
       const next = await refreshEditors();
       onEditorsUpdated(next);
-      setNotice(`Đã quét ${next.editors.length} editor cài trên máy.`);
+      setNotice(`Found ${next.editors.length} installed editors.`);
     } catch (err) {
-      setError(formatApiError(err, "Không thể quét danh sách editor."));
+      setError(formatApiError(err, "Unable to scan editors."));
     } finally {
       setBusy(false);
     }
@@ -282,7 +282,7 @@ export function ProjectsSheet({
       const next = await setDefaultEditor(editorId);
       onEditorsUpdated(next);
     } catch (err) {
-      setError(formatApiError(err, "Không thể lưu editor mặc định."));
+      setError(formatApiError(err, "Unable to save default editor."));
     } finally {
       setBusy(false);
     }
@@ -293,7 +293,7 @@ export function ProjectsSheet({
     try {
       await openInEditor({ targetType: "project", workspacePath: proj.path });
     } catch (err) {
-      setError(formatApiError(err, "Không thể mở editor."));
+      setError(formatApiError(err, "Unable to open editor."));
     }
   };
 
@@ -302,7 +302,7 @@ export function ProjectsSheet({
     try {
       await openProjectFolder({ workspacePath: proj.path });
     } catch (err) {
-      setError(formatApiError(err, "Không thể mở thư mục."));
+      setError(formatApiError(err, "Unable to open folder."));
     }
   };
 
@@ -311,18 +311,18 @@ export function ProjectsSheet({
       className="sheet-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Quản lý dự án và editor"
+      aria-label="Manage projects and editors"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <div className="sheet-panel projects-sheet-panel">
         <div className="sheet-header">
-          <h2 className="sheet-title">Quản lý dự án</h2>
+          <h2 className="sheet-title">Projects</h2>
           <button
             type="button"
             className="icon-btn"
-            aria-label="Đóng"
+            aria-label="Close"
             onClick={onClose}
           >
             ×
@@ -333,9 +333,9 @@ export function ProjectsSheet({
           {(
             [
               ["import", "Import"],
-              ["create", "Tạo mới"],
+              ["create", "Create"],
               ["clone", "Clone Git"],
-              ["manage", "Quản lý"],
+              ["manage", "Manage"],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -369,10 +369,10 @@ export function ProjectsSheet({
                   disabled={browsing || !listing?.parent}
                   onClick={() => void loadDir(listing?.parent)}
                 >
-                  ↑ Lên
+                  ↑ Up
                 </button>
                 <span className="projects-path-text" title={listing?.path}>
-                  {listing?.path || "Đang tải..."}
+                  {listing?.path || "Loading..."}
                 </span>
                 <button
                   type="button"
@@ -382,7 +382,7 @@ export function ProjectsSheet({
                     if (listing?.path) void handleImport(listing.path);
                   }}
                 >
-                  Import thư mục này
+                  Import this folder
                 </button>
                 <button
                   type="button"
@@ -396,9 +396,9 @@ export function ProjectsSheet({
 
               <div className="projects-dir-list">
                 {browsing && !listing ? (
-                  <p className="muted-text">Đang duyệt thư mục...</p>
+                  <p className="muted-text">Browsing directory...</p>
                 ) : (listing?.entries.length ?? 0) === 0 ? (
-                  <p className="muted-text">Không có thư mục con nào.</p>
+                  <p className="muted-text">No subdirectories found.</p>
                 ) : (
                   listing?.entries.map((entry) => (
                     <div key={entry.path} className="projects-dir-row">
@@ -418,7 +418,7 @@ export function ProjectsSheet({
                         disabled={busy || entry.imported}
                         onClick={() => void handleImport(entry.path)}
                       >
-                        {entry.imported ? "Đã thêm" : "Import"}
+                        {entry.imported ? "Added" : "Import"}
                       </button>
                     </div>
                   ))
@@ -430,7 +430,7 @@ export function ProjectsSheet({
           {tab === "create" && (
             <div className="projects-section">
               <label className="field-label" htmlFor="pm-create-name">
-                Tên dự án
+                Project name
               </label>
               <input
                 id="pm-create-name"
@@ -441,7 +441,7 @@ export function ProjectsSheet({
                 onChange={(e) => setCreateName(e.target.value)}
               />
               <label className="field-label" htmlFor="pm-create-parent">
-                Thư mục cha
+                Parent directory
               </label>
               <input
                 id="pm-create-parent"
@@ -456,7 +456,7 @@ export function ProjectsSheet({
                   checked={createInitGit}
                   onChange={(e) => setCreateInitGit(e.target.checked)}
                 />
-                <span>Khởi tạo Git repository (`git init`)</span>
+                <span>Initialize Git repository (`git init`)</span>
               </label>
               <button
                 type="button"
@@ -464,7 +464,7 @@ export function ProjectsSheet({
                 disabled={busy || !createName.trim()}
                 onClick={() => void handleCreate()}
               >
-                {busy ? "Đang tạo..." : "Tạo dự án"}
+                {busy ? "Creating..." : "Create project"}
               </button>
             </div>
           )}
@@ -483,7 +483,7 @@ export function ProjectsSheet({
                 onChange={(e) => setCloneUrl(e.target.value)}
               />
               <label className="field-label" htmlFor="pm-clone-parent">
-                Thư mục cha
+                Parent directory
               </label>
               <input
                 id="pm-clone-parent"
@@ -493,20 +493,20 @@ export function ProjectsSheet({
                 onChange={(e) => setCloneParentDir(e.target.value)}
               />
               <label className="field-label" htmlFor="pm-clone-folder">
-                Tên thư mục (tùy chọn)
+                Folder name (optional)
               </label>
               <input
                 id="pm-clone-folder"
                 type="text"
                 className="text-input"
-                placeholder="Tự suy từ tên repo"
+                placeholder="Auto-inferred from repo name"
                 value={cloneFolderName}
                 onChange={(e) => setCloneFolderName(e.target.value)}
               />
               {gitAccounts.length > 0 && (
                 <>
                   <label className="field-label" htmlFor="pm-clone-account">
-                    Tài khoản Git đã lưu (tự dùng PAT trên máy chủ)
+                    Saved Git account (uses server-side PAT)
                   </label>
                   <select
                     id="pm-clone-account"
@@ -517,7 +517,7 @@ export function ProjectsSheet({
                       if (e.target.value) setCloneToken("");
                     }}
                   >
-                    <option value="">Không chọn (repo công khai hoặc nhập PAT bên dưới)</option>
+                    <option value="">None (public repo or enter PAT below)</option>
                     {gitAccounts.map((acc) => (
                       <option key={acc.id} value={acc.id}>
                         {acc.provider === "gitlab" ? "GitLab" : "GitHub"} ·{" "}
@@ -529,15 +529,15 @@ export function ProjectsSheet({
               )}
               <label className="field-label" htmlFor="pm-clone-token">
                 {cloneAccountId
-                  ? "Hoặc ghi đè bằng PAT dùng 1 lần (tùy chọn)"
-                  : "Access Token / PAT dùng 1 lần (không lưu đĩa)"}
+                  ? "Or override with a one-time PAT (optional)"
+                  : "One-time Access Token / PAT (not saved to disk)"}
               </label>
               <input
                 id="pm-clone-token"
                 type="password"
                 autoComplete="off"
                 className="text-input"
-                placeholder="ghp_... hoặc glpat-..."
+                placeholder="ghp_... or glpat-..."
                 value={cloneToken}
                 onChange={(e) => setCloneToken(e.target.value)}
               />
@@ -547,12 +547,12 @@ export function ProjectsSheet({
                 disabled={busy || !cloneUrl.trim()}
                 onClick={() => void handleClone()}
               >
-                {busy ? "Đang gửi..." : "Bắt đầu Clone"}
+                {busy ? "Starting..." : "Start clone"}
               </button>
 
               {cloneJobs.length > 0 && (
                 <div className="projects-clone-jobs">
-                  <div className="field-label">Trạng thái clone</div>
+                  <div className="field-label">Clone status</div>
                   {cloneJobs.map((job) => (
                     <div key={job.id} className="projects-clone-job-row">
                       <div className="projects-clone-job-meta">
@@ -566,10 +566,10 @@ export function ProjectsSheet({
                         className={`project-tag projects-clone-status--${job.status}`}
                       >
                         {job.status === "cloning"
-                          ? "Đang clone..."
+                          ? "Cloning..."
                           : job.status === "done"
-                            ? "Hoàn tất"
-                            : "Lỗi"}
+                            ? "Done"
+                            : "Error"}
                       </span>
                     </div>
                   ))}
@@ -582,7 +582,7 @@ export function ProjectsSheet({
             <div className="projects-section">
               <div className="projects-manage-block">
                 <label className="field-label" htmlFor="pm-default-ws">
-                  Thư mục workspace mặc định
+                  Default workspace directory
                 </label>
                 <div className="projects-inline-row">
                   <input
@@ -598,7 +598,7 @@ export function ProjectsSheet({
                     disabled={busy}
                     onClick={() => void handleSaveDefaultWs()}
                   >
-                    Lưu
+                    Save
                   </button>
                 </div>
               </div>
@@ -606,7 +606,7 @@ export function ProjectsSheet({
               {editors?.localSupported && (
                 <div className="projects-manage-block">
                   <label className="field-label" htmlFor="pm-default-editor">
-                    Editor mặc định (chỉ máy host)
+                    Default editor (host machine only)
                   </label>
                   <div className="projects-inline-row">
                     <select
@@ -619,7 +619,7 @@ export function ProjectsSheet({
                       }
                     >
                       {editors.editors.length === 0 ? (
-                        <option value="">Không tìm thấy editor</option>
+                        <option value="">No editor found</option>
                       ) : (
                         editors.editors.map((ed) => (
                           <option key={ed.id} value={ed.id}>
@@ -634,7 +634,7 @@ export function ProjectsSheet({
                       disabled={busy}
                       onClick={() => void handleRefreshEditors()}
                     >
-                      ↻ Quét
+                      ↻ Scan
                     </button>
                   </div>
                 </div>
@@ -642,7 +642,7 @@ export function ProjectsSheet({
 
               <div className="projects-manage-header">
                 <span className="field-label">
-                  Dự án ({projects.length})
+                  Projects ({projects.length})
                 </span>
                 <button
                   type="button"
@@ -650,13 +650,13 @@ export function ProjectsSheet({
                   disabled={busy}
                   onClick={() => void handleCleanIdle()}
                 >
-                  Dọn dự án nhàn rỗi
+                  Clean idle projects
                 </button>
               </div>
 
               <div className="projects-list">
                 {projects.length === 0 ? (
-                  <p className="muted-text">Chưa có dự án nào.</p>
+                  <p className="muted-text">No projects yet.</p>
                 ) : (
                   projects.map((proj) => {
                     const isRegistered =
@@ -666,7 +666,7 @@ export function ProjectsSheet({
                         <div className="projects-item-meta">
                           <strong>{proj.name}</strong>
                           <span className="muted-text" title={proj.path}>
-                            {proj.path || "Chưa có đường dẫn"}
+                            {proj.path || "No path"}
                           </span>
                         </div>
                         <div className="projects-item-actions">
@@ -695,7 +695,7 @@ export function ProjectsSheet({
                               disabled={busy}
                               onClick={() => void handleUnregister(proj)}
                             >
-                              Gỡ
+                              Remove
                             </button>
                           )}
                           <button
@@ -704,7 +704,7 @@ export function ProjectsSheet({
                             disabled={busy}
                             onClick={() => void handleHide(proj)}
                           >
-                            Ẩn
+                            Hide
                           </button>
                         </div>
                       </div>
@@ -716,7 +716,7 @@ export function ProjectsSheet({
               {hiddenProjects.length > 0 && (
                 <div className="projects-manage-block">
                   <div className="field-label">
-                    Dự án đã ẩn ({hiddenProjects.length})
+                    Hidden projects ({hiddenProjects.length})
                   </div>
                   <div className="projects-hidden-list">
                     {hiddenProjects.map((key) => (
@@ -728,7 +728,7 @@ export function ProjectsSheet({
                           disabled={busy}
                           onClick={() => void handleUnhide(key)}
                         >
-                          Hiện lại
+                          Unhide
                         </button>
                       </div>
                     ))}

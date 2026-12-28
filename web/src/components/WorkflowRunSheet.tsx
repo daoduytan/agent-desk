@@ -97,10 +97,10 @@ export function WorkflowRunSheet({
           targetNorm.length > 0 &&
           normalizePathForCompare(sess.workspacePath) === targetNorm;
         const hint = inWf
-          ? "đang trong workflow"
+          ? "in workflow"
           : sess.status === "running" || sess.status === "waiting_permission"
-            ? "đang chạy — sẽ đợi xong"
-            : "sẵn sàng";
+            ? "running — will wait"
+            : "ready";
         return { sess, inWf, wsMatch, hint };
       })
       .sort((a, b) => {
@@ -248,7 +248,7 @@ export function WorkflowRunSheet({
       inputDescription,
     });
     if (built.error || !built.input) {
-      setError(built.error ?? "Thông tin khởi chạy workflow chưa hợp lệ.");
+      setError(built.error ?? "Invalid workflow launch configuration.");
       return;
     }
 
@@ -259,7 +259,7 @@ export function WorkflowRunSheet({
       await onStarted(created);
       onClose();
     } catch (err) {
-      setError(formatApiError(err, "Không thể khởi chạy Workflow."));
+      setError(formatApiError(err, "Failed to start workflow."));
     } finally {
       setSubmitting(false);
     }
@@ -272,14 +272,14 @@ export function WorkflowRunSheet({
         if (e.target === e.currentTarget && !submitting) onClose();
       }}
     >
-      <div className="sheet sheet--tall" role="dialog" aria-label="Chạy Workflow">
+      <div className="sheet sheet--tall" role="dialog" aria-label="Run Workflow">
         <div className="sheet-handle" />
         <div className="sheet-header">
-          <h3 className="sheet-title">Chạy Workflow</h3>
+          <h3 className="sheet-title">Run Workflow</h3>
           <button
             type="button"
             className="icon-btn"
-            aria-label="Đóng"
+            aria-label="Close"
             disabled={submitting}
             onClick={onClose}
           >
@@ -294,7 +294,7 @@ export function WorkflowRunSheet({
             </div>
           )}
 
-          <div className="wf-mode-segmented" role="tablist" aria-label="Nguồn bước workflow">
+          <div className="wf-mode-segmented" role="tablist" aria-label="Workflow step source">
             <button
               type="button"
               role="tab"
@@ -310,7 +310,7 @@ export function WorkflowRunSheet({
                 }
               }}
             >
-              Từ Template ({templates.length})
+              From Template ({templates.length})
             </button>
             <button
               type="button"
@@ -322,19 +322,19 @@ export function WorkflowRunSheet({
               disabled={submitting}
               onClick={() => setMode("custom")}
             >
-              Tạo bước nhanh
+              Quick Steps
             </button>
           </div>
 
           {mode === "template" && (
             <div className="field-group">
               <label className="field-label" htmlFor="wf-run-tpl-select">
-                Chọn Template
+                Select Template
               </label>
               {templates.length === 0 ? (
                 <p className="setting-hint">
-                  Chưa có template nào — hãy chuyển sang "Tạo bước nhanh" hoặc
-                  tạo Template mới trước.
+                  No templates yet — switch to "Quick Steps" or create a
+                  template first.
                 </p>
               ) : (
                 <>
@@ -347,7 +347,7 @@ export function WorkflowRunSheet({
                   >
                     {templates.map((tpl) => (
                       <option key={tpl.id} value={tpl.id}>
-                        {tpl.name} ({tpl.steps.length} bước)
+                        {tpl.name} ({tpl.steps.length} {tpl.steps.length === 1 ? "step" : "steps"})
                       </option>
                     ))}
                   </select>
@@ -371,7 +371,7 @@ export function WorkflowRunSheet({
           )}
 
           <div className="field-group">
-            <span className="field-label">Dự án (Workspace) *</span>
+            <span className="field-label">Project (Workspace) *</span>
             {projectOptions.length > 0 && (
               <div className="chip-row">
                 {projectOptions.map((opt) => {
@@ -399,7 +399,7 @@ export function WorkflowRunSheet({
               type="text"
               className="text-input mono"
               placeholder="/Users/.../my-project"
-              aria-label="Đường dẫn Workspace"
+              aria-label="Workspace path"
               value={workspacePath}
               disabled={submitting}
               onKeyDown={handleTextKeyDown}
@@ -413,7 +413,7 @@ export function WorkflowRunSheet({
           <div className="field-group">
             <div className="action-section-head">
               <label className="field-label" htmlFor="wf-run-name">
-                Tên Run (tùy chọn)
+                Run Name (optional)
               </label>
               <span
                 className={`char-counter ${
@@ -427,7 +427,7 @@ export function WorkflowRunSheet({
               id="wf-run-name"
               type="text"
               className="text-input"
-              placeholder="Để trống sẽ tự đặt theo Template hoặc bước đầu..."
+              placeholder="Leave blank to auto-name from template or first step..."
               value={name}
               disabled={submitting}
               onCompositionStart={() => {
@@ -446,7 +446,7 @@ export function WorkflowRunSheet({
 
           <div className="field-group">
             <label className="field-label" htmlFor="wf-run-attach">
-              Gắn vào phiên hiện có (tùy chọn — tự đợi nếu phiên đang chạy)
+              Attach to existing session (optional — waits if running)
             </label>
             <select
               id="wf-run-attach"
@@ -455,7 +455,7 @@ export function WorkflowRunSheet({
               disabled={submitting}
               onChange={(e) => handleSelectAttach(e.target.value)}
             >
-              <option value="">Không gắn (chạy độc lập)</option>
+              <option value="">None (run standalone)</option>
               {attachableSessions.map(({ sess, inWf, hint }) => (
                 <option
                   key={sess.id}
@@ -470,13 +470,13 @@ export function WorkflowRunSheet({
 
           <div className="field-group">
             <label className="field-label" htmlFor="wf-run-session-title">
-              Tiêu đề phiên mới (tùy chọn)
+              New session title (optional)
             </label>
             <input
               id="wf-run-session-title"
               type="text"
               className="text-input"
-              placeholder="Tiêu đề gốc cho phiên được workflow tự mở..."
+              placeholder="Base title for sessions created by this workflow..."
               value={sessionTitle}
               disabled={submitting}
               onKeyDown={handleTextKeyDown}
@@ -489,19 +489,19 @@ export function WorkflowRunSheet({
           >
             <div className="action-section-head">
               <span className="field-label">
-                Biến đầu vào {"{{title}}"} &amp; {"{{description}}"}
+                Input variables {"{{title}}"} &amp; {"{{description}}"}
               </span>
               {usesVars && (
                 <span className="wf-pill wf-pill--running">
-                  Đang dùng trong prompt
+                  Used in prompt
                 </span>
               )}
             </div>
             <input
               type="text"
               className="text-input"
-              placeholder="{{title}} — Tiêu đề công việc (tùy chọn)"
-              aria-label="Giá trị biến title"
+              placeholder="{{title}} — Task title (optional)"
+              aria-label="Variable title value"
               value={inputTitle}
               disabled={submitting}
               onKeyDown={handleTextKeyDown}
@@ -510,8 +510,8 @@ export function WorkflowRunSheet({
             <textarea
               className="text-area"
               rows={2}
-              placeholder="{{description}} — Mô tả chi tiết yêu cầu (tùy chọn)"
-              aria-label="Giá trị biến description"
+              placeholder="{{description}} — Detailed description (optional)"
+              aria-label="Variable description value"
               value={inputDescription}
               disabled={submitting}
               onChange={(e) => setInputDescription(e.target.value)}
@@ -520,17 +520,17 @@ export function WorkflowRunSheet({
 
           <div className="setting-card">
             <div className="option-main">
-              <span className="option-name">Tự duyệt (Auto-Approve)</span>
+              <span className="option-name">Auto-Approve</span>
               <span className="option-desc">
-                Tự động duyệt quyền trong các bước của workflow này (không lưu
-                cứng vào phiên).
+                Automatically approve permissions in this workflow&apos;s steps
+                (not persisted on the session).
               </span>
             </div>
             <button
               type="button"
               role="switch"
               aria-checked={autoApprove}
-              aria-label="Tự duyệt cho workflow run"
+              aria-label="Auto-Approve for workflow run"
               className={`toggle-switch ${
                 autoApprove ? "toggle-switch--on" : ""
               }`}
@@ -566,14 +566,14 @@ export function WorkflowRunSheet({
               disabled={submitting}
               onClick={onClose}
             >
-              Hủy
+              Cancel
             </button>
             <button
               type="submit"
               className="btn btn--primary"
               disabled={submitting || nameTooLong}
             >
-              {submitting ? "Đang khởi chạy..." : "▶ Bắt đầu chạy"}
+              {submitting ? "Starting..." : "▶ Start Run"}
             </button>
           </div>
         </form>

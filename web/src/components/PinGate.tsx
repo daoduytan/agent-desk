@@ -31,11 +31,11 @@ export function PinGate({
       onAuthenticated();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
-        setError("Mã PIN không đúng. Vui lòng thử lại.");
+        setError("Incorrect PIN. Please try again.");
       } else if (err instanceof Error) {
         setError(err.message);
       } else {
-        setError("Không thể xác thực lúc này.");
+        setError("Unable to authenticate right now.");
       }
     } finally {
       setSubmitting(false);
@@ -50,7 +50,7 @@ export function PinGate({
           <div>
             <h1 className="pin-title">{appName}</h1>
             <p className="pin-subtitle">
-              v{appVersion} · Nhập mã PIN để truy cập
+              v{appVersion} · Enter PIN to access
             </p>
           </div>
         </div>
@@ -64,7 +64,7 @@ export function PinGate({
         <form className="pin-form" onSubmit={handleSubmit}>
           <div className="field-group">
             <label className="field-label" htmlFor="pin-input">
-              Mã PIN truy cập
+              Access PIN
             </label>
             <input
               id="pin-input"
@@ -73,7 +73,7 @@ export function PinGate({
               inputMode="text"
               autoComplete="current-password"
               autoFocus
-              placeholder="Nhập PIN..."
+              placeholder="Enter PIN..."
               value={pin}
               onChange={(e) => setPin(e.target.value)}
               disabled={submitting}
@@ -85,7 +85,7 @@ export function PinGate({
             className="btn btn--primary"
             disabled={submitting || pin.trim().length === 0}
           >
-            {submitting ? "Đang kiểm tra..." : "Mở khóa"}
+            {submitting ? "Verifying..." : "Unlock"}
           </button>
         </form>
       </div>

@@ -115,10 +115,10 @@ const STATUS_FILTER_OPTIONS: ReadonlyArray<{
   value: FeatureStatusFilter;
   label: string;
 }> = [
-  { value: "all", label: "Tất cả" },
-  { value: "active", label: "Đang chạy" },
-  { value: "draft", label: "Nháp" },
-  { value: "done", label: "Hoàn thành" },
+  { value: "all", label: "All" },
+  { value: "active", label: "Running" },
+  { value: "draft", label: "Draft" },
+  { value: "done", label: "Done" },
 ];
 
 function isFeatureRunBusy(feature: FeatureView): boolean {
@@ -387,7 +387,7 @@ export function FeaturesView({
       void onRefresh();
     } catch (err) {
       setError(
-        formatApiError(err, "Không thể cập nhật Orchestrator Policy.")
+        formatApiError(err, "Failed to update Orchestrator Policy.")
       );
     } finally {
       setBusy(false);
@@ -408,7 +408,7 @@ export function FeaturesView({
     } catch (err) {
       setAggDiff(null);
       setAggDiffError(
-        formatApiError(err, "Không thể tải diff tổng hợp của Feature.")
+        formatApiError(err, "Failed to load aggregate feature diff.")
       );
     } finally {
       setAggDiffLoading(false);
@@ -430,14 +430,14 @@ export function FeaturesView({
       const result = await mergeFeatureBranch(feature.id);
       setDetail(result.feature);
       onFeatureUpserted?.(result.feature);
-      setMergeMessage("Đã merge nhánh feature vào base branch thành công.");
+      setMergeMessage("Merged feature branch into base branch.");
       void onRefresh();
     } catch (err) {
       if (err instanceof FeatureMergeConflictError && err.conflict) {
         setMergeConflict(err.conflict);
         setMergeError(err.message);
       } else {
-        setMergeError(formatApiError(err, "Không thể merge nhánh feature."));
+        setMergeError(formatApiError(err, "Failed to merge feature branch."));
       }
     } finally {
       setBusy(false);
@@ -448,7 +448,7 @@ export function FeaturesView({
     if (busy) return;
     const trimmed = templateName.trim();
     if (!trimmed) {
-      setError("Tên template không được để trống.");
+      setError("Template name cannot be empty.");
       return;
     }
     setBusy(true);
@@ -458,10 +458,10 @@ export function FeaturesView({
       const saved = await exportFeatureTemplate(feature.id, trimmed);
       setShowExportTemplateInput(false);
       setTemplateName("");
-      setTemplateSavedMessage(`Đã lưu template "${saved.name}".`);
+      setTemplateSavedMessage(`Saved template "${saved.name}".`);
       void onRefresh();
     } catch (err) {
-      setError(formatApiError(err, "Không thể lưu template."));
+      setError(formatApiError(err, "Failed to save template."));
     } finally {
       setBusy(false);
     }
@@ -553,8 +553,8 @@ export function FeaturesView({
       const msg = formatApiError(
         err,
         taskEditor.mode === "add"
-          ? "Không thể thêm task mới."
-          : "Không thể cập nhật task."
+          ? "Failed to add task."
+          : "Failed to update task."
       );
       setTaskEditor((prev) =>
         prev ? { ...prev, validationError: msg } : prev
@@ -591,7 +591,7 @@ export function FeaturesView({
       setConfirmModal(null);
       void onRefresh();
     } catch (err) {
-      setError(formatApiError(err, "Thao tác thất bại."));
+      setError(formatApiError(err, "Action failed."));
       setConfirmModal(null);
     } finally {
       setBusy(false);
@@ -606,7 +606,7 @@ export function FeaturesView({
       <>
         {currentAgent && !hasCurrent && (
           <option value={currentAgent}>
-            {agentDisplayName(currentAgent)} (đang tắt)
+            {agentDisplayName(currentAgent)} (disabled)
           </option>
         )}
         {enabledAgents.map((opt) => (
@@ -644,18 +644,18 @@ export function FeaturesView({
           role="dialog"
           aria-modal="true"
           aria-label={
-            taskEditor.mode === "add" ? "Thêm task mới" : "Chỉnh sửa task"
+            taskEditor.mode === "add" ? "Add Task" : "Edit Task"
           }
         >
           <div className="sheet-handle" />
           <div className="sheet-header">
             <h3 className="sheet-title">
-              {taskEditor.mode === "add" ? "Thêm task mới" : "Chỉnh sửa task"}
+              {taskEditor.mode === "add" ? "Add Task" : "Edit Task"}
             </h3>
             <button
               type="button"
               className="icon-btn"
-              aria-label="Đóng"
+              aria-label="Close"
               disabled={busy}
               onClick={() => setTaskEditor(null)}
             >
@@ -683,7 +683,7 @@ export function FeaturesView({
             <div className="field-group">
               <div className="feat-field-head">
                 <label className="field-label" htmlFor="feat-task-title">
-                  Tiêu đề task *
+                  Task title *
                 </label>
                 <span
                   className={`feat-char-counter ${
@@ -697,7 +697,7 @@ export function FeaturesView({
                 id="feat-task-title"
                 type="text"
                 className="text-input"
-                placeholder="Ví dụ: Thiết kế schema SQLite cho thông báo..."
+                placeholder="e.g. Design SQLite schema for notifications..."
                 value={taskEditor.title}
                 disabled={busy}
                 onChange={(e) =>
@@ -712,13 +712,13 @@ export function FeaturesView({
 
             <div className="field-group">
               <label className="field-label" htmlFor="feat-task-desc">
-                Mô tả chi tiết
+                Description
               </label>
               <textarea
                 id="feat-task-desc"
                 className="text-area"
                 rows={3}
-                placeholder="Hướng dẫn triển khai, tệp liên quan hoặc ràng buộc..."
+                placeholder="Implementation notes, relevant files, or constraints..."
                 value={taskEditor.description}
                 disabled={busy}
                 onChange={(e) =>
@@ -737,13 +737,13 @@ export function FeaturesView({
 
             <div className="field-group">
               <label className="field-label" htmlFor="feat-task-criteria">
-                Tiêu chí hoàn thành (mỗi dòng một tiêu chí)
+                Acceptance criteria (one per line)
               </label>
               <textarea
                 id="feat-task-criteria"
                 className="text-area"
                 rows={3}
-                placeholder={"API trả về 200 kèm JSON hợp lệ\nUnit test đi qua"}
+                placeholder={"API returns 200 with valid JSON\nUnit tests pass"}
                 value={taskEditor.acceptanceCriteriaText}
                 disabled={busy}
                 onChange={(e) =>
@@ -759,7 +759,7 @@ export function FeaturesView({
             <div className="feat-form-grid">
               <div className="field-group">
                 <label className="field-label" htmlFor="feat-task-agent">
-                  Agent riêng (tùy chọn)
+                  Override Agent (optional)
                 </label>
                 <select
                   id="feat-task-agent"
@@ -781,7 +781,7 @@ export function FeaturesView({
                   }
                 >
                   <option value="">
-                    Theo Feature ({agentDisplayName(selectedFeature.defaultAgent)})
+                    Use Feature default ({agentDisplayName(selectedFeature.defaultAgent)})
                   </option>
                   {renderAgentOptions(taskEditor.agentType || null)}
                 </select>
@@ -789,7 +789,7 @@ export function FeaturesView({
 
               <div className="field-group">
                 <label className="field-label" htmlFor="feat-task-model">
-                  Model riêng (tùy chọn)
+                  Override Model (optional)
                 </label>
                 <select
                   id="feat-task-model"
@@ -804,8 +804,8 @@ export function FeaturesView({
                 >
                   <option value="">
                     {selectedFeature.defaultModel
-                      ? `Theo Feature (${selectedFeature.defaultModel})`
-                      : "Mặc định hệ thống"}
+                      ? `Use Feature default (${selectedFeature.defaultModel})`
+                      : "System default"}
                   </option>
                   {taskEditor.model &&
                     !modelOptions.some((m) => m.id === taskEditor.model) && (
@@ -827,7 +827,7 @@ export function FeaturesView({
                 disabled={busy}
                 onClick={() => setTaskEditor(null)}
               >
-                Hủy
+                Cancel
               </button>
               <button
                 type="submit"
@@ -835,10 +835,10 @@ export function FeaturesView({
                 disabled={busy || titleTooLong}
               >
                 {busy
-                  ? "Đang lưu..."
+                  ? "Saving..."
                   : taskEditor.mode === "add"
-                    ? "Thêm task"
-                    : "Lưu thay đổi"}
+                    ? "Add Task"
+                    : "Save Changes"}
               </button>
             </div>
           </form>
@@ -902,7 +902,7 @@ export function FeaturesView({
       if (busy || feature.advanceMode === mode) return;
       void runMutation(
         () => updateFeature(feature.id, { advanceMode: mode }),
-        "Không thể cập nhật chế độ chạy."
+        "Failed to update advance mode."
       );
     };
 
@@ -912,7 +912,7 @@ export function FeaturesView({
     ) => {
       void runMutation(
         () => updateFeatureTask(feature.id, taskId, { status }),
-        "Không thể cập nhật trạng thái task."
+        "Failed to update task status."
       );
     };
 
@@ -921,7 +921,7 @@ export function FeaturesView({
       if (!nextIds) return;
       void runMutation(
         () => reorderFeatureTasks(feature.id, nextIds),
-        "Không thể sắp xếp lại thứ tự task."
+        "Failed to reorder tasks."
       );
     };
 
@@ -969,8 +969,8 @@ export function FeaturesView({
               className="feat-meta-badge"
               title={
                 taskAgent
-                  ? `Agent riêng: ${agentDisplayName(taskAgent)}`
-                  : `Agent mặc định: ${agentDisplayName(effectiveTaskAgent)}`
+                  ? `Override agent: ${agentDisplayName(taskAgent)}`
+                  : `Default agent: ${agentDisplayName(effectiveTaskAgent)}`
               }
             >
               {agentDisplayName(effectiveTaskAgent)}
@@ -989,8 +989,8 @@ export function FeaturesView({
                   className="feat-meta-badge mono"
                   title={
                     target
-                      ? `Phụ thuộc #${target.idx + 1}: ${target.title}`
-                      : `Phụ thuộc: ${depId}`
+                      ? `Depends on #${target.idx + 1}: ${target.title}`
+                      : `Depends on: ${depId}`
                   }
                   style={{
                     color: "var(--accent-cyan-ink)",
@@ -1014,7 +1014,7 @@ export function FeaturesView({
                 aria-expanded={isExpanded}
                 onClick={() => toggleTaskExpanded(task.id)}
               >
-                {isExpanded ? "Ẩn chi tiết ▾" : "Chi tiết ▸"}
+                {isExpanded ? "Hide details ▾" : "Details ▸"}
               </button>
             )}
           </div>
@@ -1026,7 +1026,7 @@ export function FeaturesView({
               )}
               {(task.acceptanceCriteria?.length ?? 0) > 0 && (
                 <div className="feat-task-criteria">
-                  <span className="field-label">Tiêu chí hoàn thành</span>
+                  <span className="field-label">Acceptance criteria</span>
                   <ul>
                     {task.acceptanceCriteria!.map((criterion, ci) => (
                       <li key={`${task.id}-ac-${ci}`}>{criterion}</li>
@@ -1036,7 +1036,7 @@ export function FeaturesView({
               )}
               {task.outputSummary?.trim() && (
                 <div className="feat-task-output">
-                  <span className="field-label">Tóm tắt kết quả</span>
+                  <span className="field-label">Output summary</span>
                   <pre className="feat-code-box">{task.outputSummary}</pre>
                 </div>
               )}
@@ -1058,7 +1058,7 @@ export function FeaturesView({
               <button
                 type="button"
                 className="btn btn--sm feat-touch-btn"
-                aria-label={`Di chuyển task ${idx + 1} lên`}
+                aria-label={`Move task ${idx + 1} up`}
                 disabled={busy || idx === 0}
                 onClick={() => handleReorder(task.id, "up")}
               >
@@ -1067,7 +1067,7 @@ export function FeaturesView({
               <button
                 type="button"
                 className="btn btn--sm feat-touch-btn"
-                aria-label={`Di chuyển task ${idx + 1} xuống`}
+                aria-label={`Move task ${idx + 1} down`}
                 disabled={busy || idx === orderedTasks.length - 1}
                 onClick={() => handleReorder(task.id, "down")}
               >
@@ -1079,7 +1079,7 @@ export function FeaturesView({
                 disabled={busy}
                 onClick={() => openEditTaskEditor(task)}
               >
-                Sửa
+                Edit
               </button>
               <button
                 type="button"
@@ -1093,7 +1093,7 @@ export function FeaturesView({
                   })
                 }
               >
-                Xóa
+                Delete
               </button>
             </div>
           ) : (
@@ -1101,11 +1101,11 @@ export function FeaturesView({
               {isCheckpointTask && (
                 <div
                   className="feat-checkpoint-card"
-                  aria-label="Xác nhận kết quả task"
+                  aria-label="Confirm task result"
                 >
                   <div className="feat-checkpoint-head">
                     <span className="feat-pill feat-pill--waiting_confirm">
-                      Chờ xác nhận checkpoint
+                      Awaiting checkpoint approval
                     </span>
                   </div>
 
@@ -1114,13 +1114,13 @@ export function FeaturesView({
                       className="field-label"
                       htmlFor={`feat-cp-note-${task.id}`}
                     >
-                      Ghi chú duyệt / hướng dẫn chạy lại (tùy chọn)
+                      Approval note / retry instructions (optional)
                     </label>
                     <textarea
                       id={`feat-cp-note-${task.id}`}
                       className="text-area"
                       rows={2}
-                      placeholder="Nhập phản hồi hoặc điều chỉnh cho agent..."
+                      placeholder="Enter feedback or adjustments for the agent..."
                       value={checkpointNote}
                       disabled={busy}
                       onChange={(e) => setCheckpointNote(e.target.value)}
@@ -1139,12 +1139,12 @@ export function FeaturesView({
                               action: "continue",
                               note: checkpointNote.trim() || undefined,
                             }),
-                          "Không thể xác nhận tiếp tục.",
+                          "Failed to confirm and continue.",
                           () => setCheckpointNote("")
                         )
                       }
                     >
-                      Xác nhận &amp; Tiếp tục
+                      Confirm &amp; Continue
                     </button>
                     <button
                       type="button"
@@ -1158,12 +1158,12 @@ export function FeaturesView({
                               retrySessionMode: "reuse",
                               note: checkpointNote.trim() || undefined,
                             }),
-                          "Không thể chạy lại task trên cùng phiên.",
+                          "Failed to retry task in same session.",
                           () => setCheckpointNote("")
                         )
                       }
                     >
-                      Chạy lại (cùng phiên)
+                      Retry (same session)
                     </button>
                     <button
                       type="button"
@@ -1177,12 +1177,12 @@ export function FeaturesView({
                               retrySessionMode: "new",
                               note: checkpointNote.trim() || undefined,
                             }),
-                          "Không thể chạy lại task với phiên mới.",
+                          "Failed to retry task in new session.",
                           () => setCheckpointNote("")
                         )
                       }
                     >
-                      Chạy lại (phiên mới)
+                      Retry (new session)
                     </button>
                     <button
                       type="button"
@@ -1196,7 +1196,7 @@ export function FeaturesView({
                         })
                       }
                     >
-                      Hủy lượt chạy
+                      Cancel run
                     </button>
                   </div>
                 </div>
@@ -1210,7 +1210,7 @@ export function FeaturesView({
                     disabled={busy || isRunBusy}
                     onClick={() => handleUpdateTaskStatus(task.id, "done")}
                   >
-                    Đánh dấu xong
+                    Mark done
                   </button>
                   <button
                     type="button"
@@ -1219,11 +1219,11 @@ export function FeaturesView({
                     onClick={() =>
                       void runMutation(
                         () => runFeatureTask(feature.id, task.id),
-                        "Không thể chạy lại task."
+                        "Failed to rerun task."
                       )
                     }
                   >
-                    Chạy lại task
+                    Rerun task
                   </button>
                   {task.latestSessionId?.trim() && (
                     <button
@@ -1231,7 +1231,7 @@ export function FeaturesView({
                       className="btn btn--sm feat-touch-btn"
                       onClick={() => onOpenSession(task.latestSessionId!)}
                     >
-                      Mở Chat
+                      Open Chat
                     </button>
                   )}
                 </div>
@@ -1249,11 +1249,11 @@ export function FeaturesView({
                         onClick={() =>
                           void runMutation(
                             () => runFeatureTask(feature.id, task.id),
-                            "Không thể chạy task."
+                            "Failed to run task."
                           )
                         }
                       >
-                        Chạy
+                        Run
                       </button>
                     )}
 
@@ -1263,7 +1263,7 @@ export function FeaturesView({
                       className="btn btn--sm feat-touch-btn"
                       onClick={() => onOpenSession(task.latestSessionId!)}
                     >
-                      Mở Chat
+                      Open Chat
                     </button>
                   )}
 
@@ -1317,7 +1317,7 @@ export function FeaturesView({
                         disabled={busy || isCheckpointTask}
                         onClick={() => openEditTaskEditor(task)}
                       >
-                        Sửa
+                        Edit
                       </button>
                       <button
                         type="button"
@@ -1331,7 +1331,7 @@ export function FeaturesView({
                           })
                         }
                       >
-                        Xóa
+                        Delete
                       </button>
                     </>
                   )}
@@ -1357,7 +1357,7 @@ export function FeaturesView({
               padding: "11px 14px",
             }}
           >
-            <strong style={{ fontSize: 13 }}>Cảnh báo workspace chưa sạch</strong>
+            <strong style={{ fontSize: 13 }}>Dirty workspace warning</strong>
             <span style={{ fontSize: 12.5, lineHeight: 1.4 }}>
               {dirtyWarning}
             </span>
@@ -1367,7 +1367,7 @@ export function FeaturesView({
         {latestSupervisorEvent && (
           <section
             className="feat-card"
-            aria-label="Sự kiện Supervisor"
+            aria-label="Supervisor Events"
             style={{
               background: "var(--accent-primary-surface)",
               borderColor: "var(--accent-primary-border)",
@@ -1378,7 +1378,7 @@ export function FeaturesView({
               <div className="feat-meta-row">
                 <span className="feat-pill feat-pill--running">Supervisor</span>
                 <span className="feat-count-badge">
-                  {supervisorEvents.length} sự kiện
+                  {supervisorEvents.length} {supervisorEvents.length === 1 ? "event" : "events"}
                 </span>
                 <span className="feat-meta-badge">
                   {supervisorEventKindLabel(latestSupervisorEvent.kind)}
@@ -1390,7 +1390,7 @@ export function FeaturesView({
                 aria-expanded={supervisorExpanded}
                 onClick={() => setSupervisorExpanded((prev) => !prev)}
               >
-                {supervisorExpanded ? "Thu gọn ▾" : "Xem tất cả ▸"}
+                {supervisorExpanded ? "Collapse ▾" : "View all ▸"}
               </button>
             </div>
 
@@ -1503,7 +1503,7 @@ export function FeaturesView({
               {feature.progress.percent}%
             </span>
             {feature.autoApprove && (
-              <span className="feat-pill feat-pill--done">Tự duyệt: Bật</span>
+              <span className="feat-pill feat-pill--done">Auto-Approve: On</span>
             )}
             {featureBranch && (
               <span className="feat-meta-badge mono">
@@ -1519,7 +1519,7 @@ export function FeaturesView({
             aria-valuenow={feature.progress.percent}
             aria-valuemin={0}
             aria-valuemax={100}
-            aria-label="Tiến độ Feature"
+            aria-label="Feature progress"
           >
             <div
               className="feat-progress-fill"
@@ -1538,11 +1538,11 @@ export function FeaturesView({
                 onClick={() =>
                   void runMutation(
                     () => confirmFeature(feature.id),
-                    "Không thể xác nhận kế hoạch Feature."
+                    "Failed to confirm feature plan."
                   )
                 }
               >
-                Xác nhận kế hoạch
+                Confirm Plan
               </button>
             )}
 
@@ -1554,7 +1554,7 @@ export function FeaturesView({
                 aria-expanded={showPlanNoteInput}
                 onClick={() => setShowPlanNoteInput((prev) => !prev)}
               >
-                Phân tích lại
+                Re-plan
               </button>
             )}
 
@@ -1569,11 +1569,11 @@ export function FeaturesView({
                       runFeature(feature.id, {
                         advanceMode: feature.advanceMode,
                       }),
-                    "Không thể bắt đầu chạy Feature."
+                    "Failed to start feature run."
                   )
                 }
               >
-                Chạy Feature
+                Run Feature
               </button>
             )}
 
@@ -1585,11 +1585,11 @@ export function FeaturesView({
                 onClick={() =>
                   void runMutation(
                     () => pauseFeature(feature.id),
-                    "Không thể tạm dừng Feature."
+                    "Failed to pause feature."
                   )
                 }
               >
-                Tạm dừng
+                Pause
               </button>
             )}
 
@@ -1601,11 +1601,11 @@ export function FeaturesView({
                 onClick={() =>
                   void runMutation(
                     () => resumeFeature(feature.id),
-                    "Không thể tiếp tục Feature."
+                    "Failed to resume feature."
                   )
                 }
               >
-                Tiếp tục
+                Resume
               </button>
             )}
 
@@ -1622,7 +1622,7 @@ export function FeaturesView({
                   })
                 }
               >
-                Hủy
+                Cancel
               </button>
             )}
 
@@ -1635,7 +1635,7 @@ export function FeaturesView({
                   setConfirmModal({ kind: "delete_feature", feature })
                 }
               >
-                Xóa
+                Delete
               </button>
             )}
           </div>
@@ -1643,13 +1643,13 @@ export function FeaturesView({
           {canReplan && showPlanNoteInput && (
             <div className="feat-inline-panel">
               <label className="field-label" htmlFor={`feat-plan-note-${feature.id}`}>
-                Ghi chú hướng dẫn phân tích lại (tùy chọn)
+                Re-plan instructions (optional)
               </label>
               <textarea
                 id={`feat-plan-note-${feature.id}`}
                 className="text-area"
                 rows={2}
-                placeholder="Ví dụ: Chia nhỏ task backend và tách riêng unit test..."
+                placeholder="e.g. Split backend task and separate unit tests..."
                 value={planNote}
                 disabled={busy}
                 onChange={(e) => setPlanNote(e.target.value)}
@@ -1664,7 +1664,7 @@ export function FeaturesView({
                     setPlanNote("");
                   }}
                 >
-                  Đóng
+                  Close
                 </button>
                 <button
                   type="button"
@@ -1679,7 +1679,7 @@ export function FeaturesView({
                             ? { note: planNote.trim() }
                             : undefined
                         ),
-                      "Không thể khởi chạy phân tích AI lại.",
+                      "Failed to restart AI planning.",
                       () => {
                         setShowPlanNoteInput(false);
                         setPlanNote("");
@@ -1687,20 +1687,20 @@ export function FeaturesView({
                     )
                   }
                 >
-                  Gửi phân tích lại
+                  Send Re-plan
                 </button>
               </div>
             </div>
           )}
         </section>
 
-        <section className="feat-card feat-settings-card" aria-label="Thiết lập Feature">
+        <section className="feat-card feat-settings-card" aria-label="Feature Settings">
           <div className="feat-settings-row">
-            <span className="field-label">Chế độ:</span>
+            <span className="field-label">Mode:</span>
             <div
               className="feat-segmented feat-segmented--compact"
               role="radiogroup"
-              aria-label="Chế độ chuyển task của Feature"
+              aria-label="Feature task advance mode"
             >
               <button
                 type="button"
@@ -1714,7 +1714,7 @@ export function FeaturesView({
                 disabled={busy}
                 onClick={() => handleAdvanceModeChange("auto")}
               >
-                Tự động
+                Auto
               </button>
               <button
                 type="button"
@@ -1728,7 +1728,7 @@ export function FeaturesView({
                 disabled={busy}
                 onClick={() => handleAdvanceModeChange("confirm")}
               >
-                Xác nhận từng task
+                Confirm each task
               </button>
             </div>
           </div>
@@ -1736,7 +1736,7 @@ export function FeaturesView({
           <div className="feat-form-grid">
             <div className="field-group">
               <label className="field-label" htmlFor="feat-detail-agent">
-                Agent mặc định
+                Default Agent
               </label>
               <select
                 id="feat-detail-agent"
@@ -1750,7 +1750,7 @@ export function FeaturesView({
                         defaultAgent: e.target.value as AgentType,
                         defaultModel: "",
                       }),
-                    "Không thể cập nhật agent mặc định."
+                    "Failed to update default agent."
                   )
                 }
               >
@@ -1760,7 +1760,7 @@ export function FeaturesView({
 
             <div className="field-group">
               <label className="field-label" htmlFor="feat-detail-model">
-                Model mặc định
+                Default Model
               </label>
               <select
                 id="feat-detail-model"
@@ -1773,14 +1773,14 @@ export function FeaturesView({
                       updateFeature(feature.id, {
                         defaultModel: e.target.value,
                       }),
-                    "Không thể cập nhật model mặc định."
+                    "Failed to update default model."
                   )
                 }
               >
                 <option value="">
                   {defaultModelId && feature.defaultAgent === "antigravity"
-                    ? `Mặc định (${defaultModelId})`
-                    : "Mặc định hệ thống"}
+                    ? `Default (${defaultModelId})`
+                    : "System default"}
                 </option>
                 {feature.defaultModel &&
                   !featureModels.some((m) => m.id === feature.defaultModel) && (
@@ -1801,14 +1801,14 @@ export function FeaturesView({
             <div className="option-main">
               <span className="option-name">Auto-Approve</span>
               <span className="option-desc">
-                Tự động duyệt quyền trong các lượt chạy Feature này
+                Automatically approve permissions for runs in this feature
               </span>
             </div>
             <button
               type="button"
               role="switch"
               aria-checked={feature.autoApprove}
-              aria-label="Auto-Approve cho Feature"
+              aria-label="Auto-Approve for Feature"
               className={`toggle-switch ${
                 feature.autoApprove ? "toggle-switch--on" : ""
               }`}
@@ -1819,7 +1819,7 @@ export function FeaturesView({
                     updateFeature(feature.id, {
                       autoApprove: !feature.autoApprove,
                     }),
-                  "Không thể cập nhật Auto-Approve."
+                  "Failed to update Auto-Approve."
                 )
               }
             >
@@ -1835,17 +1835,17 @@ export function FeaturesView({
           <div className="feat-card-head" style={{ alignItems: "center" }}>
             <h3 className="feat-section-title">Orchestrator Policy</h3>
             <span className="feat-meta-text">
-              Max {policy.maxConcurrency} song song
+              Max {policy.maxConcurrency} parallel
             </span>
           </div>
 
           <div className="field-group">
-            <span className="field-label">Mức độ tự chủ</span>
+            <span className="field-label">Autonomy Level</span>
             <div
               className="feat-segmented"
               style={{ gridTemplateColumns: "repeat(3, minmax(0, 1fr))" }}
               role="radiogroup"
-              aria-label="Mức độ tự chủ Orchestrator"
+              aria-label="Orchestrator autonomy level"
             >
               {AUTONOMY_LEVEL_OPTIONS.map((opt) => (
                 <button
@@ -1879,7 +1879,7 @@ export function FeaturesView({
           <div className="feat-form-grid">
             <div className="field-group">
               <label className="field-label" htmlFor="feat-policy-failure">
-                Chiến lược lỗi
+                Failure policy
               </label>
               <select
                 id="feat-policy-failure"
@@ -1894,15 +1894,15 @@ export function FeaturesView({
                 }
               >
                 <option value="continue_independent">
-                  Tiếp tục nhánh độc lập
+                  Continue independent branches
                 </option>
-                <option value="fail_fast">Dừng ngay khi lỗi</option>
+                <option value="fail_fast">Fail fast</option>
               </select>
             </div>
 
             <div className="field-group">
               <label className="field-label" htmlFor="feat-policy-concurrency">
-                Số task song song tối đa
+                Max parallel tasks
               </label>
               <select
                 id="feat-policy-concurrency"
@@ -1929,14 +1929,14 @@ export function FeaturesView({
             <div className="option-main">
               <span className="option-name">AI Review</span>
               <span className="option-desc">
-                Tự chạy bước AI review sau khi hoàn tất các wave
+                Automatically run AI review after waves complete
               </span>
             </div>
             <button
               type="button"
               role="switch"
               aria-checked={policy.enableAiReview}
-              aria-label="Bật AI Review sau thực thi"
+              aria-label="Enable AI Review after execution"
               className={`toggle-switch ${
                 policy.enableAiReview ? "toggle-switch--on" : ""
               }`}
@@ -1956,7 +1956,7 @@ export function FeaturesView({
         {(evaluationReport || featureBranch || orderedTasks.length > 0) && (
           <section
             className="feat-card"
-            aria-label="Kết quả đánh giá và Merge"
+            aria-label="Evaluation result and Merge"
             style={{ gap: 10 }}
           >
             <div className="feat-card-head" style={{ alignItems: "center" }}>
@@ -1973,8 +1973,8 @@ export function FeaturesView({
               <pre className="feat-code-box">{evaluationReport}</pre>
             ) : (
               <p className="feat-muted-hint" style={{ fontSize: 12.5 }}>
-                Chưa có báo cáo đánh giá. Có thể lưu thành template hoặc merge
-                nhánh khi sẵn sàng.
+                No evaluation report yet. You can save as a template or merge
+                the branch when ready.
               </p>
             )}
 
@@ -2029,15 +2029,15 @@ export function FeaturesView({
                     <div className="feat-meta-row">
                       <span className="feat-pill feat-pill--task-failed">
                         {mergeConflict.isMinor
-                          ? "Xung đột nhỏ"
-                          : "Cần xử lý thủ công"}
+                          ? "Minor conflict"
+                          : "Manual resolution required"}
                       </span>
                       {mergeConflict.hasBinary && (
-                        <span className="feat-meta-badge">Có file nhị phân</span>
+                        <span className="feat-meta-badge">Binary file(s)</span>
                       )}
                       {mergeConflict.hasDeleteModify && (
                         <span className="feat-meta-badge">
-                          Có xung đột delete/modify
+                          Delete/modify conflict
                         </span>
                       )}
                     </div>
@@ -2060,7 +2060,7 @@ export function FeaturesView({
                   aria-expanded={aggDiffOpen}
                   onClick={() => void handleToggleAggregateDiff(feature)}
                 >
-                  {aggDiffOpen ? "Ẩn Diff tổng hợp" : "Xem Diff tổng hợp"}
+                  {aggDiffOpen ? "Hide aggregate diff" : "View aggregate diff"}
                 </button>
               )}
               {featureBranch && (
@@ -2089,14 +2089,14 @@ export function FeaturesView({
                   });
                 }}
               >
-                Lưu Template
+                Save Template
               </button>
             </div>
             {aggDiffOpen && (
               <div className="feat-eval-report">
                 {aggDiffLoading && (
                   <p className="feat-muted-text">
-                    Đang tải unified diff giữa base branch và feature branch...
+                    Loading unified diff between base branch and feature branch...
                   </p>
                 )}
                 {!aggDiffLoading && aggDiffError && (
@@ -2120,7 +2120,7 @@ export function FeaturesView({
                     >
                       {aggDiff.diff.trim()
                         ? aggDiff.diff
-                        : "Không có thay đổi khác biệt giữa hai nhánh."}
+                        : "No differences between the two branches."}
                     </pre>
                   </>
                 )}
@@ -2133,13 +2133,13 @@ export function FeaturesView({
                   className="field-label"
                   htmlFor={`feat-tpl-name-${feature.id}`}
                 >
-                  Tên template workflow
+                  Workflow template name
                 </label>
                 <input
                   id={`feat-tpl-name-${feature.id}`}
                   type="text"
                   className="text-input"
-                  placeholder="Ví dụ: Quy trình refactor DAG..."
+                  placeholder="e.g. DAG refactor workflow..."
                   value={templateName}
                   disabled={busy}
                   onChange={(e) => setTemplateName(e.target.value)}
@@ -2154,7 +2154,7 @@ export function FeaturesView({
                       setTemplateName("");
                     }}
                   >
-                    Đóng
+                    Close
                   </button>
                   <button
                     type="button"
@@ -2162,7 +2162,7 @@ export function FeaturesView({
                     disabled={busy || !templateName.trim()}
                     onClick={() => void handleExportTemplate(feature)}
                   >
-                    Xác nhận lưu
+                    Confirm Save
                   </button>
                 </div>
               </div>
@@ -2172,14 +2172,14 @@ export function FeaturesView({
 
         <section className="feat-card feat-req-card">
           <div className="feat-card-head">
-            <h3 className="feat-section-title">Yêu cầu gốc</h3>
+            <h3 className="feat-section-title">Original Requirement</h3>
             <button
               type="button"
               className="inline-link-btn feat-link-touch"
               aria-expanded={reqExpanded}
               onClick={() => setReqExpanded((prev) => !prev)}
             >
-              {reqExpanded ? "Thu gọn" : "Xem đầy đủ"}
+              {reqExpanded ? "Collapse" : "Show full"}
             </button>
           </div>
 
@@ -2197,7 +2197,7 @@ export function FeaturesView({
               style={{ margin: 0 }}
               role="alert"
             >
-              <span>Lỗi phân tích: {feature.planError}</span>
+              <span>Planning error: {feature.planError}</span>
             </div>
           )}
 
@@ -2208,19 +2208,19 @@ export function FeaturesView({
                 className="btn btn--sm feat-touch-btn"
                 onClick={() => onOpenSession(feature.planningSessionId!)}
               >
-                Mở phiên phân tích →
+                Open planning session →
               </button>
             </div>
           )}
         </section>
 
-        <section className="feat-tasks-section" aria-label="Danh sách Task">
+        <section className="feat-tasks-section" aria-label="Tasks">
           <div
             className="feat-tasks-header"
             style={{ flexWrap: "wrap", rowGap: 8 }}
           >
             <div className="feat-tasks-heading">
-              <h3 className="feat-section-title">Danh sách Task</h3>
+              <h3 className="feat-section-title">Tasks</h3>
               <span className="feat-count-badge">{orderedTasks.length}</span>
             </div>
             <div className="feat-controls-row">
@@ -2229,7 +2229,7 @@ export function FeaturesView({
                   className="feat-segmented feat-segmented--compact"
                   style={{ flex: "0 0 auto", minWidth: 118 }}
                   role="radiogroup"
-                  aria-label="Chế độ hiển thị task"
+                  aria-label="Task display mode"
                 >
                   <button
                     type="button"
@@ -2267,18 +2267,18 @@ export function FeaturesView({
                 disabled={busy || isPlanning}
                 onClick={openAddTaskEditor}
               >
-                + Thêm task
+                + Add Task
               </button>
             </div>
           </div>
 
           {orderedTasks.length === 0 ? (
             <div className="empty-state feat-empty-compact">
-              <p className="empty-state-title">Chưa có task nào</p>
+              <p className="empty-state-title">No tasks yet</p>
               <p className="empty-state-desc">
                 {isPlanning
-                  ? "AI đang phân tích yêu cầu và tạo danh sách task..."
-                  : "Bấm \"+ Thêm task\" hoặc \"Phân tích lại\" để xây dựng kế hoạch."}
+                  ? "AI is analyzing the requirement and generating tasks..."
+                  : "Tap \"+ Add Task\" or \"Re-plan\" to build a plan."}
               </p>
             </div>
           ) : taskViewMode === "wave" ? (
@@ -2319,17 +2319,17 @@ export function FeaturesView({
                           {waveIndices.length} task
                         </span>
                         {isParallelWave && !isParallelRunning && (
-                          <span className="feat-meta-badge">Song song</span>
+                          <span className="feat-meta-badge">Parallel</span>
                         )}
                       </div>
                       {isParallelRunning ? (
                         <span className="feat-pill feat-pill--running">
-                          Đang chạy song song ({waveDoingCount})
+                          Running in parallel ({waveDoingCount})
                         </span>
                       ) : (
                         waveDoingCount === 1 && (
                           <span className="feat-pill feat-pill--running">
-                            Đang chạy
+                            Running
                           </span>
                         )
                       )}
@@ -2364,8 +2364,8 @@ export function FeaturesView({
             className="icon-btn"
             aria-label={
               selectedFeatureId !== null
-                ? "Quay lại danh sách Features"
-                : "Quay lại danh sách phiên"
+                ? "Back to Features"
+                : "Back to sessions"
             }
             onClick={() =>
               selectedFeatureId !== null
@@ -2390,7 +2390,7 @@ export function FeaturesView({
               {badgeCounts.waitingConfirmCount > 0 && (
                 <>
                   <span>·</span>
-                  <span>{badgeCounts.waitingConfirmCount} chờ xác nhận</span>
+                  <span>{badgeCounts.waitingConfirmCount} awaiting approval</span>
                 </>
               )}
             </span>
@@ -2402,12 +2402,12 @@ export function FeaturesView({
               className="btn btn--primary btn--sm feat-touch-btn feat-create-btn"
               onClick={() => setCreateSheetOpen(true)}
             >
-              + Tạo mới
+              + New
             </button>
             <button
               type="button"
               className="icon-btn feat-refresh-btn"
-              aria-label="Làm mới Features"
+              aria-label="Refresh Features"
               disabled={loading || busy}
               onClick={() => void onRefresh()}
             >
@@ -2436,7 +2436,7 @@ export function FeaturesView({
                 disabled={loading || busy}
                 onClick={() => void onRefresh()}
               >
-                Thử lại
+                Retry
               </button>
             </div>
           </div>
@@ -2444,7 +2444,7 @@ export function FeaturesView({
             <button
               type="button"
               className="banner-dismiss"
-              aria-label="Đóng thông báo lỗi tải dữ liệu"
+              aria-label="Dismiss load error"
               onClick={onDismissLoadError}
             >
               ×
@@ -2459,7 +2459,7 @@ export function FeaturesView({
           <button
             type="button"
             className="banner-dismiss"
-            aria-label="Đóng thông báo lỗi"
+            aria-label="Dismiss error"
             onClick={() => setError(null)}
           >
             ×
@@ -2470,12 +2470,12 @@ export function FeaturesView({
       {selectedFeatureId === null && (
         <div className="inbox-controls feat-filters">
           <select
-            aria-label="Lọc theo dự án"
+            aria-label="Filter by project"
             className="select-input feat-project-select"
             value={projectFilter}
             onChange={(e) => setProjectFilter(e.target.value)}
           >
-            <option value="">Tất cả dự án</option>
+            <option value="">All projects</option>
             {projects.map((proj) => (
               <option key={proj.id || proj.path} value={proj.path}>
                 {proj.name || proj.path}
@@ -2486,7 +2486,7 @@ export function FeaturesView({
           <div
             className="chip-row feat-status-chips"
             role="group"
-            aria-label="Lọc theo trạng thái Feature"
+            aria-label="Filter by feature status"
           >
             {STATUS_FILTER_OPTIONS.map((opt) => (
               <button
@@ -2510,11 +2510,11 @@ export function FeaturesView({
             renderDetailView(selectedFeature)
           ) : loading ? (
             <div className="empty-state">
-              <p className="empty-state-title">Đang tải Feature...</p>
+              <p className="empty-state-title">Loading Feature...</p>
             </div>
           ) : loadError ? (
             <div className="empty-state">
-              <p className="empty-state-title">Không thể tải Feature.</p>
+              <p className="empty-state-title">Failed to load Feature.</p>
               <p className="empty-state-desc">{loadError}</p>
               <div className="feat-controls-row" style={{ justifyContent: "center" }}>
                 <button
@@ -2523,30 +2523,30 @@ export function FeaturesView({
                   disabled={loading || busy}
                   onClick={() => void onRefresh()}
                 >
-                  Thử lại
+                  Retry
                 </button>
                 <button
                   type="button"
                   className="btn btn--sm feat-touch-btn"
                   onClick={() => onSelectFeature(null)}
                 >
-                  ← Danh sách Feature
+                  ← Features list
                 </button>
               </div>
             </div>
           ) : (
             <div className="empty-state">
-              <p className="empty-state-title">Không tìm thấy Feature này.</p>
+              <p className="empty-state-title">Feature not found.</p>
               <p className="empty-state-desc">
-                Feature này có thể đã bị xóa hoặc liên kết thông báo không còn
-                hợp lệ.
+                This feature may have been deleted or the notification link is
+                no longer valid.
               </p>
               <button
                 type="button"
                 className="btn btn--sm feat-touch-btn"
                 onClick={() => onSelectFeature(null)}
               >
-                ← Quay lại danh sách Features
+                ← Back to Features
               </button>
             </div>
           )
@@ -2555,7 +2555,7 @@ export function FeaturesView({
             {banners.length > 0 && (
               <section
                 className="feat-banners"
-                aria-label="Các Feature đang hoạt động"
+                aria-label="Active Features"
               >
                 {banners.map((banner) => (
                   <article
@@ -2610,7 +2610,7 @@ export function FeaturesView({
                           className="btn btn--primary btn--sm feat-touch-btn"
                           onClick={() => onSelectFeature(banner.featureId)}
                         >
-                          Xác nhận
+                          Confirm
                         </button>
                       )}
                       {banner.latestSessionId && (
@@ -2619,7 +2619,7 @@ export function FeaturesView({
                           className="btn btn--sm feat-touch-btn"
                           onClick={() => onOpenSession(banner.latestSessionId!)}
                         >
-                          Mở Chat
+                          Open Chat
                         </button>
                       )}
                       {banner.canPause && (
@@ -2630,11 +2630,11 @@ export function FeaturesView({
                           onClick={() =>
                             void runMutation(
                               () => pauseFeature(banner.featureId),
-                              "Không thể tạm dừng Feature."
+                              "Failed to pause feature."
                             )
                           }
                         >
-                          Tạm dừng
+                          Pause
                         </button>
                       )}
                       {banner.canResume && (
@@ -2645,11 +2645,11 @@ export function FeaturesView({
                           onClick={() =>
                             void runMutation(
                               () => resumeFeature(banner.featureId),
-                              "Không thể tiếp tục Feature."
+                              "Failed to resume feature."
                             )
                           }
                         >
-                          Tiếp tục
+                          Resume
                         </button>
                       )}
                     </div>
@@ -2662,20 +2662,20 @@ export function FeaturesView({
               <div className="empty-state">
                 <p className="empty-state-title">
                   {features.length === 0
-                    ? "Chưa có Feature nào"
-                    : "Không có Feature phù hợp bộ lọc"}
+                    ? "No features yet"
+                    : "No features match the current filter"}
                 </p>
                 <p className="empty-state-desc">
                   {features.length === 0
-                    ? "Tạo Feature để AI tự phân tích yêu cầu thành danh sách task và chạy tự động."
-                    : "Thử đổi dự án hoặc bộ lọc trạng thái khác."}
+                    ? "Create a feature so AI can break your requirement into tasks and run them automatically."
+                    : "Try switching the project or status filter."}
                 </p>
                 <button
                   type="button"
                   className="btn btn--primary btn--sm feat-touch-btn"
                   onClick={() => setCreateSheetOpen(true)}
                 >
-                  + Tạo Feature đầu tiên
+                  + Create First Feature
                 </button>
               </div>
             ) : (
@@ -2730,7 +2730,7 @@ export function FeaturesView({
 
                     {showCurrentTask && (
                       <div className="feat-card-subtitle">
-                        Hiện tại: {feature.progress.currentTaskTitle}
+                        Current: {feature.progress.currentTaskTitle}
                       </div>
                     )}
                   </button>
@@ -2776,25 +2776,25 @@ export function FeaturesView({
             aria-modal="true"
             aria-label={
               confirmModal.kind === "cancel_run"
-                ? "Xác nhận hủy lượt chạy Feature"
+                ? "Confirm cancel feature run"
                 : confirmModal.kind === "delete_feature"
-                  ? "Xác nhận xóa Feature"
-                  : "Xác nhận xóa Task"
+                  ? "Confirm delete feature"
+                  : "Confirm delete task"
             }
           >
             <div className="sheet-handle" />
             <div className="sheet-header">
               <h3 className="sheet-title">
                 {confirmModal.kind === "cancel_run"
-                  ? "Hủy lượt chạy Feature?"
+                  ? "Cancel Feature Run?"
                   : confirmModal.kind === "delete_feature"
-                    ? "Xóa Feature?"
-                    : "Xóa Task?"}
+                    ? "Delete Feature?"
+                    : "Delete Task?"}
               </h3>
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Đóng"
+                aria-label="Close"
                 disabled={busy}
                 onClick={() => setConfirmModal(null)}
               >
@@ -2806,24 +2806,25 @@ export function FeaturesView({
               {confirmModal.kind === "cancel_run" ? (
                 <>
                   <p className="feat-muted-hint">
-                    Lượt chạy hiện tại của{" "}
-                    <strong>"{confirmModal.feature.title}"</strong> sẽ bị dừng.
+                    The current run of{" "}
+                    <strong>"{confirmModal.feature.title}"</strong> will be
+                    stopped.
                   </p>
                   <div className="setting-card">
                     <div className="option-main">
                       <span className="option-name">
-                        Dừng phiên agent đang chạy
+                        Stop active agent session
                       </span>
                       <span className="option-desc">
-                        Gửi lệnh dừng tới phiên hiện tại nếu agent vẫn đang xử
-                        lý.
+                        Send a stop command to the current session if the agent
+                        is still running.
                       </span>
                     </div>
                     <button
                       type="button"
                       role="switch"
                       aria-checked={confirmModal.stopActiveSession}
-                      aria-label="Dừng phiên agent đang chạy"
+                      aria-label="Stop active agent session"
                       className={`toggle-switch ${
                         confirmModal.stopActiveSession
                           ? "toggle-switch--on"
@@ -2847,14 +2848,14 @@ export function FeaturesView({
                 </>
               ) : confirmModal.kind === "delete_feature" ? (
                 <p className="feat-muted-hint">
-                  Xác nhận xóa Feature{" "}
-                  <strong>"{confirmModal.feature.title}"</strong>? Các phiên
-                  chat liên kết vẫn được giữ lại.
+                  Delete feature{" "}
+                  <strong>"{confirmModal.feature.title}"</strong>? Linked chat
+                  sessions will be kept.
                 </p>
               ) : (
                 <p className="feat-muted-hint">
-                  Xác nhận xóa task <strong>"{confirmModal.task.title}"</strong>{" "}
-                  khỏi Feature này?
+                  Delete task <strong>"{confirmModal.task.title}"</strong> from
+                  this feature?
                 </p>
               )}
 
@@ -2865,7 +2866,7 @@ export function FeaturesView({
                   disabled={busy}
                   onClick={() => setConfirmModal(null)}
                 >
-                  Quay lại
+                  Back
                 </button>
                 <button
                   type="button"
@@ -2874,10 +2875,10 @@ export function FeaturesView({
                   onClick={() => void handleConfirmModalSubmit()}
                 >
                   {busy
-                    ? "Đang xử lý..."
+                    ? "Processing..."
                     : confirmModal.kind === "cancel_run"
-                      ? "Xác nhận hủy"
-                      : "Xác nhận xóa"}
+                      ? "Cancel Run"
+                      : "Delete"}
                 </button>
               </div>
             </div>

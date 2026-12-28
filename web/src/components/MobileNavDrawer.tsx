@@ -107,7 +107,7 @@ export function MobileNavDrawer({
       <aside
         id="mobile-nav-drawer"
         className={`mobile-nav-drawer${open ? " is-open" : ""}`}
-        aria-label="Menu điều hướng"
+        aria-label="Navigation menu"
         aria-hidden={!open}
       >
         <div className="mobile-drawer-head">
@@ -124,8 +124,8 @@ export function MobileNavDrawer({
             <button
               type="button"
               className="drawer-icon-btn"
-              aria-label="Cài đặt"
-              title="Cài đặt"
+              aria-label="Settings"
+              title="Settings"
               onClick={() => handleAction(onOpenSettings)}
             >
               <SettingsIcon size={17} />
@@ -133,8 +133,8 @@ export function MobileNavDrawer({
             <button
               type="button"
               className="drawer-icon-btn"
-              aria-label="Đóng menu"
-              title="Đóng menu"
+              aria-label="Close menu"
+              title="Close menu"
               onClick={onClose}
             >
               <CloseIcon size={18} />
@@ -149,12 +149,12 @@ export function MobileNavDrawer({
             onClick={() => handleAction(onOpenNewSession)}
           >
             <PlusIcon size={17} />
-            <span>Tạo phiên mới</span>
+            <span>New session</span>
           </button>
         </div>
 
         <div className="mobile-drawer-scroll">
-          <nav className="mobile-drawer-nav" aria-label="Điều hướng chính">
+          <nav className="mobile-drawer-nav" aria-label="Main navigation">
             <button
               type="button"
               className={`drawer-nav-row${
@@ -164,7 +164,7 @@ export function MobileNavDrawer({
             >
               <span className="drawer-nav-main">
                 <MessageSquareIcon size={17} />
-                <span>Tất cả phiên</span>
+                <span>All sessions</span>
               </span>
               <span className="drawer-nav-count tabular">{totalSessions}</span>
             </button>
@@ -232,7 +232,7 @@ export function MobileNavDrawer({
             >
               <span className="drawer-nav-main">
                 <FolderIcon size={17} />
-                <span>Quản lý dự án</span>
+                <span>Projects</span>
               </span>
               {activeCloneCount > 0 && (
                 <span className="drawer-nav-badge">{activeCloneCount}</span>
@@ -257,15 +257,15 @@ export function MobileNavDrawer({
           </nav>
 
           {projectItems.length > 0 && (
-            <section className="mobile-drawer-section" aria-label="Dự án">
+            <section className="mobile-drawer-section" aria-label="Projects">
               <div className="mobile-drawer-section-head">
-                <span>Dự án</span>
+                <span>Projects</span>
                 <button
                   type="button"
                   className="mobile-drawer-section-action"
                   onClick={() => handleAction(onOpenProjects)}
                 >
-                  Quản lý
+                  Manage
                 </button>
               </div>
               <div className="mobile-drawer-projects">
@@ -314,8 +314,8 @@ export function MobileNavDrawer({
           <button
             type="button"
             className="drawer-refresh-btn"
-            aria-label="Làm mới danh sách"
-            title="Làm mới"
+            aria-label="Refresh list"
+            title="Refresh"
             disabled={loading}
             onClick={() => {
               onRefresh();
@@ -325,7 +325,7 @@ export function MobileNavDrawer({
               size={15}
               className={loading ? "spin-icon" : undefined}
             />
-            <span>Làm mới</span>
+            <span>Refresh</span>
           </button>
         </footer>
       </aside>

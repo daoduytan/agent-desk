@@ -27,7 +27,7 @@ export function SlashSkillPicker({
     <div
       className="file-mention-picker"
       role="listbox"
-      aria-label="Chọn skill"
+      aria-label="Select skill"
       data-testid="slash-skill-picker"
     >
       <div className="file-mention-picker-head">
@@ -40,7 +40,7 @@ export function SlashSkillPicker({
       </div>
       <div className="file-mention-picker-list">
         {loading && skills.length === 0 && (
-          <div className="file-mention-picker-status">Đang tải danh sách skill…</div>
+          <div className="file-mention-picker-status">Loading skills…</div>
         )}
         {error && (
           <div className="file-mention-picker-status file-mention-picker-error">
@@ -48,7 +48,7 @@ export function SlashSkillPicker({
           </div>
         )}
         {showEmpty && (
-          <div className="file-mention-picker-status">Không tìm thấy skill phù hợp.</div>
+          <div className="file-mention-picker-status">No matching skills found.</div>
         )}
         {skills.map((skill, index) => {
           const selected = index === selectedIndex;

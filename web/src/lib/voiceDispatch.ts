@@ -5,7 +5,7 @@ import type { VoiceSettings } from "./voiceSettings.ts";
 import type { PendingPermissionInfo } from "../types.ts";
 
 export const MULTI_PERMISSION_VOICE_HINT =
-  "Đang có nhiều yêu cầu chờ duyệt — vui lòng chạm trực tiếp để tránh duyệt nhầm.";
+  "Multiple requests are awaiting approval — please tap directly to avoid approving the wrong one.";
 
 export function appendTranscriptToPrompt(current: string, transcript: string): string {
   const spoken = transcript.trim();
@@ -58,7 +58,7 @@ export function dispatchVoiceTranscript({
     if (onDictatePrompt) {
       onDictatePrompt(cleaned, voiceSettings.autoSend);
     } else {
-      runtime.setStatusHint("Bật Lệnh thoại trong Cài đặt Voice để duyệt bằng giọng nói.");
+      runtime.setStatusHint("Enable Voice Commands in Voice Settings to approve by voice.");
     }
     return;
   }
@@ -169,7 +169,7 @@ export function dispatchVoiceTranscript({
       const stepAns = draft?.answers?.[stepIndex];
 
       if (!isStepAnswered(stepAns)) {
-        runtime.setStatusHint("Vui lòng chọn phương án hoặc nói câu trả lời trước khi gửi.");
+        runtime.setStatusHint("Please select an option or speak an answer before sending.");
         return;
       }
 
@@ -187,7 +187,7 @@ export function dispatchVoiceTranscript({
       if (onDictatePrompt) {
         onDictatePrompt(cmd.text, voiceSettings.autoSend);
       } else {
-        runtime.setStatusHint("Hãy nói duyệt, bỏ qua, hoặc chạm nút trực tiếp trên màn hình.");
+        runtime.setStatusHint("Say approve, skip, or tap the button directly on screen.");
       }
       return;
   }

@@ -1486,7 +1486,7 @@ fn build_new_pr_push_alert(repo: &WatchedRepo, pr: &PullRequestSummary) -> GitFo
         GitProvider::Gitlab => "!",
     };
     let title = format!(
-        "{kind_label} mới {num_prefix}{} · {}",
+        "New {kind_label} {num_prefix}{} · {}",
         pr.number, repo.full_name
     );
     let body = if pr.author.trim().is_empty() {

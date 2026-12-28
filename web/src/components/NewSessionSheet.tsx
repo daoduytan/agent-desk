@@ -342,15 +342,15 @@ export function NewSessionSheet({
     const trimmedPrompt = prompt.trim();
     const readyAttachments = att.readyAttachments;
     if (!ws) {
-      setLocalError("Vui lòng chọn dự án hoặc nhập đường dẫn workspace.");
+      setLocalError("Please select a project or enter a workspace path.");
       return;
     }
     if (!trimmedPrompt && readyAttachments.length === 0) {
-      setLocalError("Vui lòng nhập yêu cầu ban đầu hoặc đính kèm tệp.");
+      setLocalError("Please enter an initial prompt or attach a file.");
       return;
     }
     if (attItems.some((item) => item.status !== "ready")) {
-      setLocalError("Vui lòng đợi tải lên xong hoặc xóa các tệp bị lỗi.");
+      setLocalError("Please wait for uploads to finish or remove failed files.");
       return;
     }
     if (!agentSupportsImages && hasImageAttachment(readyAttachments)) {
@@ -404,7 +404,7 @@ export function NewSessionSheet({
     } catch (err) {
       setSubmitting(false);
       onMarkSubmitting(false);
-      setLocalError(formatApiError(err, "Không thể tạo phiên mới."));
+      setLocalError(formatApiError(err, "Failed to create session."));
     }
   };
 
@@ -420,21 +420,21 @@ export function NewSessionSheet({
         role="dialog"
         aria-label={
           isSubSession
-            ? "Tạo phiên con mới"
-            : `Tạo phiên ${agentName} mới`
+            ? "New sub-session"
+            : `New ${agentName} session`
         }
       >
         <div className="sheet-handle" />
         <div className="sheet-header">
           <h3 className="sheet-title">
             {isSubSession
-              ? "Tạo phiên con mới"
-              : `Tạo phiên ${agentName} mới`}
+              ? "New sub-session"
+              : `New ${agentName} session`}
           </h3>
           <button
             type="button"
             className="icon-btn"
-            aria-label="Đóng"
+            aria-label="Close"
             disabled={submitting}
             onClick={onClose}
           >
@@ -452,7 +452,7 @@ export function NewSessionSheet({
           {isSubSession && (
             <div className="banner banner--info" style={{ margin: 0 }}>
               <span>
-                ↳ Phiên con của <strong>{parentTitle}</strong>
+                ↳ Sub-session of <strong>{parentTitle}</strong>
               </span>
             </div>
           )}
@@ -460,7 +460,7 @@ export function NewSessionSheet({
           {!isSubSession && (
             <div className="field-group">
               <span className="field-label">Agent</span>
-              <div className="chip-row" role="radiogroup" aria-label="Chọn agent">
+              <div className="chip-row" role="radiogroup" aria-label="Select agent">
                 {(
                   [
                     ["antigravity", "Antigravity"],
@@ -495,7 +495,7 @@ export function NewSessionSheet({
               </div>
               {isClineAgent && (
                 <span className="detail-header-hint">
-                  Cline chỉ nhận tệp văn bản, không nhận ảnh.
+                  Cline only supports text files, not images.
                 </span>
               )}
             </div>
@@ -503,7 +503,7 @@ export function NewSessionSheet({
 
           {!isSubSession && projects.length > 0 && (
             <div className="field-group">
-              <span className="field-label">Chọn nhanh dự án</span>
+              <span className="field-label">Quick project select</span>
               <div className="chip-row">
                 {projects.map((proj) => (
                   <button
@@ -527,7 +527,7 @@ export function NewSessionSheet({
 
           <div className="field-group">
             <label className="field-label" htmlFor="new-ws-path">
-              Đường dẫn Workspace trên Mac
+              Workspace path on Mac
             </label>
             <input
               id="new-ws-path"
@@ -550,7 +550,7 @@ export function NewSessionSheet({
             />
             {isSubSession && (
               <span className="detail-header-hint">
-                Workspace được khóa theo phiên cha.
+                Workspace is locked to the parent session.
               </span>
             )}
           </div>
@@ -558,7 +558,7 @@ export function NewSessionSheet({
           {!isSubSession && projectGroups.length > 0 && (
             <div className="field-group">
               <label className="field-label" htmlFor="new-group-select">
-                Nhóm (tùy chọn)
+                Group (optional)
               </label>
               <select
                 id="new-group-select"
@@ -567,7 +567,7 @@ export function NewSessionSheet({
                 onChange={(e) => setGroupId(e.target.value)}
                 disabled={submitting}
               >
-                <option value="">Không thuộc nhóm</option>
+                <option value="">No group</option>
                 {projectGroups.map((grp) => (
                   <option key={grp.id} value={grp.id}>
                     {grp.name}
@@ -596,7 +596,7 @@ export function NewSessionSheet({
                   disabled={submitting || refreshingModels}
                   onClick={() => void onRefreshModels()}
                 >
-                  {refreshingModels ? "Đang tải..." : "Làm mới"}
+                  {refreshingModels ? "Loading..." : "Refresh"}
                 </button>
               )}
             </div>
@@ -608,7 +608,7 @@ export function NewSessionSheet({
               disabled={submitting}
             >
               <option value="">
-                Mặc định
+                Default
                 {agentDefaultModelId ? ` (${agentDefaultModelId})` : ""}
               </option>
               {agentModels.map((m) => (
@@ -625,7 +625,7 @@ export function NewSessionSheet({
             onDrop={handlePromptDrop}
           >
             <label className="field-label" htmlFor="new-prompt">
-              Prompt ban đầu
+              Initial prompt
             </label>
             <AttachmentStrip
               items={attItems}
@@ -667,12 +667,12 @@ export function NewSessionSheet({
                 disabled={submitting}
                 title={
                   !agentSupportsImages
-                    ? "Đính kèm tệp văn bản (Cline không nhận ảnh)"
-                    : "Đính kèm ảnh hoặc tệp"
+                    ? "Attach text files (Cline does not support images)"
+                    : "Attach images or files"
                 }
                 onClick={() => fileInputRef.current?.click()}
               >
-                <span>{!agentSupportsImages ? "📎 Tệp" : "📎 Ảnh/Tệp"}</span>
+                <span>{!agentSupportsImages ? "📎 File" : "📎 Image/File"}</span>
               </button>
               <button
                 type="button"
@@ -680,8 +680,8 @@ export function NewSessionSheet({
                 disabled={submitting || workspacePath.trim().length === 0}
                 title={
                   workspacePath.trim().length === 0
-                    ? "Chọn workspace trước để dùng @ mention tệp"
-                    : "Chèn tham chiếu tệp workspace (@)"
+                    ? "Select a workspace first to @ mention files"
+                    : "Insert workspace file reference (@)"
                 }
                 onClick={insertAtTrigger}
               >
@@ -703,7 +703,7 @@ export function NewSessionSheet({
                     }
                   }}
                 >
-                  <span>{voice.listening ? "⏹ Dừng nói" : "🎤 Nói yêu cầu"}</span>
+                  <span>{voice.listening ? "⏹ Stop" : "🎤 Dictate"}</span>
                 </button>
               )}
               <input
@@ -734,7 +734,7 @@ export function NewSessionSheet({
               return (
                 <div className="ext-composer-pill ext-composer-pill--subagent">
                   <span>
-                    Chuyển tới <strong>@{match.subagent.handle}</strong> ·{" "}
+                    Route to <strong>@{match.subagent.handle}</strong> ·{" "}
                     {match.subagent.name}
                     {match.subagent.permissionMode === "read_only" && (
                       <span className="ext-badge ext-badge--ro">Read-only</span>
@@ -745,7 +745,7 @@ export function NewSessionSheet({
                     className="ext-chip-action"
                     onClick={() => setDismissedSubagentPrompt(prompt)}
                   >
-                    Gửi dạng text thường
+                    Send as plain text
                   </button>
                 </div>
               );
@@ -755,7 +755,7 @@ export function NewSessionSheet({
               ref={promptRef}
               className="text-area"
               rows={4}
-              placeholder={`Mô tả công việc bạn muốn ${agentName} thực hiện...`}
+              placeholder={`Describe what you want ${agentName} to do...`}
               value={prompt}
               onChange={(e) => {
                 const next = e.target.value;
@@ -782,10 +782,10 @@ export function NewSessionSheet({
             }
           >
             {submitting
-              ? "Đang khởi tạo phiên..."
+              ? "Starting session..."
               : isSubSession
-                ? "Bắt đầu phiên con"
-                : "Bắt đầu phiên"}
+                ? "Start sub-session"
+                : "Start session"}
           </button>
         </form>
       </div>

@@ -971,7 +971,7 @@ async fn test_push(
 
     let payload = PushPayload {
         title: "Agent Desk".to_string(),
-        body: "Thông báo đẩy hoạt động bình thường!".to_string(),
+        body: "Push notifications are working!".to_string(),
         tag: "agent-desk-test".to_string(),
         url: "/#/".to_string(),
         kind: "test".to_string(),
@@ -2457,7 +2457,7 @@ async fn create_session(
         return Err(ApiError::with_code(
             StatusCode::BAD_REQUEST,
             CLINE_IMAGE_UNSUPPORTED_CODE,
-            "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.",
+            "Cline only supports text files, not images.",
         ));
     }
 
@@ -2516,7 +2516,7 @@ async fn create_session(
         return Err(ApiError::with_code(
             StatusCode::BAD_REQUEST,
             CLINE_IMAGE_UNSUPPORTED_CODE,
-            "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.",
+            "Cline only supports text files, not images.",
         ));
     }
 
@@ -3537,7 +3537,7 @@ async fn send_session_prompt(
         return Err(ApiError::with_code(
             StatusCode::BAD_REQUEST,
             CLINE_IMAGE_UNSUPPORTED_CODE,
-            "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.",
+            "Cline only supports text files, not images.",
         ));
     }
 
@@ -3571,7 +3571,7 @@ async fn send_session_prompt(
         return Err(ApiError::with_code(
             StatusCode::BAD_REQUEST,
             CLINE_IMAGE_UNSUPPORTED_CODE,
-            "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.",
+            "Cline only supports text files, not images.",
         ));
     }
 

@@ -619,7 +619,7 @@ fn unsupported_agent_error(context: &str, agent: &AgentType) -> AutomationError 
     invalid_input(
         "unsupported_agent",
         format!(
-            "Chặng 4D-1 hiện chỉ hỗ trợ agent Antigravity ({context} chọn {})",
+            "Stage 4D-1 currently only supports Antigravity agents ({context} selected {})",
             agent.display_name()
         ),
     )

@@ -190,7 +190,7 @@ impl AgentDeskView {
         {
             self.state
                 .voice
-                .set_status_hint(Some(format!("Không thể lưu cài đặt Voice: {err}")));
+                .set_status_hint(Some(format!("Failed to save Voice settings: {err}")));
         }
         cx.notify();
     }
@@ -285,7 +285,7 @@ impl AgentDeskView {
         let Some(text) = self.state.voice.last_announcement.clone() else {
             self.state
                 .voice
-                .set_status_hint(Some("Chưa có thông báo Voice nào để đọc lại.".to_string()));
+                .set_status_hint(Some("No Voice notification to replay yet.".to_string()));
             cx.notify();
             return;
         };
@@ -1249,7 +1249,7 @@ impl AgentDeskView {
         filtered_voices.truncate(14);
 
         let mut voice_chips = div().flex().flex_wrap().gap(px(4.0)).child(
-            voice_pill_button("voice-uri-default", "Mặc định", s.voice_uri.is_empty(), p).on_click(
+            voice_pill_button("voice-uri-default", "Default", s.voice_uri.is_empty(), p).on_click(
                 cx.listener(|this, _event, _window, cx| {
                     this.handle_update_voice_settings(
                         VoiceSettingsPatch {
@@ -1288,17 +1288,17 @@ impl AgentDeskView {
             .gap(px(12.0))
             .child(voice_section_label("CHUNG", p))
             .child(voice_setting_row(
-                "Chế độ Voice",
-                "Bật để đọc thông báo agent và hiện nút Đọc trên tin nhắn assistant.",
+                "Voice Mode",
+                "Enable to speak agent notifications and show a Read button on assistant messages.",
                 div().child(
-                    voice_pill_button("voice-modal-enabled", if s.enabled { "Đang bật" } else { "Đang tắt" }, s.enabled, p)
+                    voice_pill_button("voice-modal-enabled", if s.enabled { "On" } else { "Off" }, s.enabled, p)
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.handle_toggle_voice_enabled(cx);
                     })),
                 ), p))
             .child(voice_setting_row(
-                "Ngôn ngữ lời đọc",
-                "Chọn tiếng Việt (vi-VN) hoặc tiếng Anh (en-US) cho macOS say.",
+                "Speech Language",
+                "Choose Vietnamese (vi-VN) or English (en-US) for macOS say.",
                 div()
                     .flex()
                     .gap(px(4.0))
@@ -1328,12 +1328,12 @@ impl AgentDeskView {
                             );
                         })),
                     ), p))
-            .child(voice_section_label("ĐỌC VĂN BẢN (TTS — macOS say)", p))
+            .child(voice_section_label("TEXT-TO-SPEECH (TTS — macOS say)", p))
             .child(voice_setting_row(
-                "Tự động đọc thông báo",
-                "Đọc khi phiên xong, lỗi, cần duyệt lệnh hoặc có câu hỏi mới.",
+                "Auto-speak Notifications",
+                "Speak when a session finishes, errors, needs approval, or asks a question.",
                 div().child(
-                    voice_pill_button("voice-auto-speak", if s.auto_speak { "Bật" } else { "Tắt" }, s.auto_speak, p)
+                    voice_pill_button("voice-auto-speak", if s.auto_speak { "On" } else { "Off" }, s.auto_speak, p)
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         let next = !this.state.voice.settings.auto_speak;
                         this.handle_update_voice_settings(
@@ -1346,13 +1346,13 @@ impl AgentDeskView {
                     })),
                 ), p))
             .child(voice_setting_row(
-                "Mức độ đọc khi hoàn tất",
-                "Chỉ báo xong, tóm tắt (~160 ký tự), hoặc đầy đủ (~450 ký tự).",
+                "Completion Verbosity",
+                "Short announcement, brief summary (~160 chars), or full text (~450 chars).",
                 div()
                     .flex()
                     .gap(px(4.0))
                     .child(
-                        voice_pill_button("voice-verb-short", "Chỉ xong", s.completion_verbosity == VoiceCompletionVerbosity::Short, p)
+                        voice_pill_button("voice-verb-short", "Short", s.completion_verbosity == VoiceCompletionVerbosity::Short, p)
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.handle_update_voice_settings(
                                 VoiceSettingsPatch {
@@ -1364,7 +1364,7 @@ impl AgentDeskView {
                         })),
                     )
                     .child(
-                        voice_pill_button("voice-verb-brief", "Tóm tắt", s.completion_verbosity == VoiceCompletionVerbosity::Brief, p)
+                        voice_pill_button("voice-verb-brief", "Brief", s.completion_verbosity == VoiceCompletionVerbosity::Brief, p)
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.handle_update_voice_settings(
                                 VoiceSettingsPatch {
@@ -1376,7 +1376,7 @@ impl AgentDeskView {
                         })),
                     )
                     .child(
-                        voice_pill_button("voice-verb-full", "Đầy đủ", s.completion_verbosity == VoiceCompletionVerbosity::Full, p)
+                        voice_pill_button("voice-verb-full", "Full", s.completion_verbosity == VoiceCompletionVerbosity::Full, p)
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.handle_update_voice_settings(
                                 VoiceSettingsPatch {
@@ -1388,13 +1388,13 @@ impl AgentDeskView {
                         })),
                     ), p))
             .child(voice_setting_row(
-                "Phạm vi thông báo",
-                "Tôn trọng pane đang focus khi chia Split Panes.",
+                "Announcement Scope",
+                "Respects the focused pane when using Split Panes.",
                 div()
                     .flex()
                     .gap(px(4.0))
                     .child(
-                        voice_pill_button("voice-scope-active", "Phiên mở", s.announce_scope == VoiceAnnounceScope::ActiveChat, p)
+                        voice_pill_button("voice-scope-active", "Active Chat", s.announce_scope == VoiceAnnounceScope::ActiveChat, p)
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.handle_update_voice_settings(
                                 VoiceSettingsPatch {
@@ -1406,7 +1406,7 @@ impl AgentDeskView {
                         })),
                     )
                     .child(
-                        voice_pill_button("voice-scope-all", "Tất cả", s.announce_scope == VoiceAnnounceScope::AllSessions, p)
+                        voice_pill_button("voice-scope-all", "All", s.announce_scope == VoiceAnnounceScope::AllSessions, p)
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.handle_update_voice_settings(
                                 VoiceSettingsPatch {
@@ -1439,13 +1439,13 @@ impl AgentDeskView {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
-                                    .child("Giọng đọc hệ thống (macOS say)"),
+                                    .child("System Voice (macOS say)"),
                             )
                             .child(
                                 voice_pill_button("voice-refresh-list", if self.state.voice.voices_loading {
-                                        "Đang tải..."
+                                        "Loading..."
                                     } else {
-                                        "Làm mới"
+                                        "Refresh"
                                     }, false, p)
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.handle_refresh_voice_list(cx);
@@ -1455,8 +1455,8 @@ impl AgentDeskView {
                     .child(voice_chips),
             )
             .child(voice_setting_row(
-                "Tốc độ đọc",
-                "Khoảng 0.8x đến 1.5x (tương ứng 140–263 WPM của macOS say).",
+                "Speech Rate",
+                "Range 0.8x to 1.5x (maps to 140–263 WPM in macOS say).",
                 div()
                     .flex()
                     .items_center()
@@ -1497,14 +1497,14 @@ impl AgentDeskView {
                         )),
                     )
                     .child(
-                        voice_pill_button("voice-test-btn", "Nghe thử", false, p).on_click(
+                        voice_pill_button("voice-test-btn", "Preview", false, p).on_click(
                             cx.listener(|this, _event, _window, cx| {
                                 this.handle_test_voice(cx);
                             }),
                         ),
                     )
                     .child(
-                        voice_pill_button("voice-stop-btn", "Dừng", false, p).on_click(cx.listener(
+                        voice_pill_button("voice-stop-btn", "Stop", false, p).on_click(cx.listener(
                             |this, _event, _window, cx| {
                                 this.handle_stop_voice_speaking(cx);
                             },
@@ -1608,10 +1608,10 @@ impl AgentDeskView {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .child("Cài đặt Voice (Desktop macOS)"),
+                            .child("Voice Settings (Desktop macOS)"),
                     )
                     .child(
-                        voice_pill_button("voice-modal-close", "Đóng", false, p).on_click(
+                        voice_pill_button("voice-modal-close", "Close", false, p).on_click(
                             cx.listener(|this, _event, window, cx| {
                                 this.close_active_modal(window, cx);
                             }),

@@ -55,13 +55,13 @@ export function isSafeExternalHttpUrl(raw?: string | null): boolean {
 export function ciStatusLabel(status?: string): string {
   switch ((status ?? "").toLowerCase()) {
     case "success":
-      return "CI đạt";
+      return "CI passed";
     case "failed":
-      return "CI lỗi";
+      return "CI failed";
     case "pending":
-      return "CI đang chạy";
+      return "CI running";
     case "neutral":
-      return "CI bỏ qua";
+      return "CI skipped";
     default:
       return "";
   }
@@ -70,11 +70,11 @@ export function ciStatusLabel(status?: string): string {
 export function mergeableLabel(mergeable?: string): string {
   switch ((mergeable ?? "").toLowerCase()) {
     case "conflicting":
-      return "Xung đột";
+      return "Conflict";
     case "blocked":
-      return "Bị chặn";
+      return "Blocked";
     case "mergeable":
-      return "Sẵn sàng merge";
+      return "Ready to merge";
     default:
       return "";
   }
@@ -91,13 +91,13 @@ export function canQuickMerge(pr: PullRequestSummary): {
   reason?: string;
 } {
   if (pr.state.toLowerCase() !== "open") {
-    return { allowed: false, reason: "PR/MR không còn mở" };
+    return { allowed: false, reason: "PR/MR is no longer open" };
   }
   if (pr.draft) {
-    return { allowed: false, reason: "Không thể merge bản nháp (Draft)" };
+    return { allowed: false, reason: "Cannot merge a draft" };
   }
   if (pr.mergeable?.toLowerCase() === "conflicting") {
-    return { allowed: false, reason: "Đang có xung đột (Conflict)" };
+    return { allowed: false, reason: "Has merge conflicts" };
   }
   return { allowed: true };
 }
@@ -105,9 +105,9 @@ export function canQuickMerge(pr: PullRequestSummary): {
 export function formatShortTimestamp(ms?: number | null): string {
   if (!ms || ms <= 0) return "";
   const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (diffSec < 60) return "vừa xong";
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}p trước`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}g trước`;
-  if (diffSec < 86400 * 30) return `${Math.floor(diffSec / 86400)}ng trước`;
+  if (diffSec < 60) return "just now";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  if (diffSec < 86400 * 30) return `${Math.floor(diffSec / 86400)}d ago`;
   return new Date(ms).toLocaleDateString("vi-VN");
 }

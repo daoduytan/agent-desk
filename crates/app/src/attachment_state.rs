@@ -124,7 +124,7 @@ impl fmt::Display for AttachmentStateError {
             Self::TooManyAttachments => {
                 write!(
                     f,
-                    "Tối đa {MAX_PROMPT_ATTACHMENTS} tệp đính kèm mỗi tin nhắn"
+                    "Maximum {MAX_PROMPT_ATTACHMENTS} attachments per message"
                 )
             }
         }

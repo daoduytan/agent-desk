@@ -204,10 +204,10 @@ export function SubagentDetail({
           (err.status === 404 || err.code === "subagent_not_found");
         if (isNotFound) {
           setNotFound(true);
-          setError(formatApiError(err, "Không tìm thấy subagent này."));
+          setError(formatApiError(err, "Subagent not found."));
         } else if (!silent || messagesStateRef.current.messages.length === 0) {
           setError(
-            formatApiError(err, "Không thể tải tiến độ của subagent.")
+            formatApiError(err, "Failed to load subagent progress.")
           );
         }
       } finally {
@@ -317,7 +317,7 @@ export function SubagentDetail({
     } catch (err) {
       if (gen !== loadGenRef.current) return;
       loadOlderBlockedByErrorRef.current = true;
-      setError(formatApiError(err, "Không thể tải thêm tin nhắn cũ."));
+      setError(formatApiError(err, "Failed to load older messages."));
     } finally {
       loadingOlderRef.current = false;
       if (gen === loadGenRef.current) {
@@ -406,14 +406,14 @@ export function SubagentDetail({
               status: "idle",
               hasPendingPermission: false,
               activity: "",
-              summary: "Đã dừng bởi người dùng",
+              summary: "Stopped by user",
             }
           : prev
       );
       await onSubagentStateChanged();
       await loadLatest(true);
     } catch (err) {
-      setError(formatApiError(err, "Không thể dừng subagent."));
+      setError(formatApiError(err, "Failed to stop subagent."));
     } finally {
       setStopping(false);
     }
@@ -431,7 +431,7 @@ export function SubagentDetail({
       await onSubagentStateChanged();
       await loadLatest(true);
     } catch (err) {
-      setError(formatApiError(err, "Không thể gửi quyết định quyền."));
+      setError(formatApiError(err, "Failed to send permission decision."));
     } finally {
       setDecidingPermIds((prev) => {
         const next = { ...prev };
@@ -573,8 +573,8 @@ export function SubagentDetail({
           <button
             type="button"
             className="icon-btn"
-            aria-label="Quay lại phiên cha"
-            title="Quay lại phiên cha"
+            aria-label="Back to parent session"
+            title="Back to parent session"
             onClick={onBackToParent}
           >
             ←
@@ -597,8 +597,8 @@ export function SubagentDetail({
           <button
             type="button"
             className="icon-btn"
-            aria-label="Làm mới tiến độ subagent"
-            title="Làm mới"
+            aria-label="Refresh subagent progress"
+            title="Refresh"
             disabled={loading}
             onClick={() => void loadLatest(false)}
           >
@@ -619,12 +619,12 @@ export function SubagentDetail({
               voice.updateVoiceSettings({ enabled: next });
             }}
           >
-            <span>{voice.voiceSettings.enabled ? "🔊 Voice: Bật" : "🔈 Voice"}</span>
+            <span>{voice.voiceSettings.enabled ? "🔊 Voice: On" : "🔈 Voice"}</span>
           </button>
           <button
             type="button"
             className="voice-header-btn"
-            aria-label="Cài đặt Voice"
+            aria-label="Voice settings"
             onClick={() => voice.setVoiceSettingsModalOpen(true)}
           >
             <span>⚙ Voice</span>
@@ -636,9 +636,9 @@ export function SubagentDetail({
               className="btn btn--danger subagent-header-stop-btn"
               disabled={stopping}
               onClick={() => void handleStopSubagent()}
-              aria-label="Dừng Subagent"
+              aria-label="Stop Subagent"
             >
-              {stopping ? "Đang dừng..." : "■ Dừng Subagent"}
+              {stopping ? "Stopping..." : "■ Stop Subagent"}
             </button>
           )}
         </div>
@@ -650,7 +650,7 @@ export function SubagentDetail({
           <button
             type="button"
             className="banner-dismiss"
-            aria-label="Đóng thông báo lỗi"
+            aria-label="Dismiss error"
             onClick={() => setError(null)}
           >
             ×
@@ -664,7 +664,7 @@ export function SubagentDetail({
           <button
             type="button"
             className="banner-dismiss"
-            aria-label="Đóng cảnh báo"
+            aria-label="Dismiss warning"
             onClick={() => setStopWarning(null)}
           >
             ×
@@ -678,7 +678,7 @@ export function SubagentDetail({
             {loadingOlder ? (
               <div className="load-more-indicator" role="status" aria-live="polite">
                 <span className="status-spinner status-spinner-run status-spinner--sm" />
-                <span>Đang tải tin nhắn cũ…</span>
+                <span>Loading older messages…</span>
               </div>
             ) : (
               <button
@@ -686,7 +686,7 @@ export function SubagentDetail({
                 className="btn btn--sm subagent-load-more-btn load-more-btn"
                 onClick={() => void handleLoadOlder()}
               >
-                Tải thêm tin nhắn cũ
+                Load older messages
               </button>
             )}
           </div>
@@ -694,27 +694,27 @@ export function SubagentDetail({
 
         {loading && messages.length === 0 ? (
           <div className="empty-state">
-            <p className="empty-state-title">Đang tải tiến độ subagent...</p>
+            <p className="empty-state-title">Loading subagent progress...</p>
           </div>
         ) : notFound ? (
           <div className="empty-state">
-            <p className="empty-state-title">Không tìm thấy subagent</p>
+            <p className="empty-state-title">Subagent not found</p>
             <p className="empty-state-desc">
-              Subagent này không còn tồn tại hoặc không thuộc phiên cha đã chọn.
+              This subagent no longer exists or does not belong to the selected parent session.
             </p>
             <button
               type="button"
               className="btn btn--primary"
               onClick={onBackToParent}
             >
-              ← Về phiên cha
+              ← Back to parent
             </button>
           </div>
         ) : messages.length === 0 ? (
           <div className="empty-state">
-            <p className="empty-state-title">Chưa có nhật ký hoạt động</p>
+            <p className="empty-state-title">No activity log yet</p>
             <p className="empty-state-desc">
-              Subagent chưa ghi nhận bước thực thi hoặc tin nhắn nào.
+              This subagent has not recorded any steps or messages yet.
             </p>
           </div>
         ) : (
@@ -749,15 +749,15 @@ export function SubagentDetail({
                   key={key}
                   className="subagent-task-card"
                   role="region"
-                  aria-label="Nhiệm vụ được giao"
+                  aria-label="Assigned task"
                 >
                   <div className="subagent-task-header">
                     <div className="subagent-task-title-group">
                       <span className="subagent-task-title">
-                        📋 Nhiệm vụ được giao
+                        📋 Assigned task
                       </span>
                       <span className="subagent-task-badge">
-                        Nhiệm vụ hệ thống
+                        System task
                       </span>
                     </div>
                     {msg.createdAt > 0 && (
@@ -816,7 +816,7 @@ export function SubagentDetail({
 
                   {!isUser && msg.thinking.trim().length > 0 && (
                     <CollapsibleBlock
-                      label="💭 Suy nghĩ"
+                      label="💭 Thinking"
                       content={msg.thinking}
                     />
                   )}
@@ -828,7 +828,7 @@ export function SubagentDetail({
                         prettyToolArgs ||
                         msg.toolArgs ||
                         msg.content.trim() ||
-                        "(không có tham số)"
+                        "(no arguments)"
                       }
                     />
                   )}
@@ -902,8 +902,8 @@ export function SubagentDetail({
                           }`}
                           aria-label={
                             voice.speaking && voice.speakingMessageId === key
-                              ? "Dừng đọc tin nhắn"
-                              : "Đọc tin nhắn"
+                              ? "Stop reading message"
+                              : "Read message"
                           }
                           onClick={() => {
                             if (voice.speaking && voice.speakingMessageId === key) {
@@ -913,7 +913,7 @@ export function SubagentDetail({
                             }
                           }}
                         >
-                          {voice.speaking && voice.speakingMessageId === key ? "⏹ Dừng" : "🔊 Đọc"}
+                          {voice.speaking && voice.speakingMessageId === key ? "⏹ Stop" : "🔊 Read"}
                         </button>
                       )}
                   </div>
@@ -1003,7 +1003,7 @@ export function SubagentDetail({
       <VoiceStatusStrip embedded />
       <footer className="subagent-footer">
         <span className="subagent-footer-text">
-          Đang xem tiến độ Subagent (chỉ đọc)
+          Viewing subagent progress (read-only)
         </span>
         {voice.voiceSettings.enabled &&
           voice.capabilities.sttSupported &&
@@ -1011,7 +1011,7 @@ export function SubagentDetail({
             <button
               type="button"
               className={`voice-mic-btn ${voice.listening ? "is-listening" : ""}`}
-              aria-label={voice.listening ? "Dừng nghe" : "Trả lời bằng giọng nói"}
+              aria-label={voice.listening ? "Stop listening" : "Reply by voice"}
               aria-pressed={voice.listening}
               onClick={() => {
                 if (voice.listening) {
@@ -1029,7 +1029,7 @@ export function SubagentDetail({
           className="btn subagent-footer-back-btn"
           onClick={onBackToParent}
         >
-          ← Về phiên cha
+          ← Back to parent
         </button>
       </footer>
     </>

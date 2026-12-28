@@ -827,9 +827,9 @@ impl ActivityAccumulator {
         } else if !self.last_tool_activity.is_empty() {
             self.last_tool_activity
         } else if !self.last_non_generic_thinking.is_empty() {
-            "Đang suy nghĩ...".to_string()
+            "Thinking...".to_string()
         } else if self.last_was_user_prompt {
-            "Đang phân tích yêu cầu...".to_string()
+            "Analyzing request...".to_string()
         } else {
             String::new()
         }
@@ -1585,9 +1585,9 @@ fn format_tool_activity(tool_name: &str, args: Option<&Value>) -> String {
                 cmd
             };
             if !cmd.is_empty() {
-                format!("Đang chạy: {cmd}")
+                format!("Running: {cmd}")
             } else {
-                "Đang chạy lệnh...".to_string()
+                "Running command...".to_string()
             }
         }
         "read_file" | "edit_file" | "write_file" => {
@@ -1606,9 +1606,9 @@ fn format_tool_activity(tool_name: &str, args: Option<&Value>) -> String {
         "search_web" => {
             let q = collapse_whitespace_and_truncate(&clean_tool_arg_str(args, "query"), 56);
             if !q.is_empty() {
-                format!("Đang tìm web: {q}")
+                format!("Searching web: {q}")
             } else {
-                "Đang tìm web...".to_string()
+                "Searching web...".to_string()
             }
         }
         "invoke_subagent" => {
@@ -1620,22 +1620,22 @@ fn format_tool_activity(tool_name: &str, args: Option<&Value>) -> String {
             };
             let role = collapse_whitespace_and_truncate(&role, 56);
             if !role.is_empty() {
-                format!("Đang gọi subagent: {role}")
+                format!("Calling subagent: {role}")
             } else {
-                "Đang gọi subagent...".to_string()
+                "Calling subagent...".to_string()
             }
         }
         "run_workflow" => {
             let desc =
                 collapse_whitespace_and_truncate(&clean_tool_arg_str(args, "Description"), 64);
             if !desc.is_empty() {
-                format!("Đang chạy workflow: {desc}")
+                format!("Running workflow: {desc}")
             } else {
-                "Đang chạy workflow...".to_string()
+                "Running workflow...".to_string()
             }
         }
-        "swarm" => "Đang điều phối swarm...".to_string(),
-        "ask_question" => "Đang chờ trả lời".to_string(),
+        "swarm" => "Coordinating swarm...".to_string(),
+        "ask_question" => "Waiting for answer".to_string(),
         _ => {
             let path = clean_tool_arg_str(args, "Path");
             let path = if path.is_empty() {
@@ -1646,7 +1646,7 @@ fn format_tool_activity(tool_name: &str, args: Option<&Value>) -> String {
             if !path.is_empty() {
                 format!("{trimmed_name}: {}", path_basename(&path))
             } else {
-                format!("Đang chạy {trimmed_name}")
+                format!("Running {trimmed_name}")
             }
         }
     }

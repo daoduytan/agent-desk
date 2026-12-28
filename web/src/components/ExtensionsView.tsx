@@ -99,7 +99,7 @@ function SyncChip({
             onForceAdopt();
           }}
         >
-          Ghi đè
+          Override
         </button>
       )}
     </span>
@@ -120,13 +120,13 @@ function ModelBindingFields({
 
   return (
     <div className="ext-fieldset">
-      <label className="field-label">Ràng buộc Model</label>
+      <label className="field-label">Model Binding</label>
       <div className="ext-seg-row">
         {(
           [
-            ["inherit", "Kế thừa"],
-            ["per_agent", "Theo CLI"],
-            ["pinned", "Cố định"],
+            ["inherit", "Inherit"],
+            ["per_agent", "Per CLI"],
+            ["pinned", "Pinned"],
           ] as const
         ).map(([m, label]) => (
           <button
@@ -143,7 +143,7 @@ function ModelBindingFields({
       {mode === "pinned" && (
         <div className="ext-grid-2">
           <label className="ext-field">
-            <span>Agent cố định</span>
+            <span>Pinned Agent</span>
             <select
               className="select-input"
               value={value.pinnedAgent ?? "antigravity"}
@@ -163,7 +163,7 @@ function ModelBindingFields({
             <input
               type="text"
               className="text-input"
-              placeholder="vd: gpt-5.3-codex"
+              placeholder="e.g. gpt-5.3-codex"
               value={value.pinnedModel ?? ""}
               onChange={(e) =>
                 onChange({ ...value, pinnedModel: e.target.value })
@@ -184,7 +184,7 @@ function ModelBindingFields({
               <input
                 type="text"
                 className="text-input"
-                placeholder="Để trống = kế thừa"
+                placeholder="Leave blank = inherit"
                 value={byAgent[agent] ?? ""}
                 onChange={(e) =>
                   onChange({
@@ -208,7 +208,7 @@ function ModelBindingFields({
               onChange({ ...value, antigravitySubagentTier: e.target.value })
             }
           >
-            <option value="">Tự suy luận</option>
+            <option value="">Auto-inferred</option>
             <option value="inherit">inherit</option>
             <option value="flash_lite">flash_lite</option>
             <option value="flash">flash</option>
@@ -243,11 +243,11 @@ function SecretKvEditor({
             ])
           }
         >
-          + Thêm dòng
+          + Add row
         </button>
       </div>
       {rows.length === 0 && (
-        <p className="ext-hint">Chưa có mục nào.</p>
+        <p className="ext-hint">No entries yet.</p>
       )}
       {rows.map((row, idx) => (
         <div key={idx} className="ext-kv-row">
@@ -271,7 +271,7 @@ function SecretKvEditor({
             type={row.isSecret ? "password" : "text"}
             className="text-input"
             placeholder={
-              row.preserveExisting ? "•••• (giữ nguyên bí mật)" : "Giá trị"
+              row.preserveExisting ? "•••• (keep existing secret)" : "Value"
             }
             value={row.value}
             onChange={(e) => {
@@ -287,19 +287,19 @@ function SecretKvEditor({
           <button
             type="button"
             className={`ext-seg-btn ${row.isSecret ? "is-active" : ""}`}
-            title="Ẩn như secret"
+            title="Hide as secret"
             onClick={() => {
               const next = [...rows];
               next[idx] = { ...row, isSecret: !row.isSecret };
               onChange(next);
             }}
           >
-            {row.isSecret ? "Ẩn" : "Thường"}
+            {row.isSecret ? "Secret" : "Plain"}
           </button>
           <button
             type="button"
             className="btn btn--ghost btn--sm"
-            aria-label="Xóa dòng"
+            aria-label="Remove row"
             onClick={() => onChange(rows.filter((_, i) => i !== idx))}
           >
             ×
@@ -317,7 +317,7 @@ function McpTestPanel({ result }: { result: MCPTestResult }) {
     >
       <div className="ext-probe-head">
         <strong>
-          {result.ok ? "Kết nối thành công" : "Kiểm tra thất bại"}
+          {result.ok ? "Connection successful" : "Test failed"}
         </strong>
         <span className="ext-muted">{result.durationMs} ms</span>
       </div>
@@ -437,11 +437,11 @@ export function ExtensionsView({
         : await fetchExtensionsSnapshot();
       setSnapshot(snap);
       if (doRescan) {
-        setNotice("Đã quét lại Extensions & Skills.");
+        setNotice("Rescanned Extensions & Skills.");
         onStateChanged();
       }
     } catch (err) {
-      setError(errorMessage(err, "Không thể tải danh sách Extensions."));
+      setError(errorMessage(err, "Unable to load Extensions."));
     } finally {
       setLoading(false);
     }
@@ -570,16 +570,16 @@ export function ExtensionsView({
       };
       if (editingSubId) {
         await updateCustomSubagent(editingSubId, payload);
-        setNotice("Đã cập nhật custom subagent.");
+        setNotice("Updated custom subagent.");
       } else {
         await createCustomSubagent(payload);
-        setNotice("Đã tạo custom subagent.");
+        setNotice("Created custom subagent.");
       }
       setSubModalOpen(false);
       await loadSnapshot(false);
       onStateChanged();
     } catch (err) {
-      setError(errorMessage(err, "Không thể lưu custom subagent."));
+      setError(errorMessage(err, "Unable to save custom subagent."));
     } finally {
       setBusy(false);
     }
@@ -613,7 +613,7 @@ export function ExtensionsView({
       setSkillTargets(sk.syncTargets ?? DEFAULT_SYNC_TARGETS);
       setSkillModalOpen(true);
     } catch (err) {
-      setError(errorMessage(err, "Không thể đọc nội dung SKILL.md."));
+      setError(errorMessage(err, "Unable to read SKILL.md content."));
     } finally {
       setBusy(false);
     }
@@ -631,7 +631,7 @@ export function ExtensionsView({
           modelBinding: skillBinding,
           syncTargets: skillTargets,
         });
-        setNotice("Đã cập nhật skill.");
+        setNotice("Updated skill.");
       } else {
         await createSkill({
           slug: skillSlug.trim(),
@@ -642,13 +642,13 @@ export function ExtensionsView({
           modelBinding: skillBinding,
           syncTargets: skillTargets,
         });
-        setNotice("Đã tạo skill mới.");
+        setNotice("Created new skill.");
       }
       setSkillModalOpen(false);
       await loadSnapshot(false);
       onStateChanged();
     } catch (err) {
-      setError(errorMessage(err, "Không thể lưu skill."));
+      setError(errorMessage(err, "Unable to save skill."));
     } finally {
       setBusy(false);
     }
@@ -727,16 +727,16 @@ export function ExtensionsView({
       };
       if (editingMcpId) {
         await updateMcpServer(editingMcpId, payload);
-        setNotice("Đã cập nhật MCP server.");
+        setNotice("Updated MCP server.");
       } else {
         await createMcpServer(payload);
-        setNotice("Đã thêm MCP server.");
+        setNotice("Added MCP server.");
       }
       setMcpModalOpen(false);
       await loadSnapshot(false);
       onStateChanged();
     } catch (err) {
-      setError(errorMessage(err, "Không thể lưu MCP server."));
+      setError(errorMessage(err, "Unable to save MCP server."));
     } finally {
       setBusy(false);
     }
@@ -759,7 +759,7 @@ export function ExtensionsView({
       });
       setDraftTestResult(result);
     } catch (err) {
-      setError(errorMessage(err, "Không thể kiểm tra kết nối nháp."));
+      setError(errorMessage(err, "Unable to test draft connection."));
     } finally {
       setDraftTesting(false);
     }
@@ -774,7 +774,7 @@ export function ExtensionsView({
       setExpandedProbeId(id);
       await loadSnapshot(false);
     } catch (err) {
-      setError(errorMessage(err, "Không thể kiểm tra MCP server."));
+      setError(errorMessage(err, "Unable to test MCP server."));
     } finally {
       setProbingIds((prev) => ({ ...prev, [id]: false }));
     }
@@ -790,11 +790,11 @@ export function ExtensionsView({
         handle: item.handle,
         name: item.name,
       });
-      setNotice(`Đã nhập @${item.handle}.`);
+      setNotice(`Imported @${item.handle}.`);
       await loadSnapshot(false);
       onStateChanged();
     } catch (err) {
-      setError(errorMessage(err, "Không thể nhập subagent."));
+      setError(errorMessage(err, "Unable to import subagent."));
     } finally {
       setBusy(false);
     }
@@ -809,11 +809,11 @@ export function ExtensionsView({
         sourcePath: item.sourcePath,
         name: item.name,
       });
-      setNotice(`Đã nhập MCP ${item.name}.`);
+      setNotice(`Imported MCP ${item.name}.`);
       await loadSnapshot(false);
       onStateChanged();
     } catch (err) {
-      setError(errorMessage(err, "Không thể nhập MCP server."));
+      setError(errorMessage(err, "Unable to import MCP server."));
     } finally {
       setBusy(false);
     }
@@ -839,7 +839,7 @@ export function ExtensionsView({
       await loadSnapshot(false);
       onStateChanged();
     } catch (err) {
-      setError(errorMessage(err, "Không thể cập nhật symlink skill."));
+      setError(errorMessage(err, "Unable to update skill symlink."));
     } finally {
       setBusy(false);
     }
@@ -856,7 +856,7 @@ export function ExtensionsView({
           <button
             type="button"
             className="icon-btn"
-            aria-label="Quay lại"
+            aria-label="Back"
             onClick={onBackToInbox}
           >
             ←
@@ -874,7 +874,7 @@ export function ExtensionsView({
           disabled={loading || busy}
           onClick={() => void loadSnapshot(true)}
         >
-          {loading ? "Đang quét..." : "Quét lại"}
+          {loading ? "Scanning..." : "Rescan"}
         </button>
       </header>
 
@@ -903,7 +903,7 @@ export function ExtensionsView({
           value={scopeFilter}
           onChange={(e) => setScopeFilter(e.target.value)}
         >
-          <option value="all">Tất cả phạm vi</option>
+          <option value="all">All scopes</option>
           <option value="global">Global</option>
           {projects.map((p) => (
             <option key={p.id} value={p.path}>
@@ -914,7 +914,7 @@ export function ExtensionsView({
         <input
           type="search"
           className="text-input ext-search-input"
-          placeholder="Tìm kiếm..."
+          placeholder="Search..."
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
@@ -924,7 +924,7 @@ export function ExtensionsView({
             className="btn btn--primary btn--sm"
             onClick={openCreateSubagent}
           >
-            + Tạo Subagent
+            + New Subagent
           </button>
         )}
         {tab === "skills" && (
@@ -933,7 +933,7 @@ export function ExtensionsView({
             className="btn btn--primary btn--sm"
             onClick={openCreateSkill}
           >
-            + Tạo Skill
+            + New Skill
           </button>
         )}
         {tab === "mcp" && (
@@ -949,14 +949,14 @@ export function ExtensionsView({
                 setImportJsonOpen(true);
               }}
             >
-              Nhập JSON
+              Import JSON
             </button>
             <button
               type="button"
               className="btn btn--primary btn--sm"
               onClick={openCreateMcp}
             >
-              + Thêm MCP
+              + Add MCP
             </button>
           </div>
         )}
@@ -970,7 +970,7 @@ export function ExtensionsView({
             className="btn btn--ghost btn--sm"
             onClick={() => setError(null)}
           >
-            Đóng
+            Close
           </button>
         </div>
       )}
@@ -991,7 +991,7 @@ export function ExtensionsView({
         {tab === "subagents" && (
           <>
             {subagents.length === 0 && (
-              <p className="empty-state-desc">Chưa có custom subagent nào.</p>
+              <p className="empty-state-desc">No custom subagents yet.</p>
             )}
             {subagents.map((sub) => (
               <div key={sub.id} className="ext-card">
@@ -1010,7 +1010,7 @@ export function ExtensionsView({
                       className="btn btn--ghost btn--sm"
                       onClick={() => openEditSubagent(sub)}
                     >
-                      Sửa
+                      Edit
                     </button>
                     <button
                       type="button"
@@ -1021,11 +1021,11 @@ export function ExtensionsView({
                         void deleteCustomSubagent(sub.id)
                           .then(() => loadSnapshot(false))
                           .then(() => onStateChanged())
-                          .catch((err) => setError(errorMessage(err, "Xóa thất bại.")))
+                          .catch((err) => setError(errorMessage(err, "Delete failed.")))
                           .finally(() => setBusy(false));
                       }}
                     >
-                      Xóa
+                      Delete
                     </button>
                   </div>
                 </div>
@@ -1040,7 +1040,7 @@ export function ExtensionsView({
                     onForceAdopt={() =>
                       void syncCustomSubagent(sub.id, true)
                         .then(() => loadSnapshot(false))
-                        .catch((err) => setError(errorMessage(err, "Ghi đè thất bại.")))
+                        .catch((err) => setError(errorMessage(err, "Override failed.")))
                     }
                   />
                   <SyncChip
@@ -1049,7 +1049,7 @@ export function ExtensionsView({
                     onForceAdopt={() =>
                       void syncCustomSubagent(sub.id, true)
                         .then(() => loadSnapshot(false))
-                        .catch((err) => setError(errorMessage(err, "Ghi đè thất bại.")))
+                        .catch((err) => setError(errorMessage(err, "Override failed.")))
                     }
                   />
                   <SyncChip
@@ -1058,7 +1058,7 @@ export function ExtensionsView({
                     onForceAdopt={() =>
                       void syncCustomSubagent(sub.id, true)
                         .then(() => loadSnapshot(false))
-                        .catch((err) => setError(errorMessage(err, "Ghi đè thất bại.")))
+                        .catch((err) => setError(errorMessage(err, "Override failed.")))
                     }
                   />
                 </div>
@@ -1068,7 +1068,7 @@ export function ExtensionsView({
             {externalSubagents.length > 0 && (
               <div className="ext-section">
                 <h4 className="ext-section-title">
-                  Subagents phát hiện bên ngoài ({externalSubagents.length})
+                  Externally discovered subagents ({externalSubagents.length})
                 </h4>
                 {externalSubagents.map((ext) => (
                   <div key={ext.id} className="ext-card ext-card--external">
@@ -1085,7 +1085,7 @@ export function ExtensionsView({
                         disabled={busy}
                         onClick={() => void handleImportExternalSub(ext)}
                       >
-                        Nhập
+                        Import
                       </button>
                     </div>
                     {ext.description && <p className="ext-card-desc">{ext.description}</p>}
@@ -1100,7 +1100,7 @@ export function ExtensionsView({
         {tab === "skills" && (
           <>
             {skills.length === 0 && (
-              <p className="empty-state-desc">Không tìm thấy skill phù hợp.</p>
+              <p className="empty-state-desc">No matching skills found.</p>
             )}
             {skills.map((sk) => (
               <div key={`${sk.scope}:${sk.workspacePath}:${sk.slug}:${sk.path}`} className="ext-card">
@@ -1117,7 +1117,7 @@ export function ExtensionsView({
                         className="btn btn--ghost btn--sm"
                         onClick={() => void openEditSkill(sk)}
                       >
-                        Sửa
+                        Edit
                       </button>
                     )}
                     <button
@@ -1141,7 +1141,7 @@ export function ExtensionsView({
                           setDupWs(projects[0]?.path ?? "");
                         }}
                       >
-                        Nhân bản
+                        Duplicate
                       </button>
                     )}
                     {sk.editable && sk.path && (
@@ -1154,11 +1154,11 @@ export function ExtensionsView({
                           void deleteSkill(sk.path!)
                             .then(() => loadSnapshot(false))
                             .then(() => onStateChanged())
-                            .catch((err) => setError(errorMessage(err, "Xóa skill thất bại.")))
+                            .catch((err) => setError(errorMessage(err, "Failed to delete skill.")))
                             .finally(() => setBusy(false));
                         }}
                       >
-                        Xóa
+                        Delete
                       </button>
                     )}
                   </div>
@@ -1181,7 +1181,7 @@ export function ExtensionsView({
                         )
                       }
                     >
-                      AG symlink: {sk.syncTargets.antigravity ? "Bật" : "Tắt"}
+                      AG symlink: {sk.syncTargets.antigravity ? "On" : "Off"}
                     </button>
                     <button
                       type="button"
@@ -1195,7 +1195,7 @@ export function ExtensionsView({
                         )
                       }
                     >
-                      OC symlink: {sk.syncTargets.opencode ? "Bật" : "Tắt"}
+                      OC symlink: {sk.syncTargets.opencode ? "On" : "Off"}
                     </button>
                     <SyncChip label="Codex" entry={sk.syncStatus.codex} />
                   </div>
@@ -1208,7 +1208,7 @@ export function ExtensionsView({
         {tab === "mcp" && (
           <>
             {mcpServers.length === 0 && (
-              <p className="empty-state-desc">Chưa có MCP server nào.</p>
+              <p className="empty-state-desc">No MCP servers yet.</p>
             )}
             {mcpServers.map((srv) => {
               const liveResult = probeResults[srv.id];
@@ -1228,7 +1228,7 @@ export function ExtensionsView({
                         >
                           {srv.lastTest.ok
                             ? `OK · ${srv.lastTest.toolCount} tools`
-                            : "Lỗi"}
+                            : "Error"}
                         </span>
                       )}
                     </div>
@@ -1239,14 +1239,14 @@ export function ExtensionsView({
                         disabled={isProbing}
                         onClick={() => void handleTestMcp(srv.id)}
                       >
-                        {isProbing ? "Đang thử..." : "Kiểm tra"}
+                        {isProbing ? "Testing..." : "Test"}
                       </button>
                       <button
                         type="button"
                         className="btn btn--ghost btn--sm"
                         onClick={() => openEditMcp(srv)}
                       >
-                        Sửa
+                        Edit
                       </button>
                       <button
                         type="button"
@@ -1257,11 +1257,11 @@ export function ExtensionsView({
                           void deleteMcpServer(srv.id)
                             .then(() => loadSnapshot(false))
                             .then(() => onStateChanged())
-                            .catch((err) => setError(errorMessage(err, "Xóa thất bại.")))
+                            .catch((err) => setError(errorMessage(err, "Delete failed.")))
                             .finally(() => setBusy(false));
                         }}
                       >
-                        Xóa
+                        Delete
                       </button>
                     </div>
                   </div>
@@ -1280,7 +1280,7 @@ export function ExtensionsView({
                           forceAdoptCli: "antigravity",
                         })
                           .then(() => loadSnapshot(false))
-                          .catch((err) => setError(errorMessage(err, "Ghi đè thất bại.")))
+                          .catch((err) => setError(errorMessage(err, "Override failed.")))
                       }
                     />
                     <SyncChip
@@ -1292,7 +1292,7 @@ export function ExtensionsView({
                           forceAdoptCli: "opencode",
                         })
                           .then(() => loadSnapshot(false))
-                          .catch((err) => setError(errorMessage(err, "Ghi đè thất bại.")))
+                          .catch((err) => setError(errorMessage(err, "Override failed.")))
                       }
                     />
                     <SyncChip
@@ -1304,7 +1304,7 @@ export function ExtensionsView({
                           forceAdoptCli: "codex",
                         })
                           .then(() => loadSnapshot(false))
-                          .catch((err) => setError(errorMessage(err, "Ghi đè thất bại.")))
+                          .catch((err) => setError(errorMessage(err, "Override failed.")))
                       }
                     />
                   </div>
@@ -1318,7 +1318,7 @@ export function ExtensionsView({
             {externalMcp.length > 0 && (
               <div className="ext-section">
                 <h4 className="ext-section-title">
-                  MCP phát hiện bên ngoài ({externalMcp.length})
+                  Externally discovered MCP ({externalMcp.length})
                 </h4>
                 {externalMcp.map((ext) => (
                   <div key={ext.id} className="ext-card ext-card--external">
@@ -1336,7 +1336,7 @@ export function ExtensionsView({
                         disabled={busy}
                         onClick={() => void handleImportExternalMcp(ext)}
                       >
-                        Nhập
+                        Import
                       </button>
                     </div>
                     <div className="ext-muted mono">{ext.sourcePath}</div>
@@ -1358,7 +1358,7 @@ export function ExtensionsView({
         >
           <div className="sheet-panel">
             <div className="sheet-header">
-              <h3>{editingSubId ? "Sửa Subagent" : "Tạo Custom Subagent"}</h3>
+              <h3>{editingSubId ? "Edit Subagent" : "New Custom Subagent"}</h3>
               <button
                 type="button"
                 className="icon-btn"
@@ -1380,7 +1380,7 @@ export function ExtensionsView({
                   />
                 </label>
                 <label className="ext-field">
-                  <span>Tên hiển thị</span>
+                  <span>Display name</span>
                   <input
                     type="text"
                     className="text-input"
@@ -1391,7 +1391,7 @@ export function ExtensionsView({
                 </label>
               </div>
               <label className="ext-field">
-                <span>Mô tả</span>
+                <span>Description</span>
                 <input
                   type="text"
                   className="text-input"
@@ -1400,7 +1400,7 @@ export function ExtensionsView({
                 />
               </label>
               <label className="ext-field">
-                <span>Hướng dẫn hệ thống (Instructions)</span>
+                <span>System instructions</span>
                 <textarea
                   className="text-area"
                   rows={4}
@@ -1410,18 +1410,18 @@ export function ExtensionsView({
               </label>
               <div className="ext-grid-2">
                 <label className="ext-field">
-                  <span>Quyền hạn</span>
+                  <span>Permissions</span>
                   <select
                     className="select-input"
                     value={subPerm}
                     onChange={(e) => setSubPerm(e.target.value)}
                   >
-                    <option value="default">Mặc định</option>
-                    <option value="read_only">Chỉ đọc (Read-only)</option>
+                    <option value="default">Default</option>
+                    <option value="read_only">Read-only</option>
                   </select>
                 </label>
                 <label className="ext-field">
-                  <span>Skills ưu tiên (cách nhau dấu phẩy)</span>
+                  <span>Preferred skills (comma-separated)</span>
                   <input
                     type="text"
                     className="text-input"
@@ -1433,7 +1433,7 @@ export function ExtensionsView({
               </div>
               <div className="ext-grid-2">
                 <label className="ext-field">
-                  <span>Phạm vi</span>
+                  <span>Scope</span>
                   <select
                     className="select-input"
                     value={subScope}
@@ -1485,7 +1485,7 @@ export function ExtensionsView({
                 disabled={busy}
                 onClick={() => void saveSubagent()}
               >
-                {busy ? "Đang lưu..." : "Lưu Subagent"}
+                {busy ? "Saving..." : "Save Subagent"}
               </button>
             </div>
           </div>
@@ -1502,7 +1502,7 @@ export function ExtensionsView({
         >
           <div className="sheet-panel">
             <div className="sheet-header">
-              <h3>{editingSkillPath ? `Sửa /${skillSlug}` : "Tạo Skill mới"}</h3>
+              <h3>{editingSkillPath ? `Edit /${skillSlug}` : "New Skill"}</h3>
               <button
                 type="button"
                 className="icon-btn"
@@ -1525,7 +1525,7 @@ export function ExtensionsView({
                     />
                   </label>
                   <label className="ext-field">
-                    <span>Phạm vi</span>
+                    <span>Scope</span>
                     <select
                       className="select-input"
                       value={skillScope}
@@ -1556,7 +1556,7 @@ export function ExtensionsView({
                 </label>
               )}
               <label className="ext-field">
-                <span>Mô tả</span>
+                <span>Description</span>
                 <input
                   type="text"
                   className="text-input"
@@ -1565,7 +1565,7 @@ export function ExtensionsView({
                 />
               </label>
               <label className="ext-field">
-                <span>Nội dung SKILL.md</span>
+                <span>SKILL.md content</span>
                 <textarea
                   className="text-area mono"
                   rows={8}
@@ -1583,7 +1583,7 @@ export function ExtensionsView({
                 disabled={busy}
                 onClick={() => void saveSkill()}
               >
-                {busy ? "Đang lưu..." : "Lưu Skill"}
+                {busy ? "Saving..." : "Save Skill"}
               </button>
             </div>
           </div>
@@ -1630,15 +1630,15 @@ export function ExtensionsView({
                   })
                     .then(() => {
                       setOverlaySkill(null);
-                      setNotice("Đã lưu model binding cho skill.");
+                      setNotice("Saved model binding for skill.");
                       return loadSnapshot(false);
                     })
                     .then(() => onStateChanged())
-                    .catch((err) => setError(errorMessage(err, "Lưu overlay thất bại.")))
+                    .catch((err) => setError(errorMessage(err, "Failed to save overlay.")))
                     .finally(() => setBusy(false));
                 }}
               >
-                Lưu Model Binding
+                Save Model Binding
               </button>
             </div>
           </div>
@@ -1655,7 +1655,7 @@ export function ExtensionsView({
         >
           <div className="sheet-panel">
             <div className="sheet-header">
-              <h3>Nhân bản /{dupSkill.slug}</h3>
+              <h3>Duplicate /{dupSkill.slug}</h3>
               <button
                 type="button"
                 className="icon-btn"
@@ -1666,7 +1666,7 @@ export function ExtensionsView({
             </div>
             <div className="sheet-body ext-form">
               <label className="ext-field">
-                <span>Slug mới</span>
+                <span>New slug</span>
                 <input
                   type="text"
                   className="text-input mono"
@@ -1675,7 +1675,7 @@ export function ExtensionsView({
                 />
               </label>
               <label className="ext-field">
-                <span>Phạm vi đích</span>
+                <span>Target scope</span>
                 <select
                   className="select-input"
                   value={dupScope}
@@ -1715,15 +1715,15 @@ export function ExtensionsView({
                   })
                     .then(() => {
                       setDupSkill(null);
-                      setNotice("Đã nhân bản skill.");
+                      setNotice("Duplicated skill.");
                       return loadSnapshot(false);
                     })
                     .then(() => onStateChanged())
-                    .catch((err) => setError(errorMessage(err, "Nhân bản thất bại.")))
+                    .catch((err) => setError(errorMessage(err, "Duplicate failed.")))
                     .finally(() => setBusy(false));
                 }}
               >
-                Nhân bản
+                Duplicate
               </button>
             </div>
           </div>
@@ -1740,7 +1740,7 @@ export function ExtensionsView({
         >
           <div className="sheet-panel">
             <div className="sheet-header">
-              <h3>{editingMcpId ? `Sửa MCP · ${mcpName}` : "Thêm MCP Server"}</h3>
+              <h3>{editingMcpId ? `Edit MCP · ${mcpName}` : "Add MCP Server"}</h3>
               <button
                 type="button"
                 className="icon-btn"
@@ -1752,7 +1752,7 @@ export function ExtensionsView({
             <div className="sheet-body ext-form">
               <div className="ext-grid-2">
                 <label className="ext-field">
-                  <span>Tên server</span>
+                  <span>Server name</span>
                   <input
                     type="text"
                     className="text-input mono"
@@ -1762,7 +1762,7 @@ export function ExtensionsView({
                   />
                 </label>
                 <label className="ext-field">
-                  <span>Giao thức</span>
+                  <span>Transport</span>
                   <select
                     className="select-input"
                     value={mcpTransport}
@@ -1776,7 +1776,7 @@ export function ExtensionsView({
                 </label>
               </div>
               <label className="ext-field">
-                <span>Mô tả</span>
+                <span>Description</span>
                 <input
                   type="text"
                   className="text-input"
@@ -1798,7 +1798,7 @@ export function ExtensionsView({
                     />
                   </label>
                   <label className="ext-field">
-                    <span>Args (cách nhau khoảng trắng)</span>
+                    <span>Args (space-separated)</span>
                     <input
                       type="text"
                       className="text-input mono"
@@ -1808,7 +1808,7 @@ export function ExtensionsView({
                     />
                   </label>
                   <SecretKvEditor
-                    label="Biến môi trường (Env)"
+                    label="Environment Variables (Env)"
                     rows={mcpEnv}
                     onChange={setMcpEnv}
                   />
@@ -1835,7 +1835,7 @@ export function ExtensionsView({
 
               <div className="ext-grid-2">
                 <label className="ext-field">
-                  <span>Phạm vi</span>
+                  <span>Scope</span>
                   <select
                     className="select-input"
                     value={mcpScope}
@@ -1885,7 +1885,7 @@ export function ExtensionsView({
                   disabled={draftTesting}
                   onClick={() => void handleTestDraft()}
                 >
-                  {draftTesting ? "Đang kiểm tra..." : "Thử kết nối nháp"}
+                  {draftTesting ? "Testing..." : "Test draft connection"}
                 </button>
                 <button
                   type="button"
@@ -1893,7 +1893,7 @@ export function ExtensionsView({
                   disabled={busy}
                   onClick={() => void saveMcp()}
                 >
-                  {busy ? "Đang lưu..." : "Lưu MCP"}
+                  {busy ? "Saving..." : "Save MCP"}
                 </button>
               </div>
               {draftTestResult && <McpTestPanel result={draftTestResult} />}
@@ -1912,7 +1912,7 @@ export function ExtensionsView({
         >
           <div className="sheet-panel">
             <div className="sheet-header">
-              <h3>Nhập MCP từ JSON / JSONC</h3>
+              <h3>Import MCP from JSON / JSONC</h3>
               <button
                 type="button"
                 className="icon-btn"
@@ -1931,7 +1931,7 @@ export function ExtensionsView({
               />
               <div className="ext-grid-2">
                 <label className="ext-field">
-                  <span>Phạm vi</span>
+                  <span>Scope</span>
                   <select
                     className="select-input"
                     value={importScope}
@@ -1975,11 +1975,11 @@ export function ExtensionsView({
                       dryRun: true,
                     })
                       .then((res) => setImportPreview(res.preview))
-                      .catch((err) => setError(errorMessage(err, "JSON không hợp lệ.")))
+                      .catch((err) => setError(errorMessage(err, "Invalid JSON.")))
                       .finally(() => setBusy(false));
                   }}
                 >
-                  Xem trước
+                  Preview
                 </button>
                 <button
                   type="button"
@@ -1997,22 +1997,22 @@ export function ExtensionsView({
                       .then((res) => {
                         setImportJsonOpen(false);
                         setNotice(
-                          `Đã nhập ${(res.created ?? res.preview).length} MCP server.`
+                          `Imported ${(res.created ?? res.preview).length} MCP server(s).`
                         );
                         return loadSnapshot(false);
                       })
                       .then(() => onStateChanged())
-                      .catch((err) => setError(errorMessage(err, "Nhập JSON thất bại.")))
+                      .catch((err) => setError(errorMessage(err, "JSON import failed.")))
                       .finally(() => setBusy(false));
                   }}
                 >
-                  Nhập vào hệ thống
+                  Import
                 </button>
               </div>
               {importPreview.length > 0 && (
                 <div className="ext-tools-list">
                   <div className="ext-muted">
-                    Xem trước ({importPreview.length}):
+                    Preview ({importPreview.length}):
                   </div>
                   {importPreview.map((p) => (
                     <div key={p.name} className="ext-tool-item">

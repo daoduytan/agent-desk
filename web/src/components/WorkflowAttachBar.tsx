@@ -406,7 +406,7 @@ export function WorkflowAttachBar({
               <button
                 type="button"
                 className="icon-btn wf-attach-popover-close"
-                aria-label="Đóng"
+                aria-label="Close"
                 onClick={() => setMenuOpen(false)}
               >
                 ×
@@ -557,7 +557,7 @@ export function WorkflowAttachBar({
         <div
           className="wf-attach-chip"
           role="region"
-          aria-label="Chuỗi workflow đã gắn"
+          aria-label="Attached workflow chain"
         >
           <div className="wf-attach-chip-head">
             <div className="wf-attach-chip-title-group">
@@ -593,7 +593,7 @@ export function WorkflowAttachBar({
               <button
                 type="button"
                 className="wf-attach-chip-remove"
-                aria-label="Gỡ chuỗi workflow"
+                aria-label="Remove workflow chain"
                 disabled={disabled}
                 onClick={() => onChange(null)}
               >
@@ -614,8 +614,8 @@ export function WorkflowAttachBar({
           {composerAttachmentCount > 0 && (
             <div className="wf-attach-chip-att-summary">
               {draft.combineMode === "append"
-                ? `${composerAttachmentCount} tệp từ Composer sẽ gửi ở Bước 0`
-                : `${composerAttachmentCount} tệp từ Composer sẽ gộp vào bước AI đầu tiên`}
+                ? `${composerAttachmentCount} file(s) from Composer will be sent in Step 0`
+                : `${composerAttachmentCount} file(s) from Composer will be merged into the first AI step`}
             </div>
           )}
 
@@ -623,7 +623,7 @@ export function WorkflowAttachBar({
             <div
               className="wf-attach-mode-group"
               role="group"
-              aria-label="Cách ghép yêu cầu với template"
+              aria-label="How to combine prompt with template"
             >
               <button
                 type="button"
@@ -663,7 +663,7 @@ export function WorkflowAttachBar({
                 <button
                   type="button"
                   className="banner-dismiss"
-                  aria-label="Đóng lỗi"
+                  aria-label="Dismiss error"
                   onClick={onClearError}
                 >
                   ×
@@ -701,7 +701,7 @@ export function WorkflowAttachBar({
               <button
                 type="button"
                 className="icon-btn"
-                aria-label="Đóng"
+                aria-label="Close"
                 onClick={closeStepEditor}
               >
                 ×
@@ -713,7 +713,7 @@ export function WorkflowAttachBar({
                 <div
                   className="wf-attach-mode-group"
                   role="group"
-                  aria-label="Cách ghép yêu cầu với template"
+                  aria-label="How to combine prompt with template"
                 >
                   <button
                     type="button"
@@ -803,7 +803,7 @@ export function WorkflowAttachBar({
                     className="btn"
                     onClick={closeStepEditor}
                   >
-                    Huỷ
+                    Cancel
                   </button>
                   <button
                     type="button"

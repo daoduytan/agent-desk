@@ -52,7 +52,7 @@ export function VoiceStatusStrip({
           className="voice-pill voice-pill--unlock"
           onClick={() => unlockAudio()}
         >
-          <span>🔊 Chạm để bật âm thanh Voice</span>
+          <span>🔊 Tap to enable Voice audio</span>
         </button>
       )}
 
@@ -64,15 +64,15 @@ export function VoiceStatusStrip({
               <span />
               <span />
             </span>
-            <span>Đang đọc...</span>
+            <span>Speaking...</span>
           </span>
           <button
             type="button"
             className="voice-pill-btn"
-            aria-label="Dừng đọc"
+            aria-label="Stop speaking"
             onClick={() => stopSpeaking()}
           >
-            Dừng
+            Stop
           </button>
         </div>
       )}
@@ -81,16 +81,16 @@ export function VoiceStatusStrip({
         <div className="voice-pill voice-pill--listening">
           <span className="voice-pill-label">
             <span className="voice-listen-dot" aria-hidden="true" />
-            <span>Đang nghe...</span>
+            <span>Listening...</span>
           </span>
           {interimTranscript && <span className="voice-interim-text">{interimTranscript}</span>}
           <button
             type="button"
             className="voice-pill-btn"
-            aria-label="Dừng nghe"
+            aria-label="Stop listening"
             onClick={() => stopListening()}
           >
-            Dừng
+            Stop
           </button>
         </div>
       )}
@@ -101,7 +101,7 @@ export function VoiceStatusStrip({
           <button
             type="button"
             className="voice-hint-close"
-            aria-label="Đóng gợi ý Voice"
+            aria-label="Dismiss Voice hint"
             onClick={() => clearStatusHint()}
           >
             ×

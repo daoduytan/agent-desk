@@ -334,9 +334,9 @@ impl DesktopTtsBackend for MacOsSayBackend {
         let output = std::process::Command::new("/usr/bin/say")
             .args(["-v", "?"])
             .output()
-            .map_err(|err| format!("Không thể chạy say -v '?': {err}"))?;
+            .map_err(|err| format!("Failed to run say -v '?': {err}"))?;
         if !output.status.success() {
-            return Err("Lệnh say -v '?' trả về lỗi.".to_string());
+            return Err("The say -v '?' command failed.".to_string());
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
         Ok(parse_say_voices_output(&stdout))
@@ -367,7 +367,7 @@ impl DesktopTtsBackend for MacOsSayBackend {
 
         let mut child = cmd
             .spawn()
-            .map_err(|err| format!("Không thể khởi động /usr/bin/say: {err}"))?;
+            .map_err(|err| format!("Failed to launch /usr/bin/say: {err}"))?;
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(safe_text.as_bytes());
             let _ = stdin.flush();
@@ -416,7 +416,7 @@ impl DesktopTtsBackend for MacOsSayBackend {
                 }
                 Err(err) => {
                     *guard = None;
-                    return Err(format!("Lỗi chờ tiến trình say: {err}"));
+                    return Err(format!("Error waiting for say process: {err}"));
                 }
             }
         }
@@ -439,7 +439,7 @@ impl DesktopTtsBackend for MacOsSayBackend {
         _voice_id: Option<&str>,
         _rate_wpm: u16,
     ) -> Result<SpeakOutcome, String> {
-        Err("macOS say chỉ khả dụng trên macOS.".to_string())
+        Err("macOS say is only available on macOS.".to_string())
     }
 
     fn stop(&self) {}

@@ -183,17 +183,17 @@ export function QuestionWizardCard({
     <div
       className="permission-card wizard-card"
       role="region"
-      aria-label="Hỏi đáp từ Agent"
+      aria-label="Agent question"
       data-perm-id={perm.id}
       data-step-index={stepIndex}
     >
       <div className="permission-header wizard-header">
         <div className="wizard-header-left">
           <span className="wizard-step-pill">
-            {total > 1 ? `Hỏi đáp · ${stepIndex + 1}/${total}` : "Hỏi đáp"}
+            {total > 1 ? `Question · ${stepIndex + 1}/${total}` : "Question"}
           </span>
           {current.isMultiSelect && (
-            <span className="wizard-multi-pill">Chọn nhiều</span>
+            <span className="wizard-multi-pill">Multi-select</span>
           )}
           {subagentBadge && (
             <span className="permission-subagent-pill">{subagentBadge}</span>
@@ -240,7 +240,7 @@ export function QuestionWizardCard({
                   <span className="wizard-option-label">{label}</span>
                 </span>
                 {isRecommended && (
-                  <span className="wizard-rec-pill">Đề xuất</span>
+                  <span className="wizard-rec-pill">Recommended</span>
                 )}
               </button>
             );
@@ -269,9 +269,9 @@ export function QuestionWizardCard({
           }}
           onKeyDown={handleInputKeyDown}
           onChange={(e) => handleCustomTextChange(e.target.value)}
-          placeholder="Nhập câu trả lời khác (tùy chọn)..."
+          placeholder="Enter a custom answer (optional)..."
           autoComplete="off"
-          aria-label="Nhập câu trả lời khác"
+          aria-label="Enter a custom answer"
         />
       </form>
 
@@ -283,7 +283,7 @@ export function QuestionWizardCard({
             disabled={busy}
             onClick={() => handleStep(-1)}
           >
-            Quay lại
+            Back
           </button>
         )}
 
@@ -300,10 +300,10 @@ export function QuestionWizardCard({
           }}
         >
           {busy && isLast
-            ? "Đang gửi..."
+            ? "Sending..."
             : isLast
-              ? "Gửi câu trả lời"
-              : "Tiếp theo"}
+              ? "Submit answers"
+              : "Next"}
         </button>
 
         <button
@@ -312,7 +312,7 @@ export function QuestionWizardCard({
           disabled={busy}
           onClick={handleSkip}
         >
-          {busy ? "Đang gửi..." : "Bỏ qua"}
+          {busy ? "Sending..." : "Skip"}
         </button>
 
         {onOpenSubagent && subagentTarget && (
@@ -327,7 +327,7 @@ export function QuestionWizardCard({
               )
             }
           >
-            Xem subagent
+            View subagent
           </button>
         )}
       </div>

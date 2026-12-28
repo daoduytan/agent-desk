@@ -77,17 +77,17 @@ export function isLikelySecretKey(key: string): boolean {
 export function syncStateLabel(state: ExtensionSyncState): string {
   switch (state) {
     case "synced":
-      return "Đã đồng bộ";
+      return "Synced";
     case "disabled":
-      return "Tắt";
+      return "Disabled";
     case "unsupported":
-      return "Không hỗ trợ";
+      return "Unsupported";
     case "conflict":
-      return "Xung đột";
+      return "Conflict";
     case "error":
-      return "Lỗi";
+      return "Error";
     case "auto_loaded":
-      return "Tự nạp";
+      return "Auto-loaded";
     default:
       return String(state);
   }
@@ -116,22 +116,22 @@ export function extensionAgentLabel(agent: AgentType | string): string {
 
 export function formatModelBindingSummary(binding?: ExtensionModelBinding): string {
   if (!binding || !binding.mode || binding.mode === "inherit") {
-    return "Kế thừa";
+    return "Inherited";
   }
   if (binding.mode === "pinned") {
     const agent = binding.pinnedAgent
       ? extensionAgentLabel(binding.pinnedAgent)
-      : "Cố định";
+      : "Pinned";
     const model = (binding.pinnedModel ?? "").trim();
-    return model ? `Cố định: ${agent} (${model})` : `Cố định: ${agent}`;
+    return model ? `Pinned: ${agent} (${model})` : `Pinned: ${agent}`;
   }
   const configured = ALL_EXTENSION_AGENTS.filter((a) =>
     Boolean((binding.modelsByAgent?.[a] ?? "").trim())
   );
   if (configured.length === 0) {
-    return "Theo CLI (Kế thừa)";
+    return "By CLI (Inherited)";
   }
-  return `Theo CLI (${configured.map(extensionAgentLabel).join(", ")})`;
+  return `By CLI (${configured.map(extensionAgentLabel).join(", ")})`;
 }
 
 export function getScopedSubagents(

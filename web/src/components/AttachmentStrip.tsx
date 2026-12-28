@@ -20,8 +20,8 @@ function UploadingSpinner({ displayName, inline = false }: { displayName: string
     <span
       className={inline ? "composer-attachment-uploading-inline" : "composer-attachment-uploading"}
       role="status"
-      aria-label={`Đang tải lên ${displayName}`}
-      title="Đang tải lên..."
+      aria-label={`Uploading ${displayName}`}
+      title="Uploading..."
       data-testid="composer-attachment-spinner"
     >
       <span className="status-spinner status-spinner-run" aria-hidden="true" />
@@ -44,8 +44,8 @@ function RemoveAttachmentButton({
       className="composer-attachment-remove"
       data-action="remove-attachment"
       disabled={disabled}
-      title={`Xóa ${displayName}`}
-      aria-label={`Xóa ${displayName}`}
+      title={`Remove ${displayName}`}
+      aria-label={`Remove ${displayName}`}
       onClick={onClick}
     >
       ×
@@ -95,7 +95,7 @@ export function AttachmentStrip({
     <div
       className="composer-attachments"
       role="region"
-      aria-label="Tệp đính kèm"
+      aria-label="Attachments"
       data-testid="composer-attachment-strip"
     >
       <div className="composer-attachments-strip">
@@ -129,7 +129,7 @@ export function AttachmentStrip({
                   className="composer-attachment-thumb-btn"
                   data-action="preview-attachment-image"
                   title={titleText}
-                  aria-label={canPreview ? `Xem trước ${displayName}` : displayName}
+                  aria-label={canPreview ? `Preview ${displayName}` : displayName}
                   disabled={!canPreview}
                   onClick={() => {
                     if (canPreview && imageSrc) {
@@ -155,7 +155,7 @@ export function AttachmentStrip({
             );
           }
 
-          const errorText = item.errorMessage || "Tải lên thất bại";
+          const errorText = item.errorMessage || "Upload failed";
 
           return (
             <div
@@ -184,12 +184,12 @@ export function AttachmentStrip({
                       className="composer-attachment-retry"
                       data-action="retry-attachment"
                       disabled={disabled}
-                      title={`Thử lại tải lên ${displayName}`}
-                      aria-label={`Thử lại ${displayName}`}
+                      title={`Retry uploading ${displayName}`}
+                      aria-label={`Retry ${displayName}`}
                       onClick={() => onRetry(item.clientId)}
                     >
                       ↻
-                      <span>Thử lại</span>
+                      <span>Retry</span>
                     </button>
                   ) : null}
                 </>

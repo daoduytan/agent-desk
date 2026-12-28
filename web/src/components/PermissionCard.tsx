@@ -40,12 +40,12 @@ export function PermissionCard({
     <div
       className="permission-card"
       role="region"
-      aria-label="Yêu cầu phê duyệt"
+      aria-label="Approval required"
       data-perm-id={perm.id}
     >
       <div className="permission-header">
         <div className="permission-header-left">
-          <span className="permission-title">⚠ Cần phê duyệt</span>
+          <span className="permission-title">⚠ Approval required</span>
           {subagentBadge && (
             <span className="permission-subagent-pill">{subagentBadge}</span>
           )}
@@ -56,7 +56,7 @@ export function PermissionCard({
       <div className="permission-summary">{perm.summary}</div>
 
       {prettyArgs && (
-        <CollapsibleBlock label="Tham số chi tiết" content={prettyArgs} />
+        <CollapsibleBlock label="Arguments" content={prettyArgs} />
       )}
 
       <div className="permission-actions">
@@ -66,7 +66,7 @@ export function PermissionCard({
           disabled={busy}
           onClick={() => onDecide(perm.id, true)}
         >
-          {busy ? "Đang gửi..." : "✓ Cho phép"}
+          {busy ? "Sending..." : "✓ Allow"}
         </button>
         <button
           type="button"
@@ -74,7 +74,7 @@ export function PermissionCard({
           disabled={busy}
           onClick={() => onDecide(perm.id, false)}
         >
-          {busy ? "Đang gửi..." : "✕ Từ chối"}
+          {busy ? "Sending..." : "✕ Deny"}
         </button>
         {onOpenSubagent && subagentTarget && (
           <button
@@ -88,7 +88,7 @@ export function PermissionCard({
               )
             }
           >
-            Xem subagent
+            View subagent
           </button>
         )}
       </div>

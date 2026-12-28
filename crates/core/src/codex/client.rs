@@ -21,14 +21,14 @@ pub const CODEX_SESSION_PREFIX: &str = "codex-";
 
 /// User-facing message when the Codex CLI binary cannot be found or started.
 pub const CODEX_MISSING_BINARY_MESSAGE: &str =
-    "Không tìm thấy Codex CLI. Cài `codex` rồi chạy `codex login`.";
+    "Codex CLI not found. Install `codex` and run `codex login`.";
 
 /// User-facing message when the Codex CLI is not authenticated.
 pub const CODEX_AUTH_REQUIRED_MESSAGE: &str =
-    "Codex chưa đăng nhập. Chạy `codex login` trong terminal rồi thử lại.";
+    "Codex is not signed in. Run `codex login` in Terminal and try again.";
 
 /// User-facing message when the Codex CLI does not speak the app-server protocol.
-pub const CODEX_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "Codex CLI không tương thích app-server";
+pub const CODEX_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "Codex CLI is incompatible with app-server";
 
 const DEFAULT_DECISION_TIMEOUT: Duration = Duration::from_secs(580);
 const STDERR_RING_CAPACITY: usize = 4096;
@@ -117,9 +117,9 @@ impl ClientInner {
     fn dead_error(&self) -> CoreError {
         let tail = lock_unpoisoned(&self.stderr_tail).clone();
         if tail.trim().is_empty() {
-            CoreError::Acp("codex app-server đã dừng".to_string())
+            CoreError::Acp("codex app-server stopped".to_string())
         } else {
-            CoreError::Acp(format!("codex app-server đã dừng: {}", tail.trim()))
+            CoreError::Acp(format!("codex app-server stopped: {}", tail.trim()))
         }
     }
 
@@ -861,7 +861,7 @@ mod tests {
             .notify("initialized", json!({}))
             .expect_err("notify after close must fail");
         assert!(
-            err.to_string().contains("codex app-server đã dừng"),
+            err.to_string().contains("codex app-server stopped"),
             "{err}"
         );
     }

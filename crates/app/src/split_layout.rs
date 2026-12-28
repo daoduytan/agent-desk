@@ -495,14 +495,14 @@ impl SplitWorkspaceLayout {
         new_target: SplitLeafTarget,
     ) -> Result<String, &'static str> {
         if self.pane_count() >= MAX_SPLIT_PANES {
-            return Err("Đã đạt giới hạn tối đa 6 pane mở song song.");
+            return Err("Reached the maximum limit of 6 open panes.");
         }
         let resolved_target = if self.find_leaf_by_id(target_pane_id).is_some() {
             target_pane_id.to_string()
         } else if let Some(focused) = self.focused_leaf() {
             focused.id.clone()
         } else {
-            return Err("Không tìm thấy pane để chia đôi.");
+            return Err("Pane not found to split.");
         };
 
         let new_id = next_node_id("pane");
@@ -514,7 +514,7 @@ impl SplitWorkspaceLayout {
             self.focused_pane_id = new_id.clone();
             Ok(new_id)
         } else {
-            Err("Không thể chia đôi pane này.")
+            Err("Cannot split this pane.")
         }
     }
 
@@ -564,7 +564,7 @@ impl SplitWorkspaceLayout {
             })
             .or_else(|| self.focused_leaf())
             .map(|leaf| leaf.id.clone())
-            .ok_or("Không tìm thấy pane cha để mở subagent.")?;
+            .ok_or("Parent pane not found to open subagent.")?;
         self.split_pane(&anchor_id, SplitDirection::Column, exact)
     }
 
@@ -797,14 +797,14 @@ impl SplitWorkspaceManager {
 
     pub fn save_to_store(&self, store: &SettingsStore) -> Result<(), String> {
         let payload = serde_json::to_string(&self.layouts_by_scope)
-            .map_err(|err| format!("Không thể serialize bố cục split: {err}"))?;
+            .map_err(|err| format!("Failed to serialize split layout: {err}"))?;
         store
             .set_kv(
                 SPLIT_LAYOUTS_SETTING_BUCKET,
                 SPLIT_LAYOUTS_SETTING_KEY,
                 &payload,
             )
-            .map_err(|err| format!("Không thể lưu bố cục split: {err}"))
+            .map_err(|err| format!("Failed to save split layout: {err}"))
     }
 
     pub fn layout_for_scope(&self, scope: &SplitScopeKey) -> Option<&SplitWorkspaceLayout> {

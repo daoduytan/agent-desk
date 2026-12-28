@@ -379,16 +379,16 @@ export function validateNewFeatureDraft(
     requirement.includes("\0") ||
     defaultModel.includes("\0")
   ) {
-    return "Các trường thông tin không được chứa ký tự rỗng (NUL).";
+    return "Fields must not contain NUL characters.";
   }
   if (!normalizePathForCompare(workspacePath)) {
-    return "Vui lòng chọn dự án.";
+    return "Please select a project.";
   }
   if (!requirement.trim()) {
-    return "Vui lòng nhập yêu cầu cho Feature.";
+    return "Please enter a requirement for the Feature.";
   }
   if (countUnicodeChars(title.trim()) > MAX_FEATURE_TITLE_CHARS) {
-    return `Tiêu đề Feature tối đa ${MAX_FEATURE_TITLE_CHARS} ký tự.`;
+    return `Feature title must be at most ${MAX_FEATURE_TITLE_CHARS} characters.`;
   }
   return null;
 }
@@ -399,14 +399,14 @@ export function validateTaskDraft(draft: TaskDraftInput): string | null {
   const model = draft.model ?? "";
 
   if (title.includes("\0") || description.includes("\0") || model.includes("\0")) {
-    return "Các trường task không được chứa ký tự rỗng (NUL).";
+    return "Task fields must not contain NUL characters.";
   }
   const trimmedTitle = title.trim();
   if (!trimmedTitle) {
-    return "Tiêu đề task không được để trống.";
+    return "Task title cannot be empty.";
   }
   if (countUnicodeChars(trimmedTitle) > MAX_TASK_TITLE_CHARS) {
-    return `Tiêu đề task tối đa ${MAX_TASK_TITLE_CHARS} ký tự.`;
+    return `Task title must be at most ${MAX_TASK_TITLE_CHARS} characters.`;
   }
   return null;
 }
@@ -432,49 +432,49 @@ export function computeReorderedTaskIds(
 export function featureStatusLabel(status: FeatureStatus): string {
   switch (status) {
     case "planning":
-      return "Đang phân tích";
+      return "Analyzing";
     case "plan_failed":
-      return "Phân tích lỗi";
+      return "Analysis failed";
     case "draft":
-      return "Nháp";
+      return "Draft";
     case "waiting_confirm":
-      return "Chờ xác nhận";
+      return "Awaiting confirmation";
     case "running":
-      return "Đang chạy";
+      return "Running";
     case "paused":
-      return "Tạm dừng";
+      return "Paused";
     case "done":
-      return "Hoàn tất";
+      return "Complete";
     case "ready":
-      return "Sẵn sàng";
+      return "Ready";
   }
 }
 
 export function featureTaskStatusLabel(status: FeatureTaskStatus): string {
   switch (status) {
     case "draft":
-      return "Nháp";
+      return "Draft";
     case "todo":
-      return "Chờ làm";
+      return "To do";
     case "reopen":
-      return "Mở lại";
+      return "Reopened";
     case "doing":
-      return "Đang làm";
+      return "In progress";
     case "review":
-      return "Chờ duyệt";
+      return "In review";
     case "done":
-      return "Hoàn tất";
+      return "Done";
     case "failed":
-      return "Lỗi";
+      return "Failed";
   }
 }
 
 export function featureAdvanceModeLabel(mode: FeatureAdvanceMode): string {
   switch (mode) {
     case "auto":
-      return "Tự động";
+      return "Auto";
     case "confirm":
-      return "Chờ xác nhận";
+      return "Confirm first";
   }
 }
 
@@ -572,21 +572,21 @@ export const AUTONOMY_LEVEL_OPTIONS: ReadonlyArray<{
 }> = [
   {
     value: "conservative",
-    shortLabel: "Mức 1",
-    label: "Mức 1 · Thận trọng",
-    description: "Hỏi người dùng trước khi retry, đổi agent hoặc sửa lỗi tự động.",
+    shortLabel: "Level 1",
+    label: "Level 1 · Cautious",
+    description: "Ask the user before retrying, switching agents, or applying automatic fixes.",
   },
   {
     value: "bounded",
-    shortLabel: "Mức 2",
-    label: "Mức 2 · Cân bằng",
-    description: "Tự retry/fallback trong giới hạn cấu hình và dừng nếu vượt ngưỡng.",
+    shortLabel: "Level 2",
+    label: "Level 2 · Balanced",
+    description: "Auto-retry/fallback within configured limits and pause if thresholds are exceeded.",
   },
   {
     value: "high",
-    shortLabel: "Mức 3",
-    label: "Mức 3 · Tự chủ cao",
-    description: "Tự retry, fallback agent, chèn fix step và xử lý xung đột nhỏ.",
+    shortLabel: "Level 3",
+    label: "Level 3 · Autonomous",
+    description: "Auto-retry, fall back to another agent, insert fix steps, and resolve minor conflicts.",
   },
 ];
 
@@ -679,11 +679,11 @@ export function isDefaultExecutionPolicy(
 export function autonomyLevelLabel(level: AutonomyLevel): string {
   switch (level) {
     case "conservative":
-      return "Mức 1 · Thận trọng";
+      return "Level 1 · Cautious";
     case "bounded":
-      return "Mức 2 · Cân bằng";
+      return "Level 2 · Balanced";
     case "high":
-      return "Mức 3 · Tự chủ cao";
+      return "Level 3 · Autonomous";
   }
 }
 
@@ -696,9 +696,9 @@ export function autonomyLevelDescription(level: AutonomyLevel): string {
 export function failurePolicyLabel(policy: FailurePolicy): string {
   switch (policy) {
     case "continue_independent":
-      return "Tiếp tục nhánh độc lập";
+      return "Continue independent branches";
     case "fail_fast":
-      return "Dừng ngay khi lỗi";
+      return "Stop on error";
   }
 }
 
@@ -707,13 +707,13 @@ export function supervisorEventKindLabel(kind: SupervisorEventKind): string {
     case "retry":
       return "Retry";
     case "fallback_agent":
-      return "Đổi agent";
+      return "Switch agent";
     case "inject_fix_step":
-      return "Thêm fix step";
+      return "Add fix step";
     case "auto_resolve_conflict":
-      return "Gỡ xung đột";
+      return "Resolve conflict";
     case "pause_for_user":
-      return "Chờ người dùng";
+      return "Wait for user";
   }
 }
 

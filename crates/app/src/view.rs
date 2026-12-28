@@ -150,10 +150,10 @@ const TOOL_SUMMARY_MAX_CHARS: usize = 80;
 const BRANCH_PREVIEW_MAX_CHARS: usize = 72;
 const PROJECT_AUTO_APPROVE_MAX_CHARS: usize = 20;
 const MAX_DISPLAYED_WARNINGS: usize = 3;
-const MSG_LOAD_ERR_PREFIX: &str = "Không thể tải tin nhắn:";
-const AUTO_APPROVE_ERR_PREFIX: &str = "Auto-Approve lỗi:";
+const MSG_LOAD_ERR_PREFIX: &str = "Failed to load messages:";
+const AUTO_APPROVE_ERR_PREFIX: &str = "Auto-Approve error:";
 const SUBAGENT_POLL_INTERVAL: Duration = Duration::from_secs(3);
-const SUBAGENT_STOPPED_SUMMARY: &str = "Đã dừng bởi người dùng";
+const SUBAGENT_STOPPED_SUMMARY: &str = "Stopped by user";
 
 /// Formats the Project-scoped Auto-Approve pill label with UTF-8 char-safe truncation.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2257,6 +2257,9 @@ pub struct AgentDeskView {
     last_window_w: f32,
     /// Active or completed drag-to-select text state inside chat message bubbles.
     pub(crate) chat_selection: Option<crate::text_select::ChatTextSelection>,
+    /// Tracks an in-flight left-button press on an inline Markdown link so click
+    /// detection survives re-renders between `mouse_down` and `mouse_up`.
+    pub(crate) pending_link_press: crate::markdown::PendingInlineLinkPress,
     /// Prepainted `TextLayout` registry backing drag-to-select hit-testing.
     pub(crate) text_layouts: crate::text_select::TextLayoutRegistry,
     last_text_layout_session_id: Option<String>,
@@ -4059,6 +4062,7 @@ impl AgentDeskView {
             sidebar_transition: crate::motion::SidebarTransition::default(),
             last_window_w: 1280.0,
             chat_selection: None,
+            pending_link_press: crate::markdown::PendingInlineLinkPress::default(),
             text_layouts: crate::text_select::TextLayoutRegistry::default(),
             last_text_layout_session_id: None,
             inbox_list: ListState::new(0, ListAlignment::Top, px(240.0)),
@@ -23531,7 +23535,7 @@ mod tests {
         );
         assert_eq!(
             chat_empty_state_text(Some(
-                "Không thể tải tin nhắn: SQLite error: database is malformed"
+                "Failed to load messages: SQLite error: database is malformed"
             )),
             "Failed to load message history."
         );
@@ -24858,7 +24862,7 @@ mod tests {
         assert!(!root_run.waiting_subagents);
         assert_eq!(root_run.status, SessionStatus::Idle);
         assert_eq!(root_run.subagents[0].status, SessionStatus::Idle);
-        assert_eq!(root_run.subagents[0].summary, "Đã dừng bởi người dùng");
+        assert_eq!(root_run.subagents[0].summary, "Stopped by user");
     }
 
     #[test]
@@ -25546,7 +25550,7 @@ mod tests {
             .expect_err("duplicate active workflow on same session conflicts");
         assert_eq!(err.code(), Some("session_in_workflow"));
         assert!(should_refresh_workflows_on_error(&err));
-        assert!(format_workflow_error(&err).contains("workflow chưa kết thúc"));
+        assert!(format_workflow_error(&err).contains("active workflow"));
 
         // 3. Busy local session parks run with waiting_current_turn = true.
         state.select_session("s-busy".into());
