@@ -237,6 +237,7 @@ impl AgentDeskView {
             crate::state::ChatViewMode::PullRequests => self.state.gitforge.sidebar_collapsed,
             crate::state::ChatViewMode::Extensions => self.state.extensions.sidebar_collapsed,
             crate::state::ChatViewMode::Features => self.state.features.sidebar_collapsed,
+            crate::state::ChatViewMode::Workflows => self.state.workflows.sidebar_collapsed,
             _ => self.state.sidebar_collapsed,
         };
         let input = BottomBarInput {

@@ -3967,8 +3967,6 @@ impl AgentDeskView {
         let ui = &self.state.workflows;
         let offline = ui.offline_unavailable;
 
-        let sidebar = self.render_workflow_sidebar_pane(p, cx);
-
         let mut content = div()
             .flex_1()
             .min_w(px(0.0))
@@ -4013,14 +4011,15 @@ impl AgentDeskView {
             WorkflowTab::Schedules => self.render_workflow_schedules_view(cx).into_any_element(),
         };
 
-        div()
+        let mut row = div()
             .size_full()
             .flex()
             .flex_row()
             .bg(p.bg_session_detail)
-            .overflow_hidden()
-            .child(sidebar)
-            .child(
+            .overflow_hidden();
+
+        if !ui.sidebar_collapsed {
+            row = row.child(self.render_workflow_sidebar_pane(p, cx)).child(
                 crate::ui_kit::column_resize_handle(
                     "column-resize-sidebar",
                     self.column_drag.is_some_and(|drag| {
@@ -4038,8 +4037,10 @@ impl AgentDeskView {
                         );
                     }),
                 ),
-            )
-            .child(content.child(div().flex_1().min_h(px(0.0)).w_full().flex().child(body)))
+            );
+        }
+
+        row.child(content.child(div().flex_1().min_h(px(0.0)).w_full().flex().child(body)))
     }
 
     fn render_workflow_sidebar_pane(

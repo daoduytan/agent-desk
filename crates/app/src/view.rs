@@ -4890,6 +4890,11 @@ impl AgentDeskView {
                 cx.notify();
                 return;
             }
+            ChatViewMode::Workflows => {
+                self.state.workflows.toggle_sidebar();
+                cx.notify();
+                return;
+            }
             _ => {}
         }
         self.state.toggle_sidebar();
@@ -22961,7 +22966,13 @@ impl Render for AgentDeskView {
         if let Some(banner) = self.render_update_banner(p, cx) {
             root = root.child(banner);
         }
-        let mut columns = div().flex().flex_row().flex_1().min_h(px(0.0)).w_full();
+        let mut columns = div()
+            .relative()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full();
 
         let is_tool_screen = matches!(
             self.state.chat_view_mode,
@@ -22971,14 +22982,20 @@ impl Render for AgentDeskView {
                 | ChatViewMode::Features
         );
 
-        // Column 1 — resizable sidebar (hidden on full-width tool screens).
-        if !is_tool_screen
+        let sidebar_animating =
+            self.sidebar_transition.is_animating() && self.column_drag.is_none();
+        let show_sidebar = !is_tool_screen
             && crate::motion::should_render_sidebar(
                 self.state.sidebar_collapsed,
                 &self.sidebar_transition,
-            )
-        {
-            if self.sidebar_transition.is_animating() && self.column_drag.is_none() {
+            );
+        let use_overlay_handles = !is_tool_screen && !sidebar_animating;
+        let mut sidebar_divider_x: Option<f32> = None;
+        let mut inbox_divider_x: Option<f32> = None;
+
+        // Column 1 — resizable sidebar (hidden on full-width tool screens).
+        if show_sidebar {
+            if sidebar_animating {
                 let tr = self.sidebar_transition;
                 let inner_w = match tr.phase {
                     crate::motion::SidebarTransitionPhase::Opening => tr.to_width,
@@ -23014,20 +23031,8 @@ impl Render for AgentDeskView {
             } else {
                 columns = columns.child(self.render_sidebar(sidebar_w, now_ms, cx));
                 if !self.state.sidebar_collapsed {
-                    columns = columns.child(
-                        ui_kit::column_resize_handle(
-                            "column-resize-sidebar",
-                            self.column_drag
-                                .is_some_and(|drag| drag.column == ResizeColumn::Sidebar),
-                            p,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                                this.on_column_resize_down(ResizeColumn::Sidebar, event, cx);
-                            }),
-                        ),
-                    );
+                    columns = columns.child(div().w(px(1.0)).h_full().flex_shrink_0());
+                    sidebar_divider_x = Some(sidebar_w);
                 }
             }
         }
@@ -23058,20 +23063,26 @@ impl Render for AgentDeskView {
         // Column 2 — resizable inbox (hidden on full-width tool screens).
         if !is_tool_screen {
             columns = columns.child(self.render_inbox_panel(now_ms, inbox_w, p, &surfaces, cx));
-            columns = columns.child(
-                ui_kit::column_resize_handle(
-                    "column-resize-inbox",
-                    self.column_drag
-                        .is_some_and(|drag| drag.column == ResizeColumn::Inbox),
-                    p,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                        this.on_column_resize_down(ResizeColumn::Inbox, event, cx);
-                    }),
-                ),
-            );
+            if use_overlay_handles {
+                columns = columns.child(div().w(px(1.0)).h_full().flex_shrink_0());
+                let base_x = sidebar_divider_x.map_or(0.0, |x| x + 1.0);
+                inbox_divider_x = Some(base_x + inbox_w);
+            } else {
+                columns = columns.child(
+                    ui_kit::column_resize_handle(
+                        "column-resize-inbox",
+                        self.column_drag
+                            .is_some_and(|drag| drag.column == ResizeColumn::Inbox),
+                        p,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                            this.on_column_resize_down(ResizeColumn::Inbox, event, cx);
+                        }),
+                    ),
+                );
+            }
         }
 
         // Column 3 — fills the remaining width.
@@ -23134,6 +23145,40 @@ impl Render for AgentDeskView {
             }
         };
         columns = columns.child(crate::motion::with_panel_enter(col3_wrapped, mode_anim_id));
+        if let Some(x) = sidebar_divider_x {
+            columns = columns.child(
+                ui_kit::column_resize_overlay_handle(
+                    "column-resize-sidebar",
+                    x,
+                    self.column_drag
+                        .is_some_and(|drag| drag.column == ResizeColumn::Sidebar),
+                    p,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                        this.on_column_resize_down(ResizeColumn::Sidebar, event, cx);
+                    }),
+                ),
+            );
+        }
+        if let Some(x) = inbox_divider_x {
+            columns = columns.child(
+                ui_kit::column_resize_overlay_handle(
+                    "column-resize-inbox",
+                    x,
+                    self.column_drag
+                        .is_some_and(|drag| drag.column == ResizeColumn::Inbox),
+                    p,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                        this.on_column_resize_down(ResizeColumn::Inbox, event, cx);
+                    }),
+                ),
+            );
+        }
         root = root.child(columns);
         root = root.child(self.render_bottom_bar(p, cx));
 

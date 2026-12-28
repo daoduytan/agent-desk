@@ -1720,9 +1720,14 @@ pub struct WorkflowUiState {
     pub cancel_stop_active_session: bool,
     pub action_pending: bool,
     pub action_error: Option<String>,
+    pub sidebar_collapsed: bool,
 }
 
 impl WorkflowUiState {
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+    }
+
     /// Replaces cached templates and runs, normalizes ordering, and reconciles active selections.
     pub fn replace_workflows(
         &mut self,
@@ -4918,5 +4923,15 @@ mod tests {
 
         let line = tpl_draft.numbered_preview_line("Build login", false);
         assert!(line.starts_with("1. Plan → 2. Approve plan → 3. Implement & Test"));
+    }
+
+    #[test]
+    fn toggle_sidebar_flips_independent_workflow_sidebar_state() {
+        let mut ui = WorkflowUiState::default();
+        assert!(!ui.sidebar_collapsed);
+        ui.toggle_sidebar();
+        assert!(ui.sidebar_collapsed);
+        ui.toggle_sidebar();
+        assert!(!ui.sidebar_collapsed);
     }
 }
