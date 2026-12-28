@@ -2,9 +2,11 @@ use std::collections::HashMap;
 
 use agent_desk_core::acp::PendingPermissionInfo;
 use agent_desk_core::desktop_notifications::{
-    DesktopNotificationAction, DesktopNotificationEvent, DesktopNotificationPermission,
-    DesktopNotificationSettings, DesktopNotificationSettingsPatch,
+    DesktopNotificationAction, DesktopNotificationClickTarget, DesktopNotificationEvent,
+    DesktopNotificationPermission, DesktopNotificationSettings, DesktopNotificationSettingsPatch,
+    decode_notification_click_target,
 };
+use agent_desk_core::notifications::NotificationPreferences;
 
 /// Display badge state for the Settings → Notifications desktop status pill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,8 +79,16 @@ impl DesktopNotificationState {
         }
     }
 
-    /// Computes the Settings sidebar status dot combining desktop and mobile readiness.
-    pub fn nav_dot(&self, server_online: bool) -> DesktopNavDotState {
+    /// Computes the Settings sidebar status dot combining Tier-1 master preferences,
+    /// desktop (macOS) permission, and mobile server readiness.
+    pub fn nav_dot(
+        &self,
+        preferences: &NotificationPreferences,
+        server_online: bool,
+    ) -> DesktopNavDotState {
+        if !preferences.enabled {
+            return DesktopNavDotState::Muted;
+        }
         if self.settings.enabled && self.permission == DesktopNotificationPermission::Denied {
             return DesktopNavDotState::Warning;
         }
@@ -237,6 +247,14 @@ impl DesktopNotificationState {
     }
 }
 
+/// Decodes a desktop notification click payload (`notif:<id>` or legacy raw `<session_id>`).
+#[allow(dead_code)]
+pub fn decode_desktop_notification_click_target(
+    raw: &str,
+) -> Option<DesktopNotificationClickTarget> {
+    decode_notification_click_target(raw)
+}
+
 /// Builds a done or error notification event for a coding agent turn completion.
 pub fn build_turn_notification_event(
     session_id: &str,
@@ -304,20 +322,35 @@ mod tests {
 
     #[test]
     fn state_badge_and_nav_dot_cover_all_permission_and_server_combinations() {
+        let enabled_prefs = NotificationPreferences::default();
+        let disabled_prefs = NotificationPreferences {
+            enabled: false,
+            ..NotificationPreferences::default()
+        };
+
         let mut st = DesktopNotificationState::new(
             DesktopNotificationSettings::default(),
             DesktopNotificationPermission::Authorized,
         );
         assert_eq!(st.badge(), DesktopNotificationBadge::Active);
-        assert_eq!(st.nav_dot(false), DesktopNavDotState::Positive);
+        assert_eq!(
+            st.nav_dot(&enabled_prefs, false),
+            DesktopNavDotState::Positive
+        );
 
         st.permission = DesktopNotificationPermission::Denied;
         assert_eq!(st.badge(), DesktopNotificationBadge::Blocked);
-        assert_eq!(st.nav_dot(true), DesktopNavDotState::Warning);
+        assert_eq!(
+            st.nav_dot(&enabled_prefs, true),
+            DesktopNavDotState::Warning
+        );
 
         st.permission = DesktopNotificationPermission::NotDetermined;
         assert_eq!(st.badge(), DesktopNotificationBadge::PermissionNeeded);
-        assert_eq!(st.nav_dot(false), DesktopNavDotState::Positive);
+        assert_eq!(
+            st.nav_dot(&enabled_prefs, false),
+            DesktopNavDotState::Positive
+        );
 
         st.permission = DesktopNotificationPermission::DevFallback;
         assert_eq!(st.badge(), DesktopNotificationBadge::DevMode);
@@ -327,8 +360,77 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(st.badge(), DesktopNotificationBadge::Off);
-        assert_eq!(st.nav_dot(false), DesktopNavDotState::Muted);
-        assert_eq!(st.nav_dot(true), DesktopNavDotState::Positive); // Mobile Web Push still ready
+        assert_eq!(st.nav_dot(&enabled_prefs, false), DesktopNavDotState::Muted);
+        assert_eq!(
+            st.nav_dot(&enabled_prefs, true),
+            DesktopNavDotState::Positive
+        ); // Mobile Web Push still ready
+
+        // Tier-1 master switch off always yields Muted regardless of desktop settings, permission, or server state.
+        let all_permissions = [
+            DesktopNotificationPermission::Authorized,
+            DesktopNotificationPermission::Denied,
+            DesktopNotificationPermission::NotDetermined,
+            DesktopNotificationPermission::Provisional,
+            DesktopNotificationPermission::DevFallback,
+            DesktopNotificationPermission::Unavailable,
+        ];
+        for perm in all_permissions {
+            for desktop_enabled in [false, true] {
+                for server_online in [false, true] {
+                    let s = DesktopNotificationState::new(
+                        DesktopNotificationSettings {
+                            enabled: desktop_enabled,
+                            ..DesktopNotificationSettings::default()
+                        },
+                        perm,
+                    );
+                    assert_eq!(
+                        s.nav_dot(&disabled_prefs, server_online),
+                        DesktopNavDotState::Muted,
+                        "expected Muted when Tier-1 disabled for ({perm:?}, desktop={desktop_enabled}, server={server_online})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_desktop_notification_click_target_resolves_notif_prefix_and_legacy_sessions() {
+        assert_eq!(
+            decode_desktop_notification_click_target("notif:rec-42"),
+            Some(DesktopNotificationClickTarget::NotificationRecord {
+                notification_id: "rec-42".to_string(),
+            })
+        );
+        assert_eq!(
+            decode_desktop_notification_click_target("  notif:  notif-123  "),
+            Some(DesktopNotificationClickTarget::NotificationRecord {
+                notification_id: "notif-123".to_string(),
+            })
+        );
+        assert_eq!(
+            decode_desktop_notification_click_target("notif:a:b"),
+            Some(DesktopNotificationClickTarget::NotificationRecord {
+                notification_id: "a:b".to_string(),
+            })
+        );
+        assert_eq!(decode_desktop_notification_click_target("notif:"), None);
+        assert_eq!(decode_desktop_notification_click_target("notif:   "), None);
+        assert_eq!(decode_desktop_notification_click_target(""), None);
+        assert_eq!(decode_desktop_notification_click_target("   "), None);
+        assert_eq!(
+            decode_desktop_notification_click_target("  sess-legacy-9 "),
+            Some(DesktopNotificationClickTarget::LegacySession {
+                session_id: "sess-legacy-9".to_string(),
+            })
+        );
+        assert_eq!(
+            decode_desktop_notification_click_target("notification-42"),
+            Some(DesktopNotificationClickTarget::LegacySession {
+                session_id: "notification-42".to_string(),
+            })
+        );
     }
 
     #[test]

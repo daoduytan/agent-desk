@@ -8,6 +8,7 @@ use crate::extensions_state::{ExtensionsTab, ExtensionsUiState, SkillModelHintSt
 use crate::git_workbench_state::{DIFF_GROUP_ORDER, GitWorkbenchState, InlineReviewCommentEntry};
 use crate::gitforge_state::GitForgeUiState;
 use crate::inbox_state::DEFAULT_VISIBLE_RECENT_THREADS;
+use crate::notification_center_state::NotificationCenterState;
 use crate::notifications::DesktopNotificationState;
 use crate::project_manager_state::ProjectManagerState;
 use crate::remote_access_state::RemoteAccessModalState;
@@ -1366,6 +1367,7 @@ pub struct WorkspaceState {
     pub extensions: ExtensionsUiState,
     pub voice: DesktopVoiceState,
     pub desktop_notifications: DesktopNotificationState,
+    pub notification_center: NotificationCenterState,
     pub skill_model_hint: Option<SkillModelHintState>,
     pub dismissed_subagent_mention_prompt: Option<String>,
     pub editors: EditorsSnapshot,
@@ -1504,6 +1506,7 @@ impl WorkspaceState {
             extensions: ExtensionsUiState::default(),
             voice: DesktopVoiceState::default(),
             desktop_notifications: DesktopNotificationState::default(),
+            notification_center: NotificationCenterState::default(),
             skill_model_hint: None,
             dismissed_subagent_mention_prompt: None,
             editors: EditorsSnapshot::default(),
