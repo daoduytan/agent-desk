@@ -33,10 +33,14 @@ use agent_desk_core::metadata::ensure_default_labels_seeded;
 use agent_desk_core::model_catalog::{
     AgentModelCatalog, load_cached_model_catalog, save_cached_model_catalog,
 };
-use agent_desk_core::models::{EditorsSnapshot, Project, ProjectCloneJob};
+use agent_desk_core::models::{CoreError, EditorsSnapshot, Project, ProjectCloneJob};
 use agent_desk_core::network::{
     AccessEndpoint, AccessUrlKind, detect_default_machine_name, discover_access_endpoints,
     merge_tunnel_endpoint,
+};
+use agent_desk_core::notifications::{
+    NewNotificationInput, NotificationListFilter, NotificationPreferences,
+    NotificationPreferencesPatch, NotificationRecord,
 };
 use agent_desk_core::projectfs::{
     CloneManagerConfig, CloneStartRequest, GitCloneRunner, ProjectCloneManager, ProjectFsError,
@@ -63,6 +67,7 @@ use crate::ls_poller::{
     LsPermissionHooks, LsPermissionManager, LsPollStats, MIN_LS_POLL_INTERVAL_MS,
     is_external_permission_id,
 };
+use crate::notifications::ServerNotificationHub;
 use crate::push::{DEFAULT_VAPID_SUBJECT, PushPayload, PushService};
 use crate::routes::{
     AppServerState, ServerUiEvent, SessionPushKind, StopSubagentOutcome,
@@ -147,6 +152,7 @@ pub struct EmbeddedServerHandle {
     editors: Arc<EditorManager>,
     git_forge: Option<Arc<GitForgeManager>>,
     extensions: Option<Arc<ExtensionsManager>>,
+    notifications: Arc<ServerNotificationHub>,
     http_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -326,6 +332,77 @@ impl EmbeddedServerHandle {
     /// Returns the shared [`ExtensionsManager`] when `state.db` is available.
     pub fn extensions(&self) -> Option<Arc<ExtensionsManager>> {
         self.extensions.clone()
+    }
+
+    /// Returns the shared [`ServerNotificationHub`] owned by this embedded server instance.
+    pub fn notifications(&self) -> Arc<ServerNotificationHub> {
+        Arc::clone(&self.notifications)
+    }
+
+    /// Lists persisted notifications ordered newest-first matching `filter`.
+    pub fn list_notifications(
+        &self,
+        filter: &NotificationListFilter,
+    ) -> Result<Vec<NotificationRecord>, CoreError> {
+        self.notifications.list(filter)
+    }
+
+    /// Fetches a single persisted notification by ID, if present.
+    pub fn get_notification(&self, id: &str) -> Result<Option<NotificationRecord>, CoreError> {
+        self.notifications.get(id)
+    }
+
+    /// Returns the number of unread notifications currently retained in `state.db`.
+    pub fn unread_notification_count(&self) -> Result<usize, CoreError> {
+        self.notifications.unread_count()
+    }
+
+    /// Marks one notification as read and broadcasts `NotificationsChanged` if modified.
+    pub fn mark_notification_read(&self, id: &str) -> Result<bool, CoreError> {
+        self.notifications.mark_read(id, now_epoch_ms())
+    }
+
+    /// Marks all unread notifications as read and broadcasts `NotificationsChanged` if modified.
+    pub fn mark_all_notifications_read(&self) -> Result<usize, CoreError> {
+        self.notifications.mark_all_read(now_epoch_ms())
+    }
+
+    /// Deletes one notification by ID and broadcasts `NotificationsChanged` if removed.
+    pub fn delete_notification(&self, id: &str) -> Result<bool, CoreError> {
+        self.notifications.delete(id)
+    }
+
+    /// Deletes all stored notifications and broadcasts `NotificationsChanged` if any were removed.
+    pub fn clear_notifications(&self) -> Result<usize, CoreError> {
+        self.notifications.clear()
+    }
+
+    /// Returns cached Tier-1 [`NotificationPreferences`].
+    pub fn notification_preferences(&self) -> NotificationPreferences {
+        self.notifications.preferences()
+    }
+
+    /// Updates and persists Tier-1 [`NotificationPreferences`], broadcasting updates live.
+    pub fn update_notification_preferences(
+        &self,
+        patch: &NotificationPreferencesPatch,
+    ) -> Result<NotificationPreferences, CoreError> {
+        self.notifications.update_preferences(patch)
+    }
+
+    /// Publishes a notification through the unified Tier-1 server hub pipeline.
+    pub fn publish_notification(&self, input: NewNotificationInput) -> Option<NotificationRecord> {
+        self.notifications.publish(input, now_epoch_ms())
+    }
+
+    /// Publishes an `app_update` notification deduplicated under `app-update:<version>`.
+    pub fn publish_app_update_notification(
+        &self,
+        version: &str,
+        notes: Option<&str>,
+    ) -> Option<NotificationRecord> {
+        self.notifications
+            .publish_app_update_notification(version, notes, now_epoch_ms())
     }
 
     /// Starts an asynchronous Git clone job honoring the server's live `allowed_roots`
@@ -1176,6 +1253,12 @@ fn start_inner(
     } else {
         (None, None)
     };
+    let notifications = Arc::new(ServerNotificationHub::new(
+        settings_store.clone(),
+        ws_tx.clone(),
+        Arc::clone(&ui_event_tx),
+        push_tx.clone(),
+    ));
 
     let handle_acp = Arc::clone(&acp);
     let handle_auto_approve = Arc::clone(&auto_approve);
@@ -1451,6 +1534,7 @@ fn start_inner(
         editors: Arc::clone(&editors),
         git_forge,
         extensions,
+        notifications: Arc::clone(&notifications),
     });
 
     if discover_network {
@@ -1883,6 +1967,7 @@ fn start_inner(
                 editors,
                 git_forge: handle_git_forge,
                 extensions: handle_extensions,
+                notifications,
                 http_thread: Mutex::new(Some(http_thread)),
             })
         }
@@ -3201,6 +3286,214 @@ mod tests {
             })
         );
 
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn handle_notification_methods_sync_store_ws_ui_and_state_endpoint() {
+        use agent_desk_core::notifications::{NotificationKind, NotificationTarget};
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-runtime-notif-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let paths = WorkspacePaths::from_home(&temp_dir);
+        let store =
+            Arc::new(SettingsStore::open(temp_dir.join(".agent-desk").join("state.db")).unwrap());
+        let (acp, _rx) = AgentRuntime::new(AcpConfig::default_antigravity(Some(&temp_dir)));
+        let acp = Arc::new(acp);
+        let keep_awake = Arc::new(KeepAwakeManager::with_inhibitor(Arc::new(NoopInhibitor)));
+        let auto_approve = Arc::new(AutoApproveManager::new(AutoApproveConfig::default()));
+        let cfg = ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            home_dir: Some(temp_dir.clone()),
+            ..Default::default()
+        };
+
+        let handle = start_embedded_server_on_ephemeral_port(
+            cfg,
+            paths,
+            Arc::clone(&acp),
+            AppInfo::default(),
+            keep_awake,
+            Some(store),
+            auto_approve,
+        )
+        .expect("server should start");
+
+        let mut ws_rx = handle.ws_tx.subscribe();
+        let ui_rx = handle.subscribe_ui_events();
+
+        assert_eq!(
+            handle.notification_preferences(),
+            NotificationPreferences::default()
+        );
+        assert_eq!(handle.unread_notification_count().unwrap(), 0);
+
+        let update_rec = handle
+            .publish_app_update_notification("v1.2.3", Some("Release notes"))
+            .expect("app update notification should publish");
+        assert_eq!(update_rec.kind, NotificationKind::AppUpdate);
+        assert_eq!(update_rec.dedupe_key.as_deref(), Some("app-update:1.2.3"));
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::NotificationCreated {
+                unread_count: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(ServerUiEvent::NotificationCreated {
+                unread_count: 1,
+                ..
+            })
+        ));
+        assert!(
+            handle
+                .publish_app_update_notification("1.2.3", Some("dup"))
+                .is_none()
+        );
+
+        let session_rec = handle
+            .publish_notification(NewNotificationInput {
+                kind: NotificationKind::SessionDone,
+                severity: None,
+                title: "Session done".to_string(),
+                subtitle: None,
+                body: "Ready".to_string(),
+                project_name: Some("agent-desk".to_string()),
+                target: Some(NotificationTarget::Session {
+                    session_id: "s-rt-1".to_string(),
+                    subagent_id: None,
+                }),
+                dedupe_key: None,
+                created_at_ms: None,
+            })
+            .expect("session notification should publish");
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::NotificationCreated {
+                unread_count: 2,
+                ..
+            })
+        ));
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(ServerUiEvent::NotificationCreated {
+                unread_count: 2,
+                ..
+            })
+        ));
+
+        let updated_prefs = handle
+            .update_notification_preferences(&NotificationPreferencesPatch {
+                git_new_pr: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!updated_prefs.git_new_pr);
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::NotificationPreferencesUpdated { .. })
+        ));
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(ServerUiEvent::NotificationPreferencesUpdated { .. })
+        ));
+
+        // Verify GET /api/state exposes unreadNotificationsCount and notificationPreferences.
+        let url = format!("http://{}/api/state", handle.local_addr());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state_json: serde_json::Value = rt.block_on(async {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let body = client
+                .get(&url)
+                .send()
+                .await
+                .expect("GET /api/state should succeed")
+                .text()
+                .await
+                .expect("GET /api/state body should read");
+            serde_json::from_str(&body).expect("state JSON should parse")
+        });
+        assert_eq!(state_json["unreadNotificationsCount"], 2);
+        assert_eq!(state_json["notificationPreferences"]["enabled"], true);
+        assert_eq!(state_json["notificationPreferences"]["gitNewPr"], false);
+
+        assert_eq!(
+            handle
+                .list_notifications(&NotificationListFilter::default())
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            handle.get_notification(&update_rec.id).unwrap(),
+            Some(update_rec.clone())
+        );
+
+        assert!(handle.mark_notification_read(&update_rec.id).unwrap());
+        assert_eq!(handle.unread_notification_count().unwrap(), 1);
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::NotificationsChanged { unread_count: 1 })
+        ));
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(ServerUiEvent::NotificationsChanged { unread_count: 1 })
+        ));
+
+        assert_eq!(handle.mark_all_notifications_read().unwrap(), 1);
+        assert_eq!(handle.unread_notification_count().unwrap(), 0);
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::NotificationsChanged { unread_count: 0 })
+        ));
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(ServerUiEvent::NotificationsChanged { unread_count: 0 })
+        ));
+
+        assert!(handle.delete_notification(&session_rec.id).unwrap());
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::NotificationsChanged { unread_count: 0 })
+        ));
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(ServerUiEvent::NotificationsChanged { unread_count: 0 })
+        ));
+
+        assert_eq!(handle.clear_notifications().unwrap(), 1);
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::NotificationsChanged { unread_count: 0 })
+        ));
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(ServerUiEvent::NotificationsChanged { unread_count: 0 })
+        ));
+        assert!(
+            handle
+                .list_notifications(&NotificationListFilter::default())
+                .unwrap()
+                .is_empty()
+        );
+
+        handle.shutdown();
+        acp.shutdown();
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

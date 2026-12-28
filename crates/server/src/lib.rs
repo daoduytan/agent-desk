@@ -10,6 +10,7 @@ mod gitops_routes;
 pub mod hook_bridge;
 pub mod live;
 pub mod ls_poller;
+pub mod notifications;
 pub mod push;
 pub mod routes;
 pub mod runtime;
@@ -32,6 +33,7 @@ pub use ls_poller::{
     DEFAULT_LS_POLL_INTERVAL_MS, LsPermissionHooks, LsPermissionManager, LsPollStats,
     is_external_permission_id,
 };
+pub use notifications::{ServerNotificationHub, build_push_payload_for_notification};
 pub use push::{
     DEFAULT_VAPID_SUBJECT, PushPayload, PushSendReport, PushService, PushSubscription,
     PushSubscriptionKeys, VapidKeyPair,

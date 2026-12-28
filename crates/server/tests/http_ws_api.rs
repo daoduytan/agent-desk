@@ -2236,6 +2236,13 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
     let bare_editors = Arc::new(agent_desk_core::editors::EditorManager::new(Arc::new(
         EmptyTestEditorEnv,
     )));
+    let bare_ui_event_tx = Arc::new(Mutex::new(Vec::new()));
+    let bare_notifications = Arc::new(agent_desk_server::ServerNotificationHub::new(
+        None,
+        ws_tx.clone(),
+        Arc::clone(&bare_ui_event_tx),
+        None,
+    ));
     let bare_state = Arc::new(AppServerState {
         live_settings: Arc::new(RwLock::new(
             agent_desk_server::LiveServerSettings::from_config(&cfg, None),
@@ -2250,7 +2257,7 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
         keep_awake: Arc::clone(&keep_awake),
         settings_store: None,
         access_urls: Arc::new(RwLock::new(Vec::new())),
-        ui_event_tx: Arc::new(Mutex::new(Vec::new())),
+        ui_event_tx: bare_ui_event_tx,
         push: None,
         push_tx: None,
         hook_bridge: Arc::new(HookBridge::new(true)),
@@ -2267,6 +2274,7 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
         editors: bare_editors,
         git_forge: None,
         extensions: None,
+        notifications: bare_notifications,
     });
     let bare_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bare_addr = bare_listener.local_addr().unwrap();
@@ -8915,6 +8923,13 @@ async fn stop_subagent_and_parent_clear_acp_pending_permissions_synchronously() 
     let state_editors = Arc::new(agent_desk_core::editors::EditorManager::new(Arc::new(
         EmptyTestEditorEnv,
     )));
+    let state_ui_event_tx = Arc::new(Mutex::new(Vec::new()));
+    let state_notifications = Arc::new(agent_desk_server::ServerNotificationHub::new(
+        Some(Arc::clone(&store)),
+        ws_tx.clone(),
+        Arc::clone(&state_ui_event_tx),
+        None,
+    ));
     let state = Arc::new(AppServerState {
         live_settings: Arc::new(RwLock::new(
             agent_desk_server::LiveServerSettings::from_config(&cfg, None),
@@ -8929,7 +8944,7 @@ async fn stop_subagent_and_parent_clear_acp_pending_permissions_synchronously() 
         keep_awake,
         settings_store: Some(Arc::clone(&store)),
         access_urls: Arc::new(RwLock::new(Vec::new())),
-        ui_event_tx: Arc::new(Mutex::new(Vec::new())),
+        ui_event_tx: state_ui_event_tx,
         push: None,
         push_tx: None,
         hook_bridge: Arc::new(HookBridge::new(true)),
@@ -8946,6 +8961,7 @@ async fn stop_subagent_and_parent_clear_acp_pending_permissions_synchronously() 
         editors: state_editors,
         git_forge: None,
         extensions: None,
+        notifications: state_notifications,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -15289,6 +15305,98 @@ async fn create_session_isolate_worktree_returns_503_without_settings_store() {
     .await;
     assert_eq!(resp.status, 503, "body={}", resp.body);
     assert!(!git_dir.join(".worktrees").exists());
+
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn state_endpoint_and_ws_hello_include_notifications_count_and_preferences() {
+    use agent_desk_core::notifications::{
+        NewNotificationInput, NotificationKind, NotificationPreferencesPatch, NotificationTarget,
+    };
+
+    let temp = TempDir::new("ws-hello-notifications");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let store =
+        Arc::new(SettingsStore::open(temp.path().join(".agent-desk").join("state.db")).unwrap());
+    let (acp, _) = make_recording_acp("s-notif-ws", "noop");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("notif-secret".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(store),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+
+    handle
+        .publish_app_update_notification("v2.0.0", Some("Major update"))
+        .expect("update notification should publish");
+    handle
+        .publish_notification(NewNotificationInput {
+            kind: NotificationKind::SessionDone,
+            severity: None,
+            title: "Finished".to_string(),
+            subtitle: None,
+            body: "All checks green".to_string(),
+            project_name: Some("agent-desk".to_string()),
+            target: Some(NotificationTarget::Session {
+                session_id: "s-notif-ws".to_string(),
+                subagent_id: None,
+            }),
+            dedupe_key: None,
+            created_at_ms: None,
+        })
+        .expect("session notification should publish");
+    handle
+        .update_notification_preferences(&NotificationPreferencesPatch {
+            workflow_status: Some(false),
+            git_new_pr: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let state_resp = send_http(
+        addr,
+        "GET",
+        "/api/state",
+        &[("Authorization", "Bearer notif-secret")],
+        None,
+    )
+    .await;
+    assert_eq!(state_resp.status, 200, "body={}", state_resp.body);
+    let state_json: Value = serde_json::from_str(&state_resp.body).unwrap();
+    assert_eq!(state_json["unreadNotificationsCount"], 2);
+    assert_eq!(state_json["notificationPreferences"]["enabled"], true);
+    assert_eq!(
+        state_json["notificationPreferences"]["workflowStatus"],
+        false
+    );
+    assert_eq!(state_json["notificationPreferences"]["gitNewPr"], false);
+    assert_eq!(state_json["notificationPreferences"]["appUpdate"], true);
+
+    let mut ws = RawWsClient::connect(addr, "/ws?token=notif-secret")
+        .await
+        .expect("websocket handshake should succeed");
+    let hello = read_ws_until(&mut ws, |v| v["type"] == "hello").await;
+    assert_eq!(hello["unreadNotificationsCount"], 2);
+    assert_eq!(hello["notificationPreferences"]["enabled"], true);
+    assert_eq!(hello["notificationPreferences"]["workflowStatus"], false);
+    assert_eq!(hello["notificationPreferences"]["gitNewPr"], false);
+    assert_eq!(hello["notificationPreferences"]["appUpdate"], true);
 
     handle.shutdown();
     acp.shutdown();

@@ -69,6 +69,7 @@ use agent_desk_core::models::{
     SubagentInfo, WorkspaceSnapshot,
 };
 use agent_desk_core::network::AccessEndpoint;
+use agent_desk_core::notifications::{NotificationPreferences, NotificationRecord};
 use agent_desk_core::projectfs::{
     CloneStartRequest, ProjectCloneManager, ProjectFsError, ProjectFsService, redact_secret,
 };
@@ -127,6 +128,7 @@ use crate::auth::{
 use crate::hook_bridge::{HookBridge, HookDecision};
 use crate::live::{ServerLiveState, ServerStreamingTurn, WsServerMessage};
 use crate::ls_poller::{LsDecideError, LsPermissionManager, is_external_permission_id};
+use crate::notifications::ServerNotificationHub;
 use crate::push::{PushPayload, PushService, PushSubscription};
 use crate::static_ui;
 use crate::{LiveServerSettings, ServerConfig, ServerRuntimeStatus};
@@ -170,6 +172,16 @@ pub enum ServerUiEvent {
         error: Option<String>,
         summary: Option<String>,
     },
+    NotificationCreated {
+        notification: NotificationRecord,
+        unread_count: usize,
+    },
+    NotificationsChanged {
+        unread_count: usize,
+    },
+    NotificationPreferencesUpdated {
+        preferences: NotificationPreferences,
+    },
 }
 
 /// Shared state passed to every Axum HTTP and WebSocket route handler.
@@ -205,6 +217,7 @@ pub struct AppServerState {
     pub editors: Arc<EditorManager>,
     pub git_forge: Option<Arc<GitForgeManager>>,
     pub extensions: Option<Arc<ExtensionsManager>>,
+    pub notifications: Arc<ServerNotificationHub>,
 }
 
 impl AppServerState {
@@ -1043,6 +1056,8 @@ struct StateResponse {
     git_accounts: Vec<GitAccountPublic>,
     watched_repos: Vec<WatchedRepo>,
     extensions: ExtensionsSummary,
+    unread_notifications_count: usize,
+    notification_preferences: NotificationPreferences,
 }
 
 async fn get_state(
@@ -1237,6 +1252,17 @@ async fn get_state(
         ExtensionsSummary::default()
     };
 
+    let notification_preferences = state.notifications.preferences();
+    let notifications = Arc::clone(&state.notifications);
+    let unread_notifications_count = tokio::task::spawn_blocking(move || {
+        notifications.unread_count().unwrap_or_else(|err| {
+            eprintln!("[agent-desk-server] warning: failed to count unread notifications: {err}");
+            0
+        })
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("notifications state task failed: {err}")))?;
+
     Ok(Json(StateResponse {
         app: state.app_info.clone(),
         node_name: state.live_node_name(),
@@ -1272,6 +1298,8 @@ async fn get_state(
         git_accounts,
         watched_repos,
         extensions,
+        unread_notifications_count,
+        notification_preferences,
     }))
 }
 
@@ -4925,15 +4953,39 @@ async fn handle_ws_socket(mut socket: WebSocket, state: Arc<AppServerState>) {
     // Take the `hello` snapshot and subscribe to `ws_tx` under the same `live` read lock
     // (matching the bridge thread's `live -> ws_tx` lock order), subscribing before reading
     // `keep_awake.is_enabled()` and `hook_bridge.is_remote_intercept()` so clients get zero missed events.
-    let (hello, mut ws_rx) = {
+    let (mut hello, mut ws_rx) = {
         let live = read_unpoisoned(&state.live);
         let ws_rx = state.ws_tx.subscribe();
         let keep_awake = state.keep_awake.is_enabled();
         let remote_intercept = state.hook_bridge.is_remote_intercept();
         let auto_approve = state.auto_approve.snapshot();
-        let hello = live.hello_message(&state.app_info, keep_awake, remote_intercept, auto_approve);
+        let notification_preferences = state.notifications.preferences();
+        let hello = live.hello_message(
+            &state.app_info,
+            keep_awake,
+            remote_intercept,
+            auto_approve,
+            0,
+            notification_preferences,
+        );
         (hello, ws_rx)
     };
+    let notifications = Arc::clone(&state.notifications);
+    let unread_notifications_count = tokio::task::spawn_blocking(move || {
+        notifications.unread_count().unwrap_or_else(|err| {
+            eprintln!("[agent-desk-server] warning: failed to count unread notifications: {err}");
+            0
+        })
+    })
+    .await
+    .unwrap_or(0);
+    if let WsServerMessage::Hello {
+        unread_notifications_count: count,
+        ..
+    } = &mut hello
+    {
+        *count = unread_notifications_count;
+    }
     if send_ws_json(&mut socket, &hello).await.is_err() {
         return;
     }
