@@ -530,7 +530,7 @@ fn render_inspector_panel(
             div()
                 .text_size(px(11.0))
                 .text_color(p.text_muted)
-                .child("Không có phụ thuộc"),
+                .child("No dependencies"),
         );
     } else {
         for dep_id in &task.depends_on {
@@ -583,7 +583,7 @@ fn render_inspector_panel(
     }
 
     let fallbacks_text = if task.fallback_agents.is_empty() {
-        "Mặc định theo policy".to_string()
+        "Policy default".to_string()
     } else {
         task.fallback_agents
             .iter()
@@ -937,7 +937,7 @@ pub fn render_dag_canvas_section(
                             .border_color(p.border_hairline)
                             .text_size(px(10.5))
                             .text_color(p.accent_amber)
-                            .child("Đang chạy: khóa sửa dây nối"),
+                            .child("Running: edge editing locked"),
                     )
                 }),
         );
@@ -1107,7 +1107,7 @@ pub fn render_dag_canvas_section(
             .bg(p.bg_card)
             .text_size(px(10.0))
             .text_color(p.text_muted)
-            .child("Kéo node để di chuyển · Kéo nền để pan · Scroll / Ctrl+Scroll để zoom · Click lại node để ẩn chi tiết"),
+            .child("Drag node to move · Drag background to pan · Scroll / Ctrl+Scroll to zoom · Click node again to hide details"),
     );
 
     let selected_task = canvas_state

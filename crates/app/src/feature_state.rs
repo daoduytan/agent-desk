@@ -1393,21 +1393,21 @@ pub fn toggle_task_dependency(current: &[String], task_id: &str, dep_id: &str) -
     out
 }
 
-/// Short Vietnamese level label (`Mức 1`, `Mức 2`, `Mức 3`).
+/// Short autonomy level label (`L1`, `L2`, `L3`).
 pub fn autonomy_level_short_label(level: AutonomyLevel) -> &'static str {
     match level {
-        AutonomyLevel::Conservative => "Mức 1",
-        AutonomyLevel::Bounded => "Mức 2",
-        AutonomyLevel::High => "Mức 3",
+        AutonomyLevel::Conservative => "L1",
+        AutonomyLevel::Bounded => "L2",
+        AutonomyLevel::High => "L3",
     }
 }
 
 /// Full display label for an [`AutonomyLevel`].
 pub fn autonomy_level_label(level: AutonomyLevel) -> &'static str {
     match level {
-        AutonomyLevel::Conservative => "Mức 1 · Conservative",
-        AutonomyLevel::Bounded => "Mức 2 · Bounded",
-        AutonomyLevel::High => "Mức 3 · High",
+        AutonomyLevel::Conservative => "L1 · Conservative",
+        AutonomyLevel::Bounded => "L2 · Bounded",
+        AutonomyLevel::High => "L3 · High",
     }
 }
 
@@ -1534,7 +1534,7 @@ pub fn format_dirty_workspace_warning(warning: Option<&str>, has_dag: bool) -> O
     }
     if has_dag && !trimmed.to_ascii_lowercase().contains("dag") {
         Some(format!(
-            "{trimmed} (Lưu ý khi bắt đầu chạy DAG hoặc merge về nhánh chính.)"
+            "{trimmed} (Note when starting DAG runs or merging into the base branch.)"
         ))
     } else {
         Some(trimmed.to_string())
@@ -1635,7 +1635,7 @@ pub fn format_merge_outcome(
 ) -> Result<String, String> {
     match outcome {
         MergeOutcome::Merged => Ok(format!(
-            "Đã merge nhánh '{feature_branch}' về '{base_branch}'."
+            "Merged branch '{feature_branch}' into '{base_branch}'."
         )),
         MergeOutcome::Conflict(summary) => {
             let mut details = Vec::new();
@@ -1650,11 +1650,11 @@ pub fn format_merge_outcome(
             }
             if details.is_empty() {
                 Err(format!(
-                    "Merge conflict khi merge '{feature_branch}' về '{base_branch}'."
+                    "Merge conflict while merging '{feature_branch}' into '{base_branch}'."
                 ))
             } else {
                 Err(format!(
-                    "Merge conflict khi merge '{feature_branch}' về '{base_branch}' ({}).",
+                    "Merge conflict while merging '{feature_branch}' into '{base_branch}' ({}).",
                     details.join("; ")
                 ))
             }
@@ -2296,17 +2296,17 @@ mod tests {
 
         assert!(draft.is_dirty(&ExecutionPolicy::default()));
         let summary = format_policy_summary(&draft.build_policy());
-        assert!(summary.contains("Mức 3"));
+        assert!(summary.contains("L3"));
         assert!(summary.contains("6x"));
         assert!(summary.contains("FailFast"));
         assert!(!summary.contains("AI Review"));
 
         assert_eq!(
             autonomy_level_short_label(AutonomyLevel::Conservative),
-            "Mức 1"
+            "L1"
         );
-        assert_eq!(autonomy_level_short_label(AutonomyLevel::Bounded), "Mức 2");
-        assert_eq!(autonomy_level_short_label(AutonomyLevel::High), "Mức 3");
+        assert_eq!(autonomy_level_short_label(AutonomyLevel::Bounded), "L2");
+        assert_eq!(autonomy_level_short_label(AutonomyLevel::High), "L3");
         assert_eq!(
             failure_policy_label(FailurePolicy::ContinueIndependent),
             "ContinueIndependent"
@@ -2427,7 +2427,7 @@ mod tests {
 
         assert_eq!(
             format_merge_outcome(&MergeOutcome::Merged, "ad-feat-1", "main"),
-            Ok("Đã merge nhánh 'ad-feat-1' về 'main'.".to_string())
+            Ok("Merged branch 'ad-feat-1' into 'main'.".to_string())
         );
         let conflict = MergeOutcome::Conflict(agent_desk_core::worktree::ConflictSummary {
             files: vec!["src/lib.rs".to_string(), "Cargo.toml".to_string()],

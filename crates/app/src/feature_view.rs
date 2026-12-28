@@ -823,7 +823,7 @@ impl AgentDeskView {
                 if view.state.features.selected_feature_id.as_deref() == Some(fid_ok.as_str()) {
                     view.state.features.reset_policy_draft();
                 }
-                view.state.features.action_notice = Some("Đã lưu Orchestrator Policy.".to_string());
+                view.state.features.action_notice = Some("Saved Orchestrator Policy.".to_string());
             },
             cx,
         );
@@ -1062,7 +1062,7 @@ impl AgentDeskView {
                 match result {
                     Ok(tpl) => {
                         view.state.features.action_notice =
-                            Some(format!("Đã lưu template '{}' ({}).", tpl.name, tpl.id));
+                            Some(format!("Saved template '{}' ({}).", tpl.name, tpl.id));
                     }
                     Err(err) => {
                         view.state.features.action_error = Some(format_feature_error(&err));
@@ -1153,13 +1153,14 @@ impl AgentDeskView {
         let base = base_branch.trim().to_string();
         let Some(gf) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
             self.state.features.action_notice =
-                Some("Mở Pull Requests (gitforge) để tạo PR.".to_string());
+                Some("Open Pull Requests (gitforge) to create a PR.".to_string());
             self.open_pull_requests_view(true, cx);
             return;
         };
         if head.is_empty() {
-            self.state.features.action_notice =
-                Some("Chưa có feature_branch để tạo PR — mở Pull Requests.".to_string());
+            self.state.features.action_notice = Some(
+                "No feature_branch available to create a PR — opening Pull Requests.".to_string(),
+            );
             self.open_pull_requests_view(true, cx);
             return;
         }
@@ -1189,7 +1190,8 @@ impl AgentDeskView {
 
         self.state.features.action_pending = true;
         self.state.features.action_error = None;
-        self.state.features.action_notice = Some(format!("Đang push nhánh {head} và tạo PR..."));
+        self.state.features.action_notice =
+            Some(format!("Pushing branch {head} and creating PR..."));
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1199,15 +1201,15 @@ impl AgentDeskView {
                     let remote_out = std::process::Command::new("git")
                         .args(["-C", &ws, "remote", "get-url", "origin"])
                         .output()
-                        .map_err(|e| format!("Không đọc được git remote origin: {e}"))?;
+                        .map_err(|e| format!("Failed to read git remote origin: {e}"))?;
                     if !remote_out.status.success() {
-                        return Err("Repo chưa có remote 'origin' để tạo PR.".to_string());
+                        return Err("Repository has no 'origin' remote to create a PR.".to_string());
                     }
                     let remote_url = String::from_utf8_lossy(&remote_out.stdout).to_string();
                     let full_name =
                         crate::feature_state::normalize_remote_repo_full_name(&remote_url)
                             .ok_or_else(|| {
-                                format!("Không phân tích được owner/repo từ remote: {remote_url}")
+                                format!("Could not parse owner/repo from remote: {remote_url}")
                             })?;
                     let watched = gf
                         .list_watched_repos()
@@ -1215,7 +1217,7 @@ impl AgentDeskView {
                         .find(|r| r.full_name.eq_ignore_ascii_case(&full_name))
                         .ok_or_else(|| {
                             format!(
-                                "Chưa theo dõi repo '{full_name}' trong GitForge. Hãy thêm repo ở tab Pull Requests."
+                                "Repository '{full_name}' is not tracked in GitForge. Add it in the Pull Requests tab."
                             )
                         })?;
 
@@ -1230,10 +1232,10 @@ impl AgentDeskView {
                     let push_out = std::process::Command::new("git")
                         .args(["-C", &ws, "push", "-u", "origin", &head])
                         .output()
-                        .map_err(|e| format!("Lỗi chạy git push: {e}"))?;
+                        .map_err(|e| format!("Failed to run git push: {e}"))?;
                     if !push_out.status.success() {
                         let stderr = String::from_utf8_lossy(&push_out.stderr);
-                        return Err(format!("git push thất bại: {}", stderr.trim()));
+                        return Err(format!("git push failed: {}", stderr.trim()));
                     }
 
                     let created = gf
@@ -1262,7 +1264,7 @@ impl AgentDeskView {
                     Ok(pr) => {
                         view.state.features.action_error = None;
                         view.state.features.action_notice =
-                            Some(format!("Đã tạo PR #{}: {}", pr.number, pr.html_url));
+                            Some(format!("Created PR #{}: {}", pr.number, pr.html_url));
                         view.sync_gitforge_snapshot(cx);
                     }
                     Err(err_msg) => {
@@ -4158,7 +4160,7 @@ impl AgentDeskView {
                                 el.child(
                                     compact_button(
                                         "feat-policy-save-template-btn",
-                                        "Lưu thành Template",
+                                        "Save as Template",
                                         false,
                                         false,
                                         busy,
@@ -4227,7 +4229,7 @@ impl AgentDeskView {
             return panel;
         }
 
-        // Row 1: Autonomy Level (Mức 1/2/3), FailurePolicy, max_concurrency stepper
+        // Row 1: Autonomy Level (L1/L2/L3), FailurePolicy, max_concurrency stepper
         let mut autonomy_group = div()
             .flex()
             .items_center()
@@ -4587,11 +4589,11 @@ impl AgentDeskView {
         let diff_disabled = !summary.can_view_diff && !has_feature_branch;
         let diff_sid = summary.diff_session_id.clone();
         let diff_tooltip = if has_feature_branch {
-            "Xem Diff tổng hợp giữa base_branch và feature_branch"
+            "View combined diff between base_branch and feature_branch"
         } else if summary.can_view_diff {
-            "Xem Diff tổng hợp"
+            "View combined diff"
         } else {
-            "Chưa có phiên chạy nào để xem diff"
+            "No run session yet to view diff"
         };
         let show_agg_diff = self.state.features.aggregate_diff_open
             && self.state.features.aggregate_diff_feature_id.as_deref()
@@ -4609,11 +4611,11 @@ impl AgentDeskView {
         let merge_branch = summary.feature_branch.clone();
         let merge_base = summary.base_branch.clone();
         let merge_tooltip = if summary.feature_branch.is_empty() || summary.base_branch.is_empty() {
-            "Chưa có nhánh feature/base để merge"
+            "No feature/base branch to merge"
         } else if !summary.can_merge {
-            "Commit hoặc stash thay đổi trên workspace chính trước khi merge"
+            "Commit or stash changes in the main workspace before merging"
         } else {
-            "Merge feature branch về nhánh chính"
+            "Merge feature branch into the base branch"
         };
 
         let tpl_fid = fid;
@@ -4691,7 +4693,7 @@ impl AgentDeskView {
                     .child(ui_kit::with_tooltip(
                         compact_button(
                             "feat-eval-diff-btn",
-                            "Xem Diff tổng hợp",
+                            "View Diff",
                             false,
                             false,
                             diff_disabled,
@@ -4710,9 +4712,8 @@ impl AgentDeskView {
                         p,
                     ))
                     .child(
-                        compact_button("feat-eval-pr-btn", "Tạo PR", false, false, busy, p).when(
-                            !busy,
-                            |btn| {
+                        compact_button("feat-eval-pr-btn", "Create PR", false, false, busy, p)
+                            .when(!busy, |btn| {
                                 btn.on_click(cx.listener(move |this, _, _, cx| {
                                     this.handle_create_feature_pr(
                                         pr_fid.clone(),
@@ -4721,13 +4722,12 @@ impl AgentDeskView {
                                         cx,
                                     );
                                 }))
-                            },
-                        ),
+                            }),
                     )
                     .child(ui_kit::with_tooltip(
                         compact_button(
                             "feat-eval-merge-btn",
-                            "Merge về nhánh chính",
+                            "Merge into Base",
                             summary.can_merge,
                             false,
                             merge_disabled,
@@ -4749,7 +4749,7 @@ impl AgentDeskView {
                     .child(
                         compact_button(
                             "feat-eval-template-btn",
-                            "Lưu thành Template",
+                            "Save as Template",
                             false,
                             false,
                             busy,
@@ -4778,12 +4778,10 @@ impl AgentDeskView {
                     .flex_col()
                     .gap(px(6.0));
                 if agg_diff_loading {
-                    panel = panel.child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(p.text_muted)
-                            .child("Đang tải unified diff giữa base_branch và feature_branch..."),
-                    );
+                    panel =
+                        panel.child(div().text_size(px(11.0)).text_color(p.text_muted).child(
+                            "Loading unified diff between base_branch and feature_branch...",
+                        ));
                 } else if let Some(ref err_msg) = agg_diff_error {
                     panel = panel.child(
                         div()
@@ -4828,7 +4826,7 @@ impl AgentDeskView {
                                 .text_size(px(10.5))
                                 .text_color(p.text_secondary)
                                 .child(if d.diff.trim().is_empty() {
-                                    "Không có thay đổi khác biệt giữa hai nhánh.".to_string()
+                                    "No differences between the two branches.".to_string()
                                 } else {
                                     d.diff.clone()
                                 }),
@@ -5256,7 +5254,7 @@ impl AgentDeskView {
                         })
                         .when(parallel_count > 1, |el| {
                             el.child(status_badge(
-                                format!("{parallel_count} nhánh đang chạy song song"),
+                                format!("{parallel_count} running in parallel"),
                                 FeatureTone::Positive,
                                 p,
                             ))
@@ -5461,7 +5459,7 @@ impl AgentDeskView {
                                                 px(12.0),
                                             ))
                                             .child(format!(
-                                                "{} nhánh chạy song song",
+                                                "{} running in parallel",
                                                 wave.doing_count
                                             )),
                                     )
