@@ -609,6 +609,11 @@ pub struct GitForgePushAlert {
     pub tag: String,
     pub url: String,
     pub kind: String,
+    pub repo_id: String,
+    pub repo_full_name: String,
+    pub pr_number: i64,
+    pub pr_title: String,
+    pub author: String,
 }
 
 /// Namespace (user, organization, or group) available for creating a new remote repository.
