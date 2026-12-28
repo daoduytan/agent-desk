@@ -8,13 +8,14 @@
 use agent_desk_core::feature::{Feature, FeatureTask, FeatureTaskStatus};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Bounds, Context, CursorStyle, Div, FontWeight, MouseButton, PathBuilder, Pixels,
-    Point, Rgba, ScrollDelta, SharedString, canvas, div, fill, point, prelude::*, px, size,
+    AnyElement, BorderStyle, Bounds, Context, Corners, CursorStyle, Div, Edges, FontWeight,
+    MouseButton, PathBuilder, Rgba, ScrollDelta, SharedString, canvas, div, point, prelude::*, px,
+    quad, size, transparent_black,
 };
 
 use crate::dag_canvas_state::{
-    DagCanvasEdge, DagCanvasNode, DagCanvasState, MAX_ZOOM, MIN_ZOOM, NODE_HEIGHT, NODE_WIDTH,
-    bezier_points,
+    DagCanvasEdge, DagCanvasNode, DagCanvasState, EdgePaintPriority, MAX_ZOOM, MIN_ZOOM,
+    NODE_HEIGHT, NODE_WIDTH, bezier_points, edge_paint_priority, trim_polyline_end,
 };
 use crate::markdown::render_markdown_compact;
 use crate::theme::ThemeTokens;
@@ -42,6 +43,14 @@ fn status_label(status: FeatureTaskStatus) -> &'static str {
         FeatureTaskStatus::Review => "Review",
         FeatureTaskStatus::Done => "Done",
         FeatureTaskStatus::Failed => "Failed",
+    }
+}
+
+fn inspector_run_button_meta(status: FeatureTaskStatus) -> (&'static str, bool) {
+    if status == FeatureTaskStatus::Done {
+        ("Re-run Task", false)
+    } else {
+        ("Run Task", true)
     }
 }
 
@@ -83,10 +92,24 @@ fn toolbar_btn(
         .child(label.into())
 }
 
+fn port_size_for_zoom(zoom: f32) -> f32 {
+    let s = zoom.clamp(0.48, 1.25);
+    (11.0 * s).max(7.0)
+}
+
+fn with_alpha(color: Rgba, alpha: f32) -> Rgba {
+    Rgba {
+        a: (color.a * alpha).clamp(0.0, 1.0),
+        ..color
+    }
+}
+
 struct NodeCardState<'a> {
     selected: bool,
     dragging: bool,
     wire_hover: Option<bool>,
+    input_connected: bool,
+    output_connected: bool,
     locked: bool,
     feature_id: &'a str,
 }
@@ -96,17 +119,31 @@ fn render_edge_canvas(
     connecting_wire: Option<(f32, f32, f32, f32, bool)>,
     p: &ThemeTokens,
 ) -> AnyElement {
-    let edges = canvas_state.edges.clone();
-    let selected_edge = canvas_state.selected_edge.clone();
-    let selected_task_id = canvas_state.selected_task_id.clone();
+    let mut edges: Vec<(EdgePaintPriority, DagCanvasEdge)> = canvas_state
+        .edges
+        .iter()
+        .map(|edge| {
+            let prio = edge_paint_priority(
+                edge,
+                canvas_state.selected_edge.as_ref(),
+                canvas_state.selected_task_id.as_deref(),
+            );
+            (prio, edge.clone())
+        })
+        .collect();
+    // Paint muted background edges first, connected edges next, and selected edge last.
+    edges.sort_by_key(|(prio, _)| *prio);
+
     let pan_x = canvas_state.pan_x;
     let pan_y = canvas_state.pan_y;
     let zoom = canvas_state.zoom;
     let stage_bounds = canvas_state.stage_bounds.clone();
-    let grid_dot_color = p.border_hairline;
-    let normal_color = p.border_strong;
+    let grid_dot_color = with_alpha(p.border_strong, 0.36);
+    let canvas_bg = p.bg_page;
+    let normal_color = with_alpha(p.border_strong, 0.62);
     let connected_color = p.accent_primary;
     let selected_color = p.accent_primary;
+    let selected_halo_color = with_alpha(p.accent_primary, 0.22);
     let valid_wire_color = p.status_positive;
     let invalid_wire_color = p.status_negative;
 
@@ -119,22 +156,30 @@ fn render_edge_canvas(
             let height: f32 = bounds.size.height.into();
             stage_bounds.set((origin_x, origin_y, width, height));
 
-            // Subtle dot grid synced with pan/zoom for spatial orientation.
+            // Crisp round dot grid synced with pan/zoom and snapped to integer coordinates so
+            // dots never smear into horizontal dashes.
             let grid_step = (28.0 * zoom).clamp(14.0, 56.0);
             if grid_step >= 12.0 && width > 0.0 && height > 0.0 {
                 let start_x = pan_x.rem_euclid(grid_step);
                 let start_y = pan_y.rem_euclid(grid_step);
-                let dot_size = (1.6 * zoom.clamp(0.75, 1.2)).max(1.2);
+                let dot_size = (1.8 * zoom.clamp(0.75, 1.15)).max(1.4);
+                let dot_radius = px(dot_size * 0.5);
                 let mut gx = start_x;
                 while gx < width {
+                    let dx = (origin_x + gx).round();
                     let mut gy = start_y;
                     while gy < height {
-                        window.paint_quad(fill(
+                        let dy = (origin_y + gy).round();
+                        window.paint_quad(quad(
                             Bounds {
-                                origin: point(px(origin_x + gx), px(origin_y + gy)),
+                                origin: point(px(dx), px(dy)),
                                 size: size(px(dot_size), px(dot_size)),
                             },
+                            Corners::all(dot_radius),
                             grid_dot_color,
+                            Edges::default(),
+                            transparent_black(),
+                            BorderStyle::Solid,
                         ));
                         gy += grid_step;
                     }
@@ -142,75 +187,97 @@ fn render_edge_canvas(
                 }
             }
 
-            let to_window = |cx: f32, cy: f32| -> Point<Pixels> {
-                point(
-                    px(origin_x + cx * zoom + pan_x),
-                    px(origin_y + cy * zoom + pan_y),
-                )
+            let to_screen = |cx: f32, cy: f32| -> (f32, f32) {
+                (origin_x + cx * zoom + pan_x, origin_y + cy * zoom + pan_y)
             };
+            let port_radius = port_size_for_zoom(zoom) * 0.5;
+            let arrow_inset = port_radius + 1.0;
 
-            for edge in &edges {
-                let pts = bezier_points(edge, 28);
+            for (prio, edge) in &edges {
+                let raw_pts = bezier_points(edge, 44);
+                if raw_pts.len() < 2 {
+                    continue;
+                }
+                let screen_pts: Vec<(f32, f32)> =
+                    raw_pts.iter().map(|&(x, y)| to_screen(x, y)).collect();
+                let (pts, (ux, uy)) = trim_polyline_end(&screen_pts, arrow_inset);
                 if pts.len() < 2 {
                     continue;
                 }
-                let is_selected = selected_edge
-                    .as_ref()
-                    .is_some_and(|(f, t)| f == &edge.from_id && t == &edge.to_id);
-                let is_connected_to_selected = selected_task_id
-                    .as_deref()
-                    .is_some_and(|sid| sid == edge.from_id || sid == edge.to_id);
-                let stroke_width = if is_selected {
-                    2.6
-                } else if is_connected_to_selected {
-                    2.1
-                } else {
-                    1.5
-                };
-                let color = if is_selected || is_connected_to_selected {
-                    if is_selected {
-                        selected_color
-                    } else {
-                        connected_color
-                    }
-                } else {
-                    normal_color
+
+                let (stroke_width, color) = match prio {
+                    EdgePaintPriority::Selected => (2.5, selected_color),
+                    EdgePaintPriority::Connected => (2.0, connected_color),
+                    EdgePaintPriority::Normal => (1.35, normal_color),
                 };
 
-                let mut builder = PathBuilder::stroke(px(stroke_width));
-                builder.move_to(to_window(pts[0].0, pts[0].1));
-                for &(px_x, px_y) in pts.iter().skip(1) {
-                    builder.line_to(to_window(px_x, px_y));
+                let tip = pts[pts.len() - 1];
+                let arrow_len = match prio {
+                    EdgePaintPriority::Selected => (8.5 * zoom.clamp(0.65, 1.2)).max(5.5),
+                    EdgePaintPriority::Connected => (7.8 * zoom.clamp(0.65, 1.2)).max(5.0),
+                    EdgePaintPriority::Normal => (6.6 * zoom.clamp(0.65, 1.2)).max(4.5),
+                };
+                let arrow_half_w = arrow_len * 0.46;
+                let nx = -uy;
+                let ny = ux;
+                // Stop the stroked stem slightly inside the arrowhead base so the stroke never
+                // pokes out beyond the triangle tip.
+                let stem_end = (
+                    tip.0 - ux * (arrow_len * 0.72),
+                    tip.1 - uy * (arrow_len * 0.72),
+                );
+
+                // Clean background-colored casing bridge underneath active wires so crossings over
+                // muted wires stay crisp instead of visually colliding.
+                if *prio != EdgePaintPriority::Normal {
+                    let mut casing = PathBuilder::stroke(px(stroke_width + 2.6));
+                    casing.move_to(point(px(pts[0].0), px(pts[0].1)));
+                    for &(x, y) in pts[1..pts.len() - 1].iter() {
+                        casing.line_to(point(px(x), px(y)));
+                    }
+                    casing.line_to(point(px(stem_end.0), px(stem_end.1)));
+                    if let Ok(casing_path) = casing.build() {
+                        window.paint_path(casing_path, canvas_bg);
+                    }
                 }
+
+                // Subtle glow halo behind the explicitly selected edge.
+                if *prio == EdgePaintPriority::Selected {
+                    let mut halo = PathBuilder::stroke(px(stroke_width + 3.6));
+                    halo.move_to(point(px(pts[0].0), px(pts[0].1)));
+                    for &(x, y) in pts[1..pts.len() - 1].iter() {
+                        halo.line_to(point(px(x), px(y)));
+                    }
+                    halo.line_to(point(px(stem_end.0), px(stem_end.1)));
+                    if let Ok(halo_path) = halo.build() {
+                        window.paint_path(halo_path, selected_halo_color);
+                    }
+                }
+
+                let mut builder = PathBuilder::stroke(px(stroke_width));
+                builder.move_to(point(px(pts[0].0), px(pts[0].1)));
+                for &(x, y) in pts[1..pts.len() - 1].iter() {
+                    builder.line_to(point(px(x), px(y)));
+                }
+                builder.line_to(point(px(stem_end.0), px(stem_end.1)));
                 if let Ok(path) = builder.build() {
                     window.paint_path(path, color);
                 }
 
-                // Tangent-aligned arrowhead at target input port.
-                let tip = to_window(pts[pts.len() - 1].0, pts[pts.len() - 1].1);
-                let prev = to_window(pts[pts.len() - 2].0, pts[pts.len() - 2].1);
-                let tx: f32 = (tip.x - prev.x).into();
-                let ty: f32 = (tip.y - prev.y).into();
-                let tlen = (tx * tx + ty * ty).sqrt();
-                let (ux, uy) = if tlen > 0.001 {
-                    (tx / tlen, ty / tlen)
-                } else {
-                    (1.0, 0.0)
-                };
-                let nx = -uy;
-                let ny = ux;
-                let arrow_len = (6.5 * zoom.clamp(0.65, 1.2)).max(4.5);
-                let wing = arrow_len * 0.58;
-                let mut arrow = PathBuilder::stroke(px(stroke_width));
-                arrow.move_to(point(
-                    tip.x - px(ux * arrow_len - nx * wing),
-                    tip.y - px(uy * arrow_len - ny * wing),
-                ));
-                arrow.line_to(tip);
-                arrow.line_to(point(
-                    tip.x - px(ux * arrow_len + nx * wing),
-                    tip.y - px(uy * arrow_len + ny * wing),
-                ));
+                // Crisp filled triangular arrowhead stopping cleanly outside the target port ring.
+                let base_left = (
+                    tip.0 - ux * arrow_len + nx * arrow_half_w,
+                    tip.1 - uy * arrow_len + ny * arrow_half_w,
+                );
+                let base_right = (
+                    tip.0 - ux * arrow_len - nx * arrow_half_w,
+                    tip.1 - uy * arrow_len - ny * arrow_half_w,
+                );
+                let mut arrow = PathBuilder::fill();
+                arrow.move_to(point(px(tip.0), px(tip.1)));
+                arrow.line_to(point(px(base_left.0), px(base_left.1)));
+                arrow.line_to(point(px(base_right.0), px(base_right.1)));
+                arrow.close();
                 if let Ok(arrow_path) = arrow.build() {
                     window.paint_path(arrow_path, color);
                 }
@@ -225,22 +292,50 @@ fn render_edge_canvas(
                     to_x: tx,
                     to_y: ty,
                 };
-                let pts = bezier_points(&preview, 24);
-                if pts.len() >= 2 {
-                    let mut builder = PathBuilder::stroke(px(2.2));
-                    builder.move_to(to_window(pts[0].0, pts[0].1));
-                    for &(px_x, px_y) in pts.iter().skip(1) {
-                        builder.line_to(to_window(px_x, px_y));
+                let raw_pts = bezier_points(&preview, 36);
+                if raw_pts.len() >= 2 {
+                    let screen_pts: Vec<(f32, f32)> =
+                        raw_pts.iter().map(|&(x, y)| to_screen(x, y)).collect();
+                    let (pts, (ux, uy)) = trim_polyline_end(&screen_pts, 0.0);
+                    let wire_color = if is_valid {
+                        valid_wire_color
+                    } else {
+                        invalid_wire_color
+                    };
+                    let mut casing = PathBuilder::stroke(px(4.6));
+                    casing.move_to(point(px(pts[0].0), px(pts[0].1)));
+                    for &(x, y) in pts.iter().skip(1) {
+                        casing.line_to(point(px(x), px(y)));
+                    }
+                    if let Ok(casing_path) = casing.build() {
+                        window.paint_path(casing_path, canvas_bg);
+                    }
+                    let mut builder = PathBuilder::stroke(px(2.0));
+                    builder.move_to(point(px(pts[0].0), px(pts[0].1)));
+                    for &(x, y) in pts.iter().skip(1) {
+                        builder.line_to(point(px(x), px(y)));
                     }
                     if let Ok(path) = builder.build() {
-                        window.paint_path(
-                            path,
-                            if is_valid {
-                                valid_wire_color
-                            } else {
-                                invalid_wire_color
-                            },
-                        );
+                        window.paint_path(path, wire_color);
+                    }
+                    let tip = pts[pts.len() - 1];
+                    let arrow_len = 7.5;
+                    let arrow_half_w = 3.8;
+                    let nx = -uy;
+                    let ny = ux;
+                    let mut arrow = PathBuilder::fill();
+                    arrow.move_to(point(px(tip.0), px(tip.1)));
+                    arrow.line_to(point(
+                        px(tip.0 - ux * arrow_len + nx * arrow_half_w),
+                        px(tip.1 - uy * arrow_len + ny * arrow_half_w),
+                    ));
+                    arrow.line_to(point(
+                        px(tip.0 - ux * arrow_len - nx * arrow_half_w),
+                        px(tip.1 - uy * arrow_len - ny * arrow_half_w),
+                    ));
+                    arrow.close();
+                    if let Ok(arrow_path) = arrow.build() {
+                        window.paint_path(arrow_path, wire_color);
                     }
                 }
             }
@@ -261,6 +356,8 @@ fn render_node_card(
         selected,
         dragging,
         wire_hover,
+        input_connected,
+        output_connected,
         locked,
         feature_id,
     } = card_state;
@@ -280,7 +377,7 @@ fn render_node_card(
     let chip_px = (5.0 * s).max(2.5);
     let chip_py = (1.5 * s).max(0.5);
     let row_gap = (5.0 * s).max(2.5);
-    let port_size = (11.0 * s).max(7.0);
+    let port_size = port_size_for_zoom(zoom);
     let port_offset = -port_size * 0.5;
     let show_agent_chip = zoom >= 0.56;
 
@@ -294,6 +391,7 @@ fn render_node_card(
         Some(true) => p.status_positive,
         Some(false) => p.status_negative,
         None if selected || dragging => p.accent_primary,
+        None if input_connected || output_connected => with_alpha(p.accent_primary, 0.52),
         None => p.border_strong,
     };
     let card_bg = if selected || dragging {
@@ -467,11 +565,16 @@ fn render_node_card(
                 .w(px(port_size))
                 .h(px(port_size))
                 .rounded_full()
-                .bg(p.bg_card)
+                .bg(if input_connected {
+                    with_alpha(p.accent_primary, 0.22)
+                } else {
+                    card_bg
+                })
                 .border_2()
                 .border_color(match wire_hover {
                     Some(true) => p.status_positive,
                     Some(false) => p.status_negative,
+                    None if input_connected => p.accent_primary,
                     None => p.border_strong,
                 }),
         )
@@ -491,7 +594,11 @@ fn render_node_card(
                     p.accent_primary
                 })
                 .border_2()
-                .border_color(p.bg_card)
+                .border_color(if output_connected {
+                    with_alpha(p.accent_primary, 0.38)
+                } else {
+                    card_bg
+                })
                 .when(!locked, |el| {
                     el.cursor(CursorStyle::PointingHand).on_mouse_down(
                         MouseButton::Left,
@@ -765,16 +872,16 @@ fn render_inspector_panel(
                         )
                     })
                     .when(!locked, |inner| {
+                        let (btn_label, btn_active) = inspector_run_button_meta(task.status);
                         inner.child(
-                            toolbar_btn("dag-insp-run-task", "Run Task", true, false, p).on_click(
-                                cx.listener(move |this, _ev, _window, cx| {
+                            toolbar_btn("dag-insp-run-task", btn_label, btn_active, false, p)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
                                     this.handle_dag_canvas_run_task(
                                         fid_run.clone(),
                                         tid_run.clone(),
                                         cx,
                                     );
-                                }),
-                            ),
+                                })),
                         )
                     }),
             )
@@ -1070,6 +1177,20 @@ pub fn render_dag_canvas_section(
         )
         .child(render_edge_canvas(canvas_state, connecting_wire, p));
 
+    let mut connected_inputs = std::collections::HashSet::new();
+    let mut connected_outputs = std::collections::HashSet::new();
+    for edge in &canvas_state.edges {
+        let prio = edge_paint_priority(
+            edge,
+            canvas_state.selected_edge.as_ref(),
+            canvas_state.selected_task_id.as_deref(),
+        );
+        if prio != EdgePaintPriority::Normal {
+            connected_outputs.insert(edge.from_id.as_str());
+            connected_inputs.insert(edge.to_id.as_str());
+        }
+    }
+
     for node in &canvas_state.nodes {
         let selected = canvas_state.selected_task_id.as_deref() == Some(node.task_id.as_str());
         let dragging = dragged_task_id == Some(node.task_id.as_str());
@@ -1080,12 +1201,16 @@ pub fn render_dag_canvas_section(
                 None
             }
         });
+        let input_connected = connected_inputs.contains(node.task_id.as_str());
+        let output_connected = connected_outputs.contains(node.task_id.as_str());
         stage = stage.child(render_node_card(
             node,
             NodeCardState {
                 selected,
                 dragging,
                 wire_hover,
+                input_connected,
+                output_connected,
                 locked,
                 feature_id: &feature.id,
             },
@@ -1142,4 +1267,29 @@ pub fn render_dag_canvas_section(
                     el.child(render_inspector_panel(feature, task, locked, p, cx))
                 }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_inspector_run_button_meta_uses_secondary_rerun_for_done_task() {
+        assert_eq!(
+            inspector_run_button_meta(FeatureTaskStatus::Done),
+            ("Re-run Task", false)
+        );
+        assert_eq!(
+            inspector_run_button_meta(FeatureTaskStatus::Todo),
+            ("Run Task", true)
+        );
+        assert_eq!(
+            inspector_run_button_meta(FeatureTaskStatus::Failed),
+            ("Run Task", true)
+        );
+        assert_eq!(
+            inspector_run_button_meta(FeatureTaskStatus::Reopen),
+            ("Run Task", true)
+        );
+    }
 }

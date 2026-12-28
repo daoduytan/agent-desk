@@ -579,10 +579,88 @@ impl DagCanvasState {
     }
 }
 
+/// Returns `(trimmed_points, tangent_unit)` after pulling the end of `points` back by `inset`
+/// along the polyline so arrowheads stop cleanly at a target port's outer border instead of
+/// colliding with the port circle.
+pub fn trim_polyline_end(points: &[(f32, f32)], inset: f32) -> (Vec<(f32, f32)>, (f32, f32)) {
+    if points.len() < 2 {
+        return (points.to_vec(), (1.0, 0.0));
+    }
+    let last_idx = points.len() - 1;
+    let fallback_dx = points[last_idx].0 - points[last_idx - 1].0;
+    let fallback_dy = points[last_idx].1 - points[last_idx - 1].1;
+    let fallback_len = (fallback_dx * fallback_dx + fallback_dy * fallback_dy).sqrt();
+    let fallback_tangent = if fallback_len > 0.001 {
+        (fallback_dx / fallback_len, fallback_dy / fallback_len)
+    } else {
+        (1.0, 0.0)
+    };
+
+    if inset <= 0.0 {
+        return (points.to_vec(), fallback_tangent);
+    }
+
+    let mut remaining = inset;
+    let mut i = last_idx;
+    while i > 0 {
+        let (ax, ay) = points[i - 1];
+        let (bx, by) = points[i];
+        let dx = bx - ax;
+        let dy = by - ay;
+        let seg_len = (dx * dx + dy * dy).sqrt();
+        if seg_len <= 0.001 {
+            i -= 1;
+            continue;
+        }
+        if seg_len >= remaining {
+            let t = (seg_len - remaining) / seg_len;
+            let tip = (ax + dx * t, ay + dy * t);
+            let mut out = points[..i].to_vec();
+            out.push(tip);
+            if out.len() == 1 {
+                out.insert(0, points[0]);
+            }
+            return (out, (dx / seg_len, dy / seg_len));
+        }
+        remaining -= seg_len;
+        i -= 1;
+    }
+
+    (vec![points[0], points[0]], fallback_tangent)
+}
+
+/// Visual priority for painting DAG dependency edges so active wires always render above muted
+/// background wires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EdgePaintPriority {
+    Normal = 0,
+    Connected = 1,
+    Selected = 2,
+}
+
+/// Computes the paint priority for `edge` given the currently selected edge and task node.
+pub fn edge_paint_priority(
+    edge: &DagCanvasEdge,
+    selected_edge: Option<&(String, String)>,
+    selected_task_id: Option<&str>,
+) -> EdgePaintPriority {
+    if selected_edge.is_some_and(|(f, t)| f == &edge.from_id && t == &edge.to_id) {
+        EdgePaintPriority::Selected
+    } else if selected_task_id.is_some_and(|sid| sid == edge.from_id || sid == edge.to_id) {
+        EdgePaintPriority::Connected
+    } else {
+        EdgePaintPriority::Normal
+    }
+}
+
 /// Samples a smooth horizontal cubic Bezier curve between `edge.from_*` and `edge.to_*`.
 pub fn bezier_points(edge: &DagCanvasEdge, segments: usize) -> Vec<(f32, f32)> {
     let steps = segments.max(1);
-    let dx = ((edge.to_x - edge.from_x).abs() * 0.5).max(48.0);
+    let span_x = edge.to_x - edge.from_x;
+    let abs_dy = (edge.to_y - edge.from_y).abs();
+    // Blend horizontal span with vertical fan-out distance so tall fan-out curves stay smooth
+    // without kinking vertically near the ports.
+    let dx = (span_x.abs() * 0.5 + (abs_dy * 0.08).min(28.0)).max(52.0);
     let c1x = edge.from_x + dx;
     let c1y = edge.from_y;
     let c2x = edge.to_x - dx;
@@ -817,5 +895,59 @@ mod tests {
             assert!(sx >= 0.0 && sy >= 0.0);
             assert!(ex <= 800.0 && ey <= 460.0);
         }
+    }
+
+    #[test]
+    fn test_trim_polyline_end_pulls_tip_back_by_inset_with_tangent() {
+        let pts = vec![(0.0, 0.0), (50.0, 0.0), (100.0, 0.0)];
+        let (trimmed, (ux, uy)) = trim_polyline_end(&pts, 8.0);
+        let tip = *trimmed.last().unwrap();
+        assert!((tip.0 - 92.0).abs() < 0.01);
+        assert!(tip.1.abs() < 0.01);
+        assert!((ux - 1.0).abs() < 0.01);
+        assert!(uy.abs() < 0.01);
+    }
+
+    #[test]
+    fn test_edge_paint_priority_orders_normal_connected_selected() {
+        let e_normal = DagCanvasEdge {
+            from_id: "x".into(),
+            to_id: "y".into(),
+            from_x: 0.0,
+            from_y: 0.0,
+            to_x: 100.0,
+            to_y: 0.0,
+        };
+        let e_connected = DagCanvasEdge {
+            from_id: "a".into(),
+            to_id: "b".into(),
+            from_x: 0.0,
+            from_y: 0.0,
+            to_x: 100.0,
+            to_y: 0.0,
+        };
+        let e_selected = DagCanvasEdge {
+            from_id: "a".into(),
+            to_id: "c".into(),
+            from_x: 0.0,
+            from_y: 0.0,
+            to_x: 100.0,
+            to_y: 0.0,
+        };
+        let sel_edge = ("a".to_string(), "c".to_string());
+        assert_eq!(
+            edge_paint_priority(&e_normal, Some(&sel_edge), Some("a")),
+            EdgePaintPriority::Normal
+        );
+        assert_eq!(
+            edge_paint_priority(&e_connected, Some(&sel_edge), Some("a")),
+            EdgePaintPriority::Connected
+        );
+        assert_eq!(
+            edge_paint_priority(&e_selected, Some(&sel_edge), Some("a")),
+            EdgePaintPriority::Selected
+        );
+        assert!(EdgePaintPriority::Normal < EdgePaintPriority::Connected);
+        assert!(EdgePaintPriority::Connected < EdgePaintPriority::Selected);
     }
 }
