@@ -8,7 +8,7 @@ use url::Url;
 
 use crate::gitdiff::{DiffFileSummary, SessionFileDiff};
 use crate::models::{
-    deserialize_null_default, deserialize_opt_timestamp_ms, deserialize_timestamp_ms,
+    AgentType, deserialize_null_default, deserialize_opt_timestamp_ms, deserialize_timestamp_ms,
 };
 
 /// Supported remote Git forge hosting providers.
@@ -389,6 +389,345 @@ pub struct PullRequestCheck {
     pub web_url: String,
 }
 
+/// Base, start, and head commit SHAs defining a PR/MR diff range for inline review anchoring.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestDiffRefs {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub base_sha: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub start_sha: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub head_sha: String,
+}
+
+/// Side of a unified diff targeted by an inline review comment or thread (`"old"` or `"new"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewLineSide {
+    Old,
+    #[default]
+    New,
+}
+
+impl ReviewLineSide {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Old => "old",
+            Self::New => "new",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "old" | "left" => Some(Self::Old),
+            "new" | "right" => Some(Self::New),
+            _ => None,
+        }
+    }
+}
+
+/// Diff-anchored review discussion thread on a PR/MR.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestReviewThread {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub file_path: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub old_path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub line: u32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub side: ReviewLineSide,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub is_resolved: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub is_outdated: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub comments: Vec<PullRequestComment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphql_id: Option<String>,
+}
+
+/// Inline diff-anchored comment submitted as part of a PR/MR review.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PRInlineReviewCommentInput {
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub file_path: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub old_path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub line: u32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub side: ReviewLineSide,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub body: String,
+}
+
+/// Outcome returned after submitting a PR/MR review with optional inline comments.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PRReviewSubmitResult {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub submitted_comment_ids: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub failed_comment_ids: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub folded_out_of_diff_count: usize,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub warning: String,
+}
+
+/// Review verdict selected for a PR/MR review draft or submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PRReviewVerdict {
+    #[default]
+    Comment,
+    Approve,
+    RequestChanges,
+}
+
+impl PRReviewVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Comment => "comment",
+            Self::Approve => "approve",
+            Self::RequestChanges => "request_changes",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "comment" => Some(Self::Comment),
+            "approve" => Some(Self::Approve),
+            "request_changes" => Some(Self::RequestChanges),
+            _ => None,
+        }
+    }
+}
+
+/// Author origin of a staged PR/MR review draft comment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PRDraftCommentSource {
+    #[default]
+    Human,
+    Agent,
+}
+
+impl PRDraftCommentSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+/// Severity classification of a staged PR/MR review draft comment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PRDraftSeverity {
+    #[default]
+    Info,
+    Suggestion,
+    Warning,
+    Critical,
+}
+
+impl PRDraftSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Suggestion => "suggestion",
+            Self::Warning => "warning",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+/// Staged inline review comment saved in a local PR/MR review draft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PRDraftComment {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub file_path: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub old_path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub line: u32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub side: ReviewLineSide,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub body: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub source: PRDraftCommentSource,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub severity: PRDraftSeverity,
+    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
+    pub included: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub out_of_diff: bool,
+    #[serde(default, deserialize_with = "deserialize_timestamp_ms")]
+    pub created_at: i64,
+}
+
+impl Default for PRDraftComment {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            file_path: String::new(),
+            old_path: String::new(),
+            line: 0,
+            side: ReviewLineSide::default(),
+            body: String::new(),
+            source: PRDraftCommentSource::default(),
+            severity: PRDraftSeverity::default(),
+            included: true,
+            out_of_diff: false,
+            created_at: 0,
+        }
+    }
+}
+
+/// Context provisioning mode used by an AI agent reviewing a PR/MR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PRAgentReviewContextMode {
+    Worktree,
+    #[default]
+    DiffOnly,
+}
+
+impl PRAgentReviewContextMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Worktree => "worktree",
+            Self::DiffOnly => "diff_only",
+        }
+    }
+}
+
+/// Execution status of an AI agent PR/MR code review run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PRAgentReviewStatus {
+    #[default]
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl PRAgentReviewStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Persisted state of an AI agent review run attached to a PR/MR draft.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PRAgentReviewRun {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub run_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub status: PRAgentReviewStatus,
+    #[serde(default)]
+    pub agent_type: AgentType,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub model: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub focus_preset: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub context_mode: PRAgentReviewContextMode,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub session_id: String,
+    #[serde(default, deserialize_with = "deserialize_timestamp_ms")]
+    pub started_at: i64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_timestamp_ms"
+    )]
+    pub finished_at: Option<i64>,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub error: String,
+}
+
+/// Local staged PR/MR review draft persisted per `(repo_id, number)` in `state.db`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PRReviewDraft {
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub head_sha: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub verdict: PRReviewVerdict,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub overall_body: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub comments: Vec<PRDraftComment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_run: Option<PRAgentReviewRun>,
+    #[serde(default, deserialize_with = "deserialize_timestamp_ms")]
+    pub updated_at: i64,
+}
+
 /// Full on-demand PR/MR detail payload (flattens `PullRequestSummary` at the top level).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -431,6 +770,10 @@ pub struct PullRequestDetail {
         deserialize_with = "deserialize_null_default"
     )]
     pub sibling_cherry_picks: Vec<PullRequestSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_refs: Option<PullRequestDiffRefs>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub review_threads: Vec<PullRequestReviewThread>,
 }
 
 /// Request payload for submitting a PR/MR review (`approve`, `request_changes`, `comment`).
@@ -440,6 +783,20 @@ pub struct PRReviewInput {
     pub action: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub comments: Vec<PRInlineReviewCommentInput>,
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub clear_draft: bool,
 }
 
 /// Request payload for merging a PR/MR.
@@ -599,6 +956,7 @@ pub struct LocalRemote {
     pub host: String,
     pub full_name: String,
     pub project_name: String,
+    pub repo_path: String,
 }
 
 /// Push alert emitted when a newly opened or newly ready PR/MR is discovered.
@@ -698,6 +1056,17 @@ fn is_zero_i64(v: &i64) -> bool {
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn deserialize_null_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
 }
 
 /// Returns current UTC Unix timestamp in milliseconds.
@@ -995,6 +1364,7 @@ pub fn detect_local_git_remotes(projects: &[(String, String)]) -> Vec<LocalRemot
             host,
             full_name,
             project_name: label,
+            repo_path: trimmed.to_string(),
         });
     }
 
@@ -1195,5 +1565,310 @@ mod tests {
         let reserialized = serde_json::to_string(&detail).unwrap();
         assert!(reserialized.contains("\"watchedRepoId\":\"repo-1\""));
         assert!(reserialized.contains("\"approvedByMe\":true"));
+    }
+
+    #[test]
+    fn pr_review_models_roundtrip_camel_case_and_enums() {
+        let diff_refs = PullRequestDiffRefs {
+            base_sha: "base123".to_string(),
+            start_sha: "start456".to_string(),
+            head_sha: "head789".to_string(),
+        };
+        let thread = PullRequestReviewThread {
+            id: "thread-1".to_string(),
+            file_path: "src/lib.rs".to_string(),
+            old_path: "src/old.rs".to_string(),
+            line: 42,
+            side: ReviewLineSide::Old,
+            is_resolved: true,
+            is_outdated: false,
+            comments: vec![PullRequestComment {
+                id: "c-1".to_string(),
+                author: "alice".to_string(),
+                body: "Consider handling None".to_string(),
+                kind: "comment".to_string(),
+                created_at: 1_700_000_000_000,
+                ..Default::default()
+            }],
+            graphql_id: Some("PRRT_kwDO...".to_string()),
+        };
+        let inline_input = PRInlineReviewCommentInput {
+            id: "inline-1".to_string(),
+            file_path: "src/main.rs".to_string(),
+            old_path: String::new(),
+            line: 12,
+            side: ReviewLineSide::New,
+            body: "Add check".to_string(),
+        };
+        let submit_result = PRReviewSubmitResult {
+            ok: true,
+            submitted_comment_ids: vec!["inline-1".to_string()],
+            failed_comment_ids: vec!["inline-2".to_string()],
+            folded_out_of_diff_count: 1,
+            warning: "One comment folded".to_string(),
+        };
+        let draft = PRReviewDraft {
+            head_sha: "head789".to_string(),
+            verdict: PRReviewVerdict::RequestChanges,
+            overall_body: "Please address inline notes".to_string(),
+            comments: vec![PRDraftComment {
+                id: "d-1".to_string(),
+                file_path: "src/main.rs".to_string(),
+                old_path: "src/prev.rs".to_string(),
+                line: 8,
+                side: ReviewLineSide::Old,
+                body: "Potential panic".to_string(),
+                source: PRDraftCommentSource::Agent,
+                severity: PRDraftSeverity::Critical,
+                included: false,
+                out_of_diff: true,
+                created_at: 1_700_000_001_000,
+            }],
+            agent_run: Some(PRAgentReviewRun {
+                run_id: "run-1".to_string(),
+                status: PRAgentReviewStatus::Completed,
+                agent_type: AgentType::Codex,
+                model: "o3".to_string(),
+                focus_preset: "bugs_and_security".to_string(),
+                context_mode: PRAgentReviewContextMode::Worktree,
+                session_id: "sess-1".to_string(),
+                started_at: 1_700_000_000_000,
+                finished_at: Some(1_700_000_005_000),
+                error: String::new(),
+            }),
+            updated_at: 1_700_000_006_000,
+        };
+        let detail = PullRequestDetail {
+            diff_refs: Some(diff_refs.clone()),
+            review_threads: vec![thread.clone()],
+            ..Default::default()
+        };
+        let review_input = PRReviewInput {
+            action: "request_changes".to_string(),
+            body: "See comments".to_string(),
+            commit_sha: Some("head789".to_string()),
+            comments: vec![inline_input.clone()],
+            clear_draft: true,
+        };
+
+        let diff_refs_val = serde_json::to_value(&diff_refs).unwrap();
+        assert_eq!(diff_refs_val["baseSha"], "base123");
+        assert_eq!(diff_refs_val["startSha"], "start456");
+        assert_eq!(diff_refs_val["headSha"], "head789");
+        assert_eq!(
+            serde_json::from_value::<PullRequestDiffRefs>(diff_refs_val).unwrap(),
+            diff_refs
+        );
+
+        let thread_val = serde_json::to_value(&thread).unwrap();
+        assert_eq!(thread_val["filePath"], "src/lib.rs");
+        assert_eq!(thread_val["oldPath"], "src/old.rs");
+        assert_eq!(thread_val["side"], "old");
+        assert_eq!(thread_val["isResolved"], true);
+        assert_eq!(thread_val["isOutdated"], false);
+        assert_eq!(thread_val["graphqlId"], "PRRT_kwDO...");
+        assert_eq!(
+            serde_json::from_value::<PullRequestReviewThread>(thread_val).unwrap(),
+            thread
+        );
+
+        let inline_val = serde_json::to_value(&inline_input).unwrap();
+        assert_eq!(inline_val["filePath"], "src/main.rs");
+        assert_eq!(inline_val["side"], "new");
+        assert!(inline_val.get("oldPath").is_none());
+        assert_eq!(
+            serde_json::from_value::<PRInlineReviewCommentInput>(inline_val).unwrap(),
+            inline_input
+        );
+
+        let submit_val = serde_json::to_value(&submit_result).unwrap();
+        assert_eq!(submit_val["submittedCommentIds"][0], "inline-1");
+        assert_eq!(submit_val["failedCommentIds"][0], "inline-2");
+        assert_eq!(submit_val["foldedOutOfDiffCount"], 1);
+        assert_eq!(
+            serde_json::from_value::<PRReviewSubmitResult>(submit_val).unwrap(),
+            submit_result
+        );
+
+        let draft_val = serde_json::to_value(&draft).unwrap();
+        assert_eq!(draft_val["headSha"], "head789");
+        assert_eq!(draft_val["verdict"], "request_changes");
+        assert_eq!(draft_val["overallBody"], "Please address inline notes");
+        assert_eq!(draft_val["comments"][0]["filePath"], "src/main.rs");
+        assert_eq!(draft_val["comments"][0]["oldPath"], "src/prev.rs");
+        assert_eq!(draft_val["comments"][0]["source"], "agent");
+        assert_eq!(draft_val["comments"][0]["severity"], "critical");
+        assert_eq!(draft_val["comments"][0]["included"], false);
+        assert_eq!(draft_val["comments"][0]["outOfDiff"], true);
+        assert_eq!(draft_val["agentRun"]["runId"], "run-1");
+        assert_eq!(draft_val["agentRun"]["status"], "completed");
+        assert_eq!(draft_val["agentRun"]["agentType"], "codex");
+        assert_eq!(draft_val["agentRun"]["focusPreset"], "bugs_and_security");
+        assert_eq!(draft_val["agentRun"]["contextMode"], "worktree");
+        assert_eq!(draft_val["agentRun"]["sessionId"], "sess-1");
+        assert_eq!(draft_val["agentRun"]["startedAt"], 1_700_000_000_000i64);
+        assert_eq!(draft_val["agentRun"]["finishedAt"], 1_700_000_005_000i64);
+        assert_eq!(
+            serde_json::from_value::<PRReviewDraft>(draft_val).unwrap(),
+            draft
+        );
+
+        let detail_val = serde_json::to_value(&detail).unwrap();
+        assert_eq!(detail_val["diffRefs"]["headSha"], "head789");
+        assert_eq!(detail_val["reviewThreads"][0]["id"], "thread-1");
+        assert_eq!(
+            serde_json::from_value::<PullRequestDetail>(detail_val).unwrap(),
+            detail
+        );
+
+        let input_val = serde_json::to_value(&review_input).unwrap();
+        assert_eq!(input_val["commitSha"], "head789");
+        assert_eq!(input_val["comments"][0]["id"], "inline-1");
+        assert_eq!(input_val["clearDraft"], true);
+        assert_eq!(
+            serde_json::from_value::<PRReviewInput>(input_val).unwrap(),
+            review_input
+        );
+
+        assert_eq!(ReviewLineSide::parse("LEFT"), Some(ReviewLineSide::Old));
+        assert_eq!(ReviewLineSide::parse("right"), Some(ReviewLineSide::New));
+        assert_eq!(ReviewLineSide::parse("invalid"), None);
+        assert_eq!(ReviewLineSide::Old.as_str(), "old");
+        assert_eq!(ReviewLineSide::New.as_str(), "new");
+
+        assert_eq!(
+            PRReviewVerdict::parse("REQUEST_CHANGES"),
+            Some(PRReviewVerdict::RequestChanges)
+        );
+        assert_eq!(PRReviewVerdict::Approve.as_str(), "approve");
+        assert_eq!(PRReviewVerdict::Comment.as_str(), "comment");
+        assert_eq!(PRReviewVerdict::parse("unknown"), None);
+        assert_eq!(PRDraftCommentSource::Human.as_str(), "human");
+        assert_eq!(PRDraftCommentSource::Agent.as_str(), "agent");
+        assert_eq!(PRDraftSeverity::Info.as_str(), "info");
+        assert_eq!(PRDraftSeverity::Suggestion.as_str(), "suggestion");
+        assert_eq!(PRDraftSeverity::Warning.as_str(), "warning");
+        assert_eq!(PRDraftSeverity::Critical.as_str(), "critical");
+        assert_eq!(PRAgentReviewContextMode::Worktree.as_str(), "worktree");
+        assert_eq!(PRAgentReviewContextMode::DiffOnly.as_str(), "diff_only");
+        assert_eq!(PRAgentReviewStatus::Running.as_str(), "running");
+        assert_eq!(PRAgentReviewStatus::Completed.as_str(), "completed");
+        assert_eq!(PRAgentReviewStatus::Failed.as_str(), "failed");
+        assert_eq!(PRAgentReviewStatus::Cancelled.as_str(), "cancelled");
+    }
+
+    #[test]
+    fn pr_review_models_deserialize_legacy_and_null_payloads() {
+        let legacy_detail: PullRequestDetail = serde_json::from_str(
+            r#"{
+                "id": "repo-1#7",
+                "watchedRepoId": "repo-1",
+                "accountId": "acc-1",
+                "provider": "github",
+                "repoFullName": "acme/demo",
+                "number": 7,
+                "title": "Legacy PR"
+            }"#,
+        )
+        .unwrap();
+        assert!(legacy_detail.diff_refs.is_none());
+        assert!(legacy_detail.review_threads.is_empty());
+
+        let legacy_input: PRReviewInput =
+            serde_json::from_str(r#"{"action":"approve","body":"LGTM"}"#).unwrap();
+        assert!(legacy_input.commit_sha.is_none());
+        assert!(legacy_input.comments.is_empty());
+        assert!(!legacy_input.clear_draft);
+
+        let empty_draft: PRReviewDraft = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty_draft.verdict, PRReviewVerdict::Comment);
+        assert!(empty_draft.comments.is_empty());
+        assert!(empty_draft.agent_run.is_none());
+
+        let minimal_comment: PRDraftComment =
+            serde_json::from_str(r#"{"id":"c1","body":"nit"}"#).unwrap();
+        assert!(minimal_comment.included);
+        assert_eq!(minimal_comment.side, ReviewLineSide::New);
+        assert_eq!(minimal_comment.source, PRDraftCommentSource::Human);
+        assert_eq!(minimal_comment.severity, PRDraftSeverity::Info);
+
+        let null_included_comment: PRDraftComment =
+            serde_json::from_str(r#"{"id":"c2","included":null}"#).unwrap();
+        assert!(null_included_comment.included);
+
+        let excluded_comment: PRDraftComment =
+            serde_json::from_str(r#"{"id":"c3","included":false}"#).unwrap();
+        assert!(!excluded_comment.included);
+
+        let minimal_result: PRReviewSubmitResult = serde_json::from_str("{}").unwrap();
+        assert!(!minimal_result.ok);
+        assert!(minimal_result.submitted_comment_ids.is_empty());
+        assert!(minimal_result.failed_comment_ids.is_empty());
+        assert_eq!(minimal_result.folded_out_of_diff_count, 0);
+
+        let run: PRAgentReviewRun = serde_json::from_str(
+            r#"{
+                "runId": "r1",
+                "model": null,
+                "focusPreset": null,
+                "sessionId": null,
+                "startedAt": "2026-12-29T00:00:00Z",
+                "finishedAt": null,
+                "error": null
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(run.status, PRAgentReviewStatus::Running);
+        assert_eq!(run.context_mode, PRAgentReviewContextMode::DiffOnly);
+        assert_eq!(run.agent_type, AgentType::Antigravity);
+        assert!(run.started_at > 0);
+        assert!(run.finished_at.is_none());
+        assert!(run.error.is_empty());
+    }
+
+    #[test]
+    fn detect_local_git_remotes_populates_repo_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-desk-local-remote-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let init = Command::new("git")
+            .args(["-C", &dir.to_string_lossy(), "init", "-b", "main"])
+            .output()
+            .unwrap();
+        assert!(
+            init.status.success(),
+            "git init failed: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        let remote = Command::new("git")
+            .args([
+                "-C",
+                &dir.to_string_lossy(),
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/review-demo.git",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            remote.status.success(),
+            "git remote add failed: {}",
+            String::from_utf8_lossy(&remote.stderr)
+        );
+
+        let dir_str = dir.to_string_lossy().to_string();
+        let detected = detect_local_git_remotes(&[("Review Demo".to_string(), dir_str.clone())]);
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0].host, "github.com");
+        assert_eq!(detected[0].full_name, "acme/review-demo");
+        assert_eq!(detected[0].project_name, "Review Demo");
+        assert_eq!(detected[0].repo_path, dir_str);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
