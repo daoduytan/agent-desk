@@ -421,12 +421,17 @@ impl AgentDeskView {
                 subagent_id,
                 ..
             } => {
+                let target_sid = session_id.clone();
+                let parent_sid = parent_session_id.clone();
+                self.update_selection_and_notify(cx, move |state| {
+                    crate::inbox_state::select_permission_approval_session(
+                        state,
+                        &target_sid,
+                        parent_sid.as_deref(),
+                    );
+                });
                 if let (Some(pid), Some(sid)) = (parent_session_id, subagent_id) {
                     self.handle_open_subagent(pid, sid, window, cx);
-                } else {
-                    self.update_selection_and_notify(cx, move |state| {
-                        state.select_session(session_id);
-                    });
                 }
             }
         }
@@ -1043,20 +1048,34 @@ impl AgentDeskView {
             .flex_col()
             .gap(px(6.0));
 
-        for (idx, item) in items.into_iter().enumerate() {
-            let (tag, title, subtitle) = match &item {
+        for item in items {
+            let (item_id, tag, title, subtitle) = match &item {
                 InboxApprovalItem::WorkflowCheckpoint {
+                    run_id,
                     template_name,
                     step_label,
                     ..
-                } => ("Checkpoint", template_name.clone(), step_label.clone()),
+                } => (
+                    format!("inbox-approval-ckpt-{run_id}"),
+                    "Checkpoint",
+                    template_name.clone(),
+                    step_label.clone(),
+                ),
                 InboxApprovalItem::Permission {
-                    title, subtitle, ..
-                } => ("Permission", title.clone(), subtitle.clone()),
+                    perm_id,
+                    title,
+                    subtitle,
+                    ..
+                } => (
+                    format!("inbox-approval-perm-{perm_id}"),
+                    "Permission",
+                    title.clone(),
+                    subtitle.clone(),
+                ),
             };
             items_scroll = items_scroll.child(
                 div()
-                    .id(ElementId::named_usize("inbox-approval-item", idx))
+                    .id(ElementId::Name(item_id.into()))
                     .w_full()
                     .px(px(9.0))
                     .py(px(7.0))

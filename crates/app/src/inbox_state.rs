@@ -601,6 +601,20 @@ pub fn collect_needs_approval_items(state: &WorkspaceState) -> Vec<InboxApproval
     items
 }
 
+/// Selects the session owning a `Needs approval` permission item, clearing incompatible
+/// inbox/sidebar filters so the selection survives subsequent snapshot reloads.
+pub fn select_permission_approval_session(
+    state: &mut WorkspaceState,
+    session_id: &str,
+    parent_session_id: Option<&str>,
+) {
+    let target = parent_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(session_id);
+    state.select_session_from_spotlight(target);
+}
+
 /// Returns a user-facing blocker message when deleting `session_id` is forbidden.
 pub fn session_delete_blocker(state: &WorkspaceState, session_id: &str) -> Option<&'static str> {
     if state.has_active_workflow_for_session(session_id) {
@@ -1216,6 +1230,39 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i, InboxApprovalItem::Permission { .. }))
         );
+    }
+
+    #[test]
+    fn select_permission_approval_session_survives_snapshot_reload_when_filtered_out() {
+        let mut s_alpha = make_session("s-alpha");
+        s_alpha.project_name = "alpha".to_string();
+        s_alpha.workspace_path = "/tmp/alpha".to_string();
+        let mut s_beta = make_session("s-beta");
+        s_beta.project_name = "beta".to_string();
+        s_beta.workspace_path = "/tmp/beta".to_string();
+
+        let snapshot = WorkspaceSnapshot {
+            sessions: vec![s_alpha.clone(), s_beta.clone()],
+            ..WorkspaceSnapshot::default()
+        };
+        let mut state = WorkspaceState::new(snapshot.clone());
+        state.select_project(Some("alpha".to_string()));
+        assert_eq!(state.selected_session_id.as_deref(), Some("s-alpha"));
+
+        select_permission_approval_session(&mut state, "s-beta", None);
+        assert_eq!(state.selected_session_id.as_deref(), Some("s-beta"));
+
+        // Next background snapshot reload must NOT jump back to s-alpha.
+        state.replace_snapshot(snapshot.clone());
+        assert_eq!(state.selected_session_id.as_deref(), Some("s-beta"));
+
+        // Same for a subagent permission whose parent session is filtered out.
+        state.select_project(Some("alpha".to_string()));
+        assert_eq!(state.selected_session_id.as_deref(), Some("s-alpha"));
+        select_permission_approval_session(&mut state, "sub-1", Some("s-beta"));
+        assert_eq!(state.selected_session_id.as_deref(), Some("s-beta"));
+        state.replace_snapshot(snapshot);
+        assert_eq!(state.selected_session_id.as_deref(), Some("s-beta"));
     }
 
     #[test]
