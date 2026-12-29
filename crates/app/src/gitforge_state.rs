@@ -305,6 +305,7 @@ pub struct GitForgeUiState {
     pub approved_local: HashSet<(String, i64)>,
     pub action_busy: bool,
     pub notice: Option<String>,
+    pub review_warning: Option<String>,
 
     pub create_pr_form: Option<GitForgeCreatePrState>,
     pub merge_dialog: Option<GitForgeMergeDialogState>,
@@ -611,6 +612,7 @@ impl GitForgeUiState {
     /// without affecting the PR list, accounts, or watched repos.
     #[allow(dead_code)]
     pub fn clear_pr_review_state(&mut self) {
+        self.review_warning = None;
         self.review_draft = None;
         self.draft_loading = false;
         self.draft_saving = false;
@@ -2268,6 +2270,7 @@ mod tests {
         assert!(ui.replying_thread_id.is_none());
         assert!(ui.thread_reply_draft.is_empty());
 
+        ui.review_warning = Some("Partial failure warning".to_string());
         ui.review_draft = Some(PRReviewDraft::default());
         ui.draft_loading = true;
         ui.draft_saving = true;
@@ -2279,6 +2282,7 @@ mod tests {
         ui.open_submit_review_modal();
 
         ui.clear_pr_review_state();
+        assert!(ui.review_warning.is_none());
         assert!(ui.review_draft.is_none());
         assert!(!ui.draft_loading);
         assert!(!ui.draft_saving);

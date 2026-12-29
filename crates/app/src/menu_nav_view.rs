@@ -1147,6 +1147,10 @@ impl AgentDeskView {
                     }
                 }
             },
+            ActiveModal::GitForgeAgentReview => {
+                vec![self.gf_agent_review_instructions_input.clone()]
+            }
+            ActiveModal::GitForgeSubmitReview => vec![self.gf_review_summary_input.clone()],
             ActiveModal::Settings => match self.state.remote_access.active_tab {
                 SettingsTab::General => vec![self.pm_default_ws_input.clone()],
                 SettingsTab::Git => {
