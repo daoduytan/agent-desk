@@ -1,18 +1,20 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use url::Url;
 
 use crate::gitdiff::{DiffFileStatus, DiffFileSummary, SessionFileDiff};
 use crate::gitforge::lineage::{extract_cherry_pick_parent_number, parse_pr_unified_patch};
 use crate::gitforge::models::{
     CreateRemoteRepoInput, CreatedRemoteRepo, GitAccountRecord, GitNamespace, GitProvider,
     OpenPRsResult, PRCreateInput, PRCreateResult, PRDetailBundle, PRMergeInput, PRMergeResult,
-    PRReviewInput, PullRequestCheck, PullRequestComment, PullRequestCommit, PullRequestDetail,
-    PullRequestStage, PullRequestSummary, RemoteRepoCandidate, WatchedRepo, now_epoch_ms,
+    PRReviewInput, PRReviewSubmitResult, PullRequestCheck, PullRequestComment, PullRequestCommit,
+    PullRequestDetail, PullRequestDiffRefs, PullRequestReviewThread, PullRequestStage,
+    PullRequestSummary, RemoteRepoCandidate, ReviewLineSide, WatchedRepo, now_epoch_ms,
     redact_token, resolve_same_origin_url, split_github_repo_full_name, url_encode_path_segment,
 };
 use crate::gitforge::transport::{
@@ -512,6 +514,20 @@ impl GitHubProvider {
             file_patches.insert(f.filename, parsed);
         }
 
+        let old_path_by_path: HashMap<String, String> = files
+            .iter()
+            .filter(|f| !f.old_path.is_empty())
+            .map(|f| (f.path.clone(), f.old_path.clone()))
+            .collect();
+        let review_comments_path =
+            format!("/repos/{enc_owner}/{enc_name}/pulls/{number}/comments?per_page=100");
+        let gh_review_comments = self.fetch_pr_review_comments(acc, &review_comments_path);
+        let mut built_threads = group_review_threads(gh_review_comments, &old_path_by_path);
+        if !built_threads.is_empty() {
+            self.enrich_review_threads_via_graphql(acc, &owner, &name, number, &mut built_threads);
+        }
+        let review_threads = built_threads.into_iter().map(|b| b.thread).collect();
+
         let ci_status = aggregate_checks_ci_status(&checks);
         let mergeable = map_github_mergeable(pr.mergeable, &pr.mergeable_state);
         let can_delete_source_branch =
@@ -522,6 +538,17 @@ impl GitHubProvider {
         summary.mergeable = mergeable;
         let total_files = files.len();
         let comments_count = comments.len();
+
+        let diff_refs = if !pr.base.sha.trim().is_empty() || !pr.head.sha.trim().is_empty() {
+            let base_sha = pr.base.sha.trim().to_string();
+            Some(PullRequestDiffRefs {
+                start_sha: base_sha.clone(),
+                base_sha,
+                head_sha: pr.head.sha.trim().to_string(),
+            })
+        } else {
+            None
+        };
 
         let detail = PullRequestDetail {
             summary,
@@ -541,8 +568,8 @@ impl GitHubProvider {
             can_delete_source_branch,
             parent_pr: None,
             sibling_cherry_picks: Vec::new(),
-            diff_refs: None,
-            review_threads: Vec::new(),
+            diff_refs,
+            review_threads,
         };
         Ok(PRDetailBundle {
             detail,
@@ -582,13 +609,14 @@ impl GitHubProvider {
         repo: &WatchedRepo,
         number: i64,
         input: &PRReviewInput,
-    ) -> Result<(), GitForgeError> {
+    ) -> Result<PRReviewSubmitResult, GitForgeError> {
         let action = input.action.trim().to_ascii_lowercase();
         let body = input.body.trim();
+        let has_comments = !input.comments.is_empty();
         let event = match action.as_str() {
             "approve" => "APPROVE",
             "request_changes" => {
-                if body.is_empty() {
+                if body.is_empty() && !has_comments {
                     return Err(GitForgeError::InvalidInput(
                         "review body is required for request_changes".to_string(),
                     ));
@@ -596,7 +624,7 @@ impl GitHubProvider {
                 "REQUEST_CHANGES"
             }
             "comment" => {
-                if body.is_empty() {
+                if body.is_empty() && !has_comments {
                     return Err(GitForgeError::InvalidInput(
                         "review body is required".to_string(),
                     ));
@@ -611,6 +639,42 @@ impl GitHubProvider {
             }
         };
 
+        let mut gh_comments = Vec::with_capacity(input.comments.len());
+        let mut submitted_comment_ids = Vec::with_capacity(input.comments.len());
+        for comment in &input.comments {
+            let file_path = comment.file_path.trim();
+            let comment_body = comment.body.trim();
+            if file_path.is_empty() {
+                return Err(GitForgeError::InvalidInput(
+                    "inline review comment file path is required".to_string(),
+                ));
+            }
+            if comment.line == 0 {
+                return Err(GitForgeError::InvalidInput(
+                    "inline review comment line must be greater than 0".to_string(),
+                ));
+            }
+            if comment_body.is_empty() {
+                return Err(GitForgeError::InvalidInput(
+                    "inline review comment body is required".to_string(),
+                ));
+            }
+            let side = match comment.side {
+                ReviewLineSide::Old => "LEFT",
+                ReviewLineSide::New => "RIGHT",
+            };
+            gh_comments.push(json!({
+                "path": file_path,
+                "line": comment.line,
+                "side": side,
+                "body": comment_body,
+            }));
+            let trimmed_id = comment.id.trim();
+            if !trimmed_id.is_empty() {
+                submitted_comment_ids.push(trimmed_id.to_string());
+            }
+        }
+
         let (owner, name) =
             split_github_repo_full_name(&repo.full_name).map_err(GitForgeError::InvalidInput)?;
         let path = format!(
@@ -620,12 +684,122 @@ impl GitHubProvider {
         );
         let mut map = serde_json::Map::new();
         map.insert("event".to_string(), Value::String(event.to_string()));
+        if let Some(commit_sha) = input.commit_sha.as_deref()
+            && !commit_sha.trim().is_empty()
+        {
+            map.insert(
+                "commit_id".to_string(),
+                Value::String(commit_sha.trim().to_string()),
+            );
+        }
         if !body.is_empty() {
             map.insert("body".to_string(), Value::String(body.to_string()));
+        }
+        if !gh_comments.is_empty() {
+            map.insert("comments".to_string(), Value::Array(gh_comments));
         }
         let payload = serde_json::to_vec(&Value::Object(map))
             .map_err(|e| GitForgeError::InvalidInput(e.to_string()))?;
         let _ = self.send_raw(acc, "POST", &path, "", Some(payload), ACTION_TIMEOUT)?;
+        Ok(PRReviewSubmitResult {
+            ok: true,
+            submitted_comment_ids,
+            failed_comment_ids: Vec::new(),
+            folded_out_of_diff_count: 0,
+            warning: String::new(),
+        })
+    }
+
+    pub fn reply_review_thread(
+        &self,
+        acc: &GitAccountRecord,
+        repo: &WatchedRepo,
+        number: i64,
+        thread_id: &str,
+        body: &str,
+    ) -> Result<PullRequestComment, GitForgeError> {
+        let trimmed_body = body.trim();
+        if trimmed_body.is_empty() {
+            return Err(GitForgeError::InvalidInput(
+                "reply body is required".to_string(),
+            ));
+        }
+        let comment_id = parse_github_thread_comment_id(thread_id)?;
+        let (owner, name) =
+            split_github_repo_full_name(&repo.full_name).map_err(GitForgeError::InvalidInput)?;
+        let path = format!(
+            "/repos/{}/{}/pulls/{number}/comments/{comment_id}/replies",
+            url_encode_path_segment(&owner),
+            url_encode_path_segment(&name)
+        );
+        let payload = serde_json::to_vec(&json!({ "body": trimmed_body }))
+            .map_err(|e| GitForgeError::InvalidInput(e.to_string()))?;
+        let (reply, _, _): (GhReviewComment, _, _) =
+            self.do_json(acc, "POST", &path, "", Some(payload), ACTION_TIMEOUT)?;
+        Ok(gh_review_comment_to_pr_comment(&reply))
+    }
+
+    pub fn resolve_review_thread(
+        &self,
+        acc: &GitAccountRecord,
+        repo: &WatchedRepo,
+        number: i64,
+        thread_id: &str,
+        resolved: bool,
+    ) -> Result<(), GitForgeError> {
+        let trimmed_id = thread_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(GitForgeError::InvalidInput(
+                "review thread id is required".to_string(),
+            ));
+        }
+
+        let (owner, name) =
+            split_github_repo_full_name(&repo.full_name).map_err(GitForgeError::InvalidInput)?;
+
+        let node_id = match parse_github_thread_comment_id(trimmed_id) {
+            Ok(numeric_id) => {
+                let threads = self.fetch_graphql_review_threads(acc, &owner, &name, number)?;
+                let key = numeric_id.to_string();
+                threads
+                    .get(&key)
+                    .map(|t| t.id.clone())
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| {
+                        GitForgeError::NotFound(format!(
+                            "review thread '{trimmed_id}' not found on PR #{number}"
+                        ))
+                    })?
+            }
+            Err(_) => trimmed_id.to_string(),
+        };
+
+        let mutation = if resolved {
+            "mutation($threadId: ID!) { resolveReviewThread(input: { threadId: $threadId }) { thread { id isResolved } } }"
+        } else {
+            "mutation($threadId: ID!) { unresolveReviewThread(input: { threadId: $threadId }) { thread { id isResolved } } }"
+        };
+        let resp: GhGraphqlResponse<GhResolveThreadData> = self.send_graphql(
+            acc,
+            mutation,
+            json!({ "threadId": node_id }),
+            ACTION_TIMEOUT,
+        )?;
+        if !resp.errors.is_empty() {
+            return Err(classify_graphql_errors(&resp.errors, &acc.token));
+        }
+        let payload = resp.data.and_then(|d| {
+            if resolved {
+                d.resolve_review_thread
+            } else {
+                d.unresolve_review_thread
+            }
+        });
+        if payload.and_then(|p| p.thread).is_none() {
+            return Err(GitForgeError::NotSupported(
+                "GitHub GraphQL review thread resolution returned no thread payload".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -801,6 +975,201 @@ impl GitHubProvider {
             truncated = true;
         }
         Ok((files, truncated))
+    }
+
+    fn fetch_pr_review_comments(
+        &self,
+        acc: &GitAccountRecord,
+        initial_path: &str,
+    ) -> Vec<GhReviewComment> {
+        let mut next_path = initial_path.to_string();
+        let mut comments = Vec::new();
+
+        for _ in 0..MAX_PAGINATION_PAGES {
+            if next_path.is_empty() {
+                break;
+            }
+            let Ok((page_comments, headers, _status)) = self.do_json::<Vec<GhReviewComment>>(
+                acc,
+                "GET",
+                &next_path,
+                "",
+                None,
+                ACTION_TIMEOUT,
+            ) else {
+                break;
+            };
+            comments.extend(page_comments);
+            next_path = headers
+                .get("link")
+                .or_else(|| {
+                    headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("link"))
+                        .map(|(_, v)| v)
+                })
+                .map(|v| parse_next_link(v))
+                .unwrap_or_default();
+        }
+        comments
+    }
+
+    fn enrich_review_threads_via_graphql(
+        &self,
+        acc: &GitAccountRecord,
+        owner: &str,
+        name: &str,
+        number: i64,
+        threads: &mut [BuiltReviewThread],
+    ) {
+        let Ok(by_comment_id) = self.fetch_graphql_review_threads(acc, owner, name, number) else {
+            return;
+        };
+        for built in threads.iter_mut() {
+            if let Some(meta) = built
+                .comment_ids
+                .iter()
+                .find_map(|cid| by_comment_id.get(&cid.to_string()))
+            {
+                if !meta.id.trim().is_empty() {
+                    built.thread.graphql_id = Some(meta.id.trim().to_string());
+                }
+                built.thread.is_resolved = meta.is_resolved;
+                if let Some(outdated) = meta.is_outdated {
+                    built.thread.is_outdated = outdated;
+                }
+            }
+        }
+    }
+
+    fn fetch_graphql_review_threads(
+        &self,
+        acc: &GitAccountRecord,
+        owner: &str,
+        name: &str,
+        number: i64,
+    ) -> Result<HashMap<String, GhGraphqlReviewThreadNode>, GitForgeError> {
+        let query = r#"query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          isResolved
+          isOutdated
+          comments(first: 20) {
+            nodes {
+              databaseId
+            }
+          }
+        }
+      }
+    }
+  }
+}"#;
+        let mut after: Option<String> = None;
+        let mut all_nodes = Vec::new();
+
+        for _ in 0..MAX_PAGINATION_PAGES {
+            let resp: GhGraphqlResponse<GhGraphqlThreadsData> = self.send_graphql(
+                acc,
+                query,
+                json!({ "owner": owner, "name": name, "number": number, "after": after }),
+                ACTION_TIMEOUT,
+            )?;
+            let conn = resp
+                .data
+                .and_then(|d| d.repository)
+                .and_then(|r| r.pull_request)
+                .and_then(|p| p.review_threads);
+            let Some(conn) = conn else {
+                if !resp.errors.is_empty() {
+                    return Err(classify_graphql_errors(&resp.errors, &acc.token));
+                }
+                return Err(GitForgeError::NotFound(format!(
+                    "pull request #{number} not found"
+                )));
+            };
+            all_nodes.extend(conn.nodes.into_iter().flatten());
+            match conn.page_info {
+                Some(pi) if pi.has_next_page => {
+                    if let Some(cursor) = pi.end_cursor.filter(|c| !c.trim().is_empty()) {
+                        after = Some(cursor);
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        let mut map = HashMap::new();
+        for node in all_nodes {
+            if let Some(comments) = &node.comments {
+                for comment in comments.nodes.iter().flatten() {
+                    if let Some(db_id) = comment.database_id {
+                        map.entry(db_id.to_string()).or_insert_with(|| node.clone());
+                    }
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    fn send_graphql<T: DeserializeOwned + Default>(
+        &self,
+        acc: &GitAccountRecord,
+        query: &str,
+        variables: Value,
+        timeout: Duration,
+    ) -> Result<GhGraphqlResponse<T>, GitForgeError> {
+        let base_url = if acc.base_url.trim().is_empty() {
+            DEFAULT_GITHUB_BASE_URL
+        } else {
+            acc.base_url.trim()
+        };
+        let graphql_url = github_graphql_url(base_url, &acc.token)?;
+        let payload = serde_json::to_vec(&json!({
+            "query": query,
+            "variables": variables,
+        }))
+        .map_err(|e| GitForgeError::InvalidInput(e.to_string()))?;
+
+        let mut headers = vec![
+            ("Accept".to_string(), "application/json".to_string()),
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("User-Agent".to_string(), GITFORGE_USER_AGENT.to_string()),
+        ];
+        if !acc.token.trim().is_empty() {
+            headers.push((
+                "Authorization".to_string(),
+                format!("Bearer {}", acc.token.trim()),
+            ));
+        }
+
+        let resp = self
+            .transport
+            .send(GitForgeHttpRequest {
+                method: "POST".to_string(),
+                url: graphql_url,
+                headers,
+                body: Some(payload),
+                timeout,
+            })
+            .map_err(|err| map_graphql_unavailable(err, &acc.token))?;
+
+        if !(200..300).contains(&resp.status) {
+            let err = classify_github_error(&resp, &acc.token);
+            return Err(map_graphql_unavailable(err, &acc.token));
+        }
+
+        decode_json(&resp.body, &acc.token).map_err(|err| {
+            GitForgeError::NotSupported(format!("GitHub GraphQL response unavailable: {err}"))
+        })
     }
 
     fn fetch_repo_workflow_runs_by_sha(
@@ -1220,6 +1589,237 @@ fn parse_ts(raw: &str) -> Option<i64> {
     parse_flexible_timestamp_ms(raw)
 }
 
+fn github_graphql_url(base_url: &str, secret: &str) -> Result<String, GitForgeError> {
+    let trimmed = base_url.trim();
+    let parsed = Url::parse(trimmed).map_err(|err| {
+        GitForgeError::InvalidInput(redact_token(&format!("invalid base URL: {err}"), secret))
+    })?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let host = parsed.host_str().ok_or_else(|| {
+        GitForgeError::InvalidInput(redact_token("base URL must include a host", secret))
+    })?;
+    let host_with_port = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    let origin = format!("{scheme}://{host_with_port}");
+    let candidate = if host.eq_ignore_ascii_case("api.github.com") {
+        format!("{origin}/graphql")
+    } else {
+        format!("{origin}/api/graphql")
+    };
+    resolve_same_origin_url(trimmed, &candidate)
+        .map_err(|e| GitForgeError::InvalidInput(redact_token(&e, secret)))
+}
+
+fn map_graphql_unavailable(err: GitForgeError, secret: &str) -> GitForgeError {
+    match err.scrub_secret(secret) {
+        GitForgeError::Unauthorized(m) => GitForgeError::Unauthorized(m),
+        GitForgeError::RateLimited {
+            retry_after_secs,
+            message,
+        } => GitForgeError::RateLimited {
+            retry_after_secs,
+            message,
+        },
+        GitForgeError::Forbidden(m) => {
+            let lower = m.to_ascii_lowercase();
+            if lower.contains("disabled") || lower.contains("not supported") {
+                GitForgeError::NotSupported(format!("GitHub GraphQL endpoint unavailable: {m}"))
+            } else {
+                GitForgeError::Forbidden(m)
+            }
+        }
+        other => {
+            GitForgeError::NotSupported(format!("GitHub GraphQL endpoint unavailable: {other}"))
+        }
+    }
+}
+
+fn classify_graphql_errors(errors: &[GhGraphqlError], secret: &str) -> GitForgeError {
+    let joined = errors
+        .iter()
+        .map(|e| e.message.trim())
+        .filter(|m| !m.is_empty())
+        .collect::<Vec<_>>()
+        .join(": ");
+    let raw_msg = if joined.is_empty() {
+        "GitHub GraphQL error".to_string()
+    } else {
+        joined
+    };
+    let msg = redact_token(&raw_msg, secret);
+    let lower = msg.to_ascii_lowercase();
+
+    if errors
+        .iter()
+        .any(|e| e.error_type.trim().eq_ignore_ascii_case("NOT_FOUND"))
+    {
+        return GitForgeError::NotFound(msg);
+    }
+    if errors
+        .iter()
+        .any(|e| e.error_type.trim().eq_ignore_ascii_case("FORBIDDEN"))
+    {
+        if lower.contains("disabled") || lower.contains("not supported") {
+            return GitForgeError::NotSupported(msg);
+        }
+        return GitForgeError::Forbidden(msg);
+    }
+    if lower.contains("doesn't exist on type")
+        || lower.contains("not supported")
+        || lower.contains("disabled")
+    {
+        return GitForgeError::NotSupported(msg);
+    }
+    GitForgeError::Upstream(msg)
+}
+
+fn parse_github_thread_comment_id(thread_id: &str) -> Result<i64, GitForgeError> {
+    let trimmed = thread_id.trim();
+    let raw_num = trimmed
+        .strip_prefix("gh-thread-")
+        .or_else(|| trimmed.strip_prefix("thread-"))
+        .or_else(|| trimmed.strip_prefix("rc-"))
+        .or_else(|| trimmed.strip_prefix("t-"))
+        .or_else(|| trimmed.strip_prefix("c-"))
+        .or_else(|| trimmed.strip_prefix("gh-"))
+        .unwrap_or(trimmed);
+    if raw_num.is_empty() || !raw_num.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(GitForgeError::InvalidInput(format!(
+            "invalid GitHub review thread id '{trimmed}'"
+        )));
+    }
+    raw_num
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| {
+            GitForgeError::InvalidInput(format!("invalid GitHub review thread id '{trimmed}'"))
+        })
+}
+
+fn gh_review_comment_to_pr_comment(c: &GhReviewComment) -> PullRequestComment {
+    PullRequestComment {
+        id: format!("rc-{}", c.id),
+        author: c.user.login.clone(),
+        author_avatar: c.user.avatar_url.clone(),
+        body: c.body.clone(),
+        kind: "comment".to_string(),
+        created_at: parse_ts(&c.created_at).unwrap_or(0),
+    }
+}
+
+struct BuiltReviewThread {
+    thread: PullRequestReviewThread,
+    comment_ids: Vec<i64>,
+}
+
+fn resolve_thread_root_id(comment: &GhReviewComment, parent_by_id: &HashMap<i64, i64>) -> i64 {
+    let Some(mut current) = comment.in_reply_to_id.filter(|&id| id > 0) else {
+        return comment.id;
+    };
+    let mut visited = HashSet::new();
+    if comment.id > 0 {
+        visited.insert(comment.id);
+    }
+    while visited.insert(current) {
+        match parent_by_id.get(&current).copied() {
+            Some(parent) if parent > 0 => current = parent,
+            _ => break,
+        }
+    }
+    current
+}
+
+fn group_review_threads(
+    raw_comments: Vec<GhReviewComment>,
+    old_path_by_path: &HashMap<String, String>,
+) -> Vec<BuiltReviewThread> {
+    let mut parent_by_id: HashMap<i64, i64> = HashMap::new();
+    for comment in &raw_comments {
+        if comment.id > 0
+            && let Some(parent_id) = comment.in_reply_to_id.filter(|&id| id > 0)
+        {
+            parent_by_id.insert(comment.id, parent_id);
+        }
+    }
+
+    let mut groups: HashMap<i64, Vec<GhReviewComment>> = HashMap::new();
+    for comment in raw_comments {
+        let root_id = resolve_thread_root_id(&comment, &parent_by_id);
+        groups.entry(root_id).or_default().push(comment);
+    }
+
+    let mut built: Vec<BuiltReviewThread> = groups
+        .into_iter()
+        .map(|(root_id, mut group)| {
+            group.sort_by(|a, b| {
+                let a_ts = parse_ts(&a.created_at).unwrap_or(0);
+                let b_ts = parse_ts(&b.created_at).unwrap_or(0);
+                a_ts.cmp(&b_ts).then_with(|| a.id.cmp(&b.id))
+            });
+            let anchor = group.iter().find(|c| c.id == root_id).unwrap_or(&group[0]);
+            let active_line = anchor
+                .line
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0);
+            let original_line = anchor
+                .original_line
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0);
+            let line = active_line.or(original_line).unwrap_or(0);
+            let is_outdated = active_line.is_none();
+            let side = ReviewLineSide::parse(&anchor.side).unwrap_or(ReviewLineSide::New);
+            let file_path = anchor.path.clone();
+            let old_path = old_path_by_path
+                .get(&file_path)
+                .cloned()
+                .unwrap_or_default();
+
+            let mut comment_ids = Vec::with_capacity(group.len() + 1);
+            for c in &group {
+                if c.id > 0 && !comment_ids.contains(&c.id) {
+                    comment_ids.push(c.id);
+                }
+            }
+            if root_id > 0 && !comment_ids.contains(&root_id) {
+                comment_ids.push(root_id);
+            }
+
+            let comments = group.iter().map(gh_review_comment_to_pr_comment).collect();
+            BuiltReviewThread {
+                thread: PullRequestReviewThread {
+                    id: root_id.to_string(),
+                    file_path,
+                    old_path,
+                    line,
+                    side,
+                    is_resolved: false,
+                    is_outdated,
+                    comments,
+                    graphql_id: None,
+                },
+                comment_ids,
+            }
+        })
+        .collect();
+
+    built.sort_by(|a, b| {
+        a.thread
+            .file_path
+            .cmp(&b.thread.file_path)
+            .then_with(|| a.thread.line.cmp(&b.thread.line))
+            .then_with(|| {
+                let a_ts = a.thread.comments.first().map(|c| c.created_at).unwrap_or(0);
+                let b_ts = b.thread.comments.first().map(|c| c.created_at).unwrap_or(0);
+                a_ts.cmp(&b_ts)
+            })
+            .then_with(|| a.thread.id.cmp(&b.thread.id))
+    });
+    built
+}
+
 #[derive(Debug, Clone)]
 struct GhRunStatus {
     ci_status: String,
@@ -1393,6 +1993,140 @@ struct GhReview {
     submitted_at: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     user: GhUser,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GhReviewComment {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    id: i64,
+    #[serde(default)]
+    in_reply_to_id: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    path: String,
+    #[serde(default)]
+    line: Option<i64>,
+    #[serde(default)]
+    original_line: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    side: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    body: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    created_at: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    user: GhUser,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GhGraphqlResponse<T> {
+    #[serde(default)]
+    data: Option<T>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    errors: Vec<GhGraphqlError>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GhGraphqlError {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    message: String,
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    error_type: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GhGraphqlThreadsData {
+    #[serde(default)]
+    repository: Option<GhGraphqlRepository>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GhGraphqlRepository {
+    #[serde(rename = "pullRequest", default)]
+    pull_request: Option<GhGraphqlPullRequest>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GhGraphqlPullRequest {
+    #[serde(rename = "reviewThreads", default)]
+    review_threads: Option<GhGraphqlReviewThreads>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GhGraphqlReviewThreads {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    nodes: Vec<Option<GhGraphqlReviewThreadNode>>,
+    #[serde(rename = "pageInfo", default)]
+    page_info: Option<GhGraphqlPageInfo>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GhGraphqlPageInfo {
+    #[serde(
+        rename = "hasNextPage",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    has_next_page: bool,
+    #[serde(rename = "endCursor", default)]
+    end_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct GhGraphqlReviewThreadNode {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    id: String,
+    #[serde(
+        rename = "isResolved",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    is_resolved: bool,
+    #[serde(rename = "isOutdated", default)]
+    is_outdated: Option<bool>,
+    #[serde(default)]
+    comments: Option<GhGraphqlThreadComments>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct GhGraphqlThreadComments {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    nodes: Vec<Option<GhGraphqlThreadCommentNode>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct GhGraphqlThreadCommentNode {
+    #[serde(rename = "databaseId", default)]
+    database_id: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhResolveThreadData {
+    #[serde(default)]
+    resolve_review_thread: Option<GhResolveThreadPayload>,
+    #[serde(default)]
+    unresolve_review_thread: Option<GhResolveThreadPayload>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GhResolveThreadPayload {
+    #[serde(default)]
+    thread: Option<GhResolveThreadResult>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhResolveThreadResult {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[allow(dead_code)]
+    id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[allow(dead_code)]
+    is_resolved: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1796,5 +2530,599 @@ mod tests {
             .unwrap();
         assert_eq!(org_repo.full_name, "acme/team-app");
         assert!(!org_repo.private);
+    }
+
+    #[test]
+    fn github_get_pr_detail_populates_diff_refs_groups_threads_and_enriches_via_graphql() {
+        let transport = MockTransport::new(|req| {
+            if req.url.ends_with("/pulls/7") {
+                return Ok(json_response(
+                    200,
+                    r#"{"number":7,"title":"Review PR","state":"open","draft":false,"body":"desc","html_url":"https://github.com/acme/app/pull/7","created_at":"2026-12-10T01:00:00Z","updated_at":"2026-12-10T02:00:00Z","user":{"login":"alice"},"head":{"ref":"feat/r","sha":"headsha123","repo":{"full_name":"acme/app"}},"base":{"ref":"main","sha":"basesha456","repo":{"full_name":"acme/app"}}}"#,
+                    vec![],
+                ));
+            }
+            if req.url.contains("/pulls/7/comments?per_page=100") {
+                return Ok(json_response(
+                    200,
+                    r#"[
+                        {"id":103,"in_reply_to_id":104,"path":"src/a.rs","line":12,"side":"RIGHT","body":"Nested reply","created_at":"2026-12-10T01:25:00Z","user":{"login":"dan"}},
+                        {"id":101,"path":"src/a.rs","line":12,"original_line":10,"side":"RIGHT","body":"Root new","created_at":"2026-12-10T01:10:00Z","user":{"login":"bob"}},
+                        {"id":102,"path":"src/b.rs","line":null,"original_line":8,"side":"LEFT","body":"Outdated old","created_at":"2026-12-10T01:15:00Z","user":{"login":"carol"}}
+                    ]"#,
+                    vec![(
+                        "Link",
+                        r#"<https://api.github.com/repos/acme/app/pulls/7/comments?page=2>; rel="next""#,
+                    )],
+                ));
+            }
+            if req.url.contains("/pulls/7/comments?page=2") {
+                return Ok(json_response(
+                    200,
+                    r#"[
+                        {"id":104,"in_reply_to_id":101,"path":"src/a.rs","line":12,"side":"RIGHT","body":"Reply to root","created_at":"2026-12-10T01:20:00Z","user":{"login":"alice"}}
+                    ]"#,
+                    vec![],
+                ));
+            }
+            if req.method == "POST" && req.url == "https://api.github.com/graphql" {
+                let body: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let after = body["variables"]["after"].as_str();
+                if after.is_none() {
+                    return Ok(json_response(
+                        200,
+                        r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":"cur-1"},"nodes":[
+                            null,
+                            {"id":"PRRT_101","isResolved":true,"isOutdated":false,"comments":{"nodes":[null,{"databaseId":101}]}}
+                        ]}}}}}"#,
+                        vec![],
+                    ));
+                }
+                return Ok(json_response(
+                    200,
+                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[
+                        {"id":"PRRT_102","isResolved":null,"isOutdated":null,"comments":{"nodes":[{"databaseId":102}]}}
+                    ]}}}}}"#,
+                    vec![],
+                ));
+            }
+            if req.url.contains("/pulls/7/files") {
+                return Ok(json_response(
+                    200,
+                    r#"[{"filename":"src/a.rs","previous_filename":"src/old_a.rs","status":"renamed","additions":1,"deletions":1,"patch":"@@ -1 +1 @@\n-a\n+b\n"}]"#,
+                    vec![],
+                ));
+            }
+            if req.url.contains("/pulls/7/commits")
+                || req.url.contains("/issues/7/comments")
+                || req.url.contains("/pulls/7/reviews")
+            {
+                return Ok(json_response(200, "[]", vec![]));
+            }
+            if req.url.contains("/check-runs") {
+                return Ok(json_response(200, r#"{"check_runs":[]}"#, vec![]));
+            }
+            if req.url.contains("/status") {
+                return Ok(json_response(200, r#"{"statuses":[]}"#, vec![]));
+            }
+            if req.url.ends_with("/repos/acme/app") {
+                return Ok(json_response(200, r#"{"full_name":"acme/app"}"#, vec![]));
+            }
+            Ok(json_response(404, r#"{"message":"not found"}"#, vec![]))
+        });
+
+        let provider = GitHubProvider::new(transport);
+        let bundle = provider
+            .get_pr_detail(&sample_account(), &sample_repo(), 7)
+            .unwrap();
+
+        let refs = bundle.detail.diff_refs.expect("diff_refs should be set");
+        assert_eq!(refs.base_sha, "basesha456");
+        assert_eq!(refs.start_sha, "basesha456");
+        assert_eq!(refs.head_sha, "headsha123");
+
+        assert_eq!(bundle.detail.review_threads.len(), 2);
+
+        let t_a = &bundle.detail.review_threads[0];
+        assert_eq!(t_a.id, "101");
+        assert_eq!(t_a.file_path, "src/a.rs");
+        assert_eq!(t_a.old_path, "src/old_a.rs");
+        assert_eq!(t_a.line, 12);
+        assert_eq!(t_a.side, ReviewLineSide::New);
+        assert!(t_a.is_resolved);
+        assert!(!t_a.is_outdated);
+        assert_eq!(t_a.graphql_id.as_deref(), Some("PRRT_101"));
+        assert_eq!(t_a.comments.len(), 3);
+        assert_eq!(t_a.comments[0].body, "Root new");
+        assert_eq!(t_a.comments[1].body, "Reply to root");
+        assert_eq!(t_a.comments[2].body, "Nested reply");
+
+        let t_b = &bundle.detail.review_threads[1];
+        assert_eq!(t_b.id, "102");
+        assert_eq!(t_b.file_path, "src/b.rs");
+        assert_eq!(t_b.old_path, "");
+        assert_eq!(t_b.line, 8);
+        assert_eq!(t_b.side, ReviewLineSide::Old);
+        assert!(!t_b.is_resolved);
+        assert!(t_b.is_outdated);
+        assert_eq!(t_b.graphql_id.as_deref(), Some("PRRT_102"));
+        assert_eq!(t_b.comments.len(), 1);
+    }
+
+    #[test]
+    fn github_get_pr_detail_falls_back_to_rest_when_graphql_fails() {
+        let transport = MockTransport::new(|req| {
+            if req.url.ends_with("/pulls/7") {
+                return Ok(json_response(
+                    200,
+                    r#"{"number":7,"title":"Fallback","state":"open","draft":false,"body":"","html_url":"https://ghe.example.com/acme/app/pull/7","created_at":"2026-12-10T01:00:00Z","updated_at":"2026-12-10T02:00:00Z","user":{"login":"alice"},"head":{"ref":"feat/f","sha":"hhh","repo":{"full_name":"acme/app"}},"base":{"ref":"main","sha":"bbb","repo":{"full_name":"acme/app"}}}"#,
+                    vec![],
+                ));
+            }
+            if req.url.contains("/pulls/7/comments") {
+                return Ok(json_response(
+                    200,
+                    r#"[{"id":201,"path":"src/lib.rs","line":5,"side":"RIGHT","body":"Check","created_at":"2026-12-10T01:10:00Z","user":{"login":"bob"}}]"#,
+                    vec![],
+                ));
+            }
+            if req.method == "POST" && req.url == "https://ghe.example.com/api/graphql" {
+                return Ok(json_response(503, r#"{"message":"unavailable"}"#, vec![]));
+            }
+            if req.url.contains("/pulls/7/commits")
+                || req.url.contains("/pulls/7/files")
+                || req.url.contains("/issues/7/comments")
+                || req.url.contains("/pulls/7/reviews")
+            {
+                return Ok(json_response(200, "[]", vec![]));
+            }
+            if req.url.contains("/check-runs") {
+                return Ok(json_response(200, r#"{"check_runs":[]}"#, vec![]));
+            }
+            if req.url.contains("/status") {
+                return Ok(json_response(200, r#"{"statuses":[]}"#, vec![]));
+            }
+            if req.url.ends_with("/repos/acme/app") {
+                return Ok(json_response(200, r#"{"full_name":"acme/app"}"#, vec![]));
+            }
+            Ok(json_response(404, r#"{"message":"not found"}"#, vec![]))
+        });
+
+        let mut ghe_acc = sample_account();
+        ghe_acc.base_url = "https://ghe.example.com/api/v3".to_string();
+
+        let provider = GitHubProvider::new(transport.clone());
+        let bundle = provider.get_pr_detail(&ghe_acc, &sample_repo(), 7).unwrap();
+        assert_eq!(bundle.detail.review_threads.len(), 1);
+        assert!(!bundle.detail.review_threads[0].is_resolved);
+        assert!(!bundle.detail.review_threads[0].is_outdated);
+        assert!(bundle.detail.review_threads[0].graphql_id.is_none());
+
+        let seen = transport.seen.lock().unwrap();
+        assert!(
+            seen.iter()
+                .any(|r| r.method == "POST" && r.url == "https://ghe.example.com/api/graphql")
+        );
+    }
+
+    #[test]
+    fn github_submit_review_supports_batch_inline_and_summary_only() {
+        let transport = MockTransport::new(|req| {
+            if req.method == "POST" && req.url.ends_with("/pulls/7/reviews") {
+                return Ok(json_response(200, r#"{"id":99}"#, vec![]));
+            }
+            if req.method == "POST" && req.url.ends_with("/pulls/8/reviews") {
+                return Ok(json_response(
+                    422,
+                    r#"{"message":"Validation failed for ghp_secret_abc"}"#,
+                    vec![],
+                ));
+            }
+            Ok(json_response(404, r#"{"message":"not found"}"#, vec![]))
+        });
+
+        let provider = GitHubProvider::new(transport.clone());
+        let acc = sample_account();
+        let repo = sample_repo();
+
+        // Batch review with empty summary body for request_changes
+        let res = provider
+            .submit_review(
+                &acc,
+                &repo,
+                7,
+                &PRReviewInput {
+                    action: "request_changes".to_string(),
+                    body: String::new(),
+                    commit_sha: Some("deadbeef".to_string()),
+                    comments: vec![
+                        crate::gitforge::models::PRInlineReviewCommentInput {
+                            id: "d-1".to_string(),
+                            file_path: "src/main.rs".to_string(),
+                            old_path: String::new(),
+                            line: 42,
+                            side: ReviewLineSide::New,
+                            body: "Avoid unwrap here".to_string(),
+                        },
+                        crate::gitforge::models::PRInlineReviewCommentInput {
+                            id: "d-2".to_string(),
+                            file_path: "src/old.rs".to_string(),
+                            old_path: String::new(),
+                            line: 3,
+                            side: ReviewLineSide::Old,
+                            body: "Why removed?".to_string(),
+                        },
+                    ],
+                    clear_draft: false,
+                },
+            )
+            .unwrap();
+        assert!(res.ok);
+        assert_eq!(res.submitted_comment_ids, vec!["d-1", "d-2"]);
+        assert!(res.failed_comment_ids.is_empty());
+
+        // Comment with empty body + inline comment succeeds
+        let comment_inline = provider
+            .submit_review(
+                &acc,
+                &repo,
+                7,
+                &PRReviewInput {
+                    action: "comment".to_string(),
+                    body: "   ".to_string(),
+                    commit_sha: None,
+                    comments: vec![crate::gitforge::models::PRInlineReviewCommentInput {
+                        id: "d-3".to_string(),
+                        file_path: "src/c.rs".to_string(),
+                        old_path: String::new(),
+                        line: 5,
+                        side: ReviewLineSide::New,
+                        body: "Nit".to_string(),
+                    }],
+                    clear_draft: false,
+                },
+            )
+            .unwrap();
+        assert!(comment_inline.ok);
+        assert_eq!(comment_inline.submitted_comment_ids, vec!["d-3"]);
+
+        // Backward-compatible approve-only review (empty body, no comments)
+        let approve_res = provider
+            .submit_review(
+                &acc,
+                &repo,
+                7,
+                &PRReviewInput {
+                    action: "approve".to_string(),
+                    body: String::new(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(approve_res.ok);
+        assert!(approve_res.submitted_comment_ids.is_empty());
+
+        // Summary-only review (backward compatible)
+        let summary_res = provider
+            .submit_review(
+                &acc,
+                &repo,
+                7,
+                &PRReviewInput {
+                    action: "comment".to_string(),
+                    body: "Looks reasonable overall".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(summary_res.ok);
+        assert!(summary_res.submitted_comment_ids.is_empty());
+
+        // Empty body and no comments still rejected for comment/request_changes
+        assert!(matches!(
+            provider.submit_review(
+                &acc,
+                &repo,
+                7,
+                &PRReviewInput {
+                    action: "comment".to_string(),
+                    ..Default::default()
+                },
+            ),
+            Err(GitForgeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            provider.submit_review(
+                &acc,
+                &repo,
+                7,
+                &PRReviewInput {
+                    action: "request_changes".to_string(),
+                    ..Default::default()
+                },
+            ),
+            Err(GitForgeError::InvalidInput(_))
+        ));
+        // Invalid inline comment fields rejected
+        assert!(matches!(
+            provider.submit_review(
+                &acc,
+                &repo,
+                7,
+                &PRReviewInput {
+                    action: "comment".to_string(),
+                    comments: vec![crate::gitforge::models::PRInlineReviewCommentInput {
+                        file_path: "src/a.rs".to_string(),
+                        line: 0,
+                        body: "Bad line".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+            Err(GitForgeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            provider.submit_review(
+                &acc,
+                &repo,
+                7,
+                &PRReviewInput {
+                    action: "comment".to_string(),
+                    comments: vec![crate::gitforge::models::PRInlineReviewCommentInput {
+                        file_path: "   ".to_string(),
+                        line: 3,
+                        body: "Missing file".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+            Err(GitForgeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            provider.submit_review(
+                &acc,
+                &repo,
+                7,
+                &PRReviewInput {
+                    action: "comment".to_string(),
+                    comments: vec![crate::gitforge::models::PRInlineReviewCommentInput {
+                        file_path: "src/a.rs".to_string(),
+                        line: 3,
+                        body: "   ".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+            Err(GitForgeError::InvalidInput(_))
+        ));
+
+        let seen = transport.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        let batch_body: Value = serde_json::from_slice(seen[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(batch_body["event"], "REQUEST_CHANGES");
+        assert_eq!(batch_body["commit_id"], "deadbeef");
+        assert!(batch_body.get("body").is_none());
+        assert_eq!(
+            batch_body["comments"],
+            json!([
+                { "path": "src/main.rs", "line": 42, "side": "RIGHT", "body": "Avoid unwrap here" },
+                { "path": "src/old.rs", "line": 3, "side": "LEFT", "body": "Why removed?" }
+            ])
+        );
+
+        let approve_body: Value = serde_json::from_slice(seen[2].body.as_deref().unwrap()).unwrap();
+        assert_eq!(approve_body["event"], "APPROVE");
+        assert!(approve_body.get("body").is_none());
+        assert!(approve_body.get("comments").is_none());
+
+        let summary_body: Value = serde_json::from_slice(seen[3].body.as_deref().unwrap()).unwrap();
+        assert_eq!(summary_body["event"], "COMMENT");
+        assert_eq!(summary_body["body"], "Looks reasonable overall");
+        assert!(summary_body.get("comments").is_none());
+        assert!(summary_body.get("commit_id").is_none());
+        drop(seen);
+
+        let err_422 = provider
+            .submit_review(
+                &acc,
+                &repo,
+                8,
+                &PRReviewInput {
+                    action: "comment".to_string(),
+                    body: "Test".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err_422, GitForgeError::Conflict(_)));
+        assert!(!err_422.to_string().contains("ghp_secret_abc"));
+        assert!(err_422.to_string().contains("[REDACTED]"));
+        assert_eq!(transport.seen.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn github_reply_review_thread_posts_to_replies_endpoint() {
+        let transport = MockTransport::new(|req| {
+            if req.method == "POST" && req.url.ends_with("/pulls/7/comments/101/replies") {
+                return Ok(json_response(
+                    201,
+                    r#"{"id":555,"body":"Fixed!","created_at":"2026-12-10T03:00:00Z","user":{"login":"octocat"}}"#,
+                    vec![],
+                ));
+            }
+            if req.method == "POST" && req.url.ends_with("/pulls/7/comments/999/replies") {
+                return Ok(json_response(
+                    401,
+                    r#"{"message":"Bad token ghp_secret_abc"}"#,
+                    vec![],
+                ));
+            }
+            Ok(json_response(404, r#"{"message":"not found"}"#, vec![]))
+        });
+
+        let provider = GitHubProvider::new(transport.clone());
+        let acc = sample_account();
+        let repo = sample_repo();
+
+        for tid in ["101", "thread-101", "rc-101"] {
+            let comment = provider
+                .reply_review_thread(&acc, &repo, 7, tid, "Fixed!")
+                .unwrap();
+            assert_eq!(comment.id, "rc-555");
+            assert_eq!(comment.author, "octocat");
+            assert_eq!(comment.body, "Fixed!");
+        }
+
+        assert!(matches!(
+            provider.reply_review_thread(&acc, &repo, 7, "PRRT_kwDOabc-123", "Nope"),
+            Err(GitForgeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            provider.reply_review_thread(&acc, &repo, 7, "101", "   "),
+            Err(GitForgeError::InvalidInput(_))
+        ));
+
+        let err = provider
+            .reply_review_thread(&acc, &repo, 7, "999", "Leak check")
+            .unwrap_err();
+        assert!(err.is_unauthorized());
+        assert!(!err.to_string().contains("ghp_secret_abc"));
+        assert!(err.to_string().contains("[REDACTED]"));
+
+        let seen = transport.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        let req_body: Value = serde_json::from_slice(seen[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(req_body["body"], "Fixed!");
+    }
+
+    #[test]
+    fn github_resolve_review_thread_uses_graphql_and_falls_back_gracefully() {
+        let transport = MockTransport::new(|req| {
+            if req.method == "POST" && req.url == "https://api.github.com/graphql" {
+                let body: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                let query = body["query"].as_str().unwrap_or("");
+                if query.contains("reviewThreads") {
+                    return Ok(json_response(
+                        200,
+                        r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[
+                            {"id":"PRRT_from_lookup","isResolved":false,"isOutdated":false,"comments":{"nodes":[{"databaseId":101}]}}
+                        ]}}}}}"#,
+                        vec![],
+                    ));
+                }
+                if body["variables"]["threadId"] == "PRRT_unauth" {
+                    return Ok(json_response(
+                        401,
+                        r#"{"message":"Unauthorized ghp_secret_abc"}"#,
+                        vec![],
+                    ));
+                }
+                if body["variables"]["threadId"] == "PRRT_gql_forbidden" {
+                    return Ok(json_response(
+                        200,
+                        r#"{"data":null,"errors":[{"type":"FORBIDDEN","message":"Denied for ghp_secret_abc"}]}"#,
+                        vec![],
+                    ));
+                }
+                if query.contains("unresolveReviewThread") {
+                    return Ok(json_response(
+                        200,
+                        r#"{"data":{"unresolveReviewThread":{"thread":{"id":"PRRT_from_lookup","isResolved":false}}}}"#,
+                        vec![],
+                    ));
+                }
+                if query.contains("resolveReviewThread") {
+                    return Ok(json_response(
+                        200,
+                        r#"{"data":{"resolveReviewThread":{"thread":{"id":"PRRT_direct","isResolved":true}}}}"#,
+                        vec![],
+                    ));
+                }
+            }
+            if req.method == "POST" && req.url == "https://ghe-404.example.com/api/graphql" {
+                return Ok(json_response(
+                    404,
+                    r#"{"message":"no graphql for ghp_secret_abc"}"#,
+                    vec![],
+                ));
+            }
+            if req.method == "POST" && req.url == "https://ghe-500.example.com/api/graphql" {
+                return Ok(json_response(
+                    500,
+                    r#"{"message":"boom for ghp_secret_abc"}"#,
+                    vec![],
+                ));
+            }
+            Ok(json_response(404, r#"{"message":"not found"}"#, vec![]))
+        });
+
+        let provider = GitHubProvider::new(transport.clone());
+        let acc = sample_account();
+        let repo = sample_repo();
+
+        // Direct GraphQL node ID
+        provider
+            .resolve_review_thread(&acc, &repo, 7, "PRRT_direct", true)
+            .unwrap();
+
+        // Numeric and prefixed thread IDs resolved via GraphQL query then unresolve mutation
+        provider
+            .resolve_review_thread(&acc, &repo, 7, "101", false)
+            .unwrap();
+        provider
+            .resolve_review_thread(&acc, &repo, 7, "thread-101", false)
+            .unwrap();
+
+        // HTTP 401 preserves Unauthorized and redacts PAT
+        let err_401 = provider
+            .resolve_review_thread(&acc, &repo, 7, "PRRT_unauth", true)
+            .unwrap_err();
+        assert!(err_401.is_unauthorized());
+        assert!(!err_401.to_string().contains("ghp_secret_abc"));
+        assert!(err_401.to_string().contains("[REDACTED]"));
+
+        // GraphQL errors array classifies FORBIDDEN and redacts PAT
+        let err_gql = provider
+            .resolve_review_thread(&acc, &repo, 7, "PRRT_gql_forbidden", true)
+            .unwrap_err();
+        assert!(matches!(err_gql, GitForgeError::Forbidden(_)));
+        assert!(!err_gql.to_string().contains("ghp_secret_abc"));
+        assert!(err_gql.to_string().contains("[REDACTED]"));
+
+        // Unavailable GraphQL (404 and 500) on GHES returns NotSupported with PAT redacted
+        let mut ghe_404 = sample_account();
+        ghe_404.base_url = "https://ghe-404.example.com/api/v3".to_string();
+        let err_404 = provider
+            .resolve_review_thread(&ghe_404, &repo, 7, "PRRT_direct", true)
+            .unwrap_err();
+        assert!(matches!(err_404, GitForgeError::NotSupported(_)));
+        assert!(!err_404.to_string().contains("ghp_secret_abc"));
+        assert!(err_404.to_string().contains("[REDACTED]"));
+
+        let mut ghe_500 = sample_account();
+        ghe_500.base_url = "https://ghe-500.example.com/api/v3".to_string();
+        let err_500 = provider
+            .resolve_review_thread(&ghe_500, &repo, 7, "PRRT_direct", true)
+            .unwrap_err();
+        assert!(matches!(err_500, GitForgeError::NotSupported(_)));
+        assert!(!err_500.to_string().contains("ghp_secret_abc"));
+        assert!(err_500.to_string().contains("[REDACTED]"));
+
+        // Blank thread id rejected
+        assert!(matches!(
+            provider.resolve_review_thread(&acc, &repo, 7, "   ", true),
+            Err(GitForgeError::InvalidInput(_))
+        ));
+
+        // Numeric thread id when GraphQL is unavailable returns NotSupported with PAT redacted
+        let err_numeric_404 = provider
+            .resolve_review_thread(&ghe_404, &repo, 7, "101", true)
+            .unwrap_err();
+        assert!(matches!(err_numeric_404, GitForgeError::NotSupported(_)));
+        assert!(!err_numeric_404.to_string().contains("ghp_secret_abc"));
+        assert!(err_numeric_404.to_string().contains("[REDACTED]"));
     }
 }
