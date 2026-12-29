@@ -1834,19 +1834,25 @@ impl AgentDeskView {
             );
         }
 
-        // Line 2: branch summary line (matching session summary line).
+        // Line 2: branch summary line (wrapped in a flex row so GPUI doesn't cache a 0px ellipsis truncation).
         let has_branches =
             !pr.source_branch.trim().is_empty() || !pr.target_branch.trim().is_empty();
         let branch_line = has_branches.then(|| {
             div()
+                .flex()
+                .items_center()
                 .w_full()
                 .min_w(px(0.0))
                 .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(px(11.5))
-                .text_color(p.text_muted)
-                .child(format!("{} → {}", pr.source_branch, pr.target_branch))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(p.text_muted)
+                        .child(format!("{} → {}", pr.source_branch, pr.target_branch)),
+                )
         });
 
         // Line 3: meta row (repo chip + author on left, status/CI indicator on right).

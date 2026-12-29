@@ -1234,6 +1234,21 @@ pub fn format_task_progress_of(done_tasks: usize, total_tasks: usize) -> String 
     format!("{done_tasks} of {total_tasks}")
 }
 
+/// Collapses a feature requirement into a single-line preview for list cards.
+pub fn format_feature_description_preview(requirement: &str) -> Option<String> {
+    let joined = requirement
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
 /// Formats a [`FeatureError`] into a concise English user-facing message.
 pub fn format_feature_error(err: &FeatureError) -> String {
     err.to_string()
@@ -3002,5 +3017,15 @@ mod tests {
             "/Users/developer/repo"
         );
         assert_eq!(display_short_path("/Users/dev", Some("/Users/dev")), "~");
+    }
+
+    #[test]
+    fn format_feature_description_preview_collapses_whitespace_and_skips_empty() {
+        assert_eq!(format_feature_description_preview(""), None);
+        assert_eq!(format_feature_description_preview("   \n\t  \n"), None);
+        assert_eq!(
+            format_feature_description_preview("  First line\n\n  Second line  "),
+            Some("First line Second line".to_string())
+        );
     }
 }

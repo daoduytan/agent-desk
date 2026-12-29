@@ -28,11 +28,12 @@ use crate::feature_state::{
     can_edit_task_status_row, can_run_task_row, collect_project_choices, default_template_name,
     display_short_path, effective_task_editor_agent, failure_policy_label,
     feature_offline_banner_text, feature_pre_confirm_step, feature_status_label,
-    feature_task_status_label, format_dirty_workspace_warning, format_feature_error,
-    format_merge_outcome, format_model_label, format_policy_summary, format_progress_summary,
-    format_task_progress_of, format_wave_header, group_tasks_into_kanban, group_tasks_into_waves,
-    is_dag_mode, parallel_running_task_count, resolve_initial_project_selection, swap_task_order,
-    task_row_primary_run_label, toggle_task_dependency, top_bar_feature_indicators,
+    feature_task_status_label, format_dirty_workspace_warning, format_feature_description_preview,
+    format_feature_error, format_merge_outcome, format_model_label, format_policy_summary,
+    format_progress_summary, format_task_progress_of, format_wave_header, group_tasks_into_kanban,
+    group_tasks_into_waves, is_dag_mode, parallel_running_task_count,
+    resolve_initial_project_selection, swap_task_order, task_row_primary_run_label,
+    toggle_task_dependency, top_bar_feature_indicators,
 };
 use crate::icons::{IconName, agent_logo, icon};
 use crate::markdown::render_markdown_compact;
@@ -3481,20 +3482,53 @@ impl AgentDeskView {
                 None
             };
 
-            // Row 2: title.
+            // Row 2: title (wrapped in a flex row so GPUI doesn't cache a 0px ellipsis truncation).
             let title_row = div()
+                .flex()
+                .items_center()
                 .w_full()
                 .min_w(px(0.0))
-                .truncate()
-                .text_size(px(13.0))
-                .line_height(px(18.0))
-                .font_weight(if emphasize_title {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(p.text_primary)
-                .child(view.feature.title.clone());
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(13.0))
+                        .line_height(px(18.0))
+                        .font_weight(if emphasize_title {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(p.text_primary)
+                        .child(view.feature.title.clone()),
+                );
+
+            // Row 2b (optional): single-line description preview from requirement.
+            let description_row = format_feature_description_preview(&view.feature.requirement)
+                .map(|desc| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(11.5))
+                                .line_height(px(15.0))
+                                .text_color(if selected {
+                                    p.text_secondary
+                                } else {
+                                    p.text_muted
+                                })
+                                .child(desc),
+                        )
+                });
 
             // Row 3: Time · Status · Progress (+ agent logo on the right).
             let mut meta_left = div()
@@ -3630,6 +3664,7 @@ impl AgentDeskView {
                 }))
                 .when_some(project_row, |el, row| el.child(row))
                 .child(title_row)
+                .when_some(description_row, |el, row| el.child(row))
                 .child(meta_row)
                 .when_some(current_task_line, |el, line| el.child(line));
 
