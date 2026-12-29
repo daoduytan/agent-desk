@@ -1756,6 +1756,18 @@ export function FeaturesView({
             </div>
           </div>
 
+          <p
+            className="feat-muted-hint"
+            style={{
+              fontSize: 12,
+              color: isRunBusy ? "var(--accent-amber-ink)" : undefined,
+            }}
+          >
+            {isRunBusy
+              ? "Mode changes apply to new workflow runs only; the active run keeps its existing checkpoints."
+              : "Confirm pauses after each task for review; Auto runs tasks continuously. Auto-Approve controls agent permissions separately."}
+          </p>
+
           <div className="feat-form-grid">
             <div className="field-group">
               <label className="field-label" htmlFor="feat-detail-agent">

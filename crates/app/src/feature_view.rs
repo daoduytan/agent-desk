@@ -4184,6 +4184,28 @@ impl AgentDeskView {
                                 ),
                         ),
                 ),
+        )
+        .child(
+            div()
+                .px(px(12.0))
+                .pb(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(11.0))
+                .text_color(if is_run_busy {
+                    p.accent_amber_ink
+                } else {
+                    p.text_muted
+                })
+                .when(is_run_busy, |el| {
+                    el.child(icon(IconName::AlertTriangle, p.accent_amber_ink, px(12.0)).flex_shrink_0())
+                })
+                .child(if is_run_busy {
+                    "Mode changes apply to new workflow runs only; the active run keeps its existing checkpoints."
+                } else {
+                    "Confirm pauses after each task for review; Auto runs tasks continuously. Auto-Approve controls agent permissions separately."
+                }),
         );
 
         // Collapsible Requirement section
