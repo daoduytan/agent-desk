@@ -23,17 +23,17 @@ use crate::feature_state::{
     EVALUATE_COMMAND_PRESETS, EvaluateResultSummary, ExecutionPolicyDraft, FeatureBannerEntry,
     FeatureDetailMeta, FeatureMenuState, FeatureProjectFilter, FeatureStatusFilter,
     FeatureTasksViewMode, KanbanColumn, KanbanTaskRef, MAX_CONCURRENCY, MIN_CONCURRENCY,
-    SupervisorBannerView, active_checkpoint_review_task_id, autonomy_level_label,
-    autonomy_level_short_label, build_evaluate_result_summary, build_supervisor_banner,
-    can_edit_task_status_row, can_run_task_row, collect_project_choices, default_template_name,
-    display_short_path, effective_task_editor_agent, failure_policy_label,
+    SupervisorBannerView, active_checkpoint_note_key, active_checkpoint_review_task_id,
+    autonomy_level_label, autonomy_level_short_label, build_evaluate_result_summary,
+    build_supervisor_banner, can_edit_task_status_row, can_run_task_row, collect_project_choices,
+    default_template_name, display_short_path, effective_task_editor_agent, failure_policy_label,
     feature_offline_banner_text, feature_pre_confirm_step, feature_status_label,
     feature_task_status_label, format_dirty_workspace_warning, format_feature_description_preview,
     format_feature_error, format_merge_outcome, format_model_label, format_policy_summary,
     format_progress_summary, format_task_progress_of, format_wave_header, group_tasks_into_kanban,
-    group_tasks_into_waves, is_dag_mode, parallel_running_task_count,
-    resolve_initial_project_selection, swap_task_order, task_row_primary_run_label,
-    toggle_task_dependency, top_bar_feature_indicators,
+    group_tasks_into_waves, is_dag_mode, needs_fallback_checkpoint_card,
+    parallel_running_task_count, resolve_initial_project_selection, swap_task_order,
+    task_row_primary_run_label, toggle_task_dependency, top_bar_feature_indicators,
 };
 use crate::icons::{IconName, agent_logo, icon};
 use crate::markdown::render_markdown_compact;
@@ -1389,9 +1389,11 @@ impl AgentDeskView {
     }
 
     fn sync_feature_checkpoint_note_input(&mut self, cx: &mut Context<Self>) {
-        let current_key = self.state.features.selected_feature().and_then(|v| {
-            active_checkpoint_review_task_id(v).map(|tid| format!("{}:{tid}", v.feature.id))
-        });
+        let current_key = self
+            .state
+            .features
+            .selected_feature()
+            .and_then(active_checkpoint_note_key);
         if self.state.features.checkpoint_note_feature_id != current_key {
             self.state.features.checkpoint_note_feature_id = current_key;
             self.clear_checkpoint_note(cx);
@@ -5782,6 +5784,10 @@ impl AgentDeskView {
             ));
         }
 
+        if needs_fallback_checkpoint_card(view) {
+            section = section.child(self.render_fallback_checkpoint_card(view, busy, p, cx));
+        }
+
         if is_graph_view {
             let locked = busy || is_run_busy;
             return section.child(crate::dag_canvas_view::render_dag_canvas_section(
@@ -7660,5 +7666,181 @@ impl AgentDeskView {
         }
 
         card
+    }
+
+    fn render_fallback_checkpoint_card(
+        &self,
+        view: &FeatureView,
+        busy: bool,
+        p: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let feature = &view.feature;
+        let fid_confirm = feature.id.clone();
+        let rid_confirm = feature.active_run_id.clone();
+        let fid_reuse = feature.id.clone();
+        let rid_reuse = feature.active_run_id.clone();
+        let fid_new = feature.id.clone();
+        let rid_new = feature.active_run_id.clone();
+        let rid_cancel = feature.active_run_id.clone();
+        let fid_key = feature.id.clone();
+
+        let subtitle = match view
+            .progress
+            .current_task_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(title) => format!(
+                "Active workflow run is waiting at a checkpoint ({title}). Confirm to continue or retry."
+            ),
+            None => {
+                "Active workflow run is waiting at a checkpoint with no task currently marked Review. Confirm to continue or retry.".to_string()
+            }
+        };
+
+        div()
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.accent_amber_border)
+            .bg(p.accent_amber_surface)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.accent_amber_ink)
+                            .child("Review & Confirm to Continue"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.text_secondary)
+                            .child(subtitle),
+                    ),
+            )
+            .child(self.feat_checkpoint_note_input.clone())
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        compact_button(
+                            gpui::ElementId::Name(
+                                format!("feat-cp-fallback-confirm-btn-{fid_key}").into(),
+                            ),
+                            "Confirm & Next",
+                            true,
+                            false,
+                            busy,
+                            p,
+                        )
+                        .when(!busy, |btn| {
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.handle_feature_confirm_next(
+                                    fid_confirm.clone(),
+                                    String::new(),
+                                    rid_confirm.clone(),
+                                    true,
+                                    cx,
+                                );
+                            }))
+                        }),
+                    )
+                    .child(
+                        compact_button(
+                            gpui::ElementId::Name(
+                                format!("feat-cp-fallback-retry-reuse-btn-{fid_key}").into(),
+                            ),
+                            "Retry Task (Reuse)",
+                            false,
+                            false,
+                            busy,
+                            p,
+                        )
+                        .when(!busy, |btn| {
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.handle_feature_retry_task(
+                                    fid_reuse.clone(),
+                                    String::new(),
+                                    rid_reuse.clone(),
+                                    true,
+                                    WorkflowRetrySessionMode::Reuse,
+                                    cx,
+                                );
+                            }))
+                        }),
+                    )
+                    .child(
+                        compact_button(
+                            gpui::ElementId::Name(
+                                format!("feat-cp-fallback-retry-new-btn-{fid_key}").into(),
+                            ),
+                            "Retry Task (New)",
+                            false,
+                            false,
+                            busy,
+                            p,
+                        )
+                        .when(!busy, |btn| {
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.handle_feature_retry_task(
+                                    fid_new.clone(),
+                                    String::new(),
+                                    rid_new.clone(),
+                                    true,
+                                    WorkflowRetrySessionMode::New,
+                                    cx,
+                                );
+                            }))
+                        }),
+                    )
+                    .child(
+                        compact_button(
+                            gpui::ElementId::Name(
+                                format!("feat-cp-fallback-cancel-btn-{fid_key}").into(),
+                            ),
+                            "Cancel Run",
+                            false,
+                            true,
+                            busy,
+                            p,
+                        )
+                        .when(!busy, |btn| {
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                let rid = rid_cancel.clone();
+                                this.run_feature_workflow_action(
+                                    move |engine, now_ms| {
+                                        engine
+                                            .cancel_run(
+                                                &rid,
+                                                CancelRunInput {
+                                                    stop_active_session: true,
+                                                },
+                                                now_ms,
+                                            )
+                                            .map(|_| ())
+                                    },
+                                    |view, cx| {
+                                        view.clear_checkpoint_note(cx);
+                                    },
+                                    cx,
+                                );
+                            }))
+                        }),
+                    ),
+            )
     }
 }

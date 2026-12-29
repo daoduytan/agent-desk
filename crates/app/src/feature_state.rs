@@ -1012,6 +1012,26 @@ pub fn active_checkpoint_review_task_id(view: &FeatureView) -> Option<&str> {
     active_review_task_id(view)
 }
 
+/// Returns `true` when the feature's active run is waiting at a checkpoint,
+/// but no task is currently in `Review` status to host the inline confirm card.
+pub fn needs_fallback_checkpoint_card(view: &FeatureView) -> bool {
+    !view.feature.active_run_id.trim().is_empty()
+        && view.progress.active_run_status
+            == Some(agent_desk_core::workflow::WorkflowRunStatus::WaitingCheckpoint)
+        && active_checkpoint_review_task_id(view).is_none()
+}
+
+/// Returns the state key identifying the owner of the shared checkpoint note input.
+///
+/// Uses `<feature_id>:<task_id>` when a `Review` task hosts the inline card, or
+/// `<feature_id>:__checkpoint__` when the fallback checkpoint card hosts it.
+pub fn active_checkpoint_note_key(view: &FeatureView) -> Option<String> {
+    if let Some(tid) = active_checkpoint_review_task_id(view) {
+        return Some(format!("{}:{tid}", view.feature.id));
+    }
+    needs_fallback_checkpoint_card(view).then(|| format!("{}:__checkpoint__", view.feature.id))
+}
+
 /// Reports whether a task row's `Run` button should be enabled.
 pub fn can_run_task_row(locked: bool, is_run_busy: bool, status: FeatureTaskStatus) -> bool {
     !locked && !is_run_busy && status != FeatureTaskStatus::Done
@@ -2168,6 +2188,72 @@ mod tests {
         multi_review.progress.active_run_status = Some(WorkflowRunStatus::WaitingCheckpoint);
         multi_review.feature.active_run_id.clear();
         assert_eq!(active_checkpoint_review_task_id(&multi_review), None);
+    }
+
+    #[test]
+    fn fallback_checkpoint_card_shows_only_when_waiting_checkpoint_without_review_task() {
+        let waiting_no_review = make_view(
+            "f-cp-none",
+            "alpha",
+            true,
+            vec![
+                make_task("t1", "Done task", FeatureTaskStatus::Done, 0, "s1"),
+                make_task("t2", "Doing task", FeatureTaskStatus::Doing, 1, "s2"),
+            ],
+            "wfr-cp",
+            Some(WorkflowRunStatus::WaitingCheckpoint),
+            100,
+        );
+        assert!(needs_fallback_checkpoint_card(&waiting_no_review));
+        assert_eq!(
+            active_checkpoint_note_key(&waiting_no_review).as_deref(),
+            Some("f-cp-none:__checkpoint__")
+        );
+
+        let waiting_with_review = make_view(
+            "f-cp-review",
+            "alpha",
+            true,
+            vec![make_task(
+                "t1",
+                "Review task",
+                FeatureTaskStatus::Review,
+                0,
+                "s1",
+            )],
+            "wfr-cp",
+            Some(WorkflowRunStatus::WaitingCheckpoint),
+            100,
+        );
+        assert!(!needs_fallback_checkpoint_card(&waiting_with_review));
+        assert_eq!(
+            active_checkpoint_note_key(&waiting_with_review).as_deref(),
+            Some("f-cp-review:t1")
+        );
+
+        let running_no_review = make_view(
+            "f-run",
+            "alpha",
+            true,
+            vec![make_task("t1", "Doing", FeatureTaskStatus::Doing, 0, "s1")],
+            "wfr-run",
+            Some(WorkflowRunStatus::Running),
+            100,
+        );
+        assert!(!needs_fallback_checkpoint_card(&running_no_review));
+        assert_eq!(active_checkpoint_note_key(&running_no_review), None);
+
+        let waiting_empty_run_id = make_view(
+            "f-empty-run",
+            "alpha",
+            true,
+            vec![make_task("t1", "Done", FeatureTaskStatus::Done, 0, "s1")],
+            "   ",
+            Some(WorkflowRunStatus::WaitingCheckpoint),
+            100,
+        );
+        assert!(!needs_fallback_checkpoint_card(&waiting_empty_run_id));
+        assert_eq!(active_checkpoint_note_key(&waiting_empty_run_id), None);
     }
 
     #[test]
