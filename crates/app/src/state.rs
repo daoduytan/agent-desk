@@ -656,6 +656,10 @@ pub enum ActiveModal {
     GitForgeAccounts,
     GitForgeMergeConfirm,
     GitForgeCherryPick,
+    #[allow(dead_code)]
+    GitForgeAgentReview,
+    #[allow(dead_code)]
+    GitForgeSubmitReview,
     GitDiscardConfirm,
     GitReviewSession,
     VoiceSettings,
@@ -6239,6 +6243,16 @@ impl WorkspaceState {
         if !matches!(self.active_modal, ActiveModal::AutomationDeleteConfirm) {
             self.automations.confirm_delete_job = None;
         }
+        if !matches!(self.active_modal, ActiveModal::GitForgeAgentReview) {
+            self.gitforge.close_agent_review_modal();
+        } else if self.gitforge.agent_review_modal.is_none() {
+            self.gitforge.open_agent_review_modal(None, None);
+        }
+        if !matches!(self.active_modal, ActiveModal::GitForgeSubmitReview) {
+            self.gitforge.close_submit_review_modal();
+        } else if self.gitforge.submit_review_modal.is_none() {
+            self.gitforge.open_submit_review_modal();
+        }
         if !matches!(
             self.active_modal,
             ActiveModal::Shortcuts | ActiveModal::Settings
@@ -6336,6 +6350,8 @@ impl WorkspaceState {
         self.workflows.clear_step_attachment_ui_transient();
         self.automations.editor = None;
         self.automations.confirm_delete_job = None;
+        self.gitforge.close_agent_review_modal();
+        self.gitforge.close_submit_review_modal();
         self.shortcuts_modal.cancel_recording();
     }
 
@@ -20547,5 +20563,62 @@ mod tests {
         };
         assert!(state.apply_diff_summary_result("s-1", gen2, Ok(clean_summary)));
         assert_eq!(state.uncommitted_file_count("s-1"), 0);
+    }
+
+    #[test]
+    fn gitforge_review_modals_open_switch_and_close_cleanly() {
+        use agent_desk_core::gitforge::{PRReviewDraft, PRReviewVerdict};
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.gitforge.review_draft = Some(PRReviewDraft {
+            head_sha: "abc123".to_string(),
+            verdict: PRReviewVerdict::RequestChanges,
+            overall_body: "Please revisit error handling".to_string(),
+            ..PRReviewDraft::default()
+        });
+
+        // Pre-populated agent_review_modal is preserved when opening GitForgeAgentReview.
+        state
+            .gitforge
+            .open_agent_review_modal(Some("codex".to_string()), Some("gpt-5".to_string()));
+        state.open_modal(ActiveModal::GitForgeAgentReview);
+        assert_eq!(state.active_modal, ActiveModal::GitForgeAgentReview);
+        assert_eq!(
+            state
+                .gitforge
+                .agent_review_modal
+                .as_ref()
+                .and_then(|m| m.agent.as_deref()),
+            Some("codex")
+        );
+        assert!(state.gitforge.submit_review_modal.is_none());
+
+        // Auto-initializes agent_review_modal if it was None.
+        state.gitforge.close_agent_review_modal();
+        state.open_modal(ActiveModal::GitForgeAgentReview);
+        assert!(state.gitforge.agent_review_modal.is_some());
+
+        // Switching to GitForgeSubmitReview clears agent_review_modal and seeds from review_draft.
+        state.open_modal(ActiveModal::GitForgeSubmitReview);
+        assert_eq!(state.active_modal, ActiveModal::GitForgeSubmitReview);
+        assert!(state.gitforge.agent_review_modal.is_none());
+        let submit = state.gitforge.submit_review_modal.as_ref().unwrap();
+        assert_eq!(submit.verdict, PRReviewVerdict::RequestChanges);
+        assert_eq!(submit.overall_body_draft, "Please revisit error handling");
+
+        // Switching to an unrelated modal clears both review modals.
+        state.open_modal(ActiveModal::Settings);
+        assert_eq!(state.active_modal, ActiveModal::Settings);
+        assert!(state.gitforge.agent_review_modal.is_none());
+        assert!(state.gitforge.submit_review_modal.is_none());
+
+        // close_modal clears transient review modals while preserving review_draft.
+        state.open_modal(ActiveModal::GitForgeSubmitReview);
+        assert!(state.gitforge.submit_review_modal.is_some());
+        state.close_modal();
+        assert_eq!(state.active_modal, ActiveModal::None);
+        assert!(state.gitforge.agent_review_modal.is_none());
+        assert!(state.gitforge.submit_review_modal.is_none());
+        assert!(state.gitforge.review_draft.is_some());
     }
 }
