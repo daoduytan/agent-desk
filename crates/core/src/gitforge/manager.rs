@@ -853,7 +853,10 @@ impl GitForgeManager {
     ) -> Result<(), GitForgeError> {
         let (acc, repo) = self.resolve_account_and_repo(repo_id)?;
         match acc.provider {
-            GitProvider::Github => self.github.submit_review(&acc, &repo, number, input),
+            GitProvider::Github => self
+                .github
+                .submit_review(&acc, &repo, number, input)
+                .map(|_| ()),
             GitProvider::Gitlab => self
                 .gitlab
                 .submit_review(&acc, &repo, number, input)
