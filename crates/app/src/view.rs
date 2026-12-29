@@ -20377,6 +20377,7 @@ impl AgentDeskView {
                 "gitforge-cherry-pick-backdrop",
                 self.render_gitforge_cherry_pick_modal(cx),
             ),
+            ActiveModal::GitForgeAgentReview | ActiveModal::GitForgeSubmitReview => return None,
             ActiveModal::GitDiscardConfirm => (
                 "git-discard-confirm-backdrop",
                 self.render_git_discard_confirm_modal(cx),
