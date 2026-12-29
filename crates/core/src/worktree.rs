@@ -75,7 +75,17 @@ pub fn sanitize_segment(raw: &str) -> Result<String, CoreError> {
 /// Untracked entries for the internal `.worktrees` directory are ignored so managed worktrees
 /// do not falsely mark the primary workspace dirty.
 pub fn current_branch_and_dirty(repo_root: &Path) -> Result<(String, bool), CoreError> {
-    let branch_out = run_git_checked(repo_root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let branch_out = match run_git_checked(repo_root, &["rev-parse", "--abbrev-ref", "HEAD"]) {
+        Ok(output) => output,
+        Err(err) => {
+            if is_unborn_head(repo_root) {
+                return Err(CoreError::Git(
+                    "repository has no commits yet (HEAD is unborn); create an initial commit (e.g. `git commit -m \"initial commit\"`) before using worktrees".into(),
+                ));
+            }
+            return Err(err);
+        }
+    };
     let branch = stdout_trimmed(&branch_out);
     if branch.is_empty() {
         return Err(CoreError::Git("failed to determine current branch".into()));
@@ -86,6 +96,22 @@ pub fn current_branch_and_dirty(repo_root: &Path) -> Result<(String, bool), Core
         .lines()
         .any(|line| !is_ignored_worktrees_status_line(line));
     Ok((branch, dirty))
+}
+
+fn is_unborn_head(repo_root: &Path) -> bool {
+    let inside_work_tree = run_git(repo_root, &["rev-parse", "--is-inside-work-tree"])
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+    if !inside_work_tree {
+        return false;
+    }
+    let has_symbolic_head = run_git(repo_root, &["symbolic-ref", "--quiet", "HEAD"])
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+    let has_head_commit = run_git(repo_root, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+    has_symbolic_head && !has_head_commit
 }
 
 /// Ensures `feature_branch` exists at `HEAD` without switching the checked-out branch of `repo_root`.
@@ -816,5 +842,31 @@ mod tests {
         assert_ne!(k1, k2);
         assert!(sanitize_segment(&k1).is_ok());
         assert!(sanitize_segment(&k2).is_ok());
+    }
+
+    #[test]
+    fn current_branch_and_dirty_reports_unborn_head_clearly() {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "agent-desk-worktree-test-unborn-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp repo dir");
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&path)
+            .args(["init", "-b", "main"])
+            .output()
+            .expect("git init");
+        assert!(output.status.success());
+
+        let err = current_branch_and_dirty(&path).unwrap_err();
+        let _ = fs::remove_dir_all(&path);
+
+        assert!(
+            matches!(err, CoreError::Git(ref msg) if msg.contains("no commits yet") && msg.contains("initial commit")),
+            "expected clear unborn HEAD message, got: {err}"
+        );
     }
 }
