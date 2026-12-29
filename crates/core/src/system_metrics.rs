@@ -159,6 +159,234 @@ pub fn format_metrics_badge(cpu_percent: Option<f64>, memory_bytes: u64) -> Stri
     )
 }
 
+/// Samples a single process by PID using native OS APIs.
+///
+/// On macOS this queries `libproc` (`PROC_PIDTBSDINFO`, `PROC_PIDTASKINFO`, and
+/// `proc_pid_rusage` for physical footprint with fallback to `pti_resident_size`).
+/// Returns `None` if the process exited, is unreadable due to permissions, or on
+/// non-macOS targets.
+pub fn sample_process(pid: u32) -> Option<RawProcessSample> {
+    platform::sample_process(pid)
+}
+
+/// Samples all currently visible processes on the host.
+///
+/// Processes that exit mid-scan or return permission errors are silently skipped
+/// so the rest of the snapshot remains usable. Returns an empty vector on
+/// non-macOS targets.
+pub fn sample_all_processes() -> Vec<RawProcessSample> {
+    platform::sample_all_processes()
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use std::ffi::CStr;
+    use std::mem;
+    use std::ptr;
+    use std::sync::OnceLock;
+
+    use super::RawProcessSample;
+
+    /// Returns the cached Mach absolute timebase ratio `(numer, denom)` used to
+    /// convert `proc_taskinfo` CPU ticks (`pti_total_user`, `pti_total_system`)
+    /// into nanoseconds on both Apple Silicon and Intel Macs.
+    ///
+    /// Falls back to `(1, 1)` if `mach_timebase_info` fails or reports `denom == 0`.
+    #[allow(deprecated)]
+    fn mach_timebase_ratio() -> (u64, u64) {
+        static RATIO: OnceLock<(u64, u64)> = OnceLock::new();
+        *RATIO.get_or_init(|| {
+            let mut info = libc::mach_timebase_info { numer: 0, denom: 0 };
+            // SAFETY: `info` is a valid, properly aligned mutable `mach_timebase_info`.
+            let kr = unsafe { libc::mach_timebase_info(&mut info) };
+            if kr == 0 && info.numer > 0 && info.denom > 0 {
+                (u64::from(info.numer), u64::from(info.denom))
+            } else {
+                (1, 1)
+            }
+        })
+    }
+
+    /// Converts Mach absolute time ticks to nanoseconds without intermediate overflow.
+    fn ticks_to_ns(ticks: u64, numer: u64, denom: u64) -> u64 {
+        if denom == 0 {
+            return ticks;
+        }
+        let ns = (u128::from(ticks) * u128::from(numer)) / u128::from(denom);
+        u64::try_from(ns).unwrap_or(u64::MAX)
+    }
+
+    /// Queries the kernel for all currently running PIDs via `proc_listallpids`.
+    ///
+    /// Allocates extra headroom over the initial probe count to reduce the chance
+    /// of truncating newly spawned processes between the two syscalls.
+    fn list_all_pids() -> Vec<u32> {
+        // SAFETY: Passing a null buffer and size 0 asks `proc_listallpids` for the
+        // approximate number of active PIDs without writing any memory.
+        let estimated = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
+        if estimated <= 0 {
+            return Vec::new();
+        }
+
+        let capacity = (estimated as usize).saturating_add(64);
+        let Some(buffer_bytes) = capacity
+            .checked_mul(mem::size_of::<libc::pid_t>())
+            .and_then(|n| libc::c_int::try_from(n).ok())
+        else {
+            return Vec::new();
+        };
+
+        let mut pids: Vec<libc::pid_t> = vec![0; capacity];
+        // SAFETY: `pids` is uniquely owned and `buffer_bytes` equals its exact byte length.
+        let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), buffer_bytes) };
+        if count <= 0 {
+            return Vec::new();
+        }
+
+        let filled = (count as usize).min(pids.len());
+        pids.into_iter()
+            .take(filled)
+            .filter_map(|pid| u32::try_from(pid).ok().filter(|&p| p > 0))
+            .collect()
+    }
+
+    /// Reads BSD process metadata (`ppid`, `pbi_name`, `pbi_comm`) via `PROC_PIDTBSDINFO`.
+    ///
+    /// Returns `None` if the process exited, is unreadable, or returned a short read.
+    fn read_proc_bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
+        let raw_pid = libc::c_int::try_from(pid).ok()?;
+        let expected = libc::c_int::try_from(mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+        let mut info: libc::proc_bsdinfo = unsafe { mem::zeroed() };
+        // SAFETY: `info` is a zero-initialized `proc_bsdinfo` and `expected` is its exact size.
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                raw_pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&raw mut info).cast(),
+                expected,
+            )
+        };
+        if ret == expected { Some(info) } else { None }
+    }
+
+    /// Reads Mach task counters (`pti_resident_size`, `pti_total_user`, `pti_total_system`)
+    /// via `PROC_PIDTASKINFO`.
+    ///
+    /// Returns `None` if the process exited, is unreadable, or returned a short read.
+    fn read_proc_taskinfo(pid: u32) -> Option<libc::proc_taskinfo> {
+        let raw_pid = libc::c_int::try_from(pid).ok()?;
+        let expected = libc::c_int::try_from(mem::size_of::<libc::proc_taskinfo>()).ok()?;
+        let mut info: libc::proc_taskinfo = unsafe { mem::zeroed() };
+        // SAFETY: `info` is a zero-initialized `proc_taskinfo` and `expected` is its exact size.
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                raw_pid,
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&raw mut info).cast(),
+                expected,
+            )
+        };
+        if ret == expected { Some(info) } else { None }
+    }
+
+    /// Reads `ri_phys_footprint` via `proc_pid_rusage(RUSAGE_INFO_V0)`.
+    ///
+    /// On macOS, `ri_phys_footprint` closely matches Activity Monitor's "Memory"
+    /// column (dirty + compressed memory), whereas `pti_resident_size` (RSS) also
+    /// includes shared clean pages. Callers prefer `ri_phys_footprint` when
+    /// available and fall back to `pti_resident_size` when `proc_pid_rusage` fails
+    /// (for example due to `EPERM` on processes owned by other users).
+    fn read_phys_footprint(pid: u32) -> Option<u64> {
+        let raw_pid = libc::c_int::try_from(pid).ok()?;
+        let mut info: libc::rusage_info_v0 = unsafe { mem::zeroed() };
+        // SAFETY: `info` is a valid zero-initialized `rusage_info_v0` matching `RUSAGE_INFO_V0`.
+        let ret = unsafe {
+            libc::proc_pid_rusage(
+                raw_pid,
+                libc::RUSAGE_INFO_V0,
+                (&raw mut info).cast::<libc::rusage_info_t>(),
+            )
+        };
+        if ret == 0 && info.ri_phys_footprint > 0 {
+            Some(info.ri_phys_footprint)
+        } else {
+            None
+        }
+    }
+
+    /// Converts a fixed-size C character buffer (possibly without a trailing NUL)
+    /// into a trimmed Rust `String`.
+    fn c_char_buf_to_string(buf: &[libc::c_char]) -> String {
+        let bytes: Vec<u8> = buf
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        if bytes.is_empty() {
+            return String::new();
+        }
+        // Safe because we stopped at the first NUL byte.
+        let mut with_nul = bytes;
+        with_nul.push(0);
+        match CStr::from_bytes_with_nul(&with_nul) {
+            Ok(cstr) => cstr.to_string_lossy().trim().to_string(),
+            Err(_) => String::new(),
+        }
+    }
+
+    pub(super) fn sample_process(pid: u32) -> Option<RawProcessSample> {
+        let bsd = read_proc_bsdinfo(pid)?;
+        let task = read_proc_taskinfo(pid)?;
+
+        let name = {
+            let full = c_char_buf_to_string(&bsd.pbi_name);
+            if full.is_empty() {
+                c_char_buf_to_string(&bsd.pbi_comm)
+            } else {
+                full
+            }
+        };
+
+        let (numer, denom) = mach_timebase_ratio();
+        let cpu_user_ns = ticks_to_ns(task.pti_total_user, numer, denom);
+        let cpu_system_ns = ticks_to_ns(task.pti_total_system, numer, denom);
+
+        // Prefer Activity Monitor-aligned physical footprint; fall back to RSS.
+        let memory_bytes = read_phys_footprint(pid).unwrap_or(task.pti_resident_size);
+
+        Some(RawProcessSample {
+            pid: bsd.pbi_pid,
+            ppid: bsd.pbi_ppid,
+            name,
+            cpu_user_ns,
+            cpu_system_ns,
+            memory_bytes,
+        })
+    }
+
+    pub(super) fn sample_all_processes() -> Vec<RawProcessSample> {
+        list_all_pids()
+            .into_iter()
+            .filter_map(sample_process)
+            .collect()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod platform {
+    use super::RawProcessSample;
+
+    pub(super) fn sample_process(_pid: u32) -> Option<RawProcessSample> {
+        None
+    }
+
+    pub(super) fn sample_all_processes() -> Vec<RawProcessSample> {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,5 +584,43 @@ mod tests {
         assert_eq!(json["totalMemoryBytes"], 680 * 1024 * 1024_u64);
         assert_eq!(json["selfMetric"]["isSelf"], true);
         assert_eq!(json["children"].as_array().expect("array").len(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sample_self_returns_valid_invariants() {
+        let my_pid = std::process::id();
+
+        let direct = sample_process(my_pid).expect("sample current process");
+        assert_eq!(direct.pid, my_pid);
+        assert!(direct.memory_bytes > 0);
+        assert!(!direct.name.is_empty());
+
+        let all = sample_all_processes();
+        let raw_self = all
+            .into_iter()
+            .find(|s| s.pid == my_pid)
+            .expect("current process present in sample_all_processes()");
+
+        let self_metric = ProcessMetric {
+            pid: raw_self.pid,
+            ppid: raw_self.ppid,
+            name: raw_self.name,
+            cpu_percent: None,
+            memory_bytes: raw_self.memory_bytes,
+            is_self: raw_self.pid == my_pid,
+        };
+
+        assert_eq!(self_metric.pid, my_pid);
+        assert!(self_metric.is_self);
+        assert!(self_metric.memory_bytes > 0);
+        assert!(!self_metric.name.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sample_invalid_pid_returns_none() {
+        assert!(sample_process(0).is_none());
+        assert!(sample_process(u32::MAX).is_none());
     }
 }
