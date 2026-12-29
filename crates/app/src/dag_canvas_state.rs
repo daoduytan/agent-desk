@@ -50,6 +50,9 @@ pub struct DagCanvasEdge {
     pub from_y: f32,
     pub to_x: f32,
     pub to_y: f32,
+    /// True for synthesized sequential edges shown when all tasks have empty `depends_on`
+    /// (matching legacy sequential execution in `compute_waves`).
+    pub implicit: bool,
 }
 
 /// Active pointer drag state for moving a single node card.
@@ -245,19 +248,38 @@ impl DagCanvasState {
             .collect();
 
         let mut edges = Vec::new();
-        for node in &self.nodes {
-            let to_x = node.x;
-            let to_y = node.y + NODE_HEIGHT * 0.5;
-            for parent_id in &node.depends_on {
-                if let Some(&(px, py)) = node_centers.get(parent_id.as_str()) {
-                    edges.push(DagCanvasEdge {
-                        from_id: parent_id.clone(),
-                        to_id: node.task_id.clone(),
-                        from_x: px + NODE_WIDTH,
-                        from_y: py + NODE_HEIGHT * 0.5,
-                        to_x,
-                        to_y,
-                    });
+        let is_legacy_sequential =
+            self.nodes.len() > 1 && self.nodes.iter().all(|n| n.depends_on.is_empty());
+        if is_legacy_sequential {
+            for pair in self.nodes.windows(2) {
+                let prev = &pair[0];
+                let next = &pair[1];
+                edges.push(DagCanvasEdge {
+                    from_id: prev.task_id.clone(),
+                    to_id: next.task_id.clone(),
+                    from_x: prev.x + NODE_WIDTH,
+                    from_y: prev.y + NODE_HEIGHT * 0.5,
+                    to_x: next.x,
+                    to_y: next.y + NODE_HEIGHT * 0.5,
+                    implicit: true,
+                });
+            }
+        } else {
+            for node in &self.nodes {
+                let to_x = node.x;
+                let to_y = node.y + NODE_HEIGHT * 0.5;
+                for parent_id in &node.depends_on {
+                    if let Some(&(px, py)) = node_centers.get(parent_id.as_str()) {
+                        edges.push(DagCanvasEdge {
+                            from_id: parent_id.clone(),
+                            to_id: node.task_id.clone(),
+                            from_x: px + NODE_WIDTH,
+                            from_y: py + NODE_HEIGHT * 0.5,
+                            to_x,
+                            to_y,
+                            implicit: false,
+                        });
+                    }
                 }
             }
         }
@@ -560,6 +582,9 @@ impl DagCanvasState {
     pub fn hit_test_edge(&self, cx: f32, cy: f32, tolerance: f32) -> Option<(String, String)> {
         let tol_sq = tolerance * tolerance;
         for edge in &self.edges {
+            if edge.implicit {
+                continue;
+            }
             let pts = bezier_points(edge, 24);
             for window in pts.windows(2) {
                 let (ax, ay) = window[0];
@@ -917,6 +942,7 @@ mod tests {
             from_y: 0.0,
             to_x: 100.0,
             to_y: 0.0,
+            implicit: false,
         };
         let e_connected = DagCanvasEdge {
             from_id: "a".into(),
@@ -925,6 +951,7 @@ mod tests {
             from_y: 0.0,
             to_x: 100.0,
             to_y: 0.0,
+            implicit: false,
         };
         let e_selected = DagCanvasEdge {
             from_id: "a".into(),
@@ -933,6 +960,7 @@ mod tests {
             from_y: 0.0,
             to_x: 100.0,
             to_y: 0.0,
+            implicit: false,
         };
         let sel_edge = ("a".to_string(), "c".to_string());
         assert_eq!(
@@ -949,5 +977,41 @@ mod tests {
         );
         assert!(EdgePaintPriority::Normal < EdgePaintPriority::Connected);
         assert!(EdgePaintPriority::Connected < EdgePaintPriority::Selected);
+    }
+
+    #[test]
+    fn test_legacy_sequential_tasks_emit_implicit_edges_not_hit_testable() {
+        let feature = make_feature(vec![
+            make_task("t1", &[], None),
+            make_task("t2", &[], None),
+            make_task("t3", &[], None),
+        ]);
+        let state = DagCanvasState::from_feature(&feature);
+        assert_eq!(state.edges.len(), 2);
+        assert_eq!(state.edges[0].from_id, "t1");
+        assert_eq!(state.edges[0].to_id, "t2");
+        assert!(state.edges[0].implicit);
+        assert_eq!(state.edges[1].from_id, "t2");
+        assert_eq!(state.edges[1].to_id, "t3");
+        assert!(state.edges[1].implicit);
+
+        let mid_x = (state.edges[0].from_x + state.edges[0].to_x) * 0.5;
+        let mid_y = state.edges[0].from_y;
+        assert_eq!(state.hit_test_edge(mid_x, mid_y, 10.0), None);
+        assert!(state.can_connect_wire("t1", "t2").is_ok());
+    }
+
+    #[test]
+    fn test_explicit_depends_on_does_not_emit_implicit_edges() {
+        let feature = make_feature(vec![
+            make_task("t1", &[], None),
+            make_task("t2", &[], None),
+            make_task("t3", &["t1"], None),
+        ]);
+        let state = DagCanvasState::from_feature(&feature);
+        assert_eq!(state.edges.len(), 1);
+        assert_eq!(state.edges[0].from_id, "t1");
+        assert_eq!(state.edges[0].to_id, "t3");
+        assert!(!state.edges[0].implicit);
     }
 }

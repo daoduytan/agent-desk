@@ -140,7 +140,7 @@ fn render_edge_canvas(
     let stage_bounds = canvas_state.stage_bounds.clone();
     let grid_dot_color = with_alpha(p.border_strong, 0.36);
     let canvas_bg = p.bg_page;
-    let normal_color = with_alpha(p.border_strong, 0.62);
+    let normal_color = with_alpha(p.text_muted, 0.52);
     let connected_color = p.accent_primary;
     let selected_color = p.accent_primary;
     let selected_halo_color = with_alpha(p.accent_primary, 0.22);
@@ -208,7 +208,7 @@ fn render_edge_canvas(
                 let (stroke_width, color) = match prio {
                     EdgePaintPriority::Selected => (2.5, selected_color),
                     EdgePaintPriority::Connected => (2.0, connected_color),
-                    EdgePaintPriority::Normal => (1.35, normal_color),
+                    EdgePaintPriority::Normal => (1.5, normal_color),
                 };
 
                 let tip = pts[pts.len() - 1];
@@ -255,6 +255,9 @@ fn render_edge_canvas(
                 }
 
                 let mut builder = PathBuilder::stroke(px(stroke_width));
+                if edge.implicit {
+                    builder = builder.dash_array(&[px(4.5), px(3.0)]);
+                }
                 builder.move_to(point(px(pts[0].0), px(pts[0].1)));
                 for &(x, y) in pts[1..pts.len() - 1].iter() {
                     builder.line_to(point(px(x), px(y)));
@@ -291,6 +294,7 @@ fn render_edge_canvas(
                     from_y: fy,
                     to_x: tx,
                     to_y: ty,
+                    implicit: false,
                 };
                 let raw_pts = bezier_points(&preview, 36);
                 if raw_pts.len() >= 2 {
@@ -470,17 +474,18 @@ fn render_node_card(
                 .flex_col()
                 .justify_between()
                 .gap(px(row_gap))
-                // Top row: status dot + title
+                // Top row: status dot + title (up to 2 lines so long titles stay readable)
                 .child(
                     div()
                         .w_full()
                         .min_w_0()
                         .overflow_hidden()
                         .flex()
-                        .items_center()
+                        .items_start()
                         .gap(px(row_gap))
                         .child(
                             div()
+                                .mt(px(((title_size * 1.28) - dot_size).max(0.0) * 0.5))
                                 .w(px(dot_size))
                                 .h(px(dot_size))
                                 .rounded_full()
@@ -493,9 +498,10 @@ fn render_node_card(
                                 .min_w_0()
                                 .overflow_hidden()
                                 .text_size(px(title_size))
+                                .line_height(px(title_size * 1.28))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
-                                .truncate()
+                                .line_clamp(2)
                                 .child(node.title.clone()),
                         ),
                 )
