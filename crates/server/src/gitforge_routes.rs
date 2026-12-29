@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use agent_desk_core::gitforge::{
     CreateRemoteRepoInput, GitForgeError, GitForgeManager, GitProvider, PRCherryPickInput,
-    PRMergeInput, PRReviewInput, normalize_git_base_url, redact_token,
+    PRMergeInput, PRReviewDraft, PRReviewInput, normalize_git_base_url, redact_token,
 };
 use axum::Router;
 use axum::extract::rejection::JsonRejection;
@@ -13,6 +13,7 @@ use axum::routing::{get, patch, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::pr_review_runner::{PRAgentReviewRequest, PrAgentReviewRunner};
 use crate::routes::AppServerState;
 
 const MAX_GITFORGE_BODY_BYTES: usize = 1024 * 1024;
@@ -67,8 +68,34 @@ pub(crate) fn build_gitforge_router() -> Router<Arc<AppServerState>> {
         )
         .route("/api/git/prs/{repo_id}", post(create_pr_handler))
         .route(
+            "/api/git/prs/{repo_id}/{number}/review-draft",
+            get(get_pr_review_draft_handler)
+                .put(save_pr_review_draft_handler)
+                .delete(delete_pr_review_draft_handler),
+        )
+        .route(
+            "/api/git/prs/{repo_id}/{number}/review-draft/revalidate",
+            post(revalidate_pr_review_draft_handler),
+        )
+        .route(
             "/api/git/prs/{repo_id}/{number}/review",
             post(review_pr_handler),
+        )
+        .route(
+            "/api/git/prs/{repo_id}/{number}/threads/{thread_id}/reply",
+            post(reply_pr_thread_handler),
+        )
+        .route(
+            "/api/git/prs/{repo_id}/{number}/threads/{thread_id}/resolve",
+            post(resolve_pr_thread_handler),
+        )
+        .route(
+            "/api/git/prs/{repo_id}/{number}/agent-review",
+            post(start_pr_agent_review_handler),
+        )
+        .route(
+            "/api/git/prs/{repo_id}/{number}/agent-review/cancel",
+            post(cancel_pr_agent_review_handler),
         )
         .route(
             "/api/git/prs/{repo_id}/{number}/merge",
@@ -148,16 +175,48 @@ fn require_git_forge(state: &AppServerState) -> Result<Arc<GitForgeManager>, Git
     })
 }
 
+fn require_pr_review_runner(
+    state: &AppServerState,
+) -> Result<Arc<PrAgentReviewRunner>, GitApiError> {
+    state.pr_review_runner.clone().ok_or_else(|| {
+        GitApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PR agent review unavailable",
+        )
+    })
+}
+
+fn validate_pr_target(repo_id: &str, number: i64) -> Result<(), GitApiError> {
+    if repo_id.trim().is_empty() {
+        return Err(GitApiError::new(
+            StatusCode::BAD_REQUEST,
+            "repo id is required",
+        ));
+    }
+    if number <= 0 {
+        return Err(GitApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid pull request number",
+        ));
+    }
+    Ok(())
+}
+
 fn parse_json<T>(
     payload: Result<axum::Json<T>, JsonRejection>,
     secret: Option<&str>,
 ) -> Result<T, GitApiError> {
     payload.map(|axum::Json(v)| v).map_err(|err| {
+        let status = if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            StatusCode::BAD_REQUEST
+        };
         let msg = match secret {
             Some(s) if !s.is_empty() => redact_token(&err.body_text(), s),
             _ => err.body_text(),
         };
-        GitApiError::new(StatusCode::BAD_REQUEST, msg)
+        GitApiError::new(status, msg)
     })
 }
 
@@ -525,27 +584,115 @@ async fn comment_pr_handler(
     Ok(axum::Json(json!({ "ok": true })))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ReviewDraftQuery {
+    #[serde(default)]
+    revalidate: String,
+}
+
+async fn get_pr_review_draft_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath((repo_id, number)): AxumPath<(String, i64)>,
+    Query(query): Query<ReviewDraftQuery>,
+) -> Result<axum::Json<Value>, GitApiError> {
+    validate_pr_target(&repo_id, number)?;
+    let mgr = require_git_forge(&state)?;
+    let revalidate = matches!(
+        query.revalidate.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    );
+    let draft = tokio::task::spawn_blocking(move || {
+        if revalidate {
+            mgr.revalidate_review_draft(&repo_id, number)
+        } else {
+            mgr.get_review_draft(&repo_id, number)
+        }
+    })
+    .await
+    .map_err(|e| GitApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| GitApiError::from_gitforge(e, None))?;
+    Ok(axum::Json(json!(draft.unwrap_or_default())))
+}
+
+async fn save_pr_review_draft_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath((repo_id, number)): AxumPath<(String, i64)>,
+    payload: Result<axum::Json<PRReviewDraft>, JsonRejection>,
+) -> Result<axum::Json<Value>, GitApiError> {
+    validate_pr_target(&repo_id, number)?;
+    let mgr = require_git_forge(&state)?;
+    let draft = parse_json(payload, None)?;
+    for comment in &draft.comments {
+        if comment.body.trim().is_empty() {
+            return Err(GitApiError::new(
+                StatusCode::BAD_REQUEST,
+                "draft comment body is required",
+            ));
+        }
+        if !comment.out_of_diff {
+            if comment.file_path.trim().is_empty() {
+                return Err(GitApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "draft comment filePath is required",
+                ));
+            }
+            if comment.line == 0 {
+                return Err(GitApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "draft comment line must be greater than 0",
+                ));
+            }
+        }
+    }
+    let saved = tokio::task::spawn_blocking(move || mgr.save_review_draft(&repo_id, number, draft))
+        .await
+        .map_err(|e| GitApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| GitApiError::from_gitforge(e, None))?;
+    Ok(axum::Json(json!(saved)))
+}
+
+async fn delete_pr_review_draft_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath((repo_id, number)): AxumPath<(String, i64)>,
+) -> Result<axum::Json<Value>, GitApiError> {
+    validate_pr_target(&repo_id, number)?;
+    let mgr = require_git_forge(&state)?;
+    tokio::task::spawn_blocking(move || mgr.delete_review_draft(&repo_id, number))
+        .await
+        .map_err(|e| GitApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| GitApiError::from_gitforge(e, None))?;
+    Ok(axum::Json(json!({ "ok": true })))
+}
+
+async fn revalidate_pr_review_draft_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath((repo_id, number)): AxumPath<(String, i64)>,
+) -> Result<axum::Json<Value>, GitApiError> {
+    validate_pr_target(&repo_id, number)?;
+    let mgr = require_git_forge(&state)?;
+    let draft = tokio::task::spawn_blocking(move || mgr.revalidate_review_draft(&repo_id, number))
+        .await
+        .map_err(|e| GitApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| GitApiError::from_gitforge(e, None))?;
+    Ok(axum::Json(json!(draft.unwrap_or_default())))
+}
+
 async fn review_pr_handler(
     State(state): State<Arc<AppServerState>>,
     AxumPath((repo_id, number)): AxumPath<(String, i64)>,
     payload: Result<axum::Json<PRReviewInput>, JsonRejection>,
 ) -> Result<axum::Json<Value>, GitApiError> {
-    if number <= 0 {
-        return Err(GitApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid pull request number",
-        ));
-    }
+    validate_pr_target(&repo_id, number)?;
     let mgr = require_git_forge(&state)?;
     let input = parse_json(payload, None)?;
     let action = input.action.trim().to_ascii_lowercase();
     match action.as_str() {
         "approve" => {}
         "request_changes" | "comment" => {
-            if input.body.trim().is_empty() {
+            if input.body.trim().is_empty() && input.comments.is_empty() {
                 return Err(GitApiError::new(
                     StatusCode::BAD_REQUEST,
-                    "review body is required",
+                    "review body or inline comments are required",
                 ));
             }
         }
@@ -556,11 +703,123 @@ async fn review_pr_handler(
             ));
         }
     }
-    tokio::task::spawn_blocking(move || mgr.review_pr(&repo_id, number, &input))
+    for comment in &input.comments {
+        if comment.body.trim().is_empty() {
+            return Err(GitApiError::new(
+                StatusCode::BAD_REQUEST,
+                "inline review comment body is required",
+            ));
+        }
+    }
+    let result = tokio::task::spawn_blocking(move || mgr.review_pr(&repo_id, number, &input))
         .await
         .map_err(|e| GitApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| GitApiError::from_gitforge(e, None))?;
+    Ok(axum::Json(json!(result)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ReplyThreadRequest {
+    #[serde(default)]
+    body: String,
+}
+
+async fn reply_pr_thread_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath((repo_id, number, thread_id)): AxumPath<(String, i64, String)>,
+    payload: Result<axum::Json<ReplyThreadRequest>, JsonRejection>,
+) -> Result<axum::Json<Value>, GitApiError> {
+    validate_pr_target(&repo_id, number)?;
+    if thread_id.trim().is_empty() {
+        return Err(GitApiError::new(
+            StatusCode::BAD_REQUEST,
+            "thread_id is required",
+        ));
+    }
+    let mgr = require_git_forge(&state)?;
+    let body = parse_json(payload, None)?;
+    if body.body.trim().is_empty() {
+        return Err(GitApiError::new(
+            StatusCode::BAD_REQUEST,
+            "reply body is required",
+        ));
+    }
+    tokio::task::spawn_blocking(move || {
+        mgr.reply_review_thread(&repo_id, number, &thread_id, &body.body)
+    })
+    .await
+    .map_err(|e| GitApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| GitApiError::from_gitforge(e, None))?;
     Ok(axum::Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResolveThreadRequest {
+    #[serde(default)]
+    resolved: Option<bool>,
+}
+
+async fn resolve_pr_thread_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath((repo_id, number, thread_id)): AxumPath<(String, i64, String)>,
+    payload: Result<axum::Json<ResolveThreadRequest>, JsonRejection>,
+) -> Result<axum::Json<Value>, GitApiError> {
+    validate_pr_target(&repo_id, number)?;
+    if thread_id.trim().is_empty() {
+        return Err(GitApiError::new(
+            StatusCode::BAD_REQUEST,
+            "thread_id is required",
+        ));
+    }
+    let mgr = require_git_forge(&state)?;
+    let body = parse_json(payload, None)?;
+    let Some(resolved) = body.resolved else {
+        return Err(GitApiError::new(
+            StatusCode::BAD_REQUEST,
+            "resolved is required",
+        ));
+    };
+    tokio::task::spawn_blocking(move || {
+        mgr.resolve_review_thread(&repo_id, number, &thread_id, resolved)
+    })
+    .await
+    .map_err(|e| GitApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| GitApiError::from_gitforge(e, None))?;
+    Ok(axum::Json(json!({ "ok": true, "resolved": resolved })))
+}
+
+async fn start_pr_agent_review_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath((repo_id, number)): AxumPath<(String, i64)>,
+    raw_body: axum::body::Bytes,
+) -> Result<(StatusCode, axum::Json<Value>), GitApiError> {
+    validate_pr_target(&repo_id, number)?;
+    let runner = require_pr_review_runner(&state)?;
+    let req: PRAgentReviewRequest = if raw_body.iter().all(|b| b.is_ascii_whitespace()) {
+        PRAgentReviewRequest::default()
+    } else {
+        serde_json::from_slice(&raw_body)
+            .map_err(|err| GitApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?
+    };
+    let draft =
+        tokio::task::spawn_blocking(move || runner.start_agent_review(&repo_id, number, req))
+            .await
+            .map_err(|e| GitApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| GitApiError::from_gitforge(e, None))?;
+    Ok((StatusCode::ACCEPTED, axum::Json(json!(draft))))
+}
+
+async fn cancel_pr_agent_review_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath((repo_id, number)): AxumPath<(String, i64)>,
+) -> Result<axum::Json<Value>, GitApiError> {
+    validate_pr_target(&repo_id, number)?;
+    let runner = require_pr_review_runner(&state)?;
+    let draft = tokio::task::spawn_blocking(move || runner.cancel_agent_review(&repo_id, number))
+        .await
+        .map_err(|e| GitApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| GitApiError::from_gitforge(e, None))?;
+    Ok(axum::Json(json!(draft)))
 }
 
 async fn create_pr_handler(
