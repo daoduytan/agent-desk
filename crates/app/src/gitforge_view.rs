@@ -462,7 +462,7 @@ impl AgentDeskView {
             let _ = this.update(cx, |view, cx| {
                 view.state.gitforge.action_busy = false;
                 match res {
-                    Ok(()) => {
+                    Ok(_) => {
                         view.state
                             .gitforge
                             .approved_local
@@ -509,15 +509,17 @@ impl AgentDeskView {
                 .spawn(async move {
                     match mode {
                         GitForgeReviewMode::Comment => mgr.comment_pr(&rid, number, &body),
-                        GitForgeReviewMode::RequestChanges => mgr.review_pr(
-                            &rid,
-                            number,
-                            &PRReviewInput {
-                                action: "request_changes".to_string(),
-                                body,
-                                ..Default::default()
-                            },
-                        ),
+                        GitForgeReviewMode::RequestChanges => mgr
+                            .review_pr(
+                                &rid,
+                                number,
+                                &PRReviewInput {
+                                    action: "request_changes".to_string(),
+                                    body,
+                                    ..Default::default()
+                                },
+                            )
+                            .map(|_| ()),
                     }
                 })
                 .await;
