@@ -821,6 +821,7 @@ fn chat_row_unchanged(
         // StreamingTurn's user-bubble visibility depends on whether the persisted
         // message list changed, so splice it whenever the message count changed.
         ChatRow::StreamingTurn => prev.msgs.len() == next.msgs.len(),
+        ChatRow::InlineScriptRun { .. } => true,
     }
 }
 
@@ -12306,8 +12307,14 @@ impl AgentDeskView {
                     .find(|s| s.id == script_id)
                     .cloned()
                 {
-                    self.open_scripts_modal(window, cx);
-                    self.handle_scripts_run(def, cx);
+                    if let Some(session_id) = self.state.selected_session_id.clone()
+                        && matches!(self.state.chat_view_mode, ChatViewMode::Chat)
+                    {
+                        self.handle_inline_script_run(session_id, def, cx);
+                    } else {
+                        self.open_scripts_modal(window, cx);
+                        self.handle_scripts_run(def, cx);
+                    }
                 }
             }
             crate::prompt_mention_picker::PromptMentionSelectionEffect::AttachWorkspaceFile(

@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+use std::collections::HashMap;
+
 use crate::extensions_state::ExtensionsScopeFilter;
 use agent_desk_core::scripts::{
     DEFAULT_SCRIPT_TIMEOUT_SECS, ScriptDefinition, ScriptRunResult, normalize_timeout_secs,
@@ -8,6 +10,19 @@ use agent_desk_core::scripts::{
 fn normalize_ws_path(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     trimmed.to_string()
+}
+
+/// Returns a compact single-line preview of a script command for list rows.
+pub fn command_preview_line(command: &str) -> String {
+    let mut non_empty = command.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(first) = non_empty.next() else {
+        return String::new();
+    };
+    if non_empty.next().is_some() {
+        format!("{first} …")
+    } else {
+        first.to_string()
+    }
 }
 
 /// Pure form state for creating or editing an inline [`ScriptDefinition`].
@@ -98,6 +113,33 @@ impl ScriptFormState {
     }
 }
 
+/// Pure state for a single inline script execution card rendered inside a session's conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineScriptRun {
+    pub run_id: u64,
+    pub session_id: String,
+    pub script_id: String,
+    pub script_name: String,
+    pub workspace_path: String,
+    pub is_running: bool,
+    pub result: Option<ScriptRunResult>,
+    pub error: Option<String>,
+    pub expanded: bool,
+}
+
+impl InlineScriptRun {
+    /// Builds a handoff prompt for the active chat composer when this run failed.
+    ///
+    /// Returns `None` while still running or when the run succeeded (0 tokens).
+    pub fn fix_handoff_prompt(&self) -> Option<String> {
+        let result = self.result.as_ref()?;
+        if result.is_success() {
+            return None;
+        }
+        Some(result.format_agent_handoff_prompt(&self.script_name))
+    }
+}
+
 /// Pure, GPU-independent state for the Script Library & Runner UI.
 #[derive(Debug, Clone, Default)]
 pub struct ScriptsState {
@@ -110,6 +152,8 @@ pub struct ScriptsState {
     pub last_run_script_name: String,
     pub last_result: Option<ScriptRunResult>,
     pub last_error: Option<String>,
+    next_inline_run_id: u64,
+    pub inline_runs_by_session: HashMap<String, Vec<InlineScriptRun>>,
 }
 
 impl ScriptsState {
@@ -206,6 +250,83 @@ impl ScriptsState {
             return None;
         }
         Some(result.format_agent_handoff_prompt(&self.last_run_script_name))
+    }
+
+    pub fn inline_runs_for_session(&self, session_id: &str) -> &[InlineScriptRun] {
+        self.inline_runs_by_session
+            .get(session_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn find_inline_run(&self, session_id: &str, run_id: u64) -> Option<&InlineScriptRun> {
+        self.inline_runs_by_session
+            .get(session_id)?
+            .iter()
+            .find(|r| r.run_id == run_id)
+    }
+
+    pub fn start_inline_run(
+        &mut self,
+        session_id: &str,
+        script_id: &str,
+        script_name: &str,
+        workspace_path: &str,
+    ) -> u64 {
+        self.next_inline_run_id = self.next_inline_run_id.saturating_add(1);
+        let run_id = self.next_inline_run_id;
+        let entry = InlineScriptRun {
+            run_id,
+            session_id: session_id.to_string(),
+            script_id: script_id.to_string(),
+            script_name: script_name.to_string(),
+            workspace_path: workspace_path.to_string(),
+            is_running: true,
+            result: None,
+            error: None,
+            expanded: true,
+        };
+        self.inline_runs_by_session
+            .entry(session_id.to_string())
+            .or_default()
+            .push(entry);
+        run_id
+    }
+
+    pub fn finish_inline_run(&mut self, session_id: &str, run_id: u64, result: ScriptRunResult) {
+        if let Some(runs) = self.inline_runs_by_session.get_mut(session_id)
+            && let Some(entry) = runs.iter_mut().find(|r| r.run_id == run_id)
+        {
+            entry.is_running = false;
+            entry.error = None;
+            entry.result = Some(result);
+        }
+    }
+
+    pub fn fail_inline_run(&mut self, session_id: &str, run_id: u64, error: String) {
+        if let Some(runs) = self.inline_runs_by_session.get_mut(session_id)
+            && let Some(entry) = runs.iter_mut().find(|r| r.run_id == run_id)
+        {
+            entry.is_running = false;
+            entry.error = Some(error);
+        }
+    }
+
+    pub fn toggle_inline_run_expanded(&mut self, session_id: &str, run_id: u64) {
+        if let Some(runs) = self.inline_runs_by_session.get_mut(session_id)
+            && let Some(entry) = runs.iter_mut().find(|r| r.run_id == run_id)
+        {
+            entry.expanded = !entry.expanded;
+        }
+    }
+
+    pub fn remove_inline_run(&mut self, session_id: &str, run_id: u64) {
+        if let Some(runs) = self.inline_runs_by_session.get_mut(session_id) {
+            runs.retain(|r| r.run_id != run_id);
+            if runs.is_empty() {
+                self.inline_runs_by_session.remove(session_id);
+            }
+        }
     }
 }
 
@@ -393,5 +514,47 @@ mod tests {
         state.begin_edit("b");
         let edited = state.form.validate_and_build("/repo/a").unwrap();
         assert_eq!(edited.workspace_path, "/repo/b");
+    }
+
+    #[test]
+    fn command_preview_line_returns_first_non_empty_line_with_ellipsis_for_multiline() {
+        assert_eq!(command_preview_line(""), "");
+        assert_eq!(command_preview_line("  cargo test  "), "cargo test");
+        assert_eq!(command_preview_line("\n  set -u\n  echo hi\n"), "set -u …");
+    }
+
+    #[test]
+    fn inline_script_runs_track_lifecycle_per_session() {
+        let mut state = ScriptsState::default();
+        let r1 = state.start_inline_run("sess-1", "s1", "Check", "/repo");
+        let r2 = state.start_inline_run("sess-2", "s2", "Test", "/repo");
+        assert_ne!(r1, r2);
+        assert_eq!(state.inline_runs_for_session("sess-1").len(), 1);
+        assert_eq!(state.inline_runs_for_session("sess-2").len(), 1);
+        assert!(state.find_inline_run("sess-1", r1).unwrap().is_running);
+
+        state.finish_inline_run(
+            "sess-1",
+            r1,
+            ScriptRunResult {
+                status: ScriptRunStatus::Failed,
+                exit_code: Some(1),
+                duration_ms: 42,
+                stdout: String::new(),
+                stderr: "boom".into(),
+                ..Default::default()
+            },
+        );
+        let run1 = state.find_inline_run("sess-1", r1).unwrap();
+        assert!(!run1.is_running);
+        assert!(run1.fix_handoff_prompt().unwrap().contains("boom"));
+
+        state.toggle_inline_run_expanded("sess-1", r1);
+        assert!(!state.find_inline_run("sess-1", r1).unwrap().expanded);
+
+        state.remove_inline_run("sess-1", r1);
+        assert!(state.inline_runs_for_session("sess-1").is_empty());
+        assert!(!state.inline_runs_by_session.contains_key("sess-1"));
+        assert_eq!(state.inline_runs_for_session("sess-2").len(), 1);
     }
 }

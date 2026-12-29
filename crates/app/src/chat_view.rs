@@ -1328,6 +1328,11 @@ impl AgentDeskView {
                         )
                         .into_any_element()
                     }
+                    ChatRow::InlineScriptRun { run_id } => centered_chat_row(
+                        12.0,
+                        view.render_inline_script_run_card(*run_id, p, view_entity.clone()),
+                    )
+                    .into_any_element(),
                 }
             })
             .flex_1()

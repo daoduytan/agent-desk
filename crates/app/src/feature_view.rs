@@ -2158,21 +2158,32 @@ impl AgentDeskView {
             let mut actions = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
             if entry.can_confirm {
                 let confirm_fid = fid.clone();
+                let confirm_task_id = entry.confirm_task_id.clone().unwrap_or_default();
+                let confirm_run_id = entry.active_run_id.clone();
+                let is_checkpoint_confirm = entry.is_checkpoint_confirm;
                 actions = actions.child(
                     compact_button(
                         gpui::ElementId::Name(format!("feat-banner-confirm-{fid}").into()),
                         "Confirm",
                         true,
                         false,
-                        false,
+                        disabled,
                         p,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.features.select_feature(confirm_fid.clone());
-                        this.sync_feature_checkpoint_note_input(cx);
-                        this.refresh_selected_feature_meta(cx);
-                        cx.notify();
-                    })),
+                    .when(!disabled, |btn| {
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.features.select_feature(confirm_fid.clone());
+                            this.sync_feature_checkpoint_note_input(cx);
+                            this.refresh_selected_feature_meta(cx);
+                            this.handle_feature_confirm_next(
+                                confirm_fid.clone(),
+                                confirm_task_id.clone(),
+                                confirm_run_id.clone(),
+                                is_checkpoint_confirm,
+                                cx,
+                            );
+                        }))
+                    }),
                 );
             }
             if let Some(ref sid) = entry.latest_session_id {

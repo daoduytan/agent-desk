@@ -177,6 +177,12 @@ impl AgentDeskView {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.state.scripts.mark_run_finished(result);
+                if let Some(session_id) = view.state.selected_session_id.clone()
+                    && view.state.diff_by_session.contains_key(&session_id)
+                {
+                    view.request_diff_summary_load(session_id, true, cx);
+                }
+                view.request_uncommitted_files_refresh(cx);
                 cx.notify();
             });
         })
@@ -207,35 +213,38 @@ impl AgentDeskView {
             .flex()
             .items_center()
             .justify_between()
+            .gap_3()
             .pb_3()
             .border_b_1()
             .border_color(p.border_hairline)
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
+                    .overflow_hidden()
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
+                            .truncate()
                             .child("Scripts (0-token)"),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child(if ws.is_empty() {
-                                "Global scripts".to_string()
-                            } else {
-                                format!("Global + {ws}")
-                            }),
-                    ),
+                    .child(div().text_xs().text_color(p.text_muted).truncate().child(
+                        if ws.is_empty() {
+                            "Global scripts".to_string()
+                        } else {
+                            format!("Global + {ws}")
+                        },
+                    )),
             )
             .child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .gap_2()
                     .child(
@@ -247,6 +256,7 @@ impl AgentDeskView {
                             .bg(p.bg_raised)
                             .text_xs()
                             .text_color(p.text_secondary)
+                            .whitespace_nowrap()
                             .cursor_pointer()
                             .child("Manage in Extensions")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -268,6 +278,7 @@ impl AgentDeskView {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.btn_primary_ink)
+                            .whitespace_nowrap()
                             .cursor_pointer()
                             .child("+ New Script")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -283,6 +294,7 @@ impl AgentDeskView {
                             .bg(p.bg_raised)
                             .text_xs()
                             .text_color(p.text_secondary)
+                            .whitespace_nowrap()
                             .cursor_pointer()
                             .child("Close")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -323,7 +335,7 @@ impl AgentDeskView {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_3()
                         .px_2p5()
                         .py_2()
                         .rounded_md()
@@ -332,30 +344,37 @@ impl AgentDeskView {
                         .bg(p.bg_card)
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
                                 .overflow_hidden()
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .flex()
                                         .items_center()
                                         .gap_1p5()
                                         .child(
                                             div()
+                                                .min_w_0()
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(p.text_primary)
+                                                .truncate()
                                                 .child(def.name.clone()),
                                         )
                                         .child(
                                             div()
+                                                .flex_shrink_0()
                                                 .px_1p5()
                                                 .py(px(1.0))
                                                 .rounded_sm()
                                                 .bg(p.bg_raised)
                                                 .text_size(px(10.0))
                                                 .text_color(p.text_muted)
+                                                .whitespace_nowrap()
                                                 .child(scope_label),
                                         ),
                                 )
@@ -363,12 +382,16 @@ impl AgentDeskView {
                                     div()
                                         .text_size(px(11.0))
                                         .text_color(p.text_muted)
-                                        .child(def.command.clone()),
+                                        .truncate()
+                                        .child(crate::scripts_state::command_preview_line(
+                                            &def.command,
+                                        )),
                                 ),
                         )
                         .child(
                             div()
                                 .flex()
+                                .flex_shrink_0()
                                 .items_center()
                                 .gap_1()
                                 .child(
@@ -391,6 +414,7 @@ impl AgentDeskView {
                                         } else {
                                             p.btn_primary_ink
                                         })
+                                        .whitespace_nowrap()
                                         .cursor_pointer()
                                         .child(if is_running { "..." } else { "Run" })
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -409,6 +433,7 @@ impl AgentDeskView {
                                         .bg(p.bg_raised)
                                         .text_xs()
                                         .text_color(p.text_secondary)
+                                        .whitespace_nowrap()
                                         .cursor_pointer()
                                         .child("Edit")
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -431,6 +456,7 @@ impl AgentDeskView {
                                         .bg(p.bg_raised)
                                         .text_xs()
                                         .text_color(p.status_negative)
+                                        .whitespace_nowrap()
                                         .cursor_pointer()
                                         .child("Delete")
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -446,6 +472,7 @@ impl AgentDeskView {
             .id("scripts-modal-card")
             .w(px(680.0))
             .max_h(px(640.0))
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap_3()
@@ -624,13 +651,18 @@ impl AgentDeskView {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_2()
+                            .overflow_hidden()
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .px_1p5()
                                     .py(px(1.0))
                                     .rounded_sm()
@@ -640,15 +672,23 @@ impl AgentDeskView {
                                     .text_color(rgb(0xffffff))
                                     .child(badge),
                             )
-                            .child(div().text_xs().text_color(p.text_secondary).child(format!(
-                                "{} • exit {exit_label} • {}ms",
-                                self.state.scripts.last_run_script_name, result.duration_ms
-                            ))),
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.text_secondary)
+                                    .truncate()
+                                    .child(format!(
+                                        "{} • exit {exit_label} • {}ms",
+                                        self.state.scripts.last_run_script_name, result.duration_ms
+                                    )),
+                            ),
                     )
                     .when(!result.is_success(), |el| {
                         el.child(
                             div()
                                 .id("scripts-handoff-btn")
+                                .flex_shrink_0()
                                 .px_2p5()
                                 .py_1()
                                 .rounded_sm()
@@ -656,6 +696,7 @@ impl AgentDeskView {
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.btn_primary_ink)
+                                .whitespace_nowrap()
                                 .cursor_pointer()
                                 .child("Ask Agent to Fix")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -688,5 +729,388 @@ impl AgentDeskView {
             );
         }
         Some(out_box)
+    }
+
+    pub(crate) fn sync_inline_script_chat_rows(&mut self, scroll_to_bottom: bool) {
+        self.chat_rows = self.state.build_chat_rows();
+        self.chat_list.reset(self.chat_rows.len());
+        if scroll_to_bottom && !self.chat_rows.is_empty() {
+            self.chat_list
+                .scroll_to_reveal_item(self.chat_rows.len().saturating_sub(1));
+        }
+    }
+
+    pub(crate) fn handle_inline_script_run(
+        &mut self,
+        session_id: String,
+        def: ScriptDefinition,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd_raw = if !def.workspace_path.trim().is_empty() {
+            def.workspace_path.clone()
+        } else {
+            self.active_script_workspace_path()
+        };
+        let run_id = self
+            .state
+            .scripts
+            .start_inline_run(&session_id, &def.id, &def.name, &cwd_raw);
+        if cwd_raw.trim().is_empty() {
+            self.state.scripts.fail_inline_run(
+                &session_id,
+                run_id,
+                "No active workspace directory found to run script.".to_string(),
+            );
+            self.sync_inline_script_chat_rows(true);
+            cx.notify();
+            return;
+        }
+
+        self.sync_inline_script_chat_rows(true);
+        cx.notify();
+
+        let req = ScriptRunRequest {
+            script_id: Some(def.id),
+            command_override: Some(def.command),
+            cwd: PathBuf::from(cwd_raw),
+            timeout_secs: def.timeout_secs,
+            extra_env: def.env,
+        };
+
+        let task = cx
+            .background_executor()
+            .spawn(async move { run_script(&req) });
+
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.state
+                    .scripts
+                    .finish_inline_run(&session_id, run_id, result);
+                if view.state.diff_by_session.contains_key(&session_id) {
+                    view.request_diff_summary_load(session_id.clone(), true, cx);
+                }
+                view.request_uncommitted_files_refresh(cx);
+                if view.state.selected_session_id.as_deref() == Some(session_id.as_str()) {
+                    view.sync_inline_script_chat_rows(true);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_inline_script_rerun(
+        &mut self,
+        session_id: String,
+        script_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.reload_scripts_from_store();
+        if let Some(def) = self
+            .state
+            .scripts
+            .scripts
+            .iter()
+            .find(|s| s.id == script_id)
+            .cloned()
+        {
+            self.handle_inline_script_run(session_id, def, cx);
+        }
+    }
+
+    pub(crate) fn handle_inline_script_handoff(
+        &mut self,
+        session_id: &str,
+        run_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prompt) = self
+            .state
+            .scripts
+            .find_inline_run(session_id, run_id)
+            .and_then(|r| r.fix_handoff_prompt())
+        else {
+            return;
+        };
+        set_input_text(&self.composer, &prompt, cx);
+        window.focus(self.composer.read(cx).focus_handle());
+        cx.notify();
+    }
+
+    pub(crate) fn render_inline_script_run_card(
+        &self,
+        run_id: u64,
+        p: &'static crate::theme::ThemeTokens,
+        view_entity: gpui::Entity<AgentDeskView>,
+    ) -> gpui::AnyElement {
+        let Some(session_id) = self.state.selected_session_id.as_deref() else {
+            return div().into_any_element();
+        };
+        let Some(run) = self.state.scripts.find_inline_run(session_id, run_id) else {
+            return div().into_any_element();
+        };
+
+        let (badge, badge_color) = if run.is_running {
+            ("RUNNING", p.accent_amber)
+        } else if run.error.is_some() {
+            ("ERROR", p.status_negative)
+        } else if let Some(res) = run.result.as_ref() {
+            match res.status {
+                ScriptRunStatus::Succeeded => ("PASS", p.status_positive),
+                ScriptRunStatus::Failed => ("FAIL", p.status_negative),
+                ScriptRunStatus::TimedOut => ("TIMEOUT", p.accent_amber),
+                ScriptRunStatus::SpawnError => ("ERROR", p.status_negative),
+            }
+        } else {
+            ("DONE", p.text_muted)
+        };
+
+        let meta_text = if run.is_running {
+            "0-token • running…".to_string()
+        } else if let Some(res) = run.result.as_ref() {
+            let exit_label = res
+                .exit_code
+                .map_or_else(|| "none".to_string(), |c| c.to_string());
+            format!("0-token • exit {exit_label} • {}ms", res.duration_ms)
+        } else {
+            "0-token".to_string()
+        };
+
+        let has_failed = run.result.as_ref().is_some_and(|r| !r.is_success());
+        let has_output = run.error.as_deref().is_some_and(|e| !e.trim().is_empty())
+            || run
+                .result
+                .as_ref()
+                .is_some_and(|r| !r.stdout.trim().is_empty() || !r.stderr.trim().is_empty());
+
+        let sid_fix = run.session_id.clone();
+        let sid_rerun = run.session_id.clone();
+        let sid_toggle = run.session_id.clone();
+        let sid_dismiss = run.session_id.clone();
+        let script_id_rerun = run.script_id.clone();
+        let v_fix = view_entity.clone();
+        let v_rerun = view_entity.clone();
+        let v_toggle = view_entity.clone();
+        let v_dismiss = view_entity;
+
+        let mut card = div()
+            .id(gpui::SharedString::from(format!(
+                "inline-script-run-{run_id}"
+            )))
+            .w_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded_sm()
+                                    .bg(badge_color)
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .whitespace_nowrap()
+                                    .child(badge),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .truncate()
+                                    .child(run.script_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_muted)
+                                    .whitespace_nowrap()
+                                    .child(meta_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1()
+                            .when(has_failed, |el| {
+                                el.child(
+                                    div()
+                                        .id(gpui::SharedString::from(format!(
+                                            "inline-script-fix-{run_id}"
+                                        )))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .bg(p.btn_primary_bg)
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.btn_primary_ink)
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .child("Ask Agent to Fix")
+                                        .on_click(move |_, window, cx| {
+                                            let sid = sid_fix.clone();
+                                            v_fix.update(cx, |this, cx| {
+                                                this.handle_inline_script_handoff(
+                                                    &sid, run_id, window, cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                            })
+                            .when(!run.is_running, |el| {
+                                el.child(
+                                    div()
+                                        .id(gpui::SharedString::from(format!(
+                                            "inline-script-rerun-{run_id}"
+                                        )))
+                                        .px_1p5()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .bg(p.bg_raised)
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_secondary)
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .child("Re-run")
+                                        .on_click(move |_, _, cx| {
+                                            let sid = sid_rerun.clone();
+                                            let scid = script_id_rerun.clone();
+                                            v_rerun.update(cx, |this, cx| {
+                                                this.handle_inline_script_rerun(sid, scid, cx);
+                                            });
+                                        }),
+                                )
+                            })
+                            .when(has_output, |el| {
+                                el.child(
+                                    div()
+                                        .id(gpui::SharedString::from(format!(
+                                            "inline-script-toggle-{run_id}"
+                                        )))
+                                        .px_1p5()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .bg(p.bg_raised)
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_secondary)
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .child(if run.expanded { "Hide" } else { "Show" })
+                                        .on_click(move |_, _, cx| {
+                                            let sid = sid_toggle.clone();
+                                            v_toggle.update(cx, |this, cx| {
+                                                this.state
+                                                    .scripts
+                                                    .toggle_inline_run_expanded(&sid, run_id);
+                                                this.sync_inline_script_chat_rows(false);
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(gpui::SharedString::from(format!(
+                                        "inline-script-dismiss-{run_id}"
+                                    )))
+                                    .px_1p5()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(p.bg_raised)
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_muted)
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .child("×")
+                                    .on_click(move |_, _, cx| {
+                                        let sid = sid_dismiss.clone();
+                                        v_dismiss.update(cx, |this, cx| {
+                                            this.state.scripts.remove_inline_run(&sid, run_id);
+                                            this.sync_inline_script_chat_rows(false);
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                    ),
+            );
+
+        if run.expanded && has_output {
+            let mut out = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .bg(p.bg_raised);
+            if let Some(err) = run.error.as_ref().filter(|e| !e.trim().is_empty()) {
+                out = out.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(p.status_negative)
+                        .child(err.clone()),
+                );
+            }
+            if let Some(res) = run.result.as_ref() {
+                if !res.stdout.trim().is_empty() {
+                    out = out.child(
+                        div()
+                            .id(gpui::SharedString::from(format!(
+                                "inline-script-stdout-{run_id}"
+                            )))
+                            .text_size(px(11.0))
+                            .text_color(p.text_primary)
+                            .max_h(px(160.0))
+                            .overflow_y_scroll()
+                            .child(res.stdout.clone()),
+                    );
+                }
+                if !res.stderr.trim().is_empty() {
+                    out = out.child(
+                        div()
+                            .id(gpui::SharedString::from(format!(
+                                "inline-script-stderr-{run_id}"
+                            )))
+                            .text_size(px(11.0))
+                            .text_color(p.status_negative)
+                            .max_h(px(160.0))
+                            .overflow_y_scroll()
+                            .child(res.stderr.clone()),
+                    );
+                }
+            }
+            card = card.child(out);
+        }
+
+        card.into_any_element()
     }
 }

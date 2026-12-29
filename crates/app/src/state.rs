@@ -135,6 +135,7 @@ pub enum ChatRow {
     SubagentGroup { entries: Vec<InlineSubagentEntry> },
     SubagentsFallback { subagent_ids: Vec<String> },
     StreamingTurn,
+    InlineScriptRun { run_id: u64 },
 }
 
 /// Active display mode for Column 3 (Chat stream, Git diff viewer, read-only runtime subagent transcript, or Workflows).
@@ -3399,7 +3400,7 @@ impl WorkspaceState {
                 .active_session()
                 .is_some_and(|sess| sess.branch_origin.is_some());
 
-        build_chat_rows_with_subagents(
+        let mut rows = build_chat_rows_with_subagents(
             visible,
             hidden_older,
             all_session_messages,
@@ -3407,7 +3408,13 @@ impl WorkspaceState {
             has_branch_origin,
             active_streaming_turn,
             is_subagent,
-        )
+        );
+        if !is_subagent && let Some(sid) = self.selected_session_id.as_deref() {
+            for run in self.scripts.inline_runs_for_session(sid) {
+                rows.push(ChatRow::InlineScriptRun { run_id: run.run_id });
+            }
+        }
+        rows
     }
 
     fn project_scoped_sessions(&self) -> impl Iterator<Item = &Session> {
@@ -8499,7 +8506,10 @@ pub fn build_secondary_pane_subagent_slots(
             ChatRow::SubagentsFallback { subagent_ids } => {
                 slots.push(SecondaryPaneChatSlot::SubagentsFallback { subagent_ids });
             }
-            ChatRow::LoadMore { .. } | ChatRow::BranchDivider | ChatRow::StreamingTurn => {}
+            ChatRow::LoadMore { .. }
+            | ChatRow::BranchDivider
+            | ChatRow::StreamingTurn
+            | ChatRow::InlineScriptRun { .. } => {}
         }
     }
     slots

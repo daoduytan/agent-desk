@@ -102,6 +102,8 @@ pub struct FeatureBannerEntry {
     pub active_run_id: String,
     pub latest_session_id: Option<String>,
     pub can_confirm: bool,
+    pub confirm_task_id: Option<String>,
+    pub is_checkpoint_confirm: bool,
     pub can_pause: bool,
     pub can_resume: bool,
 }
@@ -1114,6 +1116,15 @@ pub fn active_feature_banners(features: &[FeatureView]) -> Vec<FeatureBannerEntr
             }
             let active_run_id = view.feature.active_run_id.trim().to_string();
             let has_run = !active_run_id.is_empty();
+            let checkpoint_task_id = active_checkpoint_review_task_id(view);
+            let confirm_task_id = checkpoint_task_id
+                .or_else(|| active_review_task_id(view))
+                .map(str::to_string);
+            let is_checkpoint_confirm = has_run
+                && view.progress.active_run_status
+                    == Some(agent_desk_core::workflow::WorkflowRunStatus::WaitingCheckpoint);
+            let can_confirm = status == FeatureStatus::WaitingConfirm
+                && (is_checkpoint_confirm || confirm_task_id.is_some());
             let entry = FeatureBannerEntry {
                 feature_id: view.feature.id.clone(),
                 title: view.feature.title.clone(),
@@ -1125,8 +1136,9 @@ pub fn active_feature_banners(features: &[FeatureView]) -> Vec<FeatureBannerEntr
                 percent: view.progress.percent,
                 active_run_id,
                 latest_session_id: resolve_banner_session_id(view),
-                can_confirm: status == FeatureStatus::WaitingConfirm
-                    && (has_run || view.progress.review_tasks > 0),
+                can_confirm,
+                confirm_task_id,
+                is_checkpoint_confirm,
                 can_pause: status == FeatureStatus::Running && has_run,
                 can_resume: status == FeatureStatus::Paused && has_run,
             };
@@ -1918,6 +1930,8 @@ mod tests {
         assert_eq!(banners[0].percent, 50);
         assert_eq!(banners[0].latest_session_id.as_deref(), Some("s11"));
         assert!(banners[0].can_confirm);
+        assert_eq!(banners[0].confirm_task_id.as_deref(), Some("t2"));
+        assert!(banners[0].is_checkpoint_confirm);
         assert!(!banners[0].can_pause);
 
         assert_eq!(banners[1].feature_id, "f-run");
@@ -1929,10 +1943,33 @@ mod tests {
         assert_eq!(banners[1].latest_session_id.as_deref(), Some("s2"));
         assert!(banners[1].can_pause);
         assert!(!banners[1].can_confirm);
+        assert!(!banners[1].is_checkpoint_confirm);
 
         assert_eq!(banners[2].feature_id, "f-pause");
         assert_eq!(banners[2].status, FeatureStatus::Paused);
         assert!(banners[2].can_resume);
+    }
+
+    #[test]
+    fn active_feature_banner_non_checkpoint_review_populates_confirm_task() {
+        let waiting_review = make_view(
+            "f-review",
+            "agent-desk",
+            true,
+            vec![
+                make_task("t1", "Done", FeatureTaskStatus::Done, 0, "s1"),
+                make_task("t2", "Review me", FeatureTaskStatus::Review, 1, "s2"),
+            ],
+            "",
+            None,
+            100,
+        );
+        let banners = active_feature_banners(&[waiting_review]);
+        assert_eq!(banners.len(), 1);
+        assert_eq!(banners[0].status, FeatureStatus::WaitingConfirm);
+        assert!(banners[0].can_confirm);
+        assert_eq!(banners[0].confirm_task_id.as_deref(), Some("t2"));
+        assert!(!banners[0].is_checkpoint_confirm);
     }
 
     #[test]
