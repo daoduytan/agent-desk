@@ -1254,6 +1254,7 @@ mod tests {
             project_cloner,
             editors,
             git_forge: None,
+            pr_review_runner: None,
             extensions: None,
             notifications,
         });
@@ -1768,6 +1769,7 @@ mod tests {
             project_cloner,
             editors,
             git_forge: None,
+            pr_review_runner: None,
             extensions: None,
             notifications,
         });
@@ -2100,6 +2102,7 @@ mod tests {
             project_cloner,
             editors,
             git_forge: None,
+            pr_review_runner: None,
             extensions: None,
             notifications,
         });
@@ -2304,6 +2307,7 @@ mod tests {
             project_cloner,
             editors,
             git_forge: None,
+            pr_review_runner: None,
             extensions: None,
             notifications,
         });
