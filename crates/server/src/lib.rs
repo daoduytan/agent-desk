@@ -12,6 +12,7 @@ pub mod live;
 pub mod ls_poller;
 mod notification_routes;
 pub mod notifications;
+pub mod pr_review_runner;
 pub mod push;
 pub mod quota_refresher;
 pub mod routes;
@@ -36,6 +37,10 @@ pub use ls_poller::{
     is_external_permission_id,
 };
 pub use notifications::{ServerNotificationHub, build_push_payload_for_notification};
+pub use pr_review_runner::{
+    PRAgentReviewRequest, PrAgentReviewRunner, PrAgentReviewRunnerConfig,
+    PrReviewStartupSweepReport,
+};
 pub use push::{
     DEFAULT_VAPID_SUBJECT, PushPayload, PushSendReport, PushService, PushSubscription,
     PushSubscriptionKeys, VapidKeyPair,

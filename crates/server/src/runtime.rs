@@ -25,8 +25,9 @@ use agent_desk_core::extensions::{
 };
 use agent_desk_core::feature::FeatureManager;
 use agent_desk_core::gitforge::{
-    DEFAULT_POLL_INTERVAL as GITFORGE_POLL_INTERVAL, GitForgeHttpTransport, GitForgeManager,
-    GitForgeStore, UnavailableGitForgeTransport, detect_local_git_remotes,
+    DEFAULT_POLL_INTERVAL as GITFORGE_POLL_INTERVAL, GitForgeError, GitForgeHttpTransport,
+    GitForgeManager, GitForgeStore, PRReviewDraft, UnavailableGitForgeTransport,
+    detect_local_git_remotes,
 };
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::metadata::ensure_default_labels_seeded;
@@ -69,6 +70,9 @@ use crate::ls_poller::{
 };
 use crate::notifications::{
     ServerNotificationHub, build_permission_notification_input, build_session_notification_input,
+};
+use crate::pr_review_runner::{
+    PRAgentReviewRequest, PrAgentReviewRunner, PrAgentReviewRunnerConfig,
 };
 use crate::push::{DEFAULT_VAPID_SUBJECT, PushPayload, PushService};
 use crate::quota_refresher::{QuotaRefreshCoordinator, spawn_quota_refresh_loop};
@@ -153,6 +157,7 @@ pub struct EmbeddedServerHandle {
     project_cloner: Arc<ProjectCloneManager>,
     editors: Arc<EditorManager>,
     git_forge: Option<Arc<GitForgeManager>>,
+    pr_review_runner: Option<Arc<PrAgentReviewRunner>>,
     extensions: Option<Arc<ExtensionsManager>>,
     quota_refresher: Arc<QuotaRefreshCoordinator>,
     notifications: Arc<ServerNotificationHub>,
@@ -330,6 +335,36 @@ impl EmbeddedServerHandle {
     /// Returns the shared [`GitForgeManager`] when `state.db` is available.
     pub fn git_forge(&self) -> Option<Arc<GitForgeManager>> {
         self.git_forge.clone()
+    }
+
+    /// Returns the shared [`PrAgentReviewRunner`] when `state.db` is available.
+    pub fn pr_review_runner(&self) -> Option<Arc<PrAgentReviewRunner>> {
+        self.pr_review_runner.clone()
+    }
+
+    /// Starts a read-only AI agent review for PR/MR `(repo_id, number)`.
+    pub fn start_pr_agent_review(
+        &self,
+        repo_id: &str,
+        number: i64,
+        req: PRAgentReviewRequest,
+    ) -> Result<PRReviewDraft, GitForgeError> {
+        let runner = self.pr_review_runner.as_ref().ok_or_else(|| {
+            GitForgeError::NotSupported("PR agent review is unavailable".to_string())
+        })?;
+        runner.start_agent_review(repo_id, number, req)
+    }
+
+    /// Cancels an active AI agent review for PR/MR `(repo_id, number)`.
+    pub fn cancel_pr_agent_review(
+        &self,
+        repo_id: &str,
+        number: i64,
+    ) -> Result<PRReviewDraft, GitForgeError> {
+        let runner = self.pr_review_runner.as_ref().ok_or_else(|| {
+            GitForgeError::NotSupported("PR agent review is unavailable".to_string())
+        })?;
+        runner.cancel_agent_review(repo_id, number)
     }
 
     /// Returns the shared [`ExtensionsManager`] when `state.db` is available.
@@ -1463,6 +1498,21 @@ fn start_inner(
     });
     let handle_git_forge = git_forge.clone();
     let poll_git_forge = git_forge.clone();
+    let pr_review_runner: Option<Arc<PrAgentReviewRunner>> = git_forge.as_ref().map(|gf| {
+        Arc::new(PrAgentReviewRunner::new(PrAgentReviewRunnerConfig {
+            git_forge: Arc::clone(gf),
+            acp: Arc::clone(&acp),
+            live: Arc::clone(&live),
+            paths: paths.clone(),
+            settings_store: settings_store.clone(),
+            hook_bridge: Arc::clone(&hook_bridge),
+            ws_tx: ws_tx.clone(),
+            ui_event_tx: Arc::clone(&ui_event_tx),
+            shutdown_rx: shutdown_rx.clone(),
+        }))
+    });
+    let handle_pr_review_runner = pr_review_runner.clone();
+    let sweep_pr_review_runner = pr_review_runner.clone();
 
     let extensions: Option<Arc<ExtensionsManager>> = settings_store.as_ref().map(|store| {
         let ext_store = ExtensionsStore::new(paths.hub_db.clone(), Arc::clone(store));
@@ -1538,6 +1588,7 @@ fn start_inner(
         project_cloner: Arc::clone(&project_cloner),
         editors: Arc::clone(&editors),
         git_forge,
+        pr_review_runner,
         extensions,
         notifications: Arc::clone(&notifications),
     });
@@ -1902,6 +1953,24 @@ fn start_inner(
 
     match ready_rx.recv() {
         Ok(Ok(())) => {
+            if let Some(runner) = sweep_pr_review_runner {
+                let sweep_shutdown = shutdown_rx.clone();
+                let _ = thread::Builder::new()
+                    .name("agent-desk-pr-review-sweep".to_string())
+                    .spawn(move || {
+                        if *sweep_shutdown.borrow() {
+                            return;
+                        }
+                        let report = runner.run_startup_sweep();
+                        if report.swept_worktrees > 0 || report.marked_failed_drafts > 0 {
+                            eprintln!(
+                                "[agent-desk-server] PR review startup sweep removed {} worktree(s) and marked {} interrupted draft(s) failed",
+                                report.swept_worktrees, report.marked_failed_drafts
+                            );
+                        }
+                    });
+            }
+
             if discover_network {
                 let discover_port = actual_addr.port();
                 let discover_base = Arc::clone(&base_access_urls);
@@ -1977,6 +2046,7 @@ fn start_inner(
                 project_cloner,
                 editors,
                 git_forge: handle_git_forge,
+                pr_review_runner: handle_pr_review_runner,
                 extensions: handle_extensions,
                 quota_refresher,
                 notifications,
@@ -3947,6 +4017,158 @@ mod tests {
         assert_eq!(notifications.unread_count().unwrap(), 3);
         assert!(push_rx.try_recv().is_err());
 
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn embedded_server_exposes_pr_agent_review_and_runs_startup_sweep() {
+        use std::time::{Duration, Instant};
+
+        use agent_desk_core::gitforge::{
+            GitForgeHttpRequest, GitForgeHttpResponse, GitProvider, PRAgentReviewRun,
+            PRAgentReviewStatus, PRReviewDraft,
+        };
+        use agent_desk_core::worktree::{PR_REVIEW_WORKTREE_PREFIX, WORKTREE_DIR_NAME};
+
+        struct MockGhUserTransport;
+        impl GitForgeHttpTransport for MockGhUserTransport {
+            fn send(
+                &self,
+                req: GitForgeHttpRequest,
+            ) -> Result<GitForgeHttpResponse, GitForgeError> {
+                if req.url.ends_with("/user") {
+                    return Ok(GitForgeHttpResponse {
+                        status: 200,
+                        headers: HashMap::new(),
+                        body: br#"{"login":"dev","avatar_url":""}"#.to_vec(),
+                    });
+                }
+                Ok(GitForgeHttpResponse {
+                    status: 404,
+                    headers: HashMap::new(),
+                    body: b"not found".to_vec(),
+                })
+            }
+        }
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-runtime-pr-sweep-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let repo_dir = temp_dir.join("repo");
+        let stale_wt = repo_dir
+            .join(WORKTREE_DIR_NAME)
+            .join(format!("{PR_REVIEW_WORKTREE_PREFIX}stale"));
+        let keep_wt = repo_dir.join(WORKTREE_DIR_NAME).join("ad-session-keep");
+        std::fs::create_dir_all(&stale_wt).unwrap();
+        std::fs::create_dir_all(&keep_wt).unwrap();
+
+        let paths = WorkspacePaths::from_home(&temp_dir);
+        let store =
+            Arc::new(SettingsStore::open(temp_dir.join(".agent-desk").join("state.db")).unwrap());
+        upsert_project(
+            &store,
+            &paths,
+            Project {
+                name: "repo".to_string(),
+                path: repo_dir.to_string_lossy().into_owned(),
+                ..Project::default()
+            },
+            now_epoch_ms(),
+        )
+        .unwrap();
+
+        let seed_gf = GitForgeManager::new(
+            GitForgeStore::new(paths.hub_db.clone(), Arc::clone(&store)),
+            Arc::new(MockGhUserTransport),
+            Arc::new(agent_desk_core::gitforge::NoopGitForgeNotifier),
+            None,
+        );
+        let acc = seed_gf
+            .add_account(
+                GitProvider::Github,
+                "GH",
+                "https://api.github.com",
+                "ghp_test",
+            )
+            .unwrap();
+        let watched = seed_gf
+            .add_watched_repo(&acc.id, "acme/repo", false)
+            .unwrap();
+        seed_gf
+            .save_review_draft(
+                &watched.id,
+                42,
+                PRReviewDraft {
+                    agent_run: Some(PRAgentReviewRun {
+                        run_id: "stale-run".to_string(),
+                        status: PRAgentReviewStatus::Running,
+                        session_id: "dead-sess".to_string(),
+                        started_at: 100,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let (acp, _rx) = AgentRuntime::new(AcpConfig::default_antigravity(Some(&temp_dir)));
+        let acp = Arc::new(acp);
+        let keep_awake = Arc::new(KeepAwakeManager::with_inhibitor(Arc::new(NoopInhibitor)));
+        let auto_approve = Arc::new(AutoApproveManager::new(AutoApproveConfig::default()));
+        let cfg = ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            home_dir: Some(temp_dir.clone()),
+            ..Default::default()
+        };
+
+        let handle = start_embedded_server_on_ephemeral_port_for_gitforge_test(
+            cfg,
+            paths,
+            Arc::clone(&acp),
+            AppInfo::default(),
+            keep_awake,
+            Some(store),
+            auto_approve,
+            Arc::new(MockGhUserTransport),
+            None,
+        )
+        .expect("server should start");
+
+        assert!(handle.pr_review_runner().is_some());
+        let gf = handle.git_forge().expect("git_forge should be present");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let draft = gf.get_review_draft(&watched.id, 42).unwrap().unwrap();
+            let run = draft.agent_run.unwrap();
+            if !stale_wt.exists() && run.status == PRAgentReviewStatus::Failed {
+                assert_eq!(run.error, "Interrupted by server restart");
+                assert!(run.finished_at.is_some());
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for startup sweep (stale_exists={}, status={:?})",
+                stale_wt.exists(),
+                run.status
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(keep_wt.exists(), "session worktree must be preserved");
+        assert!(matches!(
+            handle.cancel_pr_agent_review(&watched.id, 42),
+            Err(GitForgeError::NotFound(_))
+        ));
+
+        handle.shutdown();
+        acp.shutdown();
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

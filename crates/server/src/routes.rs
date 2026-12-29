@@ -43,7 +43,9 @@ use agent_desk_core::gitdiff::{
     collect_session_diff_scope, compute_workspace_diff_summary, compute_workspace_file_diff,
     compute_workspace_file_line_changes,
 };
-use agent_desk_core::gitforge::{GitAccountPublic, GitForgeManager, WatchedRepo};
+use agent_desk_core::gitforge::{
+    GitAccountPublic, GitForgeError, GitForgeManager, PRReviewDraft, WatchedRepo,
+};
 use agent_desk_core::handoff::{
     HandoffDispatchRequest, delete_multi_agent_session_data, dispatch_session_prompt,
     is_supported_handoff_agent,
@@ -129,6 +131,7 @@ use crate::hook_bridge::{HookBridge, HookDecision};
 use crate::live::{ServerLiveState, ServerStreamingTurn, WsServerMessage};
 use crate::ls_poller::{LsDecideError, LsPermissionManager, is_external_permission_id};
 use crate::notifications::{ServerNotificationHub, build_permission_notification_input};
+use crate::pr_review_runner::{PRAgentReviewRequest, PrAgentReviewRunner};
 use crate::push::{PushPayload, PushService, PushSubscription};
 use crate::static_ui;
 use crate::{LiveServerSettings, ServerConfig, ServerRuntimeStatus};
@@ -215,6 +218,7 @@ pub struct AppServerState {
     pub project_cloner: Arc<ProjectCloneManager>,
     pub editors: Arc<EditorManager>,
     pub git_forge: Option<Arc<GitForgeManager>>,
+    pub pr_review_runner: Option<Arc<PrAgentReviewRunner>>,
     pub extensions: Option<Arc<ExtensionsManager>>,
     pub notifications: Arc<ServerNotificationHub>,
 }
@@ -248,6 +252,31 @@ impl AppServerState {
     /// Returns the active machine display name (`nodeName`).
     pub fn live_node_name(&self) -> String {
         read_unpoisoned(&self.live_settings).node_name.clone()
+    }
+
+    /// Starts a read-only AI agent review for PR/MR `(repo_id, number)`.
+    pub fn start_pr_agent_review(
+        &self,
+        repo_id: &str,
+        number: i64,
+        req: PRAgentReviewRequest,
+    ) -> Result<PRReviewDraft, GitForgeError> {
+        let runner = self.pr_review_runner.as_ref().ok_or_else(|| {
+            GitForgeError::NotSupported("PR agent review is unavailable".to_string())
+        })?;
+        runner.start_agent_review(repo_id, number, req)
+    }
+
+    /// Cancels an active AI agent review for PR/MR `(repo_id, number)`.
+    pub fn cancel_pr_agent_review(
+        &self,
+        repo_id: &str,
+        number: i64,
+    ) -> Result<PRReviewDraft, GitForgeError> {
+        let runner = self.pr_review_runner.as_ref().ok_or_else(|| {
+            GitForgeError::NotSupported("PR agent review is unavailable".to_string())
+        })?;
+        runner.cancel_agent_review(repo_id, number)
     }
 }
 
