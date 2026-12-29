@@ -54,6 +54,8 @@ pub struct BottomBarInput {
     pub diff_stats: Option<(usize, usize)>,
     pub need_you_count: usize,
     pub context_usage: Option<SessionContextUsage>,
+    pub system_metrics_label: Option<String>,
+    pub system_metrics_popover_open: bool,
     pub theme_mode: ThemeMode,
     pub app_version: &'static str,
     pub update_available: bool,
@@ -70,6 +72,8 @@ pub struct BottomBarModel {
     pub diff_stats: Option<(usize, usize)>,
     pub need_you_label: Option<String>,
     pub context_usage: Option<SessionContextUsage>,
+    pub system_metrics_label: Option<String>,
+    pub system_metrics_popover_open: bool,
     pub theme_label: &'static str,
     pub theme_mode: ThemeMode,
     pub version_label: String,
@@ -132,6 +136,8 @@ pub fn build_bottom_bar_model(input: BottomBarInput) -> BottomBarModel {
         } else {
             None
         },
+        system_metrics_label: input.system_metrics_label,
+        system_metrics_popover_open: input.system_metrics_popover_open,
         theme_label: theme_mode_label(input.theme_mode),
         theme_mode: input.theme_mode,
         version_label: format_version_label(input.app_version),
@@ -202,6 +208,8 @@ impl AgentDeskView {
             diff_stats,
             need_you_count,
             context_usage: self.state.active_context_usage(),
+            system_metrics_label: Some(self.system_metrics.badge_label()),
+            system_metrics_popover_open: self.system_metrics.popover_open,
             theme_mode: self.state.theme.mode,
             app_version: env!("CARGO_PKG_VERSION"),
             update_available: self.update_state.should_show_sidebar_badge(),
@@ -405,6 +413,44 @@ impl AgentDeskView {
             );
         }
 
+        if let Some(metrics_label) = model.system_metrics_label {
+            let is_open = model.system_metrics_popover_open;
+            let bg = if is_open { p.bg_raised } else { p.bg_card };
+            let border = if is_open {
+                p.border_strong
+            } else {
+                p.border_hairline
+            };
+            let text_color = if is_open {
+                p.text_primary
+            } else {
+                p.text_secondary
+            };
+            right = right.child(
+                div()
+                    .id("bottom-bar-system-metrics-pill")
+                    .h(px(20.0))
+                    .px(px(7.0))
+                    .rounded_full()
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.0))
+                    .text_color(text_color)
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.system_metrics.toggle_popover();
+                        cx.notify();
+                    }))
+                    .child(metrics_label),
+            );
+        }
+
         let theme_icon = match model.theme_mode {
             ThemeMode::Dark => IconName::Moon,
             ThemeMode::Light => IconName::Sun,
@@ -539,6 +585,8 @@ mod tests {
                 model: None,
                 updated_at_ms: None,
             }),
+            system_metrics_label: Some("CPU 4% · 680 MB".to_string()),
+            system_metrics_popover_open: false,
             theme_mode: ThemeMode::Dark,
             app_version: "1.2.3",
             update_available: true,
@@ -578,6 +626,11 @@ mod tests {
         assert_eq!(model.branch_label, None);
         assert_eq!(model.diff_stats, None);
         assert_eq!(model.context_usage, None);
+        assert_eq!(
+            model.system_metrics_label,
+            Some("CPU 4% · 680 MB".to_string())
+        );
+        assert!(!model.system_metrics_popover_open);
         assert!(!model.right_pane_available);
         assert_eq!(model.need_you_label, Some("2 need you".to_string()));
         assert_eq!(model.theme_label, "Dark");
@@ -595,5 +648,26 @@ mod tests {
         input.diff_stats = Some((12, 3));
         let model = build_bottom_bar_model(input);
         assert_eq!(model.diff_stats, Some((12, 3)));
+    }
+
+    #[test]
+    fn build_model_preserves_system_metrics_badge_and_popover_state() {
+        let mut input = sample_input();
+        input.show_session_controls = false;
+        input.system_metrics_label = Some("CPU 12% · 512 MB".to_string());
+        input.system_metrics_popover_open = true;
+        let model = build_bottom_bar_model(input);
+        assert_eq!(
+            model.system_metrics_label,
+            Some("CPU 12% · 512 MB".to_string())
+        );
+        assert!(model.system_metrics_popover_open);
+
+        let mut input = sample_input();
+        input.system_metrics_label = None;
+        input.system_metrics_popover_open = false;
+        let model = build_bottom_bar_model(input);
+        assert_eq!(model.system_metrics_label, None);
+        assert!(!model.system_metrics_popover_open);
     }
 }
