@@ -2259,6 +2259,7 @@ pub struct AgentDeskView {
     pub(crate) skill_picker_scroll: ScrollHandle,
     /// Scroll handle for the Composer Draft Project picker list.
     pub(crate) draft_project_scroll: ScrollHandle,
+    pub(crate) system_metrics_scroll: ScrollHandle,
     /// Currently hovered tick index on the right-edge user-message bookmark rail.
     pub(crate) toc_hovered_index: Option<usize>,
     /// Active `"Copied"` chip key (cleared automatically after 1.8s).
@@ -4212,6 +4213,7 @@ impl AgentDeskView {
             model_picker_scroll: ScrollHandle::new(),
             skill_picker_scroll: ScrollHandle::new(),
             draft_project_scroll: ScrollHandle::new(),
+            system_metrics_scroll: ScrollHandle::new(),
             toc_hovered_index: None,
             copied_feedback_key: None,
             copied_feedback_seq: 0,
@@ -23745,6 +23747,9 @@ impl Render for AgentDeskView {
             }
             if self.state.notification_center.open {
                 root = root.child(self.render_notification_center_popover(now_ms, window, cx));
+            }
+            if self.system_metrics.popover_open {
+                root = root.child(self.render_system_metrics_popover(p, cx));
             }
         }
 

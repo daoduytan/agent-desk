@@ -44,6 +44,7 @@ mod split_layout;
 mod state;
 mod syntax;
 mod system_metrics_state;
+mod system_metrics_view;
 mod text_select;
 mod theme;
 mod top_bar;
