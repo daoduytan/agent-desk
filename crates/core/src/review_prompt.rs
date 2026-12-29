@@ -248,7 +248,7 @@ fn floor_char_boundary(input: &str, index: usize) -> usize {
 /// Returns `(truncated_diff, was_truncated)`. Truncation is deterministic and never splits a
 /// multi-byte character. When `max_bytes` is smaller than the marker, the diff is simply cut to
 /// the byte budget without a marker.
-fn truncate_diff_for_prompt(diff: &str, max_bytes: usize) -> (String, bool) {
+pub(crate) fn truncate_diff_for_prompt(diff: &str, max_bytes: usize) -> (String, bool) {
     if diff.len() <= max_bytes {
         return (diff.to_string(), false);
     }
@@ -280,7 +280,7 @@ fn code_fence_for(content: &str) -> String {
     "`".repeat(max_run.saturating_add(1).max(3))
 }
 
-fn push_code_block(out: &mut String, language: &str, content: &str) {
+pub(crate) fn push_code_block(out: &mut String, language: &str, content: &str) {
     let fence = code_fence_for(content);
     out.push_str(&fence);
     out.push_str(language);

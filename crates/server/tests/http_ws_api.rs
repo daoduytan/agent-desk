@@ -2275,6 +2275,7 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
         project_cloner: bare_cloner,
         editors: bare_editors,
         git_forge: None,
+        pr_review_runner: None,
         extensions: None,
         notifications: bare_notifications,
     });
@@ -9006,6 +9007,7 @@ async fn stop_subagent_and_parent_clear_acp_pending_permissions_synchronously() 
         project_cloner: state_cloner,
         editors: state_editors,
         git_forge: None,
+        pr_review_runner: None,
         extensions: None,
         notifications: state_notifications,
     });

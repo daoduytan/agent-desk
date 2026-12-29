@@ -2116,6 +2116,10 @@ pub struct AgentDeskView {
     pub(crate) gf_create_pr_title_input: Entity<ComposerView>,
     pub(crate) gf_create_pr_target_input: Entity<ComposerView>,
     pub(crate) gf_create_pr_body_input: Entity<ComposerView>,
+    pub(crate) gf_inline_comment_input: Entity<ComposerView>,
+    pub(crate) gf_thread_reply_input: Entity<ComposerView>,
+    pub(crate) gf_review_summary_input: Entity<ComposerView>,
+    pub(crate) gf_agent_review_instructions_input: Entity<ComposerView>,
     pub(crate) git_commit_msg_input: Entity<ComposerView>,
     pub(crate) git_branch_input: Entity<ComposerView>,
     pub(crate) git_stash_msg_input: Entity<ComposerView>,
@@ -2983,6 +2987,72 @@ impl AgentDeskView {
             make_wf_modal_input("Target branch (e.g. main)...", true, cx);
         let gf_create_pr_body_input =
             make_wf_modal_input("Describe the changes in this worktree branch...", false, cx);
+        let gf_inline_comment_input = {
+            let esc_weak = cx.entity().downgrade();
+            cx.new(|cx| {
+                let mut input = ComposerView::new(
+                    "Write an inline review comment (Shift+Enter for newline)...",
+                    |_, _, _| {},
+                    cx,
+                );
+                input.set_single_line(false);
+                input.set_allow_empty_submit(true);
+                input.set_clear_on_submit(false);
+                input.set_on_escape(move |window, cx| {
+                    let _ = esc_weak.update(cx, |this, cx| {
+                        if this.state.gitforge.inline_composer.is_some() {
+                            this.state.gitforge.close_inline_composer();
+                            this.gf_inline_comment_input.update(cx, |input, cx| {
+                                input.restore_text(String::new(), cx);
+                            });
+                            window.focus(&this.focus_handle);
+                            cx.notify();
+                        } else {
+                            this.handle_wf_escape_or_close_modal(window, cx);
+                        }
+                    });
+                });
+                input
+            })
+        };
+        let gf_thread_reply_input = {
+            let esc_weak = cx.entity().downgrade();
+            cx.new(|cx| {
+                let mut input = ComposerView::new(
+                    "Write a reply to this review thread (Shift+Enter for newline)...",
+                    |_, _, _| {},
+                    cx,
+                );
+                input.set_single_line(false);
+                input.set_allow_empty_submit(true);
+                input.set_clear_on_submit(false);
+                input.set_on_escape(move |window, cx| {
+                    let _ = esc_weak.update(cx, |this, cx| {
+                        if this.state.gitforge.replying_thread_id.is_some() {
+                            this.state.gitforge.close_thread_reply();
+                            this.gf_thread_reply_input.update(cx, |input, cx| {
+                                input.restore_text(String::new(), cx);
+                            });
+                            window.focus(&this.focus_handle);
+                            cx.notify();
+                        } else {
+                            this.handle_wf_escape_or_close_modal(window, cx);
+                        }
+                    });
+                });
+                input
+            })
+        };
+        let gf_review_summary_input = make_wf_modal_input(
+            "Overall review summary (optional when approving or including inline comments)...",
+            false,
+            cx,
+        );
+        let gf_agent_review_instructions_input = make_wf_modal_input(
+            "Extra review instructions (required for Custom focus)...",
+            false,
+            cx,
+        );
         let gf_merge_message_input = {
             let submit_weak = cx.entity().downgrade();
             let esc_weak = cx.entity().downgrade();
@@ -3290,6 +3360,54 @@ impl AgentDeskView {
                     && form.body_draft != text
                 {
                     form.body_draft = text;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&gf_inline_comment_input, |this, input, cx| {
+                if this.state.chat_view_mode != ChatViewMode::PullRequests {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if let Some(composer) = this.state.gitforge.inline_composer.as_mut()
+                    && composer.body_draft != text
+                {
+                    composer.body_draft = text;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&gf_thread_reply_input, |this, input, cx| {
+                if this.state.chat_view_mode != ChatViewMode::PullRequests
+                    || this.state.gitforge.replying_thread_id.is_none()
+                {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.gitforge.thread_reply_draft != text {
+                    this.state.gitforge.thread_reply_draft = text;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&gf_review_summary_input, |this, input, cx| {
+                if this.state.active_modal != ActiveModal::GitForgeSubmitReview {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if let Some(modal) = this.state.gitforge.submit_review_modal.as_mut()
+                    && modal.overall_body_draft != text
+                {
+                    modal.set_overall_body(text);
+                    cx.notify();
+                }
+            }),
+            cx.observe(&gf_agent_review_instructions_input, |this, input, cx| {
+                if this.state.active_modal != ActiveModal::GitForgeAgentReview {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if let Some(modal) = this.state.gitforge.agent_review_modal.as_mut()
+                    && modal.extra_instructions != text
+                {
+                    modal.set_extra_instructions(text);
                     cx.notify();
                 }
             }),
@@ -3985,6 +4103,10 @@ impl AgentDeskView {
             gf_create_pr_title_input,
             gf_create_pr_target_input,
             gf_create_pr_body_input,
+            gf_inline_comment_input,
+            gf_thread_reply_input,
+            gf_review_summary_input,
+            gf_agent_review_instructions_input,
             git_commit_msg_input,
             git_branch_input,
             git_stash_msg_input,
@@ -4558,6 +4680,9 @@ impl AgentDeskView {
                 self.sync_gitforge_snapshot(cx);
                 if self.state.chat_view_mode == ChatViewMode::PullRequests {
                     self.load_gitforge_prs(false, cx);
+                    if let Some((repo_id, number)) = self.state.gitforge.selected_pr.clone() {
+                        self.load_gitforge_review_draft(repo_id, number, true, cx);
+                    }
                 }
             }
             ServerUiEvent::ExtensionsUpdated { skills_changed } => {
@@ -5235,6 +5360,12 @@ impl AgentDeskView {
             self.gf_create_pr_title_input.read(cx).focus_handle(),
             self.gf_create_pr_target_input.read(cx).focus_handle(),
             self.gf_create_pr_body_input.read(cx).focus_handle(),
+            self.gf_inline_comment_input.read(cx).focus_handle(),
+            self.gf_thread_reply_input.read(cx).focus_handle(),
+            self.gf_review_summary_input.read(cx).focus_handle(),
+            self.gf_agent_review_instructions_input
+                .read(cx)
+                .focus_handle(),
             self.git_commit_msg_input.read(cx).focus_handle(),
             self.git_branch_input.read(cx).focus_handle(),
             self.git_stash_msg_input.read(cx).focus_handle(),
@@ -20449,7 +20580,14 @@ impl AgentDeskView {
                 "gitforge-cherry-pick-backdrop",
                 self.render_gitforge_cherry_pick_modal(cx),
             ),
-            ActiveModal::GitForgeAgentReview | ActiveModal::GitForgeSubmitReview => return None,
+            ActiveModal::GitForgeAgentReview => (
+                "gitforge-agent-review-backdrop",
+                self.render_gitforge_agent_review_modal(cx),
+            ),
+            ActiveModal::GitForgeSubmitReview => (
+                "gitforge-submit-review-backdrop",
+                self.render_gitforge_submit_review_modal(cx),
+            ),
             ActiveModal::GitDiscardConfirm => (
                 "git-discard-confirm-backdrop",
                 self.render_git_discard_confirm_modal(cx),
@@ -23219,6 +23357,10 @@ impl AgentDeskView {
             &self.gf_create_pr_title_input,
             &self.gf_create_pr_target_input,
             &self.gf_create_pr_body_input,
+            &self.gf_inline_comment_input,
+            &self.gf_thread_reply_input,
+            &self.gf_review_summary_input,
+            &self.gf_agent_review_instructions_input,
             &self.git_commit_msg_input,
             &self.git_branch_input,
             &self.git_stash_msg_input,

@@ -1,30 +1,288 @@
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use agent_desk_core::coding_agents::is_integrated_coding_agent;
 use agent_desk_core::gitdiff::DiffLineType;
 use agent_desk_core::gitforge::models::PRCreateInput;
 use agent_desk_core::gitforge::{
-    CreateRemoteRepoInput, GitAccountPublic, GitProvider, PRCherryPickInput, PRMergeInput,
-    PRReviewInput, PullRequestDetail, PullRequestSummary, redact_token,
+    CreateRemoteRepoInput, GitAccountPublic, GitProvider, PRAgentReviewContextMode,
+    PRAgentReviewRun, PRAgentReviewStatus, PRCherryPickInput, PRMergeInput, PRReviewDraft,
+    PRReviewInput, PRReviewSubmitResult, PRReviewVerdict, PullRequestDetail, PullRequestSummary,
+    prepare_review_submission_payload, redact_token,
 };
-use agent_desk_core::models::SessionWorktreeInfo;
+use agent_desk_core::models::{AgentType, SessionWorktreeInfo};
+use agent_desk_core::review_prompt::ReviewFocusPreset;
+use agent_desk_server::PRAgentReviewRequest;
 use gpui::{
-    Context, Div, FontWeight, MouseButton, MouseDownEvent, SharedString, Stateful, Window, div,
-    prelude::*, px, rgb,
+    Context, Div, FontWeight, MouseButton, MouseDownEvent, Rgba, SharedString, Stateful, Window,
+    div, prelude::*, px, rgb,
 };
 
 use crate::gitforge_state::{
     GitForgeAccountsTab, GitForgeDetailTab, GitForgePrStateFilter, GitForgeReviewMode,
-    author_initial, can_quick_merge_pr, normalize_pr_body_markdown, parse_cli_token_args,
-    pr_number_prefix, short_repo_name,
+    GitForgeUiState, author_initial, can_quick_merge_pr, normalize_pr_body_markdown,
+    parse_cli_token_args, pr_number_prefix, short_repo_name,
 };
 use crate::icons::{IconName, icon};
 use crate::markdown::{MarkdownRenderCtx, render_markdown_with_ctx};
 use crate::shell_layout::ResizeColumn;
-use crate::state::{ActiveModal, ChatViewMode, format_relative_time};
+use crate::state::{ActiveModal, ChatViewMode, WorkspaceState, format_relative_time};
 use crate::theme::ContentSurfaces;
 use crate::ui_kit;
 use crate::view::{AgentDeskView, rgb_alpha};
+
+const PR_REVIEW_FOCUS_PRESETS: [ReviewFocusPreset; 4] = [
+    ReviewFocusPreset::BugsAndSecurity,
+    ReviewFocusPreset::MaintainabilityAndStyle,
+    ReviewFocusPreset::TestsAndEdgeCases,
+    ReviewFocusPreset::Custom,
+];
+
+fn tinted(color: Rgba, alpha: f32) -> Rgba {
+    Rgba { a: alpha, ..color }
+}
+
+fn short_commit_sha(sha: &str) -> String {
+    sha.trim().chars().take(7).collect()
+}
+
+fn should_reload_detail_after_draft_refresh(
+    prev: Option<&PRReviewDraft>,
+    next: Option<&PRReviewDraft>,
+) -> bool {
+    let Some(next_run) = next.and_then(|d| d.agent_run.as_ref()) else {
+        return false;
+    };
+    if next_run.status != PRAgentReviewStatus::Completed {
+        return false;
+    }
+    if let Some(prev_run) = prev.and_then(|d| d.agent_run.as_ref())
+        && prev_run.status == PRAgentReviewStatus::Completed
+    {
+        if !prev_run.run_id.trim().is_empty() && !next_run.run_id.trim().is_empty() {
+            return prev_run.run_id != next_run.run_id;
+        }
+        return prev_run.finished_at != next_run.finished_at;
+    }
+    true
+}
+
+fn format_review_draft_chip(
+    total: usize,
+    included: usize,
+    human_count: usize,
+    agent_count: usize,
+) -> String {
+    if total > 0 && included < total {
+        format!("Draft: {total} ({included} included) · Human {human_count} · Agent {agent_count}")
+    } else {
+        format!("Draft: {total} · Human {human_count} · Agent {agent_count}")
+    }
+}
+
+struct AgentReviewStatusView {
+    label: String,
+    color_hex: u32,
+    context_badge: &'static str,
+    can_cancel: bool,
+    session_id: Option<String>,
+    error_text: Option<String>,
+}
+
+fn build_agent_review_status_view(run: &PRAgentReviewRun) -> AgentReviewStatusView {
+    let agent_name = run.agent_type.display_name();
+    let (label, color_hex, can_cancel) = match run.status {
+        PRAgentReviewStatus::Running => (format!("{agent_name} reviewing..."), 0xf59e0b, true),
+        PRAgentReviewStatus::Completed => {
+            (format!("{agent_name} review complete"), 0x22c55e, false)
+        }
+        PRAgentReviewStatus::Failed => (format!("{agent_name} review failed"), 0xef4444, false),
+        PRAgentReviewStatus::Cancelled => {
+            (format!("{agent_name} review cancelled"), 0x71717a, false)
+        }
+    };
+    let context_badge = run.context_mode.as_str();
+    let session_id = {
+        let trimmed = run.session_id.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+    let error_text = (run.status == PRAgentReviewStatus::Failed && !run.error.trim().is_empty())
+        .then(|| run.error.trim().to_string());
+    AgentReviewStatusView {
+        label,
+        color_hex,
+        context_badge,
+        can_cancel,
+        session_id,
+        error_text,
+    }
+}
+
+fn resolve_pr_agent_review_defaults(state: &WorkspaceState) -> (Option<String>, Option<String>) {
+    let default_agent = if state.is_agent_enabled(&state.coding_agent_settings.default_agent) {
+        Some(state.coding_agent_settings.default_agent.clone())
+    } else {
+        state.enabled_agents().into_iter().next()
+    };
+    let Some(agent) = default_agent else {
+        return (None, None);
+    };
+    let default_model = state.default_model_id_for_agent(&agent);
+    (Some(agent.as_str().to_string()), default_model)
+}
+
+fn validate_and_build_pr_agent_review_request(
+    state: &WorkspaceState,
+) -> Result<PRAgentReviewRequest, String> {
+    state
+        .gitforge
+        .can_submit_agent_review()
+        .map_err(str::to_string)?;
+    let modal = state
+        .gitforge
+        .agent_review_modal
+        .as_ref()
+        .ok_or_else(|| "No agent review modal is open".to_string())?;
+    let agent_raw = modal.agent.as_deref().unwrap_or("");
+    let Some(agent_type) = AgentType::from_non_empty_str(agent_raw) else {
+        return Err("Select a valid coding agent.".to_string());
+    };
+    if !is_integrated_coding_agent(&agent_type) {
+        return Err("Select a valid coding agent.".to_string());
+    }
+    if !state.is_agent_enabled(&agent_type) {
+        return Err(format!(
+            "{} is disabled in Settings.",
+            agent_type.display_name()
+        ));
+    }
+    let resolved_model = match modal
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(_model_id) if matches!(agent_type, AgentType::Other(_)) => None,
+        Some(model_id) => {
+            let models = state.models_for_agent(&agent_type);
+            if !models.is_empty()
+                && !models.iter().any(|m| m.id == model_id)
+                && state.default_model_id_for_agent(&agent_type).as_deref() != Some(model_id)
+            {
+                return Err(format!(
+                    "Model '{model_id}' is not available for {}.",
+                    agent_type.display_name()
+                ));
+            }
+            Some(model_id.to_string())
+        }
+        None => None,
+    };
+    let trimmed_extra = modal.extra_instructions.trim();
+    let extra_instructions = (!trimmed_extra.is_empty()).then(|| trimmed_extra.to_string());
+    Ok(PRAgentReviewRequest {
+        agent_type: Some(agent_type.as_str().to_string()),
+        model: resolved_model,
+        focus_preset: modal.focus_preset,
+        extra_instructions,
+    })
+}
+
+fn build_gitforge_review_submission_input(
+    gf: &GitForgeUiState,
+) -> Result<PRReviewInput, &'static str> {
+    gf.can_submit_review()?;
+    let modal = gf
+        .submit_review_modal
+        .as_ref()
+        .ok_or("No submit review modal is open")?;
+    let detail_head_sha = gf
+        .detail
+        .as_ref()
+        .map(|d| d.summary.head_sha.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(draft) = gf.review_draft.as_ref() {
+        let mut prepared = prepare_review_submission_payload(
+            draft,
+            Some(modal.verdict),
+            Some(&modal.overall_body_draft),
+        );
+        prepared.input.clear_draft = true;
+        if detail_head_sha.is_some() {
+            prepared.input.commit_sha = detail_head_sha;
+        }
+        Ok(prepared.input)
+    } else {
+        Ok(PRReviewInput {
+            action: modal.verdict.as_str().to_string(),
+            body: modal.overall_body_draft.trim().to_string(),
+            commit_sha: detail_head_sha,
+            comments: Vec::new(),
+            clear_draft: true,
+        })
+    }
+}
+
+fn format_review_submit_outcome(
+    verdict: PRReviewVerdict,
+    provider: GitProvider,
+    number: i64,
+    result: &PRReviewSubmitResult,
+) -> (Option<String>, Option<String>) {
+    let verdict_label = match verdict {
+        PRReviewVerdict::Approve => "Approved",
+        PRReviewVerdict::RequestChanges => "Requested changes",
+        PRReviewVerdict::Comment => "Submitted review",
+    };
+    let prefix = pr_number_prefix(provider);
+    let has_partial_or_warning =
+        !result.ok || !result.failed_comment_ids.is_empty() || !result.warning.trim().is_empty();
+    if has_partial_or_warning {
+        let warning_msg = if !result.warning.trim().is_empty() {
+            result.warning.trim().to_string()
+        } else {
+            let count = result.failed_comment_ids.len();
+            format!(
+                "{count} inline comment{} failed to submit and {} kept in your draft.",
+                if count == 1 { "" } else { "s" },
+                if count == 1 { "was" } else { "were" }
+            )
+        };
+        let notice = (result.ok || !result.submitted_comment_ids.is_empty()).then(|| {
+            format!(
+                "{verdict_label} on {prefix}{number} with warnings ({} posted, {} failed).",
+                result.submitted_comment_ids.len(),
+                result.failed_comment_ids.len()
+            )
+        });
+        (notice, Some(warning_msg))
+    } else {
+        let mut details = Vec::new();
+        if !result.submitted_comment_ids.is_empty() {
+            let count = result.submitted_comment_ids.len();
+            details.push(format!(
+                "{count} inline comment{}",
+                if count == 1 { "" } else { "s" }
+            ));
+        }
+        if result.folded_out_of_diff_count > 0 {
+            details.push(format!(
+                "{} folded into summary",
+                result.folded_out_of_diff_count
+            ));
+        }
+        let notice = if details.is_empty() {
+            format!("{verdict_label} on {prefix}{number}.")
+        } else {
+            format!(
+                "{verdict_label} on {prefix}{number} ({}).",
+                details.join(", ")
+            )
+        };
+        (Some(notice), None)
+    }
+}
 
 fn current_epoch_ms() -> i64 {
     SystemTime::now()
@@ -341,12 +599,27 @@ impl AgentDeskView {
         number: i64,
         cx: &mut Context<Self>,
     ) {
+        let changing_pr =
+            self.state.gitforge.selected_pr.as_ref() != Some(&(repo_id.clone(), number));
         self.state.gitforge.selected_pr = Some((repo_id.clone(), number));
+        if changing_pr {
+            self.state.gitforge.detail = None;
+            self.state.gitforge.clear_pr_review_state();
+        } else {
+            self.state.gitforge.close_inline_composer();
+            self.state.gitforge.close_thread_reply();
+        }
         self.state.gitforge.detail_tab = GitForgeDetailTab::Overview;
         self.state.gitforge.expanded_file = None;
         self.state.gitforge.file_diffs.clear();
         self.state.gitforge.comment_draft.clear();
         self.gf_comment_input.update(cx, |input, cx| {
+            input.restore_text(String::new(), cx);
+        });
+        self.gf_inline_comment_input.update(cx, |input, cx| {
+            input.restore_text(String::new(), cx);
+        });
+        self.gf_thread_reply_input.update(cx, |input, cx| {
             input.restore_text(String::new(), cx);
         });
         self.load_gitforge_pr_detail(repo_id, number, cx);
@@ -361,10 +634,12 @@ impl AgentDeskView {
         let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
             return;
         };
+        self.load_gitforge_review_draft(repo_id.clone(), number, false, cx);
         self.state.gitforge.detail_loading = true;
         self.state.gitforge.detail_error = None;
         cx.notify();
 
+        let repo_id_check = repo_id.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -372,6 +647,9 @@ impl AgentDeskView {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
+                if view.state.gitforge.selected_pr.as_ref() != Some(&(repo_id_check, number)) {
+                    return;
+                }
                 view.state.gitforge.detail_loading = false;
                 match res {
                     Ok(detail) => {
@@ -379,6 +657,390 @@ impl AgentDeskView {
                     }
                     Err(err) => {
                         view.state.gitforge.detail_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn load_gitforge_review_draft(
+        &mut self,
+        repo_id: String,
+        number: i64,
+        reload_detail_on_agent_complete: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
+            return;
+        };
+        self.state.gitforge.draft_loading = true;
+        let repo_id_bg = repo_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { mgr.get_review_draft(&repo_id_bg, number) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if view.state.gitforge.selected_pr.as_ref() != Some(&(repo_id.clone(), number)) {
+                    return;
+                }
+                view.state.gitforge.draft_loading = false;
+                match res {
+                    Ok(next_draft) => {
+                        let should_reload_detail = reload_detail_on_agent_complete
+                            && should_reload_detail_after_draft_refresh(
+                                view.state.gitforge.review_draft.as_ref(),
+                                next_draft.as_ref(),
+                            );
+                        view.state.gitforge.review_draft = next_draft;
+                        if should_reload_detail {
+                            view.load_gitforge_pr_detail(repo_id, number, cx);
+                        }
+                    }
+                    Err(err) => {
+                        if !reload_detail_on_agent_complete
+                            && view.state.gitforge.detail_error.is_none()
+                        {
+                            view.state.gitforge.detail_error = Some(err.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn revalidate_gitforge_review_draft(&mut self, cx: &mut Context<Self>) {
+        let Some((repo_id, number)) = self.state.gitforge.selected_pr.clone() else {
+            return;
+        };
+        if self.state.gitforge.draft_saving {
+            return;
+        }
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
+            self.state.gitforge.detail_error = Some("Embedded server is not ready.".to_string());
+            cx.notify();
+            return;
+        };
+        self.state.gitforge.draft_saving = true;
+        self.state.gitforge.detail_error = None;
+        cx.notify();
+
+        let repo_id_bg = repo_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { mgr.revalidate_review_draft(&repo_id_bg, number) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if view.state.gitforge.selected_pr.as_ref() != Some(&(repo_id.clone(), number)) {
+                    return;
+                }
+                view.state.gitforge.draft_saving = false;
+                match res {
+                    Ok(opt_draft) => {
+                        view.state.gitforge.review_draft = opt_draft;
+                        let (_, _, _, _, out_of_diff_included) = view.state.gitforge.draft_counts();
+                        view.state.gitforge.notice = Some(if out_of_diff_included > 0 {
+                            format!(
+                                "Re-validated review draft against new diff ({out_of_diff_included} included comment{} outside diff will be folded into summary).",
+                                if out_of_diff_included == 1 { "" } else { "s" }
+                            )
+                        } else {
+                            "Re-validated review draft against new diff.".to_string()
+                        });
+                        view.state.gitforge.file_diffs.clear();
+                        view.load_gitforge_pr_detail(repo_id, number, cx);
+                    }
+                    Err(err) => {
+                        view.state.gitforge.detail_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_gitforge_agent_review_session(
+        &mut self,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sid = session_id.trim().to_string();
+        if sid.is_empty() {
+            return;
+        }
+        let sid_for_select = sid.clone();
+        self.update_selection_and_notify(cx, move |state| {
+            state.select_session_from_spotlight(&sid_for_select);
+            state.set_chat_view_mode(ChatViewMode::Chat);
+        });
+        if !self.state.snapshot.sessions.iter().any(|s| s.id == sid)
+            && !self.state.synthetic_sessions.contains_key(&sid)
+        {
+            self.trigger_background_reload(false, cx);
+        }
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_gitforge_agent_review(&mut self, cx: &mut Context<Self>) {
+        let Some((repo_id, number)) = self.state.gitforge.selected_pr.clone() else {
+            return;
+        };
+        if self.state.gitforge.action_busy {
+            return;
+        }
+        let Some(server) = self.server_handle.clone() else {
+            self.state.gitforge.detail_error = Some("Embedded server is not ready.".to_string());
+            cx.notify();
+            return;
+        };
+        self.state.gitforge.action_busy = true;
+        self.state.gitforge.detail_error = None;
+        cx.notify();
+
+        let repo_id_bg = repo_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { server.cancel_pr_agent_review(&repo_id_bg, number) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.state.gitforge.action_busy = false;
+                if view.state.gitforge.selected_pr.as_ref() != Some(&(repo_id, number)) {
+                    cx.notify();
+                    return;
+                }
+                match res {
+                    Ok(draft) => {
+                        view.state.gitforge.review_draft = Some(draft);
+                        view.state.gitforge.notice =
+                            Some("Cancelled agent code review.".to_string());
+                    }
+                    Err(err) => {
+                        view.state.gitforge.detail_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_gitforge_agent_review_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.gitforge.selected_pr.is_none() {
+            return;
+        }
+        self.capture_previous_focus(window, cx);
+        let (default_agent, default_model) = resolve_pr_agent_review_defaults(&self.state);
+        self.state
+            .gitforge
+            .open_agent_review_modal(default_agent, default_model);
+        self.gf_agent_review_instructions_input
+            .update(cx, |input, cx| {
+                input.restore_text(String::new(), cx);
+            });
+        self.state.open_modal(ActiveModal::GitForgeAgentReview);
+        let focus_handle = self
+            .gf_agent_review_instructions_input
+            .read(cx)
+            .focus_handle()
+            .clone();
+        window.focus(&focus_handle);
+        cx.notify();
+    }
+
+    pub(crate) fn submit_gitforge_agent_review(&mut self, cx: &mut Context<Self>) {
+        let extra_text = self
+            .gf_agent_review_instructions_input
+            .read(cx)
+            .content()
+            .to_string();
+        if let Some(modal) = self.state.gitforge.agent_review_modal.as_mut() {
+            modal.set_extra_instructions(extra_text);
+        } else {
+            return;
+        }
+        let req = match validate_and_build_pr_agent_review_request(&self.state) {
+            Ok(req) => req,
+            Err(msg) => {
+                if let Some(modal) = self.state.gitforge.agent_review_modal.as_mut() {
+                    modal.error = Some(msg);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let Some((repo_id, number)) = self.state.gitforge.selected_pr.clone() else {
+            return;
+        };
+        let Some(server) = self.server_handle.clone() else {
+            if let Some(modal) = self.state.gitforge.agent_review_modal.as_mut() {
+                modal.error = Some("Embedded server is not ready.".to_string());
+            }
+            cx.notify();
+            return;
+        };
+        if let Some(modal) = self.state.gitforge.agent_review_modal.as_mut() {
+            modal.busy = true;
+            modal.error = None;
+        }
+        cx.notify();
+
+        let repo_id_bg = repo_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { server.start_pr_agent_review(&repo_id_bg, number, req) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(draft) => {
+                        if view.state.gitforge.selected_pr.as_ref() == Some(&(repo_id, number)) {
+                            view.state.gitforge.review_draft = Some(draft);
+                        }
+                        view.state.gitforge.close_agent_review_modal();
+                        if view.state.active_modal == ActiveModal::GitForgeAgentReview {
+                            view.close_active_modal_without_focus(cx);
+                        }
+                        view.state.gitforge.notice =
+                            Some("Started read-only agent code review.".to_string());
+                    }
+                    Err(err) => {
+                        if let Some(modal) = view.state.gitforge.agent_review_modal.as_mut() {
+                            modal.busy = false;
+                            modal.error = Some(err.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_gitforge_submit_review_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.gitforge.selected_pr.is_none() {
+            return;
+        }
+        self.capture_previous_focus(window, cx);
+        self.state.gitforge.open_submit_review_modal();
+        let initial_body = self
+            .state
+            .gitforge
+            .submit_review_modal
+            .as_ref()
+            .map(|m| m.overall_body_draft.clone())
+            .unwrap_or_default();
+        self.gf_review_summary_input.update(cx, |input, cx| {
+            input.restore_text(initial_body, cx);
+        });
+        self.state.open_modal(ActiveModal::GitForgeSubmitReview);
+        let focus_handle = self.gf_review_summary_input.read(cx).focus_handle().clone();
+        window.focus(&focus_handle);
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_gitforge_submit_review(&mut self, cx: &mut Context<Self>) {
+        let summary_text = self.gf_review_summary_input.read(cx).content().to_string();
+        if let Some(modal) = self.state.gitforge.submit_review_modal.as_mut() {
+            modal.set_overall_body(summary_text);
+        } else {
+            return;
+        }
+        let input = match build_gitforge_review_submission_input(&self.state.gitforge) {
+            Ok(input) => input,
+            Err(msg) => {
+                if let Some(modal) = self.state.gitforge.submit_review_modal.as_mut() {
+                    modal.error = Some(msg.to_string());
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let Some((repo_id, number)) = self.state.gitforge.selected_pr.clone() else {
+            return;
+        };
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
+            if let Some(modal) = self.state.gitforge.submit_review_modal.as_mut() {
+                modal.error = Some("Embedded server is not ready.".to_string());
+            }
+            cx.notify();
+            return;
+        };
+        let verdict = self
+            .state
+            .gitforge
+            .submit_review_modal
+            .as_ref()
+            .map(|m| m.verdict)
+            .unwrap_or_default();
+        let provider = self
+            .state
+            .gitforge
+            .detail
+            .as_ref()
+            .map(|d| d.summary.provider)
+            .unwrap_or(GitProvider::Github);
+        if let Some(modal) = self.state.gitforge.submit_review_modal.as_mut() {
+            modal.busy = true;
+            modal.error = None;
+        }
+        cx.notify();
+
+        let repo_id_bg = repo_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { mgr.review_pr(&repo_id_bg, number, &input) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(result) => {
+                        view.state.gitforge.close_submit_review_modal();
+                        if view.state.active_modal == ActiveModal::GitForgeSubmitReview {
+                            view.close_active_modal_without_focus(cx);
+                        }
+                        let (notice, warning) =
+                            format_review_submit_outcome(verdict, provider, number, &result);
+                        view.state.gitforge.notice = notice;
+                        view.state.gitforge.review_warning = warning;
+                        if verdict == PRReviewVerdict::Approve && result.ok {
+                            view.state
+                                .gitforge
+                                .approved_local
+                                .insert((repo_id.clone(), number));
+                        }
+                        if view.state.gitforge.selected_pr.as_ref()
+                            == Some(&(repo_id.clone(), number))
+                        {
+                            view.load_gitforge_pr_detail(repo_id, number, cx);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(modal) = view.state.gitforge.submit_review_modal.as_mut() {
+                            modal.busy = false;
+                            modal.error = Some(err.to_string());
+                        }
                     }
                 }
                 cx.notify();
@@ -462,7 +1124,7 @@ impl AgentDeskView {
             let _ = this.update(cx, |view, cx| {
                 view.state.gitforge.action_busy = false;
                 match res {
-                    Ok(()) => {
+                    Ok(_) => {
                         view.state
                             .gitforge
                             .approved_local
@@ -509,15 +1171,17 @@ impl AgentDeskView {
                 .spawn(async move {
                     match mode {
                         GitForgeReviewMode::Comment => mgr.comment_pr(&rid, number, &body),
-                        GitForgeReviewMode::RequestChanges => mgr.review_pr(
-                            &rid,
-                            number,
-                            &PRReviewInput {
-                                action: "request_changes".to_string(),
-                                body,
-                                ..Default::default()
-                            },
-                        ),
+                        GitForgeReviewMode::RequestChanges => mgr
+                            .review_pr(
+                                &rid,
+                                number,
+                                &PRReviewInput {
+                                    action: "request_changes".to_string(),
+                                    body,
+                                    ..Default::default()
+                                },
+                            )
+                            .map(|_| ()),
                     }
                 })
                 .await;
@@ -2084,6 +2748,58 @@ impl AgentDeskView {
             );
         }
 
+        if let Some(warning) = &gf.review_warning {
+            pane = pane.child(
+                div()
+                    .mx(px(24.0))
+                    .mt(px(12.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(crate::theme::status_tint_for_hex(0xf59e0b, 0.14, p))
+                    .border_1()
+                    .border_color(crate::theme::status_tint_for_hex(0xf59e0b, 0.45, p))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w(px(0.0))
+                            .child(icon(
+                                IconName::AlertTriangle,
+                                crate::theme::status_ink_for_hex(0xfbbf24, p),
+                                px(14.0),
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(12.0))
+                                    .text_color(crate::theme::status_ink_for_hex(0xfde68a, p))
+                                    .child(warning.clone()),
+                            ),
+                    )
+                    .child(
+                        ui_kit::icon_button(
+                            "gf-review-warning-dismiss",
+                            IconName::X,
+                            px(22.0),
+                            px(12.0),
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _e, _w, cx| {
+                            this.state.gitforge.review_warning = None;
+                            cx.notify();
+                        })),
+                    ),
+            );
+        }
+
         if let Some(err) = &gf.detail_error {
             pane = pane.child(
                 div()
@@ -2138,7 +2854,7 @@ impl AgentDeskView {
             );
         };
 
-        // Flat, unified header + underline tab bar (no floating card borders).
+        // Flat, unified header + review toolbar + underline tab bar.
         let header_and_tabs = div()
             .px(px(28.0))
             .pt(px(20.0))
@@ -2148,6 +2864,10 @@ impl AgentDeskView {
             .flex_col()
             .gap(px(14.0))
             .child(self.render_gitforge_detail_header(detail, cx))
+            .child(self.render_gitforge_review_toolbar(detail, cx))
+            .when(gf.is_draft_stale(), |el| {
+                el.child(self.render_gitforge_stale_draft_banner(detail, cx))
+            })
             .child(
                 div()
                     .flex()
@@ -2207,6 +2927,385 @@ impl AgentDeskView {
         }
 
         pane.child(content)
+    }
+
+    fn render_gitforge_review_toolbar(
+        &self,
+        _detail: &PullRequestDetail,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let gf = &self.state.gitforge;
+        let (total, included, human_count, agent_count, _) = gf.draft_counts();
+        let agent_running = gf.is_agent_review_running();
+        let chip_label = format_review_draft_chip(total, included, human_count, agent_count);
+
+        let mut left_group = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .min_w(px(0.0))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(3.5))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(if total > 0 {
+                        tinted(p.accent_primary, 0.45)
+                    } else {
+                        p.border_hairline
+                    })
+                    .bg(if total > 0 {
+                        tinted(p.accent_primary, 0.14)
+                    } else {
+                        p.bg_card
+                    })
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if total > 0 {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .child(chip_label),
+            );
+
+        if gf.draft_saving {
+            left_group = left_group.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .child("Saving..."),
+            );
+        }
+
+        let mut ask_btn = div()
+            .id("gf-ask-agent-review-btn")
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if agent_running {
+                p.border_hairline
+            } else {
+                p.border_strong
+            })
+            .bg(if agent_running {
+                p.bg_card
+            } else {
+                p.bg_session_detail
+            })
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if agent_running {
+                p.text_muted
+            } else {
+                p.text_primary
+            })
+            .child(icon(
+                IconName::Bot,
+                if agent_running {
+                    p.text_muted
+                } else {
+                    p.accent_primary
+                },
+                px(13.0),
+            ))
+            .child("Ask Agent to Review");
+        if !agent_running {
+            ask_btn = ask_btn
+                .cursor_pointer()
+                .hover(|s| s.bg(p.bg_hover))
+                .on_click(cx.listener(|this, _e, window, cx| {
+                    this.open_gitforge_agent_review_modal(window, cx);
+                }));
+        }
+
+        let finish_btn = div()
+            .id("gf-finish-review-btn")
+            .px(px(11.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if included > 0 {
+                p.btn_primary_bg
+            } else {
+                p.border_strong
+            })
+            .bg(if included > 0 {
+                p.btn_primary_bg
+            } else {
+                p.bg_raised
+            })
+            .hover(|s| {
+                if included > 0 {
+                    s.bg(p.btn_primary_hover)
+                } else {
+                    s.bg(p.bg_hover)
+                }
+            })
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if included > 0 {
+                p.btn_primary_ink
+            } else {
+                p.text_primary
+            })
+            .child(icon(
+                IconName::CheckCircle,
+                if included > 0 {
+                    p.btn_primary_ink
+                } else {
+                    p.text_secondary
+                },
+                px(13.0),
+            ))
+            .child(format!("Finish Review ({included})"))
+            .on_click(cx.listener(|this, _e, window, cx| {
+                this.open_gitforge_submit_review_modal(window, cx);
+            }));
+
+        let top_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(left_group)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(ask_btn)
+                    .child(finish_btn),
+            );
+
+        let mut card = div()
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_raised)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(top_row);
+
+        if let Some(run) = gf.review_draft.as_ref().and_then(|d| d.agent_run.as_ref()) {
+            let status = build_agent_review_status_view(run);
+            let is_worktree = run.context_mode == PRAgentReviewContextMode::Worktree;
+            let mut status_left = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(7.0))
+                .min_w(px(0.0))
+                .child(
+                    div()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(rgb(status.color_hex)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_primary)
+                        .child(status.label),
+                )
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(if is_worktree {
+                            p.status_positive_border
+                        } else {
+                            crate::theme::status_tint_for_hex(0xf59e0b, 0.45, p)
+                        })
+                        .bg(if is_worktree {
+                            p.status_positive_surface
+                        } else {
+                            crate::theme::status_tint_for_hex(0xf59e0b, 0.12, p)
+                        })
+                        .font_family("Menlo")
+                        .text_size(px(10.5))
+                        .text_color(if is_worktree {
+                            p.status_positive_ink
+                        } else {
+                            crate::theme::status_ink_for_hex(0xfbbf24, p)
+                        })
+                        .child(status.context_badge),
+                );
+            if let Some(err_text) = status.error_text {
+                status_left = status_left.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(p.status_negative_ink)
+                        .child(err_text),
+                );
+            }
+
+            let mut status_right = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+            if let Some(sid) = status.session_id {
+                status_right = status_right.child(
+                    div()
+                        .id("gf-agent-review-open-session-btn")
+                        .px(px(8.0))
+                        .py(px(3.5))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_card)
+                        .hover(|s| s.bg(p.bg_hover))
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_secondary)
+                        .child("Open Session")
+                        .on_click(cx.listener(move |this, _e, window, cx| {
+                            this.open_gitforge_agent_review_session(sid.clone(), window, cx);
+                        })),
+                );
+            }
+            if status.can_cancel {
+                let busy = gf.action_busy;
+                let mut cancel_btn = div()
+                    .id("gf-agent-review-cancel-btn")
+                    .px(px(8.0))
+                    .py(px(3.5))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(p.status_negative_border)
+                    .bg(p.status_negative_surface)
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if busy {
+                        p.text_muted
+                    } else {
+                        p.status_negative_ink
+                    })
+                    .child("Cancel");
+                if !busy {
+                    cancel_btn = cancel_btn
+                        .cursor_pointer()
+                        .hover(|s| s.bg(tinted(p.status_negative, 0.24)))
+                        .on_click(cx.listener(|this, _e, _w, cx| {
+                            this.cancel_gitforge_agent_review(cx);
+                        }));
+                }
+                status_right = status_right.child(cancel_btn);
+            }
+
+            card = card.child(
+                div()
+                    .pt(px(7.0))
+                    .border_t_1()
+                    .border_color(p.border_hairline)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(status_left)
+                    .child(status_right),
+            );
+        }
+
+        card
+    }
+
+    fn render_gitforge_stale_draft_banner(
+        &self,
+        detail: &PullRequestDetail,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let gf = &self.state.gitforge;
+        let draft_sha = gf
+            .review_draft
+            .as_ref()
+            .map(|d| short_commit_sha(&d.head_sha))
+            .unwrap_or_default();
+        let detail_sha = short_commit_sha(&detail.summary.head_sha);
+        let saving = gf.draft_saving;
+
+        let mut revalidate_btn = div()
+            .id("gf-revalidate-draft-btn")
+            .flex_shrink_0()
+            .px(px(10.0))
+            .py(px(4.5))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(crate::theme::status_tint_for_hex(0xf59e0b, 0.5, p))
+            .bg(crate::theme::status_tint_for_hex(0xf59e0b, 0.2, p))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(crate::theme::status_ink_for_hex(0xfde68a, p))
+            .child(if saving {
+                "Re-validating..."
+            } else {
+                "Re-validate against new diff"
+            });
+        if !saving {
+            revalidate_btn = revalidate_btn
+                .cursor_pointer()
+                .hover(|s| s.bg(crate::theme::status_tint_for_hex(0xf59e0b, 0.3, p)))
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.revalidate_gitforge_review_draft(cx);
+                }));
+        }
+
+        div()
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(crate::theme::status_tint_for_hex(0xf59e0b, 0.45, p))
+            .bg(crate::theme::status_tint_for_hex(0xf59e0b, 0.14, p))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .min_w(px(0.0))
+                    .child(icon(
+                        IconName::AlertTriangle,
+                        crate::theme::status_ink_for_hex(0xfbbf24, p),
+                        px(14.0),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.0))
+                            .text_color(crate::theme::status_ink_for_hex(0xfde68a, p))
+                            .child(format!(
+                                "Review draft was created on {draft_sha}, but PR head is now {detail_sha}. Re-validate comments against the new diff."
+                            )),
+                    ),
+            )
+            .child(revalidate_btn)
     }
 
     fn render_detail_tab_btn(
@@ -4640,5 +5739,1254 @@ impl AgentDeskView {
             .border_color(p.border_strong)
             .bg(p.bg_raised)
             .child(body)
+    }
+
+    pub(crate) fn render_gitforge_agent_review_modal(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let Some(modal) = self.state.gitforge.agent_review_modal.as_ref() else {
+            return div().id("gitforge-agent-review-empty");
+        };
+        let subtitle = self
+            .state
+            .gitforge
+            .detail
+            .as_ref()
+            .map(|d| {
+                let s = &d.summary;
+                format!(
+                    "{} {}{} · {}",
+                    short_repo_name(&s.repo_full_name),
+                    pr_number_prefix(s.provider),
+                    s.number,
+                    s.title
+                )
+            })
+            .or_else(|| {
+                self.state
+                    .gitforge
+                    .selected_pr
+                    .as_ref()
+                    .map(|(rid, num)| format!("{rid} #{num}"))
+            })
+            .unwrap_or_default();
+        let hover_bg = p.bg_hover;
+        let enabled_agents = self.state.enabled_agents();
+        let mut agent_chips = div().flex().flex_wrap().gap(px(6.0));
+        for agent in &enabled_agents {
+            let active = modal.agent.as_deref() == Some(agent.as_str());
+            let agent_id = agent.as_str().to_string();
+            let chip_id = SharedString::from(format!("gf-agent-review-agent-{}", agent.as_str()));
+            agent_chips = agent_chips.child(
+                div()
+                    .id(chip_id)
+                    .px(px(9.0))
+                    .py(px(4.5))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if active {
+                        p.accent_primary
+                    } else {
+                        p.border_hairline
+                    })
+                    .bg(if active {
+                        tinted(p.accent_primary, 0.16)
+                    } else {
+                        p.bg_card
+                    })
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if active {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .child(agent.display_name().to_string())
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        if let Some(m) = this.state.gitforge.agent_review_modal.as_mut() {
+                            m.set_agent(Some(agent_id.clone()));
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.text_muted)
+                    .child("Strictly read-only review using a local worktree when available, or diff_only mode otherwise."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child("Agent"),
+                    )
+                    .child(if enabled_agents.is_empty() {
+                        div()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(crate::theme::status_tint_for_hex(0xf59e0b, 0.45, p))
+                            .bg(crate::theme::status_tint_for_hex(0xf59e0b, 0.12, p))
+                            .text_size(px(12.0))
+                            .text_color(crate::theme::status_ink_for_hex(0xfde68a, p))
+                            .child("No coding agents are enabled in Settings.")
+                    } else {
+                        agent_chips
+                    }),
+            );
+
+        if let Some(selected_agent) = modal
+            .agent
+            .as_deref()
+            .and_then(AgentType::from_non_empty_str)
+            .filter(|a| !matches!(a, AgentType::Other(_)))
+        {
+            let models = self.state.models_for_agent(&selected_agent);
+            if !models.is_empty() {
+                let default_active = modal.model.is_none();
+                let mut model_chips = div().flex().flex_wrap().gap(px(6.0)).child(
+                    div()
+                        .id("gf-agent-review-model-default")
+                        .px(px(8.0))
+                        .py(px(3.5))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(if default_active {
+                            p.accent_primary
+                        } else {
+                            p.border_hairline
+                        })
+                        .bg(if default_active {
+                            tinted(p.accent_primary, 0.16)
+                        } else {
+                            p.bg_card
+                        })
+                        .hover(move |s| s.bg(hover_bg))
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(if default_active {
+                            p.text_primary
+                        } else {
+                            p.text_secondary
+                        })
+                        .child("Default")
+                        .on_click(cx.listener(|this, _e, _w, cx| {
+                            if let Some(m) = this.state.gitforge.agent_review_modal.as_mut() {
+                                m.set_model(None);
+                            }
+                            cx.notify();
+                        })),
+                );
+                for info in models {
+                    let active = modal.model.as_deref() == Some(info.id.as_str());
+                    let model_id = info.id.clone();
+                    let label = if info.name.trim().is_empty() {
+                        info.id.clone()
+                    } else {
+                        info.name.clone()
+                    };
+                    let chip_id = SharedString::from(format!("gf-agent-review-model-{}", info.id));
+                    model_chips = model_chips.child(
+                        div()
+                            .id(chip_id)
+                            .px(px(8.0))
+                            .py(px(3.5))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(if active {
+                                p.accent_primary
+                            } else {
+                                p.border_hairline
+                            })
+                            .bg(if active {
+                                tinted(p.accent_primary, 0.16)
+                            } else {
+                                p.bg_card
+                            })
+                            .hover(move |s| s.bg(hover_bg))
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(if active {
+                                p.text_primary
+                            } else {
+                                p.text_secondary
+                            })
+                            .child(label)
+                            .on_click(cx.listener(move |this, _e, _w, cx| {
+                                if let Some(m) = this.state.gitforge.agent_review_modal.as_mut() {
+                                    m.set_model(Some(model_id.clone()));
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_secondary)
+                                .child("Model"),
+                        )
+                        .child(
+                            div()
+                                .id("gf-agent-review-model-scroll")
+                                .max_h(px(140.0))
+                                .overflow_y_scroll()
+                                .overflow_x_hidden()
+                                .child(model_chips),
+                        ),
+                );
+            }
+        }
+
+        let mut preset_chips = div().flex().flex_wrap().gap(px(6.0));
+        for preset in PR_REVIEW_FOCUS_PRESETS {
+            let active = modal.focus_preset == preset;
+            let chip_id = SharedString::from(format!("gf-agent-review-preset-{preset:?}"));
+            preset_chips = preset_chips.child(
+                div()
+                    .id(chip_id)
+                    .px(px(9.0))
+                    .py(px(4.5))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if active {
+                        p.accent_primary
+                    } else {
+                        p.border_hairline
+                    })
+                    .bg(if active {
+                        tinted(p.accent_primary, 0.16)
+                    } else {
+                        p.bg_card
+                    })
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if active {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .child(preset.label())
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        if let Some(m) = this.state.gitforge.agent_review_modal.as_mut() {
+                            m.set_focus_preset(preset);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let preset_hint = if modal.focus_preset == ReviewFocusPreset::Custom {
+            "Provide custom instructions below."
+        } else {
+            modal.focus_preset.default_instructions()
+        };
+        let instructions_label = if modal.focus_preset == ReviewFocusPreset::Custom {
+            "Custom review instructions (required)"
+        } else {
+            "Extra instructions (optional)"
+        };
+
+        body = body
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child("Review focus"),
+                    )
+                    .child(preset_chips)
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(p.text_muted)
+                            .child(preset_hint),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child(instructions_label),
+                    )
+                    .child(self.gf_agent_review_instructions_input.clone()),
+            );
+
+        if let Some(err) = &modal.error {
+            body = body.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.status_negative_border)
+                    .bg(p.status_negative_surface)
+                    .text_size(px(12.0))
+                    .text_color(p.status_negative_ink)
+                    .child(err.clone()),
+            );
+        }
+
+        let submit_disabled =
+            modal.busy || validate_and_build_pr_agent_review_request(&self.state).is_err();
+        let mut submit_btn = div()
+            .id("gf-agent-review-submit")
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(7.0))
+            .bg(if submit_disabled {
+                p.bg_card
+            } else {
+                p.btn_primary_bg
+            })
+            .border_1()
+            .border_color(if submit_disabled {
+                p.border_hairline
+            } else {
+                p.btn_primary_bg
+            })
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if submit_disabled {
+                p.text_muted
+            } else {
+                p.btn_primary_ink
+            })
+            .child(if modal.busy {
+                "Starting..."
+            } else {
+                "Start Agent Review"
+            });
+        if !submit_disabled {
+            submit_btn = submit_btn
+                .cursor_pointer()
+                .hover(|s| s.bg(p.btn_primary_hover))
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.submit_gitforge_agent_review(cx);
+                }));
+        }
+
+        div()
+            .id("gitforge-agent-review-modal-dialog")
+            .w(px(540.0))
+            .max_w_full()
+            .max_h(px(640.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.bg_raised)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                div()
+                    .px(px(18.0))
+                    .py(px(14.0))
+                    .border_b_1()
+                    .border_color(p.border_hairline)
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_size(px(14.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(icon(IconName::Bot, p.accent_primary, px(16.0)))
+                                    .child("Ask Agent to Review"),
+                            )
+                            .when(!subtitle.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_muted)
+                                        .truncate()
+                                        .child(subtitle),
+                                )
+                            }),
+                    )
+                    .child(
+                        ui_kit::icon_button(
+                            "gf-agent-review-close",
+                            IconName::X,
+                            px(24.0),
+                            px(13.0),
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _e, window, cx| {
+                            this.close_active_modal(window, cx);
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("gf-agent-review-modal-body")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .p(px(18.0))
+                    .child(body),
+            )
+            .child(
+                div()
+                    .px(px(18.0))
+                    .py(px(12.0))
+                    .border_t_1()
+                    .border_color(p.border_hairline)
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("gf-agent-review-cancel")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_card)
+                            .hover(move |s| s.bg(hover_bg))
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(p.text_secondary)
+                            .child("Cancel")
+                            .on_click(cx.listener(|this, _e, window, cx| {
+                                this.close_active_modal(window, cx);
+                            })),
+                    )
+                    .child(submit_btn),
+            )
+    }
+
+    pub(crate) fn render_gitforge_submit_review_modal(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let gf = &self.state.gitforge;
+        let Some(modal) = gf.submit_review_modal.as_ref() else {
+            return div().id("gitforge-submit-review-empty");
+        };
+        let (total, included, human_count, agent_count, out_of_diff_included) = gf.draft_counts();
+        let excluded = total.saturating_sub(included);
+        let subtitle = gf
+            .detail
+            .as_ref()
+            .map(|d| {
+                let s = &d.summary;
+                format!(
+                    "{} {}{} · {}",
+                    short_repo_name(&s.repo_full_name),
+                    pr_number_prefix(s.provider),
+                    s.number,
+                    s.title
+                )
+            })
+            .or_else(|| {
+                gf.selected_pr
+                    .as_ref()
+                    .map(|(rid, num)| format!("{rid} #{num}"))
+            })
+            .unwrap_or_default();
+        let hover_bg = p.bg_hover;
+
+        let mut verdict_row = div().flex().items_center().gap(px(6.0));
+        for (verdict, id, label) in [
+            (
+                PRReviewVerdict::Comment,
+                "gf-submit-verdict-comment",
+                "Comment",
+            ),
+            (
+                PRReviewVerdict::Approve,
+                "gf-submit-verdict-approve",
+                "Approve",
+            ),
+            (
+                PRReviewVerdict::RequestChanges,
+                "gf-submit-verdict-request-changes",
+                "Request changes",
+            ),
+        ] {
+            let active = modal.verdict == verdict;
+            let (active_border, active_bg, active_ink) = match verdict {
+                PRReviewVerdict::Approve => (
+                    p.status_positive_border,
+                    p.status_positive_surface,
+                    p.status_positive_ink,
+                ),
+                PRReviewVerdict::RequestChanges => (
+                    p.status_negative_border,
+                    p.status_negative_surface,
+                    p.status_negative_ink,
+                ),
+                PRReviewVerdict::Comment => (
+                    p.accent_primary,
+                    tinted(p.accent_primary, 0.16),
+                    p.text_primary,
+                ),
+            };
+            verdict_row = verdict_row.child(
+                div()
+                    .id(id)
+                    .flex_1()
+                    .px(px(10.0))
+                    .py(px(6.5))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(if active {
+                        active_border
+                    } else {
+                        p.border_hairline
+                    })
+                    .bg(if active { active_bg } else { p.bg_card })
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if active { active_ink } else { p.text_secondary })
+                    .child(label)
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        if let Some(m) = this.state.gitforge.submit_review_modal.as_mut() {
+                            m.set_verdict(verdict);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let summary_line = if total > 0 {
+            let mut text = format!(
+                "{included} included inline comment{} (Human {human_count} · Agent {agent_count})",
+                if included == 1 { "" } else { "s" }
+            );
+            if excluded > 0 {
+                text.push_str(&format!(" · {excluded} excluded"));
+            }
+            text
+        } else {
+            "0 included inline comments".to_string()
+        };
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child("Verdict"),
+                    )
+                    .child(verdict_row),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child("Overall summary"),
+                    )
+                    .child(self.gf_review_summary_input.clone()),
+            )
+            .child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_card)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child(summary_line),
+                    )
+                    .when(out_of_diff_included > 0, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(11.5))
+                                .text_color(crate::theme::status_ink_for_hex(0xfbbf24, p))
+                                .child(icon(
+                                    IconName::AlertTriangle,
+                                    crate::theme::status_ink_for_hex(0xfbbf24, p),
+                                    px(13.0),
+                                ))
+                                .child(format!(
+                                    "{out_of_diff_included} comment{} outside the current diff will be folded into the overall review summary.",
+                                    if out_of_diff_included == 1 {
+                                        " is"
+                                    } else {
+                                        "s are"
+                                    }
+                                )),
+                        )
+                    })
+                    .when(gf.is_draft_stale(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(crate::theme::status_ink_for_hex(0xfde68a, p))
+                                .child(
+                                    "Note: PR head changed since this draft was saved. Comments will be validated against the latest diff on submit.",
+                                ),
+                        )
+                    }),
+            );
+
+        if let Some(err) = &modal.error {
+            body = body.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.status_negative_border)
+                    .bg(p.status_negative_surface)
+                    .text_size(px(12.0))
+                    .text_color(p.status_negative_ink)
+                    .child(err.clone()),
+            );
+        }
+
+        let submit_disabled = modal.busy || gf.can_submit_review().is_err();
+        let mut submit_btn = div()
+            .id("gf-submit-review-confirm")
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(7.0))
+            .bg(if submit_disabled {
+                p.bg_card
+            } else {
+                p.btn_primary_bg
+            })
+            .border_1()
+            .border_color(if submit_disabled {
+                p.border_hairline
+            } else {
+                p.btn_primary_bg
+            })
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if submit_disabled {
+                p.text_muted
+            } else {
+                p.btn_primary_ink
+            })
+            .child(if modal.busy {
+                "Submitting..."
+            } else {
+                "Submit Review"
+            });
+        if !submit_disabled {
+            submit_btn = submit_btn
+                .cursor_pointer()
+                .hover(|s| s.bg(p.btn_primary_hover))
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.confirm_gitforge_submit_review(cx);
+                }));
+        }
+
+        div()
+            .id("gitforge-submit-review-modal-dialog")
+            .w(px(520.0))
+            .max_w_full()
+            .max_h(px(600.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.bg_raised)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                div()
+                    .px(px(18.0))
+                    .py(px(14.0))
+                    .border_b_1()
+                    .border_color(p.border_hairline)
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_size(px(14.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(icon(IconName::CheckCircle, p.accent_primary, px(16.0)))
+                                    .child("Finish Review"),
+                            )
+                            .when(!subtitle.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_muted)
+                                        .truncate()
+                                        .child(subtitle),
+                                )
+                            }),
+                    )
+                    .child(
+                        ui_kit::icon_button(
+                            "gf-submit-review-close",
+                            IconName::X,
+                            px(24.0),
+                            px(13.0),
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _e, window, cx| {
+                            this.close_active_modal(window, cx);
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("gf-submit-review-modal-body")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .p(px(18.0))
+                    .child(body),
+            )
+            .child(
+                div()
+                    .px(px(18.0))
+                    .py(px(12.0))
+                    .border_t_1()
+                    .border_color(p.border_hairline)
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("gf-submit-review-cancel")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_card)
+                            .hover(move |s| s.bg(hover_bg))
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(p.text_secondary)
+                            .child("Cancel")
+                            .on_click(cx.listener(|this, _e, window, cx| {
+                                this.close_active_modal(window, cx);
+                            })),
+                    )
+                    .child(submit_btn),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_desk_core::acp::AgentModelInfo;
+    use agent_desk_core::gitforge::{
+        PRDraftComment, PRDraftCommentSource, PRDraftSeverity, ReviewLineSide,
+    };
+    use agent_desk_core::models::WorkspaceSnapshot;
+
+    fn sample_summary(head_sha: &str) -> PullRequestSummary {
+        PullRequestSummary {
+            id: "repo-1#42".to_string(),
+            watched_repo_id: "repo-1".to_string(),
+            account_id: "acc-1".to_string(),
+            provider: GitProvider::Github,
+            repo_full_name: "acme/app".to_string(),
+            number: 42,
+            title: "Add PR review".to_string(),
+            state: "open".to_string(),
+            head_sha: head_sha.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn sample_comment(
+        id: &str,
+        source: PRDraftCommentSource,
+        included: bool,
+        out_of_diff: bool,
+    ) -> PRDraftComment {
+        PRDraftComment {
+            id: id.to_string(),
+            file_path: "src/lib.rs".to_string(),
+            old_path: String::new(),
+            line: 12,
+            side: ReviewLineSide::New,
+            body: format!("comment {id}"),
+            source,
+            severity: PRDraftSeverity::Warning,
+            included,
+            out_of_diff,
+            created_at: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn should_reload_detail_only_on_new_completed_agent_review() {
+        let running = PRReviewDraft {
+            agent_run: Some(PRAgentReviewRun {
+                run_id: "run-1".to_string(),
+                status: PRAgentReviewStatus::Running,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let completed_1 = PRReviewDraft {
+            agent_run: Some(PRAgentReviewRun {
+                run_id: "run-1".to_string(),
+                status: PRAgentReviewStatus::Completed,
+                finished_at: Some(100),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let completed_2 = PRReviewDraft {
+            agent_run: Some(PRAgentReviewRun {
+                run_id: "run-2".to_string(),
+                status: PRAgentReviewStatus::Completed,
+                finished_at: Some(200),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let failed = PRReviewDraft {
+            agent_run: Some(PRAgentReviewRun {
+                run_id: "run-1".to_string(),
+                status: PRAgentReviewStatus::Failed,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let completed_no_id_1 = PRReviewDraft {
+            agent_run: Some(PRAgentReviewRun {
+                status: PRAgentReviewStatus::Completed,
+                finished_at: Some(100),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let completed_no_id_2 = PRReviewDraft {
+            agent_run: Some(PRAgentReviewRun {
+                status: PRAgentReviewStatus::Completed,
+                finished_at: Some(200),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert!(!should_reload_detail_after_draft_refresh(None, None));
+        assert!(!should_reload_detail_after_draft_refresh(
+            None,
+            Some(&running)
+        ));
+        assert!(!should_reload_detail_after_draft_refresh(
+            Some(&running),
+            Some(&failed)
+        ));
+        assert!(should_reload_detail_after_draft_refresh(
+            None,
+            Some(&completed_1)
+        ));
+        assert!(should_reload_detail_after_draft_refresh(
+            Some(&running),
+            Some(&completed_1)
+        ));
+        assert!(!should_reload_detail_after_draft_refresh(
+            Some(&completed_1),
+            Some(&completed_1)
+        ));
+        assert!(should_reload_detail_after_draft_refresh(
+            Some(&completed_1),
+            Some(&completed_2)
+        ));
+        assert!(!should_reload_detail_after_draft_refresh(
+            Some(&completed_no_id_1),
+            Some(&completed_no_id_1)
+        ));
+        assert!(should_reload_detail_after_draft_refresh(
+            Some(&completed_no_id_1),
+            Some(&completed_no_id_2)
+        ));
+    }
+
+    #[test]
+    fn format_review_draft_chip_and_short_sha() {
+        assert_eq!(
+            format_review_draft_chip(0, 0, 0, 0),
+            "Draft: 0 · Human 0 · Agent 0"
+        );
+        assert_eq!(
+            format_review_draft_chip(3, 3, 1, 2),
+            "Draft: 3 · Human 1 · Agent 2"
+        );
+        assert_eq!(
+            format_review_draft_chip(5, 3, 2, 3),
+            "Draft: 5 (3 included) · Human 2 · Agent 3"
+        );
+        assert_eq!(short_commit_sha("  abcdef1234567890  "), "abcdef1");
+        assert_eq!(short_commit_sha("abc"), "abc");
+    }
+
+    #[test]
+    fn build_agent_review_status_view_maps_all_statuses_and_badges() {
+        let running = PRAgentReviewRun {
+            run_id: "r1".to_string(),
+            status: PRAgentReviewStatus::Running,
+            agent_type: AgentType::Codex,
+            context_mode: PRAgentReviewContextMode::Worktree,
+            session_id: "  sess-1  ".to_string(),
+            error: "ignored while running".to_string(),
+            ..Default::default()
+        };
+        let rv = build_agent_review_status_view(&running);
+        assert_eq!(rv.label, "Codex reviewing...");
+        assert_eq!(rv.color_hex, 0xf59e0b);
+        assert_eq!(rv.context_badge, "worktree");
+        assert!(rv.can_cancel);
+        assert_eq!(rv.session_id.as_deref(), Some("sess-1"));
+        assert!(rv.error_text.is_none());
+
+        let failed = PRAgentReviewRun {
+            status: PRAgentReviewStatus::Failed,
+            agent_type: AgentType::OpenCode,
+            context_mode: PRAgentReviewContextMode::DiffOnly,
+            session_id: "   ".to_string(),
+            error: "  timed out  ".to_string(),
+            ..Default::default()
+        };
+        let fv = build_agent_review_status_view(&failed);
+        assert_eq!(fv.label, "OpenCode review failed");
+        assert_eq!(fv.color_hex, 0xef4444);
+        assert_eq!(fv.context_badge, "diff_only");
+        assert!(!fv.can_cancel);
+        assert!(fv.session_id.is_none());
+        assert_eq!(fv.error_text.as_deref(), Some("timed out"));
+
+        let completed = PRAgentReviewRun {
+            status: PRAgentReviewStatus::Completed,
+            agent_type: AgentType::Antigravity,
+            ..Default::default()
+        };
+        let cv = build_agent_review_status_view(&completed);
+        assert_eq!(cv.label, "Antigravity review complete");
+        assert_eq!(cv.color_hex, 0x22c55e);
+        assert!(!cv.can_cancel);
+
+        let cancelled = PRAgentReviewRun {
+            status: PRAgentReviewStatus::Cancelled,
+            agent_type: AgentType::Devin,
+            ..Default::default()
+        };
+        let xv = build_agent_review_status_view(&cancelled);
+        assert_eq!(xv.label, "Devin review cancelled");
+        assert_eq!(xv.color_hex, 0x71717a);
+        assert!(!xv.can_cancel);
+    }
+
+    #[test]
+    fn resolve_defaults_and_validate_agent_review_request() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.coding_agent_settings.default_agent = AgentType::Codex;
+        state
+            .coding_agent_settings
+            .default_models
+            .insert(AgentType::Codex.as_str().to_string(), "gpt-5-codex".into());
+        state.models_catalog.set_models_for(
+            &AgentType::Codex,
+            vec![
+                AgentModelInfo {
+                    id: "gpt-5-codex".into(),
+                    name: "GPT-5 Codex".into(),
+                    ..Default::default()
+                },
+                AgentModelInfo {
+                    id: "o4-mini".into(),
+                    name: "o4-mini".into(),
+                    ..Default::default()
+                },
+            ],
+            None,
+            None,
+        );
+
+        let (def_agent, def_model) = resolve_pr_agent_review_defaults(&state);
+        assert_eq!(def_agent.as_deref(), Some("codex"));
+        assert_eq!(def_model.as_deref(), Some("gpt-5-codex"));
+
+        state.gitforge.open_agent_review_modal(def_agent, def_model);
+        let req = validate_and_build_pr_agent_review_request(&state).unwrap();
+        assert_eq!(req.agent_type.as_deref(), Some("codex"));
+        assert_eq!(req.model.as_deref(), Some("gpt-5-codex"));
+        assert_eq!(req.focus_preset, ReviewFocusPreset::BugsAndSecurity);
+        assert!(req.extra_instructions.is_none());
+
+        // Unavailable model is rejected.
+        state
+            .gitforge
+            .agent_review_modal
+            .as_mut()
+            .unwrap()
+            .set_model(Some("nonexistent-model".into()));
+        assert!(
+            validate_and_build_pr_agent_review_request(&state)
+                .unwrap_err()
+                .contains("not available")
+        );
+
+        // Disabled agent is rejected.
+        state
+            .coding_agent_settings
+            .disabled_agents
+            .push(AgentType::OpenCode);
+        state
+            .gitforge
+            .agent_review_modal
+            .as_mut()
+            .unwrap()
+            .set_agent(Some("opencode".into()));
+        assert!(
+            validate_and_build_pr_agent_review_request(&state)
+                .unwrap_err()
+                .contains("disabled")
+        );
+
+        // Custom preset requires instructions.
+        state
+            .gitforge
+            .agent_review_modal
+            .as_mut()
+            .unwrap()
+            .set_agent(Some("codex".into()));
+        state
+            .gitforge
+            .agent_review_modal
+            .as_mut()
+            .unwrap()
+            .set_focus_preset(ReviewFocusPreset::Custom);
+        assert!(validate_and_build_pr_agent_review_request(&state).is_err());
+
+        state
+            .gitforge
+            .agent_review_modal
+            .as_mut()
+            .unwrap()
+            .set_extra_instructions("  Check concurrency  ");
+        let custom_req = validate_and_build_pr_agent_review_request(&state).unwrap();
+        assert_eq!(custom_req.focus_preset, ReviewFocusPreset::Custom);
+        assert_eq!(
+            custom_req.extra_instructions.as_deref(),
+            Some("Check concurrency")
+        );
+    }
+
+    #[test]
+    fn build_submission_input_uses_included_comments_folds_out_of_diff_and_clears_draft() {
+        let mut gf = GitForgeUiState {
+            detail: Some(PullRequestDetail {
+                summary: sample_summary("head-latest"),
+                ..Default::default()
+            }),
+            review_draft: Some(PRReviewDraft {
+                head_sha: "head-old".to_string(),
+                verdict: PRReviewVerdict::Comment,
+                overall_body: "old summary".to_string(),
+                comments: vec![
+                    sample_comment("h1", PRDraftCommentSource::Human, true, false),
+                    sample_comment("a1", PRDraftCommentSource::Agent, true, true),
+                    sample_comment("h2", PRDraftCommentSource::Human, false, false),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        gf.open_submit_review_modal();
+        gf.submit_review_modal
+            .as_mut()
+            .unwrap()
+            .set_verdict(PRReviewVerdict::RequestChanges);
+        gf.submit_review_modal
+            .as_mut()
+            .unwrap()
+            .set_overall_body("Please fix these.");
+
+        let input = build_gitforge_review_submission_input(&gf).unwrap();
+        assert_eq!(input.action, "request_changes");
+        assert!(input.clear_draft);
+        assert_eq!(input.commit_sha.as_deref(), Some("head-latest"));
+        assert_eq!(input.comments.len(), 1);
+        assert_eq!(input.comments[0].id, "h1");
+        assert!(input.body.contains("Please fix these."));
+        assert!(input.body.contains("comment a1"));
+        assert!(!input.body.contains("comment h2"));
+
+        // Approve without a draft works with clear_draft = true.
+        let mut empty_gf = GitForgeUiState {
+            detail: Some(PullRequestDetail {
+                summary: sample_summary("head-abc"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        empty_gf.open_submit_review_modal();
+        empty_gf
+            .submit_review_modal
+            .as_mut()
+            .unwrap()
+            .set_verdict(PRReviewVerdict::Approve);
+        let approve_input = build_gitforge_review_submission_input(&empty_gf).unwrap();
+        assert_eq!(approve_input.action, "approve");
+        assert!(approve_input.clear_draft);
+        assert!(approve_input.comments.is_empty());
+        assert_eq!(approve_input.commit_sha.as_deref(), Some("head-abc"));
+    }
+
+    #[test]
+    fn format_review_submit_outcome_handles_clean_and_partial_failures() {
+        let (clean_notice, clean_warn) = format_review_submit_outcome(
+            PRReviewVerdict::Approve,
+            GitProvider::Github,
+            42,
+            &PRReviewSubmitResult {
+                ok: true,
+                submitted_comment_ids: vec!["c1".into(), "c2".into()],
+                folded_out_of_diff_count: 1,
+                ..Default::default()
+            },
+        );
+        assert!(clean_warn.is_none());
+        assert_eq!(
+            clean_notice.as_deref(),
+            Some("Approved on #42 (2 inline comments, 1 folded into summary).")
+        );
+
+        let (partial_notice, partial_warn) = format_review_submit_outcome(
+            PRReviewVerdict::RequestChanges,
+            GitProvider::Gitlab,
+            7,
+            &PRReviewSubmitResult {
+                ok: false,
+                submitted_comment_ids: vec!["c1".into()],
+                failed_comment_ids: vec!["c2".into()],
+                warning: "1 comment failed: invalid line".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            partial_notice.as_deref(),
+            Some("Requested changes on !7 with warnings (1 posted, 1 failed).")
+        );
+        assert_eq!(
+            partial_warn.as_deref(),
+            Some("1 comment failed: invalid line")
+        );
+
+        let (fallback_notice, fallback_warn) = format_review_submit_outcome(
+            PRReviewVerdict::Comment,
+            GitProvider::Github,
+            9,
+            &PRReviewSubmitResult {
+                ok: true,
+                failed_comment_ids: vec!["c1".into(), "c2".into()],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            fallback_notice.as_deref(),
+            Some("Submitted review on #9 with warnings (0 posted, 2 failed).")
+        );
+        assert_eq!(
+            fallback_warn.as_deref(),
+            Some("2 inline comments failed to submit and were kept in your draft.")
+        );
     }
 }
