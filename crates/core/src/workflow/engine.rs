@@ -6381,6 +6381,7 @@ impl WorkflowEngine {
         enum Found {
             EarlyInFlight,
             RunningStep(String, usize),
+            InactiveRunStep(String, usize),
         }
         let found = {
             let mut guard = self.lock_mu();
@@ -6398,7 +6399,11 @@ impl WorkflowEngine {
                     if !is_dag_run(&run)
                         || !matches!(
                             run.status,
-                            WorkflowRunStatus::Running | WorkflowRunStatus::WaitingCheckpoint
+                            WorkflowRunStatus::Running
+                                | WorkflowRunStatus::WaitingCheckpoint
+                                | WorkflowRunStatus::Paused
+                                | WorkflowRunStatus::Failed
+                                | WorkflowRunStatus::Cancelled
                         )
                     {
                         continue;
@@ -6408,8 +6413,16 @@ impl WorkflowEngine {
                     }) {
                         let key = (run.id.clone(), idx);
                         if !guard.dag_finalizing.contains(&key) {
-                            guard.dag_finalizing.insert(key);
-                            matched = Some(Found::RunningStep(run.id, idx));
+                            let is_active = matches!(
+                                run.status,
+                                WorkflowRunStatus::Running | WorkflowRunStatus::WaitingCheckpoint
+                            );
+                            if is_active {
+                                guard.dag_finalizing.insert(key);
+                                matched = Some(Found::RunningStep(run.id, idx));
+                            } else {
+                                matched = Some(Found::InactiveRunStep(run.id, idx));
+                            }
                             break;
                         }
                     }
@@ -6450,6 +6463,40 @@ impl WorkflowEngine {
                     now_ms,
                 );
                 Some(true)
+            }
+            Found::InactiveRunStep(run_id, step_idx) => {
+                let output = self
+                    .inner
+                    .runner
+                    .as_ref()
+                    .map(|r| r.extract_session_output(sid))
+                    .unwrap_or_default();
+                let trimmed = tail_chars(output.trim(), MAX_PREV_OUTPUT_CHARS);
+                let changed = {
+                    let _guard = self.lock_mu();
+                    match get_workflow_run(&self.inner.paths, store, &run_id) {
+                        Ok(Some(mut run)) => {
+                            if let Some(step) = run.steps.get_mut(step_idx)
+                                && step.status == WorkflowStepStatus::Running
+                                && step.session_id.trim() == sid
+                            {
+                                step.status = WorkflowStepStatus::Completed;
+                                step.output_summary = trimmed;
+                                step.error_message.clear();
+                                step.finished_at_ms = Some(now_ms);
+                                run.updated_at_ms = now_ms;
+                                upsert_workflow_run(store, &run).is_ok()
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    }
+                };
+                if changed {
+                    self.notify_state_changed();
+                }
+                Some(changed)
             }
         }
     }
@@ -6608,7 +6655,7 @@ impl Drop for DagFinalizingGuard {
     }
 }
 
-fn is_dag_run(run: &WorkflowRun) -> bool {
+pub(crate) fn is_dag_run(run: &WorkflowRun) -> bool {
     let specs: Vec<WorkflowStepSpec> = run.steps.iter().map(|s| s.spec.clone()).collect();
     !is_legacy_sequential(&specs)
 }

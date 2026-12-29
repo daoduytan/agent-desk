@@ -13,8 +13,8 @@ use super::engine::{
     AdvanceEffects, BusyCheckOutcome, ERR_MSG_SESSION_ERROR, EngineState, PendingAdvance,
     RunnerSessionCache, TaskHookEvent, TaskStatusCache, WorkflowEngine, append_unique_string,
     collect_missing_with_ancestors, collect_run_session_ids, collect_spec_target_session_ids,
-    current_epoch_ms, extract_output_from_cache, fail_step_and_run_locked, run_terminal_hook_event,
-    same_workspace_path, split_advance_outcome, valid_step_index,
+    current_epoch_ms, extract_output_from_cache, fail_step_and_run_locked, is_dag_run,
+    run_terminal_hook_event, same_workspace_path, split_advance_outcome, valid_step_index,
     validate_existing_step_guards_from_cache,
 };
 use super::models::{
@@ -163,7 +163,11 @@ impl WorkflowEngine {
             };
             let mut ids = Vec::new();
             for r in &runs {
-                if r.status == WorkflowRunStatus::Running {
+                if r.status == WorkflowRunStatus::Running
+                    || r.steps
+                        .iter()
+                        .any(|st| st.status == WorkflowStepStatus::Running)
+                {
                     ids.extend(collect_run_session_ids(r));
                 }
             }
@@ -189,7 +193,11 @@ impl WorkflowEngine {
                 let mut missing = Vec::new();
                 if cache.has_runner {
                     for r in &runs {
-                        if r.status == WorkflowRunStatus::Running {
+                        if r.status == WorkflowRunStatus::Running
+                            || r.steps
+                                .iter()
+                                .any(|st| st.status == WorkflowStepStatus::Running)
+                        {
                             for id in collect_run_session_ids(r) {
                                 if !cache.contains(&id) {
                                     append_unique_string(&mut missing, &id);
@@ -206,6 +214,36 @@ impl WorkflowEngine {
                     for waiters_only in [false, true] {
                         for mut run in runs.clone() {
                             if run.status != WorkflowRunStatus::Running {
+                                if !waiters_only
+                                    && matches!(
+                                        run.status,
+                                        WorkflowRunStatus::Paused
+                                            | WorkflowRunStatus::Failed
+                                            | WorkflowRunStatus::Cancelled
+                                    )
+                                {
+                                    let mut step_changed = false;
+                                    for st in &mut run.steps {
+                                        if st.status != WorkflowStepStatus::Running {
+                                            continue;
+                                        }
+                                        let st_sid = st.session_id.trim();
+                                        let st_live = !st_sid.is_empty()
+                                            && cache.is_session_local_busy(st_sid);
+                                        if !st_live {
+                                            st.status = WorkflowStepStatus::Failed;
+                                            st.error_message = ERR_MSG_SERVER_RESTART.to_string();
+                                            st.finished_at_ms = Some(now_ms);
+                                            step_changed = true;
+                                        }
+                                    }
+                                    if step_changed {
+                                        run.updated_at_ms = now_ms;
+                                        if upsert_workflow_run(store, &run).is_ok() {
+                                            pass_changed = true;
+                                        }
+                                    }
+                                }
                                 continue;
                             }
                             let wait_target = run.waiting_target_session_id.trim().to_string();
@@ -214,6 +252,7 @@ impl WorkflowEngine {
                                 continue;
                             }
 
+                            let is_dag = is_dag_run(&run);
                             let session_live = if is_waiter {
                                 cache.session_exists(&wait_target)
                                     && matches!(
@@ -226,6 +265,19 @@ impl WorkflowEngine {
                                         ),
                                         BusyCheckOutcome::Busy
                                     )
+                            } else if is_dag {
+                                let waiting_live = run.waiting_current_turn && {
+                                    let sid = run.current_session_id.trim();
+                                    !sid.is_empty() && cache.is_session_local_busy(sid)
+                                };
+                                let any_step_live = run.steps.iter().any(|st| {
+                                    if st.status != WorkflowStepStatus::Running {
+                                        return false;
+                                    }
+                                    let st_sid = st.session_id.trim();
+                                    !st_sid.is_empty() && cache.is_session_local_busy(st_sid)
+                                });
+                                waiting_live || any_step_live
                             } else {
                                 let sid = run.current_session_id.trim();
                                 let is_local_busy =
@@ -243,11 +295,37 @@ impl WorkflowEngine {
                                 }
                             };
 
-                            if session_live {
+                            if is_dag && !run.waiting_current_turn && !is_waiter {
+                                let mut dead_step_changed = false;
+                                for st in &mut run.steps {
+                                    if st.status != WorkflowStepStatus::Running {
+                                        continue;
+                                    }
+                                    let st_sid = st.session_id.trim();
+                                    let st_live =
+                                        !st_sid.is_empty() && cache.is_session_local_busy(st_sid);
+                                    if !st_live {
+                                        st.status = WorkflowStepStatus::Failed;
+                                        st.error_message = ERR_MSG_SERVER_RESTART.to_string();
+                                        st.finished_at_ms = Some(now_ms);
+                                        dead_step_changed = true;
+                                    }
+                                }
+                                if session_live {
+                                    if dead_step_changed {
+                                        run.updated_at_ms = now_ms;
+                                        if upsert_workflow_run(store, &run).is_ok() {
+                                            pass_changed = true;
+                                        }
+                                    }
+                                    continue;
+                                }
+                            } else if session_live {
                                 continue;
                             }
 
-                            if !run.waiting_current_turn
+                            if !is_dag
+                                && !run.waiting_current_turn
                                 && !is_waiter
                                 && let Some(idx) = valid_step_index(&run)
                                 && run.steps[idx].status == WorkflowStepStatus::Running
@@ -2889,6 +2967,135 @@ mod tests {
         assert!(!done_dir.exists());
         assert!(!orphan_dir.exists());
         assert!(user_dir.exists());
+
+        engine.shutdown();
+    }
+
+    #[test]
+    fn reconcile_on_startup_marks_stale_parallel_dag_steps_failed_on_running_and_failed_runs() {
+        let env = ControlsTestEnv::new("reconcile-dag-stale");
+        let runner = Arc::new(RecordingStopRunner::default());
+        let engine = make_engine(&env, runner);
+
+        let mk_dag_step =
+            |id: &str, deps: Vec<&str>, status: WorkflowStepStatus, sid: &str| WorkflowStepRun {
+                spec: WorkflowStepSpec {
+                    id: id.to_string(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    title: id.to_string(),
+                    prompt: "do work".to_string(),
+                    depends_on: deps.into_iter().map(str::to_string).collect(),
+                    ..Default::default()
+                },
+                status,
+                session_id: sid.to_string(),
+                ..Default::default()
+            };
+
+        let running_dag = WorkflowRun {
+            id: "run-dag-running".to_string(),
+            workspace_path: env.dir.to_string_lossy().to_string(),
+            status: WorkflowRunStatus::Running,
+            current_step_index: 2,
+            steps: vec![
+                mk_dag_step("a", vec![], WorkflowStepStatus::Running, "sess-a"),
+                mk_dag_step("b", vec![], WorkflowStepStatus::Running, "sess-b"),
+                mk_dag_step("c", vec!["a", "b"], WorkflowStepStatus::Pending, ""),
+            ],
+            created_at_ms: TEST_NOW_MS,
+            updated_at_ms: TEST_NOW_MS,
+            ..Default::default()
+        };
+        let failed_dag = WorkflowRun {
+            id: "run-dag-failed".to_string(),
+            workspace_path: env.dir.to_string_lossy().to_string(),
+            status: WorkflowRunStatus::Failed,
+            current_step_index: 1,
+            error_message: "rate limited".to_string(),
+            steps: vec![
+                mk_dag_step("x", vec![], WorkflowStepStatus::Running, "sess-x"),
+                mk_dag_step("y", vec![], WorkflowStepStatus::Failed, "sess-y"),
+                mk_dag_step("z", vec!["x"], WorkflowStepStatus::Pending, ""),
+            ],
+            created_at_ms: TEST_NOW_MS,
+            updated_at_ms: TEST_NOW_MS,
+            ..Default::default()
+        };
+        upsert_workflow_run(&env.store, &running_dag).unwrap();
+        upsert_workflow_run(&env.store, &failed_dag).unwrap();
+
+        engine.reconcile_on_startup();
+
+        let after_running = get_workflow_run(&env.paths, &env.store, "run-dag-running")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_running.status, WorkflowRunStatus::Paused);
+        assert_eq!(after_running.steps[0].status, WorkflowStepStatus::Failed);
+        assert_eq!(after_running.steps[0].error_message, ERR_MSG_SERVER_RESTART);
+        assert_eq!(after_running.steps[1].status, WorkflowStepStatus::Failed);
+        assert_eq!(after_running.steps[1].error_message, ERR_MSG_SERVER_RESTART);
+        assert_eq!(after_running.steps[2].status, WorkflowStepStatus::Pending);
+
+        let after_failed = get_workflow_run(&env.paths, &env.store, "run-dag-failed")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_failed.status, WorkflowRunStatus::Failed);
+        assert_eq!(after_failed.steps[0].status, WorkflowStepStatus::Failed);
+        assert_eq!(after_failed.steps[0].error_message, ERR_MSG_SERVER_RESTART);
+        assert_eq!(after_failed.steps[1].status, WorkflowStepStatus::Failed);
+        assert_eq!(after_failed.steps[2].status, WorkflowStepStatus::Pending);
+
+        engine.shutdown();
+    }
+
+    #[test]
+    fn dag_session_completed_on_failed_run_marks_running_step_completed_without_advancing() {
+        let env = ControlsTestEnv::new("dag-complete-failed-run");
+        let runner = Arc::new(RecordingStopRunner::default());
+        let engine = make_engine(&env, runner);
+
+        let mk_dag_step =
+            |id: &str, deps: Vec<&str>, status: WorkflowStepStatus, sid: &str| WorkflowStepRun {
+                spec: WorkflowStepSpec {
+                    id: id.to_string(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    title: id.to_string(),
+                    prompt: "do work".to_string(),
+                    depends_on: deps.into_iter().map(str::to_string).collect(),
+                    ..Default::default()
+                },
+                status,
+                session_id: sid.to_string(),
+                ..Default::default()
+            };
+
+        let failed_dag = WorkflowRun {
+            id: "run-dag-failed-complete".to_string(),
+            workspace_path: env.dir.to_string_lossy().to_string(),
+            status: WorkflowRunStatus::Failed,
+            current_step_index: 1,
+            error_message: "rate limited".to_string(),
+            steps: vec![
+                mk_dag_step("x", vec![], WorkflowStepStatus::Running, "sess-done"),
+                mk_dag_step("y", vec![], WorkflowStepStatus::Failed, "sess-y"),
+                mk_dag_step("z", vec!["x"], WorkflowStepStatus::Pending, ""),
+            ],
+            created_at_ms: TEST_NOW_MS,
+            updated_at_ms: TEST_NOW_MS,
+            ..Default::default()
+        };
+        upsert_workflow_run(&env.store, &failed_dag).unwrap();
+
+        let handled = engine.handle_session_completed("sess-done", TEST_NOW_MS + 1_000);
+        assert!(handled);
+
+        let after = get_workflow_run(&env.paths, &env.store, "run-dag-failed-complete")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.status, WorkflowRunStatus::Failed);
+        assert_eq!(after.steps[0].status, WorkflowStepStatus::Completed);
+        assert!(after.steps[0].finished_at_ms.is_some());
+        assert_eq!(after.steps[2].status, WorkflowStepStatus::Pending);
 
         engine.shutdown();
     }

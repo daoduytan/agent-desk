@@ -7,6 +7,7 @@ use agent_desk_core::acp::AgentRuntime;
 use agent_desk_core::acp::manager::{
     SendPromptOptions, SessionCreateFailedCallback, SessionCreatedCallback, StartSessionOptions,
 };
+use agent_desk_core::agent_runtime::ActiveTurnMeta;
 use agent_desk_core::agent_store::{agent_type_from_session_id, record_agent_session_created};
 use agent_desk_core::attachments::{
     attach_workflow_uploads_to_session, collect_upload_attachment_ids,
@@ -14,6 +15,7 @@ use agent_desk_core::attachments::{
 };
 use agent_desk_core::auto_approve::{AutoApproveManager, AutoApproveScope};
 use agent_desk_core::feature::FeatureBrainstormLauncher;
+use agent_desk_core::handoff::{load_effective_session_agent_meta, resolve_peer_owner};
 use agent_desk_core::metadata::{
     link_new_session_group_raw, link_new_session_parent_raw, set_session_title,
     set_session_worktree,
@@ -50,6 +52,62 @@ use crate::routes::{
 const NEW_SESSION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(35);
 const HANDSHAKE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const BRIDGE_SYNC_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
+
+struct WorkflowDispatchTarget {
+    primary_id: String,
+    target_agent: AgentType,
+    backend_id: String,
+    is_multi_agent: bool,
+    remembered_model: Option<String>,
+}
+
+fn resolve_workflow_dispatch_target(
+    store: Option<&SettingsStore>,
+    hub_db: &std::path::Path,
+    sid: &str,
+    fallback_agent: &AgentType,
+) -> WorkflowDispatchTarget {
+    let primary_id = resolve_peer_owner(store, hub_db, sid).unwrap_or_else(|| sid.to_string());
+    let existing_meta = load_effective_session_agent_meta(store, hub_db, &primary_id)
+        .ok()
+        .flatten();
+    if let Some(meta) = existing_meta
+        && meta.is_multi_agent()
+    {
+        let session_fallback =
+            agent_type_from_session_id(&primary_id).unwrap_or_else(|| fallback_agent.clone());
+        let primary_agent = meta.primary_agent(&session_fallback);
+        let active_agent = meta.active_agent_or(fallback_agent);
+        if let Some(backend_id) =
+            meta.backend_session_id_for(&primary_id, &primary_agent, &active_agent)
+        {
+            let remembered_model = meta.model_for_agent(&active_agent);
+            return WorkflowDispatchTarget {
+                primary_id,
+                target_agent: active_agent,
+                backend_id,
+                is_multi_agent: true,
+                remembered_model,
+            };
+        }
+        let remembered_model = meta.model_for_agent(&primary_agent);
+        return WorkflowDispatchTarget {
+            backend_id: primary_id.clone(),
+            primary_id,
+            target_agent: primary_agent,
+            is_multi_agent: true,
+            remembered_model,
+        };
+    }
+
+    WorkflowDispatchTarget {
+        primary_id,
+        target_agent: fallback_agent.clone(),
+        backend_id: sid.to_string(),
+        is_multi_agent: false,
+        remembered_model: None,
+    }
+}
 
 #[derive(Debug, Default)]
 struct BridgeSyncInner {
@@ -807,10 +865,18 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
             .map(|s| s.agent_type)
             .or_else(|| agent_type_from_session_id(sid))
             .unwrap_or(AgentType::Antigravity);
-        let settings_default_model = self.validate_agent_for_dispatch(&session_agent_type)?;
+        let dispatch_target = resolve_workflow_dispatch_target(
+            self.settings_store.as_deref(),
+            &self.paths.hub_db,
+            sid,
+            &session_agent_type,
+        );
+        let settings_default_model =
+            self.validate_agent_for_dispatch(&dispatch_target.target_agent)?;
         let normalized_model = model
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty())
+            .or(dispatch_target.remembered_model)
             .or(settings_default_model);
         let dispatched_prompt = build_dispatched_prompt(hidden_context.as_deref(), &prompt);
         let resolved = resolve_prompt_attachments(
@@ -883,10 +949,30 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
             }
         }
 
-        let seq_before = self.bridge_sync.turn_started_seq(sid);
+        let seq_before = self
+            .bridge_sync
+            .turn_started_seq(&dispatch_target.primary_id);
+        if dispatch_target.is_multi_agent {
+            if dispatch_target.backend_id != dispatch_target.primary_id {
+                self.acp.register_peer_route(
+                    &dispatch_target.backend_id,
+                    &dispatch_target.primary_id,
+                    dispatch_target.target_agent.clone(),
+                    normalized_model.clone(),
+                );
+            }
+            self.acp.set_active_turn_meta(
+                &dispatch_target.primary_id,
+                ActiveTurnMeta {
+                    agent_type: dispatch_target.target_agent.clone(),
+                    model: normalized_model.clone(),
+                    backend_session_id: dispatch_target.backend_id.clone(),
+                },
+            );
+        }
         let send_res = self.acp.send_prompt_for_agent(
-            session_agent_type,
-            sid.to_string(),
+            dispatch_target.target_agent,
+            dispatch_target.backend_id,
             clean_ws,
             prompt,
             SendPromptOptions {
@@ -896,6 +982,9 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
             },
         );
         if let Err(err) = send_res {
+            if dispatch_target.is_multi_agent {
+                self.acp.clear_active_turn_meta(&dispatch_target.primary_id);
+            }
             if let (Some(store), Some(bid)) = (self.settings_store.as_ref(), binding_id.as_deref())
             {
                 let _ = remove_message_attachment_binding(store, sid, bid);
@@ -922,7 +1011,7 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
         }
 
         self.bridge_sync.wait_for_turn_started(
-            sid,
+            &dispatch_target.primary_id,
             seq_before,
             &self.shutdown_rx,
             BRIDGE_SYNC_WAIT_TIMEOUT,
@@ -2145,6 +2234,307 @@ mod tests {
             msgs.iter()
                 .any(|m| m.role == "user" && m.content == "follow-up prompt"),
             "follow-up user message should be persisted: {msgs:?}"
+        );
+
+        acp.shutdown();
+        let _ = ev_thread.join();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn send_prompt_routes_handoff_session_to_active_peer_backend_id() {
+        use agent_desk_core::acp::{AcpStarter, AcpTransport};
+        use agent_desk_core::coding_agents::CodingAgentSettings;
+        use agent_desk_core::handoff::{SessionAgentMeta, save_session_agent_meta};
+        use agent_desk_core::models::CoreError;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::{Condvar, Mutex as StdMutex};
+
+        #[derive(Default)]
+        struct PipeBuf {
+            bytes: std::collections::VecDeque<u8>,
+            closed: bool,
+        }
+        struct PipeEnd(Arc<(StdMutex<PipeBuf>, Condvar)>);
+        impl PipeEnd {
+            fn pair() -> (Self, Self) {
+                let s = Arc::new((StdMutex::new(PipeBuf::default()), Condvar::new()));
+                (Self(Arc::clone(&s)), Self(s))
+            }
+        }
+        impl Read for PipeEnd {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let (mu, cv) = &*self.0;
+                let mut g = mu.lock().unwrap();
+                while g.bytes.is_empty() && !g.closed {
+                    g = cv.wait(g).unwrap();
+                }
+                let n = out.len().min(g.bytes.len());
+                for b in &mut out[..n] {
+                    *b = g.bytes.pop_front().unwrap();
+                }
+                Ok(n)
+            }
+        }
+        impl Write for PipeEnd {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                let (mu, cv) = &*self.0;
+                let mut g = mu.lock().unwrap();
+                if g.closed {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "closed",
+                    ));
+                }
+                g.bytes.extend(data);
+                cv.notify_all();
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for PipeEnd {
+            fn drop(&mut self) {
+                let (mu, cv) = &*self.0;
+                let mut g = mu.lock().unwrap();
+                g.closed = true;
+                cv.notify_all();
+            }
+        }
+
+        struct ScriptedAgyStarter {
+            seen_load_sids: Arc<Mutex<Vec<String>>>,
+            seen_prompt_sids: Arc<Mutex<Vec<String>>>,
+        }
+        impl AcpStarter for ScriptedAgyStarter {
+            fn start(&self, _binary: &str, _args: &[String]) -> Result<AcpTransport, CoreError> {
+                let (c2s_r, c2s_w) = PipeEnd::pair();
+                let (s2c_r, mut s2c_w) = PipeEnd::pair();
+                let c2s_ctrl = c2s_w.0.clone();
+                let s2c_ctrl = s2c_w.0.clone();
+                let seen_load_sids = Arc::clone(&self.seen_load_sids);
+                let seen_prompt_sids = Arc::clone(&self.seen_prompt_sids);
+                let handle = std::thread::spawn(move || {
+                    let mut reader = BufReader::new(c2s_r);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+                            line.clear();
+                            continue;
+                        };
+                        line.clear();
+                        let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        let Some(id) = val.get("id").cloned() else {
+                            continue;
+                        };
+                        let send_json = |w: &mut PipeEnd, v: &serde_json::Value| {
+                            let mut raw = serde_json::to_vec(v).unwrap();
+                            raw.push(b'\n');
+                            let _ = w.write_all(&raw);
+                        };
+                        match method {
+                            "initialize" => send_json(
+                                &mut s2c_w,
+                                &serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "protocolVersion": 1 }
+                                }),
+                            ),
+                            "session/load" => {
+                                let sid = val
+                                    .pointer("/params/sessionId")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                seen_load_sids.lock().unwrap().push(sid.clone());
+                                if sid == "agy-peer-1" {
+                                    send_json(
+                                        &mut s2c_w,
+                                        &serde_json::json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {}
+                                        }),
+                                    );
+                                } else {
+                                    send_json(
+                                        &mut s2c_w,
+                                        &serde_json::json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": {
+                                                "code": -32002,
+                                                "message": format!("Session not found: {sid}")
+                                            }
+                                        }),
+                                    );
+                                }
+                            }
+                            "session/prompt" => {
+                                let sid = val
+                                    .pointer("/params/sessionId")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                seen_prompt_sids.lock().unwrap().push(sid);
+                                send_json(
+                                    &mut s2c_w,
+                                    &serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "stopReason": "end_turn" }
+                                    }),
+                                );
+                            }
+                            _ => send_json(
+                                &mut s2c_w,
+                                &serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {}
+                                }),
+                            ),
+                        }
+                    }
+                });
+                Ok(AcpTransport {
+                    stdin: Box::new(c2s_w),
+                    stdout: Box::new(s2c_r),
+                    stderr: None,
+                    shutdown: Box::new(move || {
+                        for ctrl in [&c2s_ctrl, &s2c_ctrl] {
+                            let (mu, cv) = &**ctrl;
+                            mu.lock().unwrap().closed = true;
+                            cv.notify_all();
+                        }
+                        let _ = handle.join();
+                    }),
+                })
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-wf-handoff-route-{}-{nanos}",
+            std::process::id()
+        ));
+        let ws = temp_dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_str = std::fs::canonicalize(&ws)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let paths = WorkspacePaths::from_home(&temp_dir);
+        let store =
+            Arc::new(SettingsStore::open(temp_dir.join(".agent-desk").join("state.db")).unwrap());
+        let mut settings = CodingAgentSettings::default();
+        settings.default_models.insert(
+            "antigravity".to_string(),
+            "gemini-helium-medium".to_string(),
+        );
+
+        let primary_sid = "cursor-handoff-1";
+        record_agent_session_created(
+            &store,
+            &AgentType::Cursor,
+            primary_sid,
+            &ws_str,
+            "ws",
+            "Retry task",
+            now_epoch_ms(),
+        )
+        .unwrap();
+        let mut meta = SessionAgentMeta {
+            primary_backend_agent: Some(AgentType::Cursor),
+            active_agent: Some(AgentType::Antigravity),
+            model: "gemini-helium-medium".to_string(),
+            ..SessionAgentMeta::default()
+        };
+        meta.model_by_agent.insert(
+            AgentType::Antigravity.as_str().to_string(),
+            "gemini-helium-medium".to_string(),
+        );
+        meta.peer_sessions.insert(
+            AgentType::Antigravity.as_str().to_string(),
+            "agy-peer-1".to_string(),
+        );
+        save_session_agent_meta(&store, primary_sid, &meta).unwrap();
+
+        let seen_load_sids = Arc::new(Mutex::new(Vec::new()));
+        let seen_prompt_sids = Arc::new(Mutex::new(Vec::new()));
+        let agy_cfg = AcpConfig {
+            binary_path: Some(PathBuf::from("fake-agy")),
+            starter: Arc::new(ScriptedAgyStarter {
+                seen_load_sids: Arc::clone(&seen_load_sids),
+                seen_prompt_sids: Arc::clone(&seen_prompt_sids),
+            }),
+            ..AcpConfig::default_antigravity(Some(&temp_dir))
+        };
+        let (acp, acp_rx) =
+            AgentRuntime::from_all_configs(agy_cfg, None, None, None, None, None, None);
+        acp.attach_settings_store(Arc::clone(&store));
+        let acp = Arc::new(acp);
+        let live = Arc::new(RwLock::new(ServerLiveState::default()));
+        live.write().unwrap().apply_coding_agent_settings(settings);
+        let bridge_sync = Arc::new(AcpBridgeSync::new());
+        let sync_for_ev = Arc::clone(&bridge_sync);
+        let ev_thread = std::thread::spawn(move || {
+            while let Ok(ev) = acp_rx.recv() {
+                if let agent_desk_core::acp::manager::AcpEvent::TurnStarted { session_id, .. } = ev
+                {
+                    sync_for_ev.record_turn_started(&session_id);
+                }
+            }
+        });
+
+        let (ws_tx, _) = broadcast::channel(8);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let runner = ServerWorkflowRunner {
+            paths,
+            allowed_roots: Arc::new(RwLock::new(Some(vec![ws.clone()]))),
+            home_dir: Some(temp_dir.clone()),
+            settings_store: Some(Arc::clone(&store)),
+            acp: Arc::clone(&acp),
+            auto_approve: Arc::new(AutoApproveManager::new(Default::default())),
+            hook_bridge: Arc::new(HookBridge::new(false)),
+            live,
+            queued_sessions: Arc::new(RwLock::new(HashSet::new())),
+            ws_tx,
+            ui_event_tx: Arc::new(Mutex::new(Vec::new())),
+            shutdown_rx,
+            bridge_sync,
+        };
+
+        runner
+            .send_prompt(WorkflowSendPromptParams {
+                session_id: primary_sid.to_string(),
+                workspace_path: ws_str,
+                prompt: "retry step 2".to_string(),
+                ..WorkflowSendPromptParams::default()
+            })
+            .expect("handoff session retry should route to agy peer session id");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if !seen_prompt_sids.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        assert_eq!(
+            *seen_load_sids.lock().unwrap(),
+            vec!["agy-peer-1".to_string()]
+        );
+        assert_eq!(
+            *seen_prompt_sids.lock().unwrap(),
+            vec!["agy-peer-1".to_string()]
         );
 
         acp.shutdown();
