@@ -1071,7 +1071,17 @@ if [ "$OLD_PID" -gt 0 ]; then
     while kill -0 "$OLD_PID" 2>/dev/null; do
         i=$((i + 1))
         if [ "$i" -ge 100 ]; then
-            log "ERROR: PID $OLD_PID did not exit within 20s; aborting without modifying $TARGET"
+            log "WARNING: PID $OLD_PID did not exit cleanly within 20s; sending SIGTERM"
+            kill -TERM "$OLD_PID" 2>/dev/null || true
+            break
+        fi
+        sleep 0.2
+    done
+    j=0
+    while kill -0 "$OLD_PID" 2>/dev/null; do
+        j=$((j + 1))
+        if [ "$j" -ge 50 ]; then
+            log "ERROR: PID $OLD_PID did not exit within 30s (even after SIGTERM); aborting without modifying $TARGET"
             exit 1
         fi
         sleep 0.2
@@ -2010,6 +2020,30 @@ mod tests {
         assert!(!abort_status.success());
         let plist_after_abort = fs::read_to_string(target_app.join("Contents/Info.plist")).unwrap();
         assert!(plist_after_abort.contains("v2"));
+    }
+
+    #[test]
+    fn generate_apply_script_sends_sigterm_when_old_pid_exceeds_graceful_wait() {
+        let preview_staged = StagedUpdate {
+            version: "0.7.2".to_string(),
+            staged_app_path: PathBuf::from("/tmp/stage/Agent Desk.app"),
+            target_app_path: PathBuf::from("/Applications/Agent Desk.app"),
+            staging_root: PathBuf::from("/tmp/stage"),
+        };
+        let preview = generate_apply_script(
+            4242,
+            &preview_staged,
+            Path::new("/tmp/last-update.log"),
+            true,
+        );
+        assert!(
+            preview.contains("kill -TERM \"$OLD_PID\""),
+            "expected graceful SIGTERM fallback in apply script, got:\n{preview}"
+        );
+        assert!(
+            preview.contains("did not exit cleanly within 20s; sending SIGTERM"),
+            "expected diagnostic log before SIGTERM"
+        );
     }
 
     #[test]

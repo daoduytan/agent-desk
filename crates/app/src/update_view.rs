@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_desk_core::notifications::NotificationRecord;
 use agent_desk_core::settings_store::{SettingsStore, default_state_db_path};
@@ -28,6 +28,19 @@ use crate::view::AgentDeskView;
 
 fn token_alpha(color: Rgba, alpha: f32) -> Rgba {
     Rgba { a: alpha, ..color }
+}
+
+const UPDATE_QUIT_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Ensures the process exits promptly during an in-place update even if a synchronous
+/// `cx.on_app_quit` shutdown hook blocks longer than the updater helper waits.
+fn spawn_update_quit_watchdog(timeout: Duration) {
+    let _ = std::thread::Builder::new()
+        .name("agent-desk-update-quit-watchdog".to_string())
+        .spawn(move || {
+            std::thread::sleep(timeout);
+            std::process::exit(0);
+        });
 }
 
 fn now_epoch_ms() -> i64 {
@@ -420,6 +433,7 @@ impl AgentDeskView {
                     Ok(_script_path) => {
                         self.update_state.mark_applying(staged.version);
                         cx.notify();
+                        spawn_update_quit_watchdog(UPDATE_QUIT_WATCHDOG_TIMEOUT);
                         cx.quit();
                         return;
                     }
