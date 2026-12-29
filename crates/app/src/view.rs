@@ -19433,6 +19433,77 @@ impl AgentDeskView {
         }
 
         // Unified Go-style composer card: borderless textarea on top, tools + send footer inside.
+        let auto_approve_btn: Option<AnyElement> = if self.state.new_session_draft.is_none() {
+            self.state.active_session().map(|sess| {
+                let session_direct = self
+                    .state
+                    .auto_approve
+                    .sessions
+                    .iter()
+                    .any(|(k, &v)| v && k.trim() == sess.id.trim());
+                let session_project =
+                    (!sess.project_name.trim().is_empty()).then_some(sess.project_name.as_str());
+                let auto_source = self
+                    .state
+                    .effective_auto_approve_source(&sess.id, session_project);
+                let aa_enabled = session_direct || auto_source.is_some();
+                let aa_tip = if self.auto_approve_pending {
+                    "Auto-Approve: Updating..."
+                } else {
+                    session_auto_approve_badge(session_direct, auto_source)
+                };
+                let aa_sid = sess.id.clone();
+                let icon_color = if aa_enabled {
+                    p.status_positive_ink
+                } else {
+                    p.text_muted
+                };
+                let bg_idle = if aa_enabled {
+                    p.status_positive_surface
+                } else {
+                    Rgba::default()
+                };
+                let border_idle = if aa_enabled {
+                    p.status_positive_border
+                } else {
+                    Rgba::default()
+                };
+                let hover_bg = p.bg_hover;
+                let btn = div()
+                    .id("composer-auto-approve-btn")
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(border_idle)
+                    .bg(bg_idle)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .when(self.auto_approve_pending, |el| el.opacity(0.6))
+                    .when(!self.auto_approve_pending, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.toggle_auto_approve(
+                                    AutoApproveScope::Session,
+                                    Some(aa_sid.clone()),
+                                    !session_direct,
+                                    cx,
+                                );
+                            }))
+                    })
+                    .child(crate::icons::icon(
+                        crate::icons::IconName::ShieldCheck,
+                        icon_color,
+                        px(15.0),
+                    ));
+                crate::ui_kit::with_tooltip(btn, aa_tip, p).into_any_element()
+            })
+        } else {
+            None
+        };
         let composer_footer = div()
             .w_full()
             .px(px(10.0))
@@ -19455,6 +19526,7 @@ impl AgentDeskView {
                     .items_center()
                     .gap(px(8.0))
                     .flex_shrink_0()
+                    .when_some(auto_approve_btn, |el, btn| el.child(btn))
                     .when(
                         (self.state.voice.settings.enabled && self.state.voice.stt_supported)
                             || self.state.voice.speaking,

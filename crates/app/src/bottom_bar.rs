@@ -2,7 +2,6 @@
 
 use std::path::Path;
 
-use agent_desk_core::auto_approve::AutoApproveScope;
 use agent_desk_core::context_usage::{
     ContextUsageSource, SessionContextUsage, format_context_usage_badge,
 };
@@ -45,15 +44,6 @@ pub const BOTTOM_BAR_HEIGHT: f32 = 28.0;
 /// Height of the unified `Diff | Files` tab header inside the right split pane.
 pub const RIGHT_PANE_TAB_BAR_HEIGHT: f32 = 30.0;
 
-/// State of the active session's Auto approve chip in the bottom bar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AutoApproveChipState {
-    pub label: &'static str,
-    pub enabled: bool,
-    pub inherited: bool,
-    pub pending: bool,
-}
-
 /// Pure inputs required to build the bottom status bar model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BottomBarInput {
@@ -63,7 +53,6 @@ pub struct BottomBarInput {
     pub branch_label: Option<String>,
     pub diff_stats: Option<(usize, usize)>,
     pub need_you_count: usize,
-    pub auto_approve: Option<AutoApproveChipState>,
     pub context_usage: Option<SessionContextUsage>,
     pub theme_mode: ThemeMode,
     pub app_version: &'static str,
@@ -80,7 +69,6 @@ pub struct BottomBarModel {
     pub branch_label: Option<String>,
     pub diff_stats: Option<(usize, usize)>,
     pub need_you_label: Option<String>,
-    pub auto_approve: Option<AutoApproveChipState>,
     pub context_usage: Option<SessionContextUsage>,
     pub theme_label: &'static str,
     pub theme_mode: ThemeMode,
@@ -139,11 +127,6 @@ pub fn build_bottom_bar_model(input: BottomBarInput) -> BottomBarModel {
             .flatten(),
         diff_stats,
         need_you_label: format_need_you_label(input.need_you_count),
-        auto_approve: if input.show_session_controls {
-            input.auto_approve
-        } else {
-            None
-        },
         context_usage: if input.show_session_controls {
             input.context_usage
         } else {
@@ -160,7 +143,7 @@ pub fn build_bottom_bar_model(input: BottomBarInput) -> BottomBarModel {
 
 impl AgentDeskView {
     /// Builds the `BottomBarInput` snapshot from the live view state.
-    pub(crate) fn bottom_bar_input(&self) -> (BottomBarInput, Option<(String, bool)>) {
+    pub(crate) fn bottom_bar_input(&self) -> BottomBarInput {
         let is_tool_screen = matches!(
             self.state.chat_view_mode,
             ChatViewMode::Workflows
@@ -176,61 +159,32 @@ impl AgentDeskView {
         };
         let show_session_controls = active_session.is_some();
 
-        let (project_label, branch_label, diff_stats, auto_approve, aa_target) =
-            if let Some(sess) = active_session {
-                let project = (!sess.project_name.trim().is_empty())
-                    .then(|| sess.project_name.trim().to_string());
-                let summary = self
-                    .state
-                    .diff_by_session
-                    .get(&sess.id)
-                    .and_then(|st| st.summary.as_ref());
-                let branch = summary
-                    .filter(|s| s.is_git_repo && !s.branch.trim().is_empty())
-                    .map(|s| s.branch.trim().to_string())
-                    .or_else(|| {
-                        let ws = sess.workspace_path.trim();
-                        (!ws.is_empty()).then(|| {
-                            Path::new(ws)
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or(ws)
-                                .to_string()
-                        })
-                    });
-                let stats = summary.map(|s| (s.total_additions, s.total_deletions));
-                let session_direct = self
-                    .state
-                    .auto_approve
-                    .sessions
-                    .iter()
-                    .any(|(k, &v)| v && k.trim() == sess.id.trim());
-                let session_project =
-                    (!sess.project_name.trim().is_empty()).then_some(sess.project_name.as_str());
-                let auto_source = self
-                    .state
-                    .effective_auto_approve_source(&sess.id, session_project);
-                let inherited = !session_direct && auto_source.is_some();
-                let label = if self.auto_approve_pending {
-                    "Updating..."
-                } else {
-                    crate::view::session_auto_approve_badge(session_direct, auto_source)
-                };
-                (
-                    project,
-                    branch,
-                    stats,
-                    Some(AutoApproveChipState {
-                        label,
-                        enabled: session_direct || inherited,
-                        inherited,
-                        pending: self.auto_approve_pending,
-                    }),
-                    Some((sess.id.clone(), session_direct)),
-                )
-            } else {
-                (None, None, None, None, None)
-            };
+        let (project_label, branch_label, diff_stats) = if let Some(sess) = active_session {
+            let project = (!sess.project_name.trim().is_empty())
+                .then(|| sess.project_name.trim().to_string());
+            let summary = self
+                .state
+                .diff_by_session
+                .get(&sess.id)
+                .and_then(|st| st.summary.as_ref());
+            let branch = summary
+                .filter(|s| s.is_git_repo && !s.branch.trim().is_empty())
+                .map(|s| s.branch.trim().to_string())
+                .or_else(|| {
+                    let ws = sess.workspace_path.trim();
+                    (!ws.is_empty()).then(|| {
+                        Path::new(ws)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(ws)
+                            .to_string()
+                    })
+                });
+            let stats = summary.map(|s| (s.total_additions, s.total_deletions));
+            (project, branch, stats)
+        } else {
+            (None, None, None)
+        };
 
         let need_you_count = collect_needs_approval_items(&self.state).len();
         let sidebar_collapsed = match self.state.chat_view_mode {
@@ -240,22 +194,20 @@ impl AgentDeskView {
             crate::state::ChatViewMode::Workflows => self.state.workflows.sidebar_collapsed,
             _ => self.state.sidebar_collapsed,
         };
-        let input = BottomBarInput {
+        BottomBarInput {
             sidebar_collapsed,
             show_session_controls,
             project_label,
             branch_label,
             diff_stats,
             need_you_count,
-            auto_approve,
             context_usage: self.state.active_context_usage(),
             theme_mode: self.state.theme.mode,
             app_version: env!("CARGO_PKG_VERSION"),
             update_available: self.update_state.should_show_sidebar_badge(),
             right_pane_open: self.is_right_pane_open(),
             right_pane_available: show_session_controls,
-        };
-        (input, aa_target)
+        }
     }
 
     /// Renders the full-width 28px bottom status bar.
@@ -264,7 +216,7 @@ impl AgentDeskView {
         p: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let (input, aa_target) = self.bottom_bar_input();
+        let input = self.bottom_bar_input();
         let model = build_bottom_bar_model(input);
         let hover_bg = p.bg_raised;
 
@@ -410,57 +362,8 @@ impl AgentDeskView {
             );
         }
 
-        // ----- Right group: Auto approve | context usage | theme | version | right pane toggle -----
+        // ----- Right group: context usage | theme | version | right pane toggle -----
         let mut right = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
-        if let Some(aa) = model.auto_approve
-            && let Some((sid, direct_on)) = aa_target
-        {
-            let aa_color = if aa.pending {
-                p.text_muted
-            } else if aa.enabled {
-                p.status_positive_ink
-            } else {
-                p.text_secondary
-            };
-            let aa_icon_color = if aa.enabled && !aa.pending {
-                p.status_positive_ink
-            } else {
-                p.text_muted
-            };
-            right = right.child(
-                div()
-                    .id("bottom-bar-auto-approve-btn")
-                    .h(px(22.0))
-                    .px(px(7.0))
-                    .rounded(px(5.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .when(aa.inherited && !direct_on, |el| el.opacity(0.85))
-                    .when(!aa.pending, |el| {
-                        el.on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.toggle_auto_approve(
-                                AutoApproveScope::Session,
-                                Some(sid.clone()),
-                                !direct_on,
-                                cx,
-                            );
-                        }))
-                    })
-                    .child(icon(IconName::ShieldCheck, aa_icon_color, px(12.0)))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(aa_color)
-                            .whitespace_nowrap()
-                            .child(aa.label),
-                    ),
-            );
-        }
         if let Some(usage) = model.context_usage {
             let label = format_context_usage_badge(&usage);
             let is_exact = usage.source == ContextUsageSource::Exact;
@@ -625,12 +528,6 @@ mod tests {
             branch_label: Some("main".to_string()),
             diff_stats: Some((12, 3)),
             need_you_count: 2,
-            auto_approve: Some(AutoApproveChipState {
-                label: "Auto-approve",
-                enabled: true,
-                inherited: false,
-                pending: false,
-            }),
             context_usage: Some(SessionContextUsage {
                 source: ContextUsageSource::Exact,
                 input_tokens: 40_000,
@@ -680,7 +577,6 @@ mod tests {
         assert_eq!(model.project_label, None);
         assert_eq!(model.branch_label, None);
         assert_eq!(model.diff_stats, None);
-        assert_eq!(model.auto_approve, None);
         assert_eq!(model.context_usage, None);
         assert!(!model.right_pane_available);
         assert_eq!(model.need_you_label, Some("2 need you".to_string()));
