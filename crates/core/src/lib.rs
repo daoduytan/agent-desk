@@ -42,6 +42,7 @@ pub mod shell_env;
 pub mod skills;
 pub mod spotlight;
 pub mod streaming;
+pub mod system_metrics;
 pub mod time_parse;
 pub mod tunnel;
 pub mod updater;
