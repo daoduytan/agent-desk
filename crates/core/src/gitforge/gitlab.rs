@@ -12,9 +12,10 @@ use crate::gitforge::lineage::{extract_cherry_pick_parent_number, parse_pr_unifi
 use crate::gitforge::models::{
     CreateRemoteRepoInput, CreatedRemoteRepo, GitAccountRecord, GitNamespace, GitProvider,
     OpenPRsResult, PRCherryPickInput, PRCherryPickResult, PRCreateInput, PRCreateResult,
-    PRDetailBundle, PRMergeInput, PRMergeResult, PRReviewInput, PullRequestCheck,
-    PullRequestComment, PullRequestCommit, PullRequestDetail, PullRequestStage, PullRequestSummary,
-    RemoteRepoCandidate, RepoBranch, WatchedRepo, now_epoch_ms, redact_token,
+    PRDetailBundle, PRMergeInput, PRMergeResult, PRReviewInput, PRReviewSubmitResult,
+    PullRequestCheck, PullRequestComment, PullRequestCommit, PullRequestDetail,
+    PullRequestDiffRefs, PullRequestReviewThread, PullRequestStage, PullRequestSummary,
+    RemoteRepoCandidate, RepoBranch, ReviewLineSide, WatchedRepo, now_epoch_ms, redact_token,
     resolve_same_origin_url, url_encode_path_segment, url_encode_query_value,
 };
 use crate::gitforge::transport::{
@@ -288,12 +289,53 @@ impl GitLabProvider {
             .map(|(v, _, _)| v)
             .unwrap_or_default();
 
-        let notes_path =
-            format!("/projects/{project_path}/merge_requests/{number}/notes?sort=asc&per_page=100");
-        let gl_notes: Vec<GlNote> = self
-            .do_json(acc, "GET", &notes_path, "", None, ACTION_TIMEOUT)
-            .map(|(v, _, _)| v)
-            .unwrap_or_default();
+        let mr_head_sha = mr
+            .diff_refs
+            .as_ref()
+            .map(|r| r.head_sha.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| mr.sha.trim())
+            .to_string();
+
+        let (comments, review_threads) = match self.fetch_mr_discussions(acc, &project_path, number)
+        {
+            Ok(discussions) => partition_gitlab_discussions(discussions, &mr_head_sha),
+            Err(_) => {
+                let notes_path = format!(
+                    "/projects/{project_path}/merge_requests/{number}/notes?sort=asc&per_page=100"
+                );
+                let gl_notes: Vec<GlNote> = self
+                    .do_json(acc, "GET", &notes_path, "", None, ACTION_TIMEOUT)
+                    .map(|(v, _, _)| v)
+                    .unwrap_or_default();
+                let general = gl_notes
+                    .into_iter()
+                    .filter(|n| !n.system)
+                    .map(gl_note_to_comment)
+                    .collect();
+                (general, Vec::new())
+            }
+        };
+
+        let diff_refs = mr.diff_refs.as_ref().and_then(|refs| {
+            let base_sha = refs.base_sha.trim().to_string();
+            let start_sha = refs.start_sha.trim().to_string();
+            let raw_head_sha = refs.head_sha.trim();
+            if base_sha.is_empty() && start_sha.is_empty() && raw_head_sha.is_empty() {
+                None
+            } else {
+                let head_sha = if raw_head_sha.is_empty() {
+                    mr.sha.trim().to_string()
+                } else {
+                    raw_head_sha.to_string()
+                };
+                Some(PullRequestDiffRefs {
+                    base_sha,
+                    start_sha,
+                    head_sha,
+                })
+            }
+        });
 
         let approvals_path = format!("/projects/{project_path}/merge_requests/{number}/approvals");
         let gl_approvals: Option<GlApprovalsResponse> = self
@@ -369,31 +411,6 @@ impl GitLabProvider {
                     author_name,
                     author_username: String::new(),
                     created_at,
-                }
-            })
-            .collect();
-
-        let comments: Vec<PullRequestComment> = gl_notes
-            .into_iter()
-            .filter(|n| !n.system)
-            .map(|n| {
-                let (kind, body) = if let Some(rest) =
-                    n.body.strip_prefix(GITLAB_REQUEST_CHANGES_PREFIX)
-                {
-                    ("changes_requested".to_string(), rest.to_string())
-                } else if let Some(rest) = n.body.strip_prefix(LEGACY_GITLAB_REQUEST_CHANGES_PREFIX)
-                {
-                    ("changes_requested".to_string(), rest.to_string())
-                } else {
-                    ("comment".to_string(), n.body)
-                };
-                PullRequestComment {
-                    id: format!("n-{}", n.id),
-                    author: n.author.username,
-                    author_avatar: n.author.avatar_url,
-                    body,
-                    kind,
-                    created_at: parse_ts(&n.created_at).unwrap_or(0),
                 }
             })
             .collect();
@@ -479,6 +496,8 @@ impl GitLabProvider {
             can_delete_source_branch,
             parent_pr: None,
             sibling_cherry_picks: Vec::new(),
+            diff_refs,
+            review_threads,
         };
         Ok(PRDetailBundle {
             detail,
@@ -513,34 +532,324 @@ impl GitLabProvider {
         repo: &WatchedRepo,
         number: i64,
         input: &PRReviewInput,
-    ) -> Result<(), GitForgeError> {
+    ) -> Result<PRReviewSubmitResult, GitForgeError> {
         let project_path = escape_gitlab_project_path(&repo.full_name)?;
         let action = input.action.trim().to_ascii_lowercase();
         let body = input.body.trim();
+        let has_inline = !input.comments.is_empty();
+
         match action.as_str() {
-            "approve" => {
-                let path = format!("/projects/{project_path}/merge_requests/{number}/approve");
-                let _ = self.send_raw(acc, "POST", &path, "", None, ACTION_TIMEOUT)?;
-                if !body.is_empty() {
-                    let _ = self.post_comment(acc, repo, number, body);
-                }
-                Ok(())
-            }
+            "approve" => {}
             "request_changes" => {
-                if body.is_empty() {
+                if body.is_empty() && !has_inline {
                     return Err(GitForgeError::InvalidInput(
                         "review body is required for request_changes".to_string(),
                     ));
                 }
-                let formatted = format!("{GITLAB_REQUEST_CHANGES_PREFIX}{body}");
-                self.post_comment(acc, repo, number, &formatted)
             }
-            "comment" => self.post_comment(acc, repo, number, body),
-            _ => Err(GitForgeError::InvalidInput(format!(
-                "unsupported review action '{}'",
-                input.action
-            ))),
+            "comment" => {
+                if body.is_empty() && !has_inline {
+                    return Err(GitForgeError::InvalidInput(
+                        "comment body is required".to_string(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(GitForgeError::InvalidInput(format!(
+                    "unsupported review action '{}'",
+                    input.action
+                )));
+            }
         }
+
+        let mut submitted_comment_ids = Vec::new();
+        let mut failed_comment_ids = Vec::new();
+        let mut failure_messages = Vec::new();
+        let mut first_inline_err: Option<GitForgeError> = None;
+
+        if has_inline {
+            let mr_path = format!("/projects/{project_path}/merge_requests/{number}");
+            let (mr, _, _): (GlMergeRequest, _, _) =
+                self.do_json(acc, "GET", &mr_path, "", None, ACTION_TIMEOUT)?;
+            let refs = mr.diff_refs.ok_or_else(|| {
+                GitForgeError::Conflict(
+                    "merge request diff_refs are missing; cannot post inline comments".to_string(),
+                )
+            })?;
+            let base_sha = refs.base_sha.trim();
+            let start_sha = refs.start_sha.trim();
+            let head_sha = {
+                let ref_head = refs.head_sha.trim();
+                if !ref_head.is_empty() {
+                    ref_head
+                } else if let Some(input_head) = input
+                    .commit_sha
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    input_head
+                } else {
+                    mr.sha.trim()
+                }
+            };
+            if base_sha.is_empty() || start_sha.is_empty() || head_sha.is_empty() {
+                return Err(GitForgeError::Conflict(
+                    "merge request diff_refs are incomplete; cannot post inline comments"
+                        .to_string(),
+                ));
+            }
+
+            let discussions_path =
+                format!("/projects/{project_path}/merge_requests/{number}/discussions");
+            for comment in &input.comments {
+                let comment_id = if !comment.id.trim().is_empty() {
+                    comment.id.trim().to_string()
+                } else {
+                    format!("{}:{}", comment.file_path.trim(), comment.line)
+                };
+                let c_body = comment.body.trim();
+                let new_path = if !comment.file_path.trim().is_empty() {
+                    comment.file_path.trim()
+                } else {
+                    comment.old_path.trim()
+                };
+                let old_path = if comment.old_path.trim().is_empty() {
+                    new_path
+                } else {
+                    comment.old_path.trim()
+                };
+                if c_body.is_empty() || new_path.is_empty() || comment.line == 0 {
+                    failed_comment_ids.push(comment_id.clone());
+                    failure_messages.push(format!("invalid inline comment '{comment_id}'"));
+                    continue;
+                }
+
+                let mut position = serde_json::Map::new();
+                position.insert(
+                    "position_type".to_string(),
+                    Value::String("text".to_string()),
+                );
+                position.insert("base_sha".to_string(), Value::String(base_sha.to_string()));
+                position.insert(
+                    "start_sha".to_string(),
+                    Value::String(start_sha.to_string()),
+                );
+                position.insert("head_sha".to_string(), Value::String(head_sha.to_string()));
+                position.insert("old_path".to_string(), Value::String(old_path.to_string()));
+                position.insert("new_path".to_string(), Value::String(new_path.to_string()));
+                match comment.side {
+                    ReviewLineSide::Old => {
+                        position.insert("old_line".to_string(), Value::Number(comment.line.into()));
+                    }
+                    ReviewLineSide::New => {
+                        position.insert("new_line".to_string(), Value::Number(comment.line.into()));
+                    }
+                }
+
+                let payload = match serde_json::to_vec(&json!({
+                    "body": c_body,
+                    "position": Value::Object(position),
+                })) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        failed_comment_ids.push(comment_id.clone());
+                        failure_messages.push(format!("{comment_id}: {e}"));
+                        continue;
+                    }
+                };
+
+                match self.send_raw(
+                    acc,
+                    "POST",
+                    &discussions_path,
+                    "",
+                    Some(payload),
+                    ACTION_TIMEOUT,
+                ) {
+                    Ok(_) => submitted_comment_ids.push(comment_id),
+                    Err(err) => {
+                        let scrubbed = err.scrub_secret(&acc.token);
+                        failure_messages.push(format!("{comment_id}: {scrubbed}"));
+                        if first_inline_err.is_none() {
+                            first_inline_err = Some(scrubbed);
+                        }
+                        failed_comment_ids.push(comment_id);
+                    }
+                }
+            }
+        }
+
+        let mut verdict_ok = true;
+        match action.as_str() {
+            "approve" => {
+                let path = format!("/projects/{project_path}/merge_requests/{number}/approve");
+                match self.send_raw(acc, "POST", &path, "", None, ACTION_TIMEOUT) {
+                    Ok(_) => {
+                        if !body.is_empty()
+                            && let Err(err) = self.post_comment(acc, repo, number, body)
+                        {
+                            failure_messages.push(format!(
+                                "summary comment failed after approval: {}",
+                                err.scrub_secret(&acc.token)
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        let scrubbed = err.scrub_secret(&acc.token);
+                        if submitted_comment_ids.is_empty() {
+                            return Err(scrubbed);
+                        }
+                        verdict_ok = false;
+                        failure_messages.push(format!("approve failed: {scrubbed}"));
+                    }
+                }
+            }
+            "request_changes" => {
+                let effective_body = if !body.is_empty() {
+                    Some(body)
+                } else if !submitted_comment_ids.is_empty() {
+                    Some("See inline review comments.")
+                } else {
+                    None
+                };
+                if let Some(text) = effective_body {
+                    let formatted = format!("{GITLAB_REQUEST_CHANGES_PREFIX}{text}");
+                    if let Err(err) = self.post_comment(acc, repo, number, &formatted) {
+                        let scrubbed = err.scrub_secret(&acc.token);
+                        if submitted_comment_ids.is_empty() {
+                            return Err(scrubbed);
+                        }
+                        verdict_ok = false;
+                        failure_messages.push(format!("request_changes failed: {scrubbed}"));
+                    }
+                } else {
+                    verdict_ok = false;
+                }
+            }
+            "comment" => {
+                if !body.is_empty() {
+                    if let Err(err) = self.post_comment(acc, repo, number, body) {
+                        let scrubbed = err.scrub_secret(&acc.token);
+                        if submitted_comment_ids.is_empty() {
+                            return Err(scrubbed);
+                        }
+                        verdict_ok = false;
+                        failure_messages.push(format!("summary comment failed: {scrubbed}"));
+                    }
+                } else if submitted_comment_ids.is_empty() && !failed_comment_ids.is_empty() {
+                    if let Some(err) = first_inline_err
+                        && matches!(
+                            err,
+                            GitForgeError::Unauthorized(_)
+                                | GitForgeError::Forbidden(_)
+                                | GitForgeError::RateLimited { .. }
+                        )
+                    {
+                        return Err(err);
+                    }
+                    verdict_ok = false;
+                }
+            }
+            _ => unreachable!("action already validated"),
+        }
+
+        let ok = verdict_ok && failed_comment_ids.is_empty();
+        let warning = failure_messages.join("; ");
+        Ok(PRReviewSubmitResult {
+            ok,
+            submitted_comment_ids,
+            failed_comment_ids,
+            folded_out_of_diff_count: 0,
+            warning,
+        })
+    }
+
+    pub fn reply_review_thread(
+        &self,
+        acc: &GitAccountRecord,
+        repo: &WatchedRepo,
+        number: i64,
+        thread_id: &str,
+        body: &str,
+    ) -> Result<(), GitForgeError> {
+        let trimmed_thread = thread_id.trim();
+        if trimmed_thread.is_empty() {
+            return Err(GitForgeError::InvalidInput(
+                "thread_id is required".to_string(),
+            ));
+        }
+        let trimmed_body = body.trim();
+        if trimmed_body.is_empty() {
+            return Err(GitForgeError::InvalidInput(
+                "reply body is required".to_string(),
+            ));
+        }
+        let project_path = escape_gitlab_project_path(&repo.full_name)?;
+        let encoded_id = url_encode_path_segment(trimmed_thread);
+        let path = format!(
+            "/projects/{project_path}/merge_requests/{number}/discussions/{encoded_id}/notes"
+        );
+        let payload = serde_json::to_vec(&json!({ "body": trimmed_body }))
+            .map_err(|e| GitForgeError::InvalidInput(e.to_string()))?;
+        let _ = self.send_raw(acc, "POST", &path, "", Some(payload), ACTION_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn resolve_review_thread(
+        &self,
+        acc: &GitAccountRecord,
+        repo: &WatchedRepo,
+        number: i64,
+        thread_id: &str,
+        resolved: bool,
+    ) -> Result<(), GitForgeError> {
+        let trimmed_thread = thread_id.trim();
+        if trimmed_thread.is_empty() {
+            return Err(GitForgeError::InvalidInput(
+                "thread_id is required".to_string(),
+            ));
+        }
+        let project_path = escape_gitlab_project_path(&repo.full_name)?;
+        let encoded_id = url_encode_path_segment(trimmed_thread);
+        let path =
+            format!("/projects/{project_path}/merge_requests/{number}/discussions/{encoded_id}");
+        let payload = serde_json::to_vec(&json!({ "resolved": resolved }))
+            .map_err(|e| GitForgeError::InvalidInput(e.to_string()))?;
+        let _ = self.send_raw(acc, "PUT", &path, "", Some(payload), ACTION_TIMEOUT)?;
+        Ok(())
+    }
+
+    fn fetch_mr_discussions(
+        &self,
+        acc: &GitAccountRecord,
+        project_path: &str,
+        number: i64,
+    ) -> Result<Vec<GlDiscussion>, GitForgeError> {
+        let mut next_path =
+            format!("/projects/{project_path}/merge_requests/{number}/discussions?per_page=100");
+        let mut all = Vec::new();
+        for page_idx in 0..MAX_PAGINATION_PAGES {
+            if next_path.is_empty() {
+                break;
+            }
+            let (page, headers, _status): (Vec<GlDiscussion>, _, _) =
+                match self.do_json(acc, "GET", &next_path, "", None, ACTION_TIMEOUT) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        if page_idx == 0 {
+                            return Err(err);
+                        }
+                        break;
+                    }
+                };
+            all.extend(page);
+            next_path = match next_gitlab_page(self.api_base_url(acc), &next_path, &headers) {
+                Ok(next) => next,
+                Err(_) => break,
+            };
+        }
+        Ok(all)
     }
 
     pub fn create_pr(
@@ -1462,6 +1771,109 @@ fn map_gitlab_pipeline_status(status: &str) -> String {
     }
 }
 
+fn gl_note_to_comment(n: GlNote) -> PullRequestComment {
+    let (kind, body) = if let Some(rest) = n.body.strip_prefix(GITLAB_REQUEST_CHANGES_PREFIX) {
+        ("changes_requested".to_string(), rest.to_string())
+    } else if let Some(rest) = n.body.strip_prefix(LEGACY_GITLAB_REQUEST_CHANGES_PREFIX) {
+        ("changes_requested".to_string(), rest.to_string())
+    } else {
+        ("comment".to_string(), n.body)
+    };
+    PullRequestComment {
+        id: format!("n-{}", n.id),
+        author: n.author.username,
+        author_avatar: n.author.avatar_url,
+        body,
+        kind,
+        created_at: parse_ts(&n.created_at).unwrap_or(0),
+    }
+}
+
+fn partition_gitlab_discussions(
+    discussions: Vec<GlDiscussion>,
+    mr_head_sha: &str,
+) -> (Vec<PullRequestComment>, Vec<PullRequestReviewThread>) {
+    let mut general_comments = Vec::new();
+    let mut review_threads = Vec::new();
+
+    for discussion in discussions {
+        let non_system: Vec<GlNote> = discussion.notes.into_iter().filter(|n| !n.system).collect();
+        if non_system.is_empty() {
+            continue;
+        }
+
+        match non_system[0].position.as_ref() {
+            Some(pos) if pos.position_type.trim().eq_ignore_ascii_case("text") => {
+                let id = {
+                    let trimmed = discussion.id.trim();
+                    if !trimmed.is_empty() {
+                        trimmed.to_string()
+                    } else {
+                        format!("d-{}", non_system[0].id)
+                    }
+                };
+                let file_path = if !pos.new_path.trim().is_empty() {
+                    pos.new_path.trim().to_string()
+                } else {
+                    pos.old_path.trim().to_string()
+                };
+                let old_path = pos.old_path.trim().to_string();
+                let new_line = pos
+                    .new_line
+                    .and_then(|l| u32::try_from(l).ok())
+                    .filter(|&l| l > 0);
+                let old_line = pos
+                    .old_line
+                    .and_then(|l| u32::try_from(l).ok())
+                    .filter(|&l| l > 0);
+                let (line, side) = if let Some(nl) = new_line {
+                    (nl, ReviewLineSide::New)
+                } else if let Some(ol) = old_line {
+                    (ol, ReviewLineSide::Old)
+                } else {
+                    (0, ReviewLineSide::New)
+                };
+
+                let resolvable_notes: Vec<&GlNote> =
+                    non_system.iter().filter(|n| n.resolvable).collect();
+                let is_resolved =
+                    !resolvable_notes.is_empty() && resolvable_notes.iter().all(|n| n.resolved);
+
+                let pos_head = pos.head_sha.trim();
+                let is_outdated = non_system[0].outdated
+                    || pos.outdated
+                    || (!mr_head_sha.is_empty()
+                        && !pos_head.is_empty()
+                        && !pos_head.eq_ignore_ascii_case(mr_head_sha));
+
+                let comments = non_system.into_iter().map(gl_note_to_comment).collect();
+                review_threads.push(PullRequestReviewThread {
+                    id,
+                    file_path,
+                    old_path,
+                    line,
+                    side,
+                    is_resolved,
+                    is_outdated,
+                    comments,
+                    graphql_id: None,
+                });
+            }
+            Some(_) => {
+                // Non-text diff discussions (e.g., image/file) are excluded from general notes.
+            }
+            None => {
+                for note in non_system {
+                    general_comments.push(gl_note_to_comment(note));
+                }
+            }
+        }
+    }
+
+    general_comments.sort_by_key(|c| c.created_at);
+    (general_comments, review_threads)
+}
+
 fn parse_ts(raw: &str) -> Option<i64> {
     parse_flexible_timestamp_ms(raw)
 }
@@ -1502,6 +1914,10 @@ struct GlProject {
 
 #[derive(Debug, Default, Deserialize)]
 struct GlDiffRefs {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    base_sha: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    start_sha: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     head_sha: String,
 }
@@ -1625,6 +2041,32 @@ struct GlDiffFile {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct GlDiscussion {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    notes: Vec<GlNote>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GlNotePosition {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    position_type: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    head_sha: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    old_path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    new_path: String,
+    #[serde(default)]
+    old_line: Option<i64>,
+    #[serde(default)]
+    new_line: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    outdated: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct GlNote {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     id: i64,
@@ -1632,6 +2074,14 @@ struct GlNote {
     body: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     system: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    resolvable: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    resolved: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    outdated: bool,
+    #[serde(default)]
+    position: Option<GlNotePosition>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     created_at: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -1989,5 +2439,616 @@ mod tests {
 
         let plain = b"upstream timeout";
         assert_eq!(extract_gitlab_error_message(plain, 504), "upstream timeout");
+    }
+
+    #[test]
+    fn gitlab_get_pr_detail_populates_diff_refs_and_partitions_paginated_discussions() {
+        let transport = MockTransport::new(|req| {
+            if req.url.ends_with("/merge_requests/7") {
+                return Ok(json_response(
+                    200,
+                    r#"{
+                        "iid":7,
+                        "title":"Add review",
+                        "description":"desc",
+                        "state":"opened",
+                        "source_branch":"feat/review",
+                        "target_branch":"main",
+                        "sha":"head222",
+                        "diff_refs":{"base_sha":"base000","start_sha":"start111","head_sha":"head222"},
+                        "author":{"username":"alice"}
+                    }"#,
+                ));
+            }
+            if req.url.contains("/merge_requests/7/commits") {
+                return Ok(json_response(200, "[]"));
+            }
+            if req.url.contains("/merge_requests/7/diffs") {
+                return Ok(json_response(200, "[]"));
+            }
+            if req.url.contains("/merge_requests/7/approvals") {
+                return Ok(json_response(200, r#"{"approved_by":[]}"#));
+            }
+            if req.url.contains("/merge_requests/7/discussions") && req.url.contains("page=2") {
+                return Ok(json_response(
+                    200,
+                    r#"[
+                        {
+                            "id":"disc-old",
+                            "notes":[
+                                {
+                                    "id":20,
+                                    "body":"Deleted line concern",
+                                    "system":false,
+                                    "resolvable":true,
+                                    "resolved":true,
+                                    "position":{
+                                        "position_type":"text",
+                                        "head_sha":"stale999",
+                                        "old_path":"src/old.rs",
+                                        "new_path":"src/new.rs",
+                                        "old_line":14,
+                                        "new_line":null
+                                    },
+                                    "created_at":"2026-12-10T03:00:00Z",
+                                    "author":{"username":"bob"}
+                                }
+                            ]
+                        },
+                        {
+                            "id":"disc-sys",
+                            "notes":[
+                                {"id":21,"body":"changed title","system":true,"created_at":"2026-12-10T03:05:00Z","author":{"username":"bot"}}
+                            ]
+                        },
+                        {
+                            "id":"disc-ctx",
+                            "notes":[
+                                {
+                                    "id":22,
+                                    "body":"Context line nit",
+                                    "system":false,
+                                    "resolvable":true,
+                                    "resolved":false,
+                                    "outdated":true,
+                                    "position":{
+                                        "position_type":"text",
+                                        "head_sha":"head222",
+                                        "old_path":"src/ctx.rs",
+                                        "new_path":"src/ctx.rs",
+                                        "old_line":7,
+                                        "new_line":7
+                                    },
+                                    "created_at":"2026-12-10T03:10:00Z",
+                                    "author":{"username":"bob"}
+                                }
+                            ]
+                        },
+                        {
+                            "id":"disc-image",
+                            "notes":[
+                                {
+                                    "id":23,
+                                    "body":"Image comment should be excluded",
+                                    "system":false,
+                                    "position":{
+                                        "position_type":"image",
+                                        "head_sha":"head222",
+                                        "old_path":"logo.png",
+                                        "new_path":"logo.png"
+                                    },
+                                    "created_at":"2026-12-10T03:15:00Z",
+                                    "author":{"username":"bob"}
+                                }
+                            ]
+                        }
+                    ]"#,
+                ));
+            }
+            if req.url.contains("/merge_requests/7/discussions") {
+                let mut headers = HashMap::new();
+                headers.insert("x-next-page".to_string(), "2".to_string());
+                return Ok(GitForgeHttpResponse {
+                    status: 200,
+                    headers,
+                    body: r#"[
+                        {
+                            "id":"disc-new",
+                            "notes":[
+                                {
+                                    "id":10,
+                                    "body":"Check bounds here",
+                                    "system":false,
+                                    "resolvable":true,
+                                    "resolved":false,
+                                    "position":{
+                                        "position_type":"text",
+                                        "head_sha":"head222",
+                                        "old_path":"src/lib.rs",
+                                        "new_path":"src/lib.rs",
+                                        "new_line":42
+                                    },
+                                    "created_at":"2026-12-10T01:00:00Z",
+                                    "author":{"username":"bob"}
+                                },
+                                {
+                                    "id":11,
+                                    "body":"resolved reply",
+                                    "system":true,
+                                    "created_at":"2026-12-10T01:10:00Z",
+                                    "author":{"username":"system"}
+                                },
+                                {
+                                    "id":12,
+                                    "body":"Good catch, will fix",
+                                    "system":false,
+                                    "resolvable":true,
+                                    "resolved":false,
+                                    "created_at":"2026-12-10T02:00:00Z",
+                                    "author":{"username":"alice"}
+                                }
+                            ]
+                        },
+                        {
+                            "id":"disc-general",
+                            "notes":[
+                                {
+                                    "id":15,
+                                    "body":"**[Changes requested]**\n\nPlease add tests.",
+                                    "system":false,
+                                    "created_at":"2026-12-10T02:30:00Z",
+                                    "author":{"username":"carol"}
+                                }
+                            ]
+                        }
+                    ]"#
+                    .as_bytes()
+                    .to_vec(),
+                });
+            }
+            Ok(json_response(404, r#"{"message":"not found"}"#))
+        });
+
+        let provider = GitLabProvider::new(transport.clone());
+        let bundle = provider
+            .get_pr_detail(&sample_gitlab_account(), &sample_gitlab_repo(), 7)
+            .unwrap();
+
+        let refs = bundle.detail.diff_refs.expect("expected diff_refs");
+        assert_eq!(refs.base_sha, "base000");
+        assert_eq!(refs.start_sha, "start111");
+        assert_eq!(refs.head_sha, "head222");
+
+        // Only general non-system notes appear in detail.comments (no diff notes duplicated)
+        assert_eq!(bundle.detail.comments.len(), 1);
+        assert_eq!(bundle.detail.comments[0].id, "n-15");
+        assert_eq!(bundle.detail.comments[0].kind, "changes_requested");
+        assert_eq!(bundle.detail.comments[0].body, "Please add tests.");
+
+        // Three text diff threads across both pages (image discussion excluded)
+        assert_eq!(bundle.detail.review_threads.len(), 3);
+
+        let t1 = &bundle.detail.review_threads[0];
+        assert_eq!(t1.id, "disc-new");
+        assert_eq!(t1.file_path, "src/lib.rs");
+        assert_eq!(t1.old_path, "src/lib.rs");
+        assert_eq!(t1.line, 42);
+        assert_eq!(t1.side, ReviewLineSide::New);
+        assert!(!t1.is_resolved);
+        assert!(!t1.is_outdated);
+        assert_eq!(t1.comments.len(), 2);
+        assert_eq!(t1.comments[0].id, "n-10");
+        assert_eq!(t1.comments[1].id, "n-12");
+
+        let t2 = &bundle.detail.review_threads[1];
+        assert_eq!(t2.id, "disc-old");
+        assert_eq!(t2.file_path, "src/new.rs");
+        assert_eq!(t2.old_path, "src/old.rs");
+        assert_eq!(t2.line, 14);
+        assert_eq!(t2.side, ReviewLineSide::Old);
+        assert!(t2.is_resolved);
+        assert!(t2.is_outdated);
+        assert_eq!(t2.comments.len(), 1);
+        assert_eq!(t2.comments[0].id, "n-20");
+
+        let t3 = &bundle.detail.review_threads[2];
+        assert_eq!(t3.id, "disc-ctx");
+        assert_eq!(t3.file_path, "src/ctx.rs");
+        assert_eq!(t3.old_path, "src/ctx.rs");
+        assert_eq!(t3.line, 7);
+        assert_eq!(t3.side, ReviewLineSide::New);
+        assert!(!t3.is_resolved);
+        assert!(t3.is_outdated);
+        assert_eq!(t3.comments.len(), 1);
+        assert_eq!(t3.comments[0].id, "n-22");
+
+        assert!(
+            !bundle
+                .detail
+                .review_threads
+                .iter()
+                .any(|t| t.id == "disc-image"),
+            "non-text image discussion must not appear in review_threads"
+        );
+        assert!(
+            !bundle
+                .detail
+                .comments
+                .iter()
+                .any(|c| c.body.contains("Image comment")),
+            "non-text image discussion must not leak into general comments"
+        );
+        let requests = transport.requests.lock().unwrap();
+        assert!(
+            !requests
+                .iter()
+                .any(|r| r.url.contains("/merge_requests/7/notes")),
+            "should not request /notes when /discussions succeeds"
+        );
+    }
+
+    #[test]
+    fn gitlab_submit_review_posts_positions_tracks_partial_failures_and_posts_verdict() {
+        let transport = MockTransport::new(|req| {
+            if req.method == "GET" && req.url.ends_with("/merge_requests/9") {
+                return Ok(json_response(
+                    200,
+                    r#"{"iid":9,"diff_refs":{"base_sha":"b1","start_sha":"s1","head_sha":"h1"}}"#,
+                ));
+            }
+            if req.method == "POST" && req.url.ends_with("/merge_requests/9/discussions") {
+                let body_str = String::from_utf8_lossy(req.body.as_deref().unwrap_or_default());
+                if body_str.contains("bad-line") {
+                    return Ok(json_response(
+                        400,
+                        r#"{"message":"400 Bad request - Note position line_code can't be blank"}"#,
+                    ));
+                }
+                return Ok(json_response(201, r#"{"id":"disc-created"}"#));
+            }
+            if req.method == "POST" && req.url.ends_with("/merge_requests/9/notes") {
+                return Ok(json_response(201, r#"{"id":99}"#));
+            }
+            if req.method == "POST" && req.url.ends_with("/merge_requests/9/approve") {
+                return Ok(json_response(201, r#"{"approved":true}"#));
+            }
+            Ok(json_response(404, r#"{"message":"not found"}"#))
+        });
+
+        let provider = GitLabProvider::new(transport.clone());
+        let input = PRReviewInput {
+            action: "request_changes".to_string(),
+            body: "Fix the failing cases.".to_string(),
+            comments: vec![
+                crate::gitforge::models::PRInlineReviewCommentInput {
+                    id: "c-ok-new".to_string(),
+                    file_path: "src/a.rs".to_string(),
+                    old_path: String::new(),
+                    line: 10,
+                    side: ReviewLineSide::New,
+                    body: "Use checked_add".to_string(),
+                },
+                crate::gitforge::models::PRInlineReviewCommentInput {
+                    id: "c-fail".to_string(),
+                    file_path: "src/b.rs".to_string(),
+                    old_path: "src/b.rs".to_string(),
+                    line: 999,
+                    side: ReviewLineSide::New,
+                    body: "bad-line comment".to_string(),
+                },
+                crate::gitforge::models::PRInlineReviewCommentInput {
+                    id: "c-ok-old".to_string(),
+                    file_path: "src/new_c.rs".to_string(),
+                    old_path: "src/old_c.rs".to_string(),
+                    line: 5,
+                    side: ReviewLineSide::Old,
+                    body: "Restore guard".to_string(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let res = provider
+            .submit_review(&sample_gitlab_account(), &sample_gitlab_repo(), 9, &input)
+            .unwrap();
+
+        assert!(!res.ok);
+        assert_eq!(res.submitted_comment_ids, vec!["c-ok-new", "c-ok-old"]);
+        assert_eq!(res.failed_comment_ids, vec!["c-fail"]);
+        assert!(res.warning.contains("c-fail"));
+
+        let requests = transport.requests.lock().unwrap();
+        let disc_bodies: Vec<Value> = requests
+            .iter()
+            .filter(|r| r.method == "POST" && r.url.ends_with("/merge_requests/9/discussions"))
+            .map(|r| serde_json::from_slice(r.body.as_deref().unwrap()).unwrap())
+            .collect();
+        assert_eq!(disc_bodies.len(), 3);
+
+        // Verify new-line position fields
+        assert_eq!(disc_bodies[0]["position"]["position_type"], "text");
+        assert_eq!(disc_bodies[0]["position"]["base_sha"], "b1");
+        assert_eq!(disc_bodies[0]["position"]["start_sha"], "s1");
+        assert_eq!(disc_bodies[0]["position"]["head_sha"], "h1");
+        assert_eq!(disc_bodies[0]["position"]["old_path"], "src/a.rs");
+        assert_eq!(disc_bodies[0]["position"]["new_path"], "src/a.rs");
+        assert_eq!(disc_bodies[0]["position"]["new_line"], 10);
+        assert!(disc_bodies[0]["position"].get("old_line").is_none());
+
+        // Verify old-line position fields
+        assert_eq!(disc_bodies[2]["position"]["old_path"], "src/old_c.rs");
+        assert_eq!(disc_bodies[2]["position"]["new_path"], "src/new_c.rs");
+        assert_eq!(disc_bodies[2]["position"]["old_line"], 5);
+        assert!(disc_bodies[2]["position"].get("new_line").is_none());
+
+        // Verify verdict note posted AFTER discussions with prefix
+        let last_req = requests.last().unwrap();
+        assert_eq!(last_req.method, "POST");
+        assert!(last_req.url.ends_with("/merge_requests/9/notes"));
+        let note_json: Value = serde_json::from_slice(last_req.body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            note_json["body"],
+            format!("{GITLAB_REQUEST_CHANGES_PREFIX}Fix the failing cases.")
+        );
+    }
+
+    #[test]
+    fn gitlab_reply_and_resolve_review_thread() {
+        let transport = MockTransport::new(|req| {
+            if req.method == "POST"
+                && req
+                    .url
+                    .ends_with("/merge_requests/7/discussions/disc-1/notes")
+            {
+                return Ok(json_response(201, r#"{"id":55}"#));
+            }
+            if req.method == "PUT" && req.url.ends_with("/merge_requests/7/discussions/disc-1") {
+                return Ok(json_response(200, r#"{"id":"disc-1","resolved":true}"#));
+            }
+            Ok(json_response(404, r#"{"message":"not found"}"#))
+        });
+
+        let provider = GitLabProvider::new(transport.clone());
+        let acc = sample_gitlab_account();
+        let repo = sample_gitlab_repo();
+
+        provider
+            .reply_review_thread(&acc, &repo, 7, "disc-1", "Done, updated!")
+            .unwrap();
+        provider
+            .resolve_review_thread(&acc, &repo, 7, "disc-1", true)
+            .unwrap();
+        provider
+            .resolve_review_thread(&acc, &repo, 7, "disc-1", false)
+            .unwrap();
+
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+
+        let reply_body: Value =
+            serde_json::from_slice(requests[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(reply_body["body"], "Done, updated!");
+
+        let resolve_body: Value =
+            serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
+        assert_eq!(resolve_body["resolved"], true);
+
+        let unresolve_body: Value =
+            serde_json::from_slice(requests[2].body.as_deref().unwrap()).unwrap();
+        assert_eq!(unresolve_body["resolved"], false);
+
+        assert!(matches!(
+            provider.reply_review_thread(&acc, &repo, 7, "   ", "body"),
+            Err(GitForgeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            provider.reply_review_thread(&acc, &repo, 7, "disc-1", "   "),
+            Err(GitForgeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            provider.resolve_review_thread(&acc, &repo, 7, "   ", true),
+            Err(GitForgeError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn gitlab_submit_review_covers_approve_comment_empty_and_verdict_failure() {
+        let mr_json = r#"{"iid":18,"sha":"h1","diff_refs":{"base_sha":"b1","start_sha":"s1","head_sha":"h1"}}"#;
+        let acc = sample_gitlab_account();
+        let repo = sample_gitlab_repo();
+
+        // 1. approve with inline comment + summary body: discussions -> approve -> notes
+        let transport_approve = MockTransport::new(move |req| {
+            if req.method == "GET" && req.url.ends_with("/merge_requests/18") {
+                return Ok(json_response(200, mr_json));
+            }
+            if req.method == "POST" && req.url.ends_with("/merge_requests/18/discussions") {
+                return Ok(json_response(201, r#"{"id":"d-1"}"#));
+            }
+            if req.method == "POST" && req.url.ends_with("/merge_requests/18/approve") {
+                return Ok(json_response(201, r#"{"approved":true}"#));
+            }
+            if req.method == "POST" && req.url.ends_with("/merge_requests/18/notes") {
+                return Ok(json_response(201, r#"{"id":1}"#));
+            }
+            Ok(json_response(404, r#"{"message":"not found"}"#))
+        });
+        let provider_approve = GitLabProvider::new(transport_approve.clone());
+        let res_approve = provider_approve
+            .submit_review(
+                &acc,
+                &repo,
+                18,
+                &PRReviewInput {
+                    action: "approve".to_string(),
+                    body: "LGTM with nit".to_string(),
+                    comments: vec![crate::gitforge::models::PRInlineReviewCommentInput {
+                        id: "c1".to_string(),
+                        file_path: "src/lib.rs".to_string(),
+                        old_path: String::new(),
+                        line: 12,
+                        side: ReviewLineSide::New,
+                        body: "Minor nit".to_string(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(res_approve.ok);
+        assert_eq!(res_approve.submitted_comment_ids, vec!["c1"]);
+        assert!(res_approve.failed_comment_ids.is_empty());
+        let reqs = transport_approve.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 4);
+        assert!(reqs[1].url.ends_with("/discussions"));
+        assert!(reqs[2].url.ends_with("/approve"));
+        assert!(reqs[3].url.ends_with("/notes"));
+
+        // 2. comment with inline comment and empty body: no /notes POST
+        let transport_comment = MockTransport::new(move |req| {
+            if req.method == "GET" && req.url.ends_with("/merge_requests/18") {
+                return Ok(json_response(200, mr_json));
+            }
+            if req.method == "POST" && req.url.ends_with("/merge_requests/18/discussions") {
+                return Ok(json_response(201, r#"{"id":"d-2"}"#));
+            }
+            Ok(json_response(404, r#"{"message":"not found"}"#))
+        });
+        let provider_comment = GitLabProvider::new(transport_comment.clone());
+        let res_comment = provider_comment
+            .submit_review(
+                &acc,
+                &repo,
+                18,
+                &PRReviewInput {
+                    action: "comment".to_string(),
+                    body: String::new(),
+                    comments: vec![crate::gitforge::models::PRInlineReviewCommentInput {
+                        id: "c1".to_string(),
+                        file_path: "src/lib.rs".to_string(),
+                        old_path: String::new(),
+                        line: 5,
+                        side: ReviewLineSide::New,
+                        body: "Question".to_string(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(res_comment.ok);
+        assert_eq!(res_comment.submitted_comment_ids, vec!["c1"]);
+        let comment_reqs = transport_comment.requests.lock().unwrap();
+        assert!(!comment_reqs.iter().any(|r| r.url.ends_with("/notes")));
+
+        // 3. approve with empty comments: skips GET /merge_requests/18
+        let transport_empty = MockTransport::new(|req| {
+            if req.method == "POST" && req.url.ends_with("/merge_requests/18/approve") {
+                return Ok(json_response(201, r#"{"approved":true}"#));
+            }
+            Ok(json_response(404, r#"{"message":"not found"}"#))
+        });
+        let provider_empty = GitLabProvider::new(transport_empty.clone());
+        let res_empty = provider_empty
+            .submit_review(
+                &acc,
+                &repo,
+                18,
+                &PRReviewInput {
+                    action: "approve".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(res_empty.ok);
+        let empty_reqs = transport_empty.requests.lock().unwrap();
+        assert_eq!(empty_reqs.len(), 1);
+        assert!(empty_reqs[0].url.ends_with("/merge_requests/18/approve"));
+
+        // 4. verdict failure (403) after inline comment succeeded + token scrubbing
+        let secret = acc.token.clone();
+        let transport_fail_verdict = MockTransport::new(move |req| {
+            if req.method == "GET" && req.url.ends_with("/merge_requests/18") {
+                return Ok(json_response(200, mr_json));
+            }
+            if req.method == "POST" && req.url.ends_with("/merge_requests/18/discussions") {
+                return Ok(json_response(201, r#"{"id":"d-3"}"#));
+            }
+            if req.method == "POST" && req.url.ends_with("/merge_requests/18/approve") {
+                return Ok(json_response(
+                    403,
+                    &format!(r#"{{"message":"forbidden for token {secret}"}}"#),
+                ));
+            }
+            Ok(json_response(404, r#"{"message":"not found"}"#))
+        });
+        let provider_fail_verdict = GitLabProvider::new(transport_fail_verdict);
+        let res_fail_verdict = provider_fail_verdict
+            .submit_review(
+                &acc,
+                &repo,
+                18,
+                &PRReviewInput {
+                    action: "approve".to_string(),
+                    comments: vec![crate::gitforge::models::PRInlineReviewCommentInput {
+                        id: "c1".to_string(),
+                        file_path: "src/lib.rs".to_string(),
+                        old_path: String::new(),
+                        line: 8,
+                        side: ReviewLineSide::New,
+                        body: "Looks solid".to_string(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!res_fail_verdict.ok);
+        assert_eq!(res_fail_verdict.submitted_comment_ids, vec!["c1"]);
+        assert!(res_fail_verdict.failed_comment_ids.is_empty());
+        assert!(!res_fail_verdict.warning.is_empty());
+        assert!(!res_fail_verdict.warning.contains(&acc.token));
+        assert!(res_fail_verdict.warning.contains("[REDACTED]"));
+
+        // 5. inline comment failure body containing token is redacted in warning
+        let secret2 = acc.token.clone();
+        let transport_redact_inline = MockTransport::new(move |req| {
+            if req.method == "GET" && req.url.ends_with("/merge_requests/18") {
+                return Ok(json_response(200, mr_json));
+            }
+            if req.method == "POST" && req.url.ends_with("/merge_requests/18/discussions") {
+                return Ok(json_response(
+                    400,
+                    &format!(r#"{{"message":"bad position for {secret2}"}}"#),
+                ));
+            }
+            if req.method == "POST" && req.url.ends_with("/merge_requests/18/notes") {
+                return Ok(json_response(201, r#"{"id":2}"#));
+            }
+            Ok(json_response(404, r#"{"message":"not found"}"#))
+        });
+        let provider_redact_inline = GitLabProvider::new(transport_redact_inline);
+        let res_redact = provider_redact_inline
+            .submit_review(
+                &acc,
+                &repo,
+                18,
+                &PRReviewInput {
+                    action: "request_changes".to_string(),
+                    body: "Fix it".to_string(),
+                    comments: vec![crate::gitforge::models::PRInlineReviewCommentInput {
+                        id: "c-bad".to_string(),
+                        file_path: "src/lib.rs".to_string(),
+                        old_path: String::new(),
+                        line: 10,
+                        side: ReviewLineSide::New,
+                        body: "Oops".to_string(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!res_redact.ok);
+        assert_eq!(res_redact.failed_comment_ids, vec!["c-bad"]);
+        assert!(res_redact.warning.contains("c-bad"));
+        assert!(!res_redact.warning.contains(&acc.token));
+        assert!(res_redact.warning.contains("[REDACTED]"));
     }
 }

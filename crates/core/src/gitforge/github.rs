@@ -541,6 +541,8 @@ impl GitHubProvider {
             can_delete_source_branch,
             parent_pr: None,
             sibling_cherry_picks: Vec::new(),
+            diff_refs: None,
+            review_threads: Vec::new(),
         };
         Ok(PRDetailBundle {
             detail,
