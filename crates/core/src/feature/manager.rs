@@ -1866,10 +1866,21 @@ impl FeatureManager {
         };
 
         let tid = task_id.trim();
-        let feature = {
+        let active_run_id_hint = {
+            let _guard = self.lock_mu();
+            self.load_feature_or_err(feature_id)?
+                .active_run_id
+                .trim()
+                .to_string()
+        };
+        let has_active_run =
+            !active_run_id_hint.is_empty() && self.is_run_active(&active_run_id_hint);
+
+        let (feature, updated_task_opt) = {
             let _guard = self.lock_mu();
             let mut feature = self.load_feature_or_err(feature_id)?;
             let confirmed = feature.confirmed;
+            let default_agent = feature.default_agent.clone();
             let task = feature
                 .tasks
                 .iter_mut()
@@ -1879,12 +1890,17 @@ impl FeatureManager {
                     message: format!("Task '{tid}' not found"),
                 })?;
 
-            if task.status == FeatureTaskStatus::Doing {
+            if task.status == FeatureTaskStatus::Doing && has_active_run {
                 return Err(FeatureError::Conflict {
                     code: "task_running",
                     message: "Cannot modify a task while it is running".to_string(),
                 });
             }
+
+            let prev_effective_agent = task
+                .agent_type
+                .clone()
+                .unwrap_or_else(|| default_agent.clone());
 
             if let Some(title) = validated_title {
                 task.title = title;
@@ -1896,6 +1912,11 @@ impl FeatureManager {
                 task.acceptance_criteria = clean_acceptance_criteria(criteria);
             }
             if let Some(agent_opt) = input.agent_type {
+                let next_effective_agent =
+                    agent_opt.clone().unwrap_or_else(|| default_agent.clone());
+                if next_effective_agent != prev_effective_agent {
+                    task.latest_session_id.clear();
+                }
                 task.agent_type = agent_opt;
             }
             if let Some(model) = input.model {
@@ -1938,11 +1959,27 @@ impl FeatureManager {
             }
 
             task.updated_at_ms = now_ms;
+            let updated_task = task.clone();
             feature.updated_at_ms = now_ms;
             refresh_feature_finished_at(&mut feature, now_ms);
             upsert_feature(&self.settings_store, &feature)?;
-            feature
+            (feature, Some(updated_task))
         };
+
+        if let Some(updated_task) = updated_task_opt
+            && !feature.active_run_id.trim().is_empty()
+        {
+            let prompt = build_task_prompt(&feature, &updated_task, false);
+            let _ = self.workflow_engine.sync_feature_task_to_paused_run(
+                &feature.active_run_id,
+                &updated_task.id,
+                &updated_task.title,
+                updated_task.agent_type.clone(),
+                &updated_task.model,
+                &prompt,
+                now_ms,
+            );
+        }
 
         self.notify_changed();
         Ok(self.build_view(feature))
@@ -2397,6 +2434,12 @@ impl FeatureManager {
                 if !still_active {
                     exec_clears.push((feature.id.clone(), active_id));
                 }
+            } else if feature
+                .tasks
+                .iter()
+                .any(|task| task.status == FeatureTaskStatus::Doing)
+            {
+                exec_clears.push((feature.id.clone(), String::new()));
             }
         }
 
@@ -2858,14 +2901,53 @@ impl WorkflowTaskHook for FeatureManager {
                         feature.active_run_id.clear();
                         row_changed = true;
                     }
-                    if status == WorkflowRunStatus::Cancelled && run_matches_or_empty {
-                        for task in &mut feature.tasks {
-                            if task.status == FeatureTaskStatus::Doing {
-                                task.status = FeatureTaskStatus::Todo;
-                                task.finished_at_ms = None;
-                                task.updated_at_ms = now_ms;
-                                row_changed = true;
+                    if run_matches_or_empty {
+                        match status {
+                            WorkflowRunStatus::Cancelled => {
+                                for task in &mut feature.tasks {
+                                    if task.status == FeatureTaskStatus::Doing {
+                                        task.status = FeatureTaskStatus::Todo;
+                                        task.finished_at_ms = None;
+                                        task.updated_at_ms = now_ms;
+                                        row_changed = true;
+                                    }
+                                }
                             }
+                            WorkflowRunStatus::Failed => {
+                                for task in &mut feature.tasks {
+                                    if task.status == FeatureTaskStatus::Doing {
+                                        task.status = FeatureTaskStatus::Failed;
+                                        if task.last_error.trim().is_empty() {
+                                            task.last_error = "Task execution failed".to_string();
+                                        }
+                                        task.finished_at_ms = Some(now_ms);
+                                        task.updated_at_ms = now_ms;
+                                        row_changed = true;
+                                    }
+                                }
+                            }
+                            WorkflowRunStatus::Completed => {
+                                let target = if feature.advance_mode == FeatureAdvanceMode::Confirm
+                                {
+                                    FeatureTaskStatus::Review
+                                } else {
+                                    FeatureTaskStatus::Done
+                                };
+                                for task in &mut feature.tasks {
+                                    if task.status == FeatureTaskStatus::Doing {
+                                        task.status = target;
+                                        if target == FeatureTaskStatus::Done {
+                                            task.finished_at_ms = Some(now_ms);
+                                        }
+                                        task.last_error.clear();
+                                        task.updated_at_ms = now_ms;
+                                        row_changed = true;
+                                    }
+                                }
+                            }
+                            WorkflowRunStatus::Running
+                            | WorkflowRunStatus::WaitingCheckpoint
+                            | WorkflowRunStatus::Paused => {}
                         }
                     }
                 }
@@ -3423,9 +3505,10 @@ mod tests {
     use crate::models::{AgentType, SessionStatus};
     use crate::workflow::{
         CancelRunInput, CheckpointDecisionAction, CheckpointDecisionInput, StartRunInput,
-        WorkflowEngineConfig, WorkflowRun, WorkflowRunStatus, WorkflowSendPromptParams,
-        WorkflowSessionMode, WorkflowSessionRef, WorkflowSessionRunner, WorkflowStartSessionParams,
-        WorkflowStepKind, WorkflowStepSpec, upsert_workflow_run,
+        WorkflowEngineConfig, WorkflowRetrySessionMode, WorkflowRun, WorkflowRunStatus,
+        WorkflowSendPromptParams, WorkflowSessionMode, WorkflowSessionRef, WorkflowSessionRunner,
+        WorkflowStartSessionParams, WorkflowStepKind, WorkflowStepRun, WorkflowStepSpec,
+        WorkflowStepStatus, upsert_workflow_run,
     };
     use crate::workspace::WorkspacePaths;
 
@@ -6114,7 +6197,316 @@ mod tests {
         let updated_off = env.engine.get_run(&run_id).unwrap();
         assert!(
             !updated_off.auto_approve,
-            "expected active workflow run to disable auto_approve when feature disables it"
+            "expected active workflow run to disable auto_approve when feature enables/disables it"
         );
+    }
+
+    #[test]
+    fn update_task_switching_agent_syncs_paused_run_and_clears_session() {
+        let env = TestEnv::new("sync-paused-agent");
+        let ws = env.workspace();
+        let run = WorkflowRun {
+            id: "wfr-paused-retry".to_string(),
+            workspace_path: ws.clone(),
+            project_name: "demo".to_string(),
+            feature_id: "feat-paused-retry".to_string(),
+            default_agent: AgentType::Antigravity,
+            status: WorkflowRunStatus::Paused,
+            current_step_index: 0,
+            steps: vec![WorkflowStepRun {
+                spec: WorkflowStepSpec {
+                    id: "step-t1".to_string(),
+                    title: "Old Task".to_string(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    prompt: "old prompt".to_string(),
+                    session_mode: Some(WorkflowSessionMode::Existing),
+                    target_session_id: "sess-quota-old".to_string(),
+                    agent_type: Some(AgentType::Antigravity),
+                    model: "gemini-old".to_string(),
+                    task_id: "t1".to_string(),
+                    ..Default::default()
+                },
+                status: WorkflowStepStatus::Failed,
+                session_id: "sess-quota-old".to_string(),
+                error_message: "429 quota exceeded".to_string(),
+                ..Default::default()
+            }],
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS,
+            ..Default::default()
+        };
+        upsert_workflow_run(&env.store, &run).unwrap();
+        env.seed_feature(&Feature {
+            id: "feat-paused-retry".to_string(),
+            project_name: "demo".to_string(),
+            workspace_path: ws,
+            title: "Retry Feature".to_string(),
+            default_agent: AgentType::Antigravity,
+            confirmed: true,
+            active_run_id: run.id.clone(),
+            tasks: vec![FeatureTask {
+                id: "t1".to_string(),
+                title: "Old Task".to_string(),
+                description: "old desc".to_string(),
+                status: FeatureTaskStatus::Failed,
+                agent_type: Some(AgentType::Antigravity),
+                model: "gemini-old".to_string(),
+                latest_session_id: "sess-quota-old".to_string(),
+                last_error: "429 quota exceeded".to_string(),
+                order: 0,
+                ..Default::default()
+            }],
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS,
+            ..Default::default()
+        });
+
+        let updated = env
+            .manager
+            .update_task(
+                "feat-paused-retry",
+                "t1",
+                UpdateTaskInput {
+                    title: Some("New Task".to_string()),
+                    description: Some("new desc".to_string()),
+                    agent_type: Some(Some(AgentType::Codex)),
+                    model: Some("gpt-5".to_string()),
+                    ..Default::default()
+                },
+                BASE_TS + 100,
+            )
+            .unwrap();
+        assert!(
+            updated.feature.tasks[0].latest_session_id.is_empty(),
+            "changing agent_type must clear latest_session_id"
+        );
+
+        let synced_run = env.engine.get_run(&run.id).unwrap();
+        let step = &synced_run.steps[0];
+        assert_eq!(step.spec.title, "New Task");
+        assert_eq!(step.spec.agent_type, Some(AgentType::Codex));
+        assert_eq!(step.spec.model, "gpt-5");
+        assert_eq!(step.spec.session_mode, Some(WorkflowSessionMode::New));
+        assert!(step.spec.target_session_id.is_empty());
+        assert!(step.session_id.is_empty());
+        assert_eq!(step.pending_retry_mode, Some(WorkflowRetrySessionMode::New));
+        assert!(step.spec.prompt.contains("new desc"));
+    }
+
+    #[test]
+    fn on_run_terminal_clears_stuck_doing_on_failed_and_completed() {
+        let env = TestEnv::new("terminal-doing");
+        let ws = env.workspace();
+
+        // Failed run leaving task in Doing -> Failed.
+        env.seed_feature(&Feature {
+            id: "feat-term-fail".to_string(),
+            project_name: "demo".to_string(),
+            workspace_path: ws.clone(),
+            title: "Term Fail".to_string(),
+            confirmed: true,
+            active_run_id: "wfr-fail".to_string(),
+            tasks: vec![FeatureTask {
+                id: "t1".to_string(),
+                title: "Stuck Doing Fail".to_string(),
+                status: FeatureTaskStatus::Doing,
+                order: 0,
+                ..Default::default()
+            }],
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS,
+            ..Default::default()
+        });
+        env.manager.on_run_terminal(
+            "feat-term-fail",
+            "wfr-fail",
+            false,
+            WorkflowRunStatus::Failed,
+            BASE_TS + 50,
+        );
+        let fail_view = env.manager.get_view("feat-term-fail").unwrap();
+        assert!(fail_view.feature.active_run_id.is_empty());
+        assert_eq!(fail_view.feature.tasks[0].status, FeatureTaskStatus::Failed);
+        assert!(!fail_view.feature.tasks[0].last_error.is_empty());
+
+        // Completed run leaving task in Doing -> Review (Confirm) / Done (Auto).
+        env.seed_feature(&Feature {
+            id: "feat-term-ok-confirm".to_string(),
+            project_name: "demo".to_string(),
+            workspace_path: ws.clone(),
+            title: "Term Ok Confirm".to_string(),
+            advance_mode: FeatureAdvanceMode::Confirm,
+            confirmed: true,
+            active_run_id: "wfr-ok-1".to_string(),
+            tasks: vec![FeatureTask {
+                id: "t1".to_string(),
+                title: "Stuck Doing Ok".to_string(),
+                status: FeatureTaskStatus::Doing,
+                order: 0,
+                ..Default::default()
+            }],
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS,
+            ..Default::default()
+        });
+        env.manager.on_run_terminal(
+            "feat-term-ok-confirm",
+            "wfr-ok-1",
+            false,
+            WorkflowRunStatus::Completed,
+            BASE_TS + 60,
+        );
+        let ok_confirm = env.manager.get_view("feat-term-ok-confirm").unwrap();
+        assert_eq!(
+            ok_confirm.feature.tasks[0].status,
+            FeatureTaskStatus::Review
+        );
+
+        env.seed_feature(&Feature {
+            id: "feat-term-ok-auto".to_string(),
+            project_name: "demo".to_string(),
+            workspace_path: ws,
+            title: "Term Ok Auto".to_string(),
+            advance_mode: FeatureAdvanceMode::Auto,
+            confirmed: true,
+            active_run_id: "wfr-ok-2".to_string(),
+            tasks: vec![FeatureTask {
+                id: "t1".to_string(),
+                title: "Stuck Doing Auto".to_string(),
+                status: FeatureTaskStatus::Doing,
+                order: 0,
+                ..Default::default()
+            }],
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS,
+            ..Default::default()
+        });
+        env.manager.on_run_terminal(
+            "feat-term-ok-auto",
+            "wfr-ok-2",
+            false,
+            WorkflowRunStatus::Completed,
+            BASE_TS + 70,
+        );
+        let ok_auto = env.manager.get_view("feat-term-ok-auto").unwrap();
+        assert_eq!(ok_auto.feature.tasks[0].status, FeatureTaskStatus::Done);
+    }
+
+    #[test]
+    fn reconcile_on_startup_recovers_orphan_doing_task_without_active_run() {
+        let env = TestEnv::new("reconcile-orphan-doing");
+        let ws = env.workspace();
+        env.seed_feature(&Feature {
+            id: "feat-orphan-doing".to_string(),
+            project_name: "demo".to_string(),
+            workspace_path: ws,
+            title: "Orphan Doing".to_string(),
+            confirmed: true,
+            active_run_id: String::new(),
+            tasks: vec![FeatureTask {
+                id: "t1".to_string(),
+                title: "Stuck Orphan".to_string(),
+                status: FeatureTaskStatus::Doing,
+                order: 0,
+                ..Default::default()
+            }],
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS,
+            ..Default::default()
+        });
+
+        env.manager.reconcile_on_startup(BASE_TS + 100);
+
+        let view = env.manager.get_view("feat-orphan-doing").unwrap();
+        assert_eq!(view.feature.tasks[0].status, FeatureTaskStatus::Failed);
+        assert_eq!(view.feature.tasks[0].last_error, ERR_INTERRUPTED_ON_RESTART);
+    }
+
+    #[test]
+    fn update_task_allows_unblocking_doing_task_when_no_active_run() {
+        let env = TestEnv::new("unblock-doing");
+        let ws = env.workspace();
+        env.seed_feature(&Feature {
+            id: "feat-unblock".to_string(),
+            project_name: "demo".to_string(),
+            workspace_path: ws.clone(),
+            title: "Unblock Doing".to_string(),
+            confirmed: true,
+            active_run_id: String::new(),
+            tasks: vec![FeatureTask {
+                id: "t1".to_string(),
+                title: "Stuck Task".to_string(),
+                status: FeatureTaskStatus::Doing,
+                order: 0,
+                ..Default::default()
+            }],
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS,
+            ..Default::default()
+        });
+
+        let updated = env
+            .manager
+            .update_task(
+                "feat-unblock",
+                "t1",
+                UpdateTaskInput {
+                    status: Some(FeatureTaskStatus::Review),
+                    ..Default::default()
+                },
+                BASE_TS + 10,
+            )
+            .unwrap();
+        assert_eq!(updated.feature.tasks[0].status, FeatureTaskStatus::Review);
+
+        // When a run IS actively running, modifying a Doing task must still be rejected.
+        let running = WorkflowRun {
+            id: "wfr-active".to_string(),
+            workspace_path: ws.clone(),
+            project_name: "demo".to_string(),
+            feature_id: "feat-running".to_string(),
+            status: WorkflowRunStatus::Running,
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS,
+            ..Default::default()
+        };
+        upsert_workflow_run(&env.store, &running).unwrap();
+        env.seed_feature(&Feature {
+            id: "feat-running".to_string(),
+            project_name: "demo".to_string(),
+            workspace_path: ws,
+            title: "Still Running".to_string(),
+            confirmed: true,
+            active_run_id: running.id,
+            tasks: vec![FeatureTask {
+                id: "t1".to_string(),
+                title: "Running Task".to_string(),
+                status: FeatureTaskStatus::Doing,
+                order: 0,
+                ..Default::default()
+            }],
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS,
+            ..Default::default()
+        });
+        let err = env
+            .manager
+            .update_task(
+                "feat-running",
+                "t1",
+                UpdateTaskInput {
+                    status: Some(FeatureTaskStatus::Todo),
+                    ..Default::default()
+                },
+                BASE_TS + 20,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FeatureError::Conflict {
+                code: "task_running",
+                ..
+            }
+        ));
     }
 }

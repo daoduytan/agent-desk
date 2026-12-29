@@ -674,7 +674,14 @@ impl WorkflowEngine {
                                         if !note.is_empty() {
                                             step.pending_retry_note = note.clone();
                                         }
-                                        step.pending_retry_mode = Some(retry_mode);
+                                        let effective_mode = if step.pending_retry_mode
+                                            == Some(WorkflowRetrySessionMode::New)
+                                        {
+                                            WorkflowRetrySessionMode::New
+                                        } else {
+                                            retry_mode
+                                        };
+                                        step.pending_retry_mode = Some(effective_mode);
                                     }
                                     step.status = WorkflowStepStatus::Pending;
                                     step.error_message.clear();
@@ -844,6 +851,45 @@ impl WorkflowEngine {
                                 }
                             }
                             WorkflowStepStatus::Completed | WorkflowStepStatus::Skipped => {
+                                let specs: Vec<WorkflowStepSpec> =
+                                    run.steps.iter().map(|s| s.spec.clone()).collect();
+                                if !is_legacy_sequential(&specs) {
+                                    let mut reset_any_failed = false;
+                                    for step in &mut run.steps {
+                                        if step.status == WorkflowStepStatus::Failed {
+                                            if step.spec.kind == WorkflowStepKind::AgentPrompt {
+                                                if !note.is_empty() {
+                                                    step.pending_retry_note = note.clone();
+                                                }
+                                                let effective_mode = if step.pending_retry_mode
+                                                    == Some(WorkflowRetrySessionMode::New)
+                                                {
+                                                    WorkflowRetrySessionMode::New
+                                                } else {
+                                                    retry_mode
+                                                };
+                                                step.pending_retry_mode = Some(effective_mode);
+                                            }
+                                            step.status = WorkflowStepStatus::Pending;
+                                            step.error_message.clear();
+                                            step.finished_at_ms = None;
+                                            reset_any_failed = true;
+                                        }
+                                    }
+                                    if reset_any_failed {
+                                        for step in &mut run.steps {
+                                            if step.status == WorkflowStepStatus::Skipped
+                                                && step
+                                                    .note
+                                                    .starts_with("Skipped (fail_fast) after step ")
+                                            {
+                                                step.status = WorkflowStepStatus::Pending;
+                                                step.note.clear();
+                                                step.finished_at_ms = None;
+                                            }
+                                        }
+                                    }
+                                }
                                 run.status = WorkflowRunStatus::Running;
                                 run.pause_reason.clear();
                                 run.error_message.clear();
@@ -1275,6 +1321,83 @@ impl WorkflowEngine {
             self.execute_effects(eff);
         }
         Ok(run_out)
+    }
+
+    /// Syncs edited feature task fields (title, agent, model, prompt) into any `Failed` or
+    /// `Pending` `AgentPrompt` step belonging to `task_id` on a `Paused` workflow run.
+    ///
+    /// When the step's effective agent changes, clears its previous session and forces
+    /// `WorkflowRetrySessionMode::New` so resuming uses the newly selected agent in a fresh
+    /// session instead of reusing the exhausted agent's session.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_feature_task_to_paused_run(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        title: &str,
+        agent_type: Option<crate::models::AgentType>,
+        model: &str,
+        prompt: &str,
+        now_ms: i64,
+    ) -> bool {
+        let Some(store) = self.inner.settings_store.as_deref() else {
+            return false;
+        };
+        let rid = run_id.trim();
+        let tid = task_id.trim();
+        if rid.is_empty() || tid.is_empty() {
+            return false;
+        }
+        let changed = {
+            let _guard = self.lock_mu();
+            let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, rid) else {
+                return false;
+            };
+            if run.status != WorkflowRunStatus::Paused {
+                return false;
+            }
+            let next_agent = agent_type.unwrap_or_else(|| run.default_agent.clone());
+            let next_model = model.trim().to_string();
+            let next_title =
+                super::models::truncate_chars(title.trim(), super::models::MAX_STEP_TITLE_CHARS);
+            let mut updated = false;
+            for step in &mut run.steps {
+                if step.spec.kind != WorkflowStepKind::AgentPrompt
+                    || step.spec.task_id.trim() != tid
+                    || !matches!(
+                        step.status,
+                        WorkflowStepStatus::Failed | WorkflowStepStatus::Pending
+                    )
+                {
+                    continue;
+                }
+                let prev_agent = step
+                    .spec
+                    .agent_type
+                    .clone()
+                    .unwrap_or_else(|| run.default_agent.clone());
+                step.spec.title = next_title.clone();
+                step.spec.agent_type = Some(next_agent.clone());
+                step.spec.model = next_model.clone();
+                step.spec.prompt = prompt.to_string();
+                if next_agent != prev_agent {
+                    step.session_id.clear();
+                    step.spec.session_mode = Some(WorkflowSessionMode::New);
+                    step.spec.target_session_id.clear();
+                    step.pending_retry_mode = Some(WorkflowRetrySessionMode::New);
+                }
+                updated = true;
+            }
+            if !updated {
+                return false;
+            }
+            run.updated_at_ms = now_ms;
+            upsert_workflow_run(store, &run).is_ok()
+        };
+        if changed {
+            self.notify_state_changed();
+        }
+        changed
     }
 
     /// Cancels an active workflow run, skipping pending/waiting/running steps and optionally

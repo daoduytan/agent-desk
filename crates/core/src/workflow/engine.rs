@@ -7607,16 +7607,19 @@ fn resolve_agent_step_target_from_cache(
         let Some(entry) = cache.get_entry(target_id) else {
             return TargetResolveOutcome::NeedSessionInfo(vec![target_id.to_string()]);
         };
-        if let Some(ref target_sess) = entry.session
-            && (same_workspace_path(&target_sess.workspace_path, &run.workspace_path)
-                || prev_step_targeted_session(run, &target_sess.id)
-                || (step.spec.session_mode == Some(WorkflowSessionMode::Existing)
-                    && step.spec.target_session_id.trim() == target_sess.id))
-        {
-            return TargetResolveOutcome::Resolved {
-                mode: DispatchMode::Continue,
-                session_id: target_sess.id.clone(),
-            };
+        if let Some(ref target_sess) = entry.session {
+            let effective_agent = step.spec.agent_type.as_ref().unwrap_or(&run.default_agent);
+            if target_sess.agent_type == *effective_agent
+                && (same_workspace_path(&target_sess.workspace_path, &run.workspace_path)
+                    || prev_step_targeted_session(run, &target_sess.id)
+                    || (step.spec.session_mode == Some(WorkflowSessionMode::Existing)
+                        && step.spec.target_session_id.trim() == target_sess.id))
+            {
+                return TargetResolveOutcome::Resolved {
+                    mode: DispatchMode::Continue,
+                    session_id: target_sess.id.clone(),
+                };
+            }
         }
         return TargetResolveOutcome::Resolved {
             mode: if step.spec.session_mode == Some(WorkflowSessionMode::NewSub) {
