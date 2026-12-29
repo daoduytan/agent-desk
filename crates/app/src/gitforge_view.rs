@@ -454,6 +454,7 @@ impl AgentDeskView {
                         &PRReviewInput {
                             action: "approve".to_string(),
                             body: String::new(),
+                            ..Default::default()
                         },
                     )
                 })
@@ -514,6 +515,7 @@ impl AgentDeskView {
                             &PRReviewInput {
                                 action: "request_changes".to_string(),
                                 body,
+                                ..Default::default()
                             },
                         ),
                     }
