@@ -6,6 +6,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crate::acp::{
     AcpConfig, AcpEvent, AcpManager, SendPromptOptions, StartSessionOptions, SubagentParentResolver,
@@ -287,6 +288,14 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Snapshot of a currently running coding agent subprocess owned by [`AgentRuntime`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentProcessInfo {
+    pub agent_type: String,
+    pub pid: u32,
+    pub is_idle: bool,
+}
+
 /// Multi-agent ACP facade used by server, desktop, and workflow bridge.
 pub struct AgentRuntime {
     inner: Arc<RuntimeInner>,
@@ -494,6 +503,79 @@ impl AgentRuntime {
             AgentType::OpenCode => self.inner.opencode.as_ref().map(Arc::clone),
             _ => None,
         }
+    }
+
+    /// Returns an ordered list of enabled managers with their agent type key.
+    fn named_managers(&self) -> Vec<(&'static str, Arc<AcpManager>)> {
+        let mut out = vec![("antigravity", Arc::clone(&self.inner.antigravity))];
+        if let Some(cline) = &self.inner.cline {
+            out.push(("cline", Arc::clone(cline)));
+        }
+        if let Some(cursor) = &self.inner.cursor {
+            out.push(("cursor", Arc::clone(cursor)));
+        }
+        if let Some(devin) = &self.inner.devin {
+            out.push(("devin", Arc::clone(devin)));
+        }
+        if let Some(opencode) = &self.inner.opencode {
+            out.push(("opencode", Arc::clone(opencode)));
+        }
+        out
+    }
+
+    /// Returns metadata for all currently running coding agent subprocesses with known OS PIDs.
+    pub fn running_process_infos(&self) -> Vec<AgentProcessInfo> {
+        let mut out = Vec::new();
+        for (agent_type, mgr) in self.named_managers() {
+            if let Some(pid) = mgr.process_pid() {
+                out.push(AgentProcessInfo {
+                    agent_type: agent_type.to_string(),
+                    pid,
+                    is_idle: mgr.is_process_idle(),
+                });
+            }
+        }
+        if let Some(codex) = &self.inner.codex
+            && let Some(pid) = codex.process_pid()
+        {
+            out.push(AgentProcessInfo {
+                agent_type: "codex".to_string(),
+                pid,
+                is_idle: codex.is_process_idle(),
+            });
+        }
+        out
+    }
+
+    /// Stops the idle subprocess matching `pid`, returning `Ok(false)` if no manager owns it.
+    pub fn stop_idle_process_by_pid(&self, pid: u32) -> Result<bool, CoreError> {
+        for (_agent_type, mgr) in self.named_managers() {
+            if mgr.process_pid() == Some(pid) {
+                return mgr.stop_idle_process();
+            }
+        }
+        if let Some(codex) = &self.inner.codex
+            && codex.process_pid() == Some(pid)
+        {
+            return codex.stop_idle_process();
+        }
+        Ok(false)
+    }
+
+    /// Reaps every subprocess that has been continuously idle for at least `max_idle`.
+    pub fn reap_idle_processes(&self, max_idle: Duration) -> usize {
+        let mut reaped = 0usize;
+        for mgr in self.managers() {
+            if mgr.reap_idle_process(max_idle) {
+                reaped = reaped.saturating_add(1);
+            }
+        }
+        if let Some(codex) = &self.inner.codex
+            && codex.reap_idle_process(max_idle)
+        {
+            reaped = reaped.saturating_add(1);
+        }
+        reaped
     }
 
     /// Returns an ordered list of enabled managers (Antigravity, Cline, Cursor, Devin, OpenCode).
@@ -2175,6 +2257,144 @@ mod tests {
             .expect("codex status");
         assert!(codex_status.last_error.is_some());
         assert_eq!(codex_status.source, ModelDiscoverySource::Cached);
+
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn runtime_running_process_infos_stop_by_pid_and_reap() {
+        struct PidStarter {
+            pid: u32,
+        }
+
+        impl AcpStarter for PidStarter {
+            fn start(&self, _binary: &str, _args: &[String]) -> Result<AcpTransport, CoreError> {
+                use std::io::{BufRead, BufReader, Write};
+                let (c2s, s2c) = std::os::unix::net::UnixStream::pair().expect("pair 1");
+                let (s2c_out, c2s_in) = std::os::unix::net::UnixStream::pair().expect("pair 2");
+                let mut reader = BufReader::new(s2c);
+                let mut writer = s2c_out;
+                std::thread::spawn(move || {
+                    let mut line = String::new();
+                    while let Ok(n) = reader.read_line(&mut line) {
+                        if n == 0 {
+                            break;
+                        }
+                        if let Ok(msg) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                            let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                            let resp = match msg.get("method").and_then(|m| m.as_str()) {
+                                Some("initialize") => serde_json::json!({ "protocolVersion": 1 }),
+                                Some("session/new") | Some("session/load") => {
+                                    serde_json::json!({ "sessionId": "s-1" })
+                                }
+                                Some("session/prompt") => {
+                                    serde_json::json!({ "stopReason": "end_turn" })
+                                }
+                                _ => serde_json::json!({}),
+                            };
+                            let out = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": resp
+                            });
+                            if writeln!(writer, "{out}").is_err() || writer.flush().is_err() {
+                                break;
+                            }
+                        }
+                        line.clear();
+                    }
+                });
+                let c2s_shutdown = c2s.try_clone().expect("clone");
+                let c2s_in_shutdown = c2s_in.try_clone().expect("clone");
+                Ok(AcpTransport {
+                    stdin: Box::new(c2s),
+                    stdout: Box::new(c2s_in),
+                    stderr: None,
+                    pid: Some(self.pid),
+                    shutdown: Box::new(move || {
+                        let _ = c2s_shutdown.shutdown(std::net::Shutdown::Both);
+                        let _ = c2s_in_shutdown.shutdown(std::net::Shutdown::Both);
+                    }),
+                })
+            }
+        }
+
+        let ag_cfg = AcpConfig {
+            home_dir: None,
+            binary_path: Some(PathBuf::from("fake-agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: true,
+            agent_type: AgentType::Antigravity,
+            starter: Arc::new(PidStarter { pid: 1001 }),
+        };
+        let opencode_cfg = AcpConfig {
+            home_dir: None,
+            binary_path: Some(PathBuf::from("fake-opencode")),
+            app_data_dir: "opencode".to_string(),
+            disable_sandbox: true,
+            agent_type: AgentType::OpenCode,
+            starter: Arc::new(PidStarter { pid: 1002 }),
+        };
+        let (runtime, rx) = AgentRuntime::from_all_configs(
+            ag_cfg,
+            None,
+            None,
+            None,
+            Some(opencode_cfg),
+            None,
+            None,
+        );
+
+        runtime
+            .send_prompt("ag-1".to_string(), "/ws".to_string(), "hi".to_string())
+            .expect("ag turn");
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(2)) {
+            if let AcpEvent::TurnCompleted {
+                session_id, error, ..
+            } = ev
+            {
+                assert!(
+                    error.is_none(),
+                    "opencode turn failed for {session_id}: {error:?}"
+                );
+                break;
+            }
+        }
+        runtime
+            .send_prompt_for_agent(
+                AgentType::OpenCode,
+                format!("{OPENCODE_SESSION_PREFIX}1"),
+                "/ws".to_string(),
+                "hi".to_string(),
+                SendPromptOptions::default(),
+            )
+            .expect("opencode turn");
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(2)) {
+            if let AcpEvent::TurnCompleted {
+                session_id, error, ..
+            } = ev
+            {
+                assert!(
+                    error.is_none(),
+                    "opencode turn failed for {session_id}: {error:?}"
+                );
+                break;
+            }
+        }
+
+        let infos = runtime.running_process_infos();
+        assert_eq!(infos.len(), 2, "got infos: {infos:?}");
+        assert!(infos.iter().any(|i| i.agent_type == "antigravity" && i.pid == 1001 && i.is_idle));
+        assert!(infos.iter().any(|i| i.agent_type == "opencode" && i.pid == 1002 && i.is_idle));
+
+        assert!(!runtime.stop_idle_process_by_pid(9999).expect("unknown pid"));
+        assert!(runtime.stop_idle_process_by_pid(1001).expect("stop 1001"));
+        let remaining = runtime.running_process_infos();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].pid, 1002);
+
+        assert_eq!(runtime.reap_idle_processes(Duration::ZERO), 1);
+        assert!(runtime.running_process_infos().is_empty());
 
         runtime.shutdown();
     }
