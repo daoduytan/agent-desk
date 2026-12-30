@@ -99,6 +99,23 @@ pub fn pop_stash(
     Ok(())
 }
 
+/// Drops a stash entry without applying its changes.
+pub fn drop_stash(
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    stash_ref: &str,
+) -> Result<(), GitOpsError> {
+    let repo_root = exec::resolve_repo_root(workspace_path, allowed_roots)?;
+    let validated = validate_stash_ref(stash_ref)?;
+
+    exec::run_git_timeout(
+        &repo_root,
+        &["stash", "drop", validated.as_str()],
+        GIT_WRITE_TIMEOUT,
+    )?;
+    Ok(())
+}
+
 fn validate_stash_ref(raw: &str) -> Result<String, GitOpsError> {
     let clean = exec::validate_ref(raw)?;
     let index_part = clean
@@ -312,6 +329,65 @@ mod tests {
 
         for bad in ["-f", "main", "stash@{abc}", "stash@{}", "stash@{0} extra"] {
             let err = pop_stash(&repo, None, Some(bad)).expect_err("reject bad stash ref");
+            assert!(
+                matches!(err, GitOpsError::InvalidRef(_)),
+                "expected InvalidRef for {bad:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn drop_stash_removes_targeted_entry_without_applying_changes() {
+        let temp = TempDir::new("drop-roundtrip");
+        let repo = temp.path().join("repo");
+        init_repo(&repo, "main");
+
+        fs::write(repo.join("file.txt"), b"first\n").expect("modify file for first stash");
+        push_stash(&repo, None, Some("first stash"), true).expect("push first stash");
+        fs::write(repo.join("file.txt"), b"second\n").expect("modify file for second stash");
+        push_stash(&repo, None, Some("second stash"), true).expect("push second stash");
+
+        drop_stash(&repo, None, "stash@{0}").expect("drop newest stash");
+
+        assert_eq!(
+            fs::read_to_string(repo.join("file.txt")).expect("read file after drop"),
+            "base\n"
+        );
+        let listed = list_stashes(&repo, None).expect("list after drop");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].reference, "stash@{0}");
+        assert_eq!(listed[0].message, "first stash");
+
+        let err = drop_stash(&repo, None, "stash@{1}").expect_err("missing stash entry");
+        assert!(
+            matches!(err, GitOpsError::CommandFailed(_)),
+            "expected CommandFailed for missing stash entry, got {err:?}"
+        );
+        assert_eq!(
+            list_stashes(&repo, None)
+                .expect("list after failed drop")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn drop_stash_rejects_invalid_stash_reference() {
+        let temp = TempDir::new("drop-invalid-ref");
+        let repo = temp.path().join("repo");
+        init_repo(&repo, "main");
+
+        for bad in [
+            "",
+            "-f",
+            "--all",
+            "main",
+            "stash",
+            "stash@{abc}",
+            "stash@{}",
+            "stash@{0} extra",
+        ] {
+            let err = drop_stash(&repo, None, bad).expect_err("reject bad stash ref");
             assert!(
                 matches!(err, GitOpsError::InvalidRef(_)),
                 "expected InvalidRef for {bad:?}, got {err:?}"
