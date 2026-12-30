@@ -19,6 +19,8 @@ use crate::models::CoreError;
 
 const STDERR_RING_CAPACITY: usize = 4096;
 const CALL_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const ACP_READER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+const ACP_READER_JOIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DEFAULT_FALLBACK_AGY_PATHS: [&str; 2] = ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"];
 
 /// Bidirectional stdio transport and shutdown hook for an ACP subprocess.
@@ -710,6 +712,13 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn join_handle_if_not_current(slot: &Mutex<Option<JoinHandle<()>>>) {
+    join_handle_if_not_current_with_timeout(slot, ACP_READER_JOIN_TIMEOUT);
+}
+
+fn join_handle_if_not_current_with_timeout(
+    slot: &Mutex<Option<JoinHandle<()>>>,
+    timeout: Duration,
+) {
     let current_id = thread::current().id();
     let handle = {
         let mut guard = lock_unpoisoned(slot);
@@ -721,8 +730,21 @@ fn join_handle_if_not_current(slot: &Mutex<Option<JoinHandle<()>>>) {
             other => other,
         }
     };
-    if let Some(h) = handle {
+    let Some(h) = handle else {
+        return;
+    };
+    let deadline = Instant::now() + timeout;
+    while !h.is_finished() && Instant::now() < deadline {
+        thread::sleep(ACP_READER_JOIN_POLL_INTERVAL);
+    }
+    if h.is_finished() {
         let _ = h.join();
+    } else {
+        eprintln!(
+            "[agent-desk-core] warning: ACP reader thread did not exit within {}ms; detaching to avoid blocking shutdown",
+            timeout.as_millis()
+        );
+        drop(h);
     }
 }
 
@@ -1817,5 +1839,37 @@ mod tests {
             .expect_err("blocked write must fail after shutdown");
         assert!(matches!(write_err, CoreError::Acp(_)));
         assert!(proc.is_closed());
+    }
+
+    #[test]
+    fn join_handle_if_not_current_with_timeout_joins_fast_thread() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_bg = Arc::clone(&finished);
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            finished_bg.store(true, Ordering::SeqCst);
+        });
+        let slot = Mutex::new(Some(handle));
+        let start = Instant::now();
+        join_handle_if_not_current_with_timeout(&slot, Duration::from_secs(1));
+        assert!(finished.load(Ordering::SeqCst));
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(lock_unpoisoned(&slot).is_none());
+    }
+
+    #[test]
+    fn join_handle_if_not_current_with_timeout_detaches_stuck_thread() {
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let slot = Mutex::new(Some(handle));
+        let start = Instant::now();
+        join_handle_if_not_current_with_timeout(&slot, Duration::from_millis(80));
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(70));
+        assert!(elapsed < Duration::from_millis(600));
+        assert!(lock_unpoisoned(&slot).is_none());
+        let _ = release_tx.send(());
     }
 }

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::de::Deserializer;
@@ -400,41 +401,51 @@ pub fn load_hub_message_attachment_bindings(
     })
 }
 
-/// Reads the full `session_agent_meta/{session_id}` record from legacy `hub.db` strictly read-only.
-pub fn load_hub_session_agent_meta(
-    db_path: &Path,
-    session_id: &str,
-) -> Result<Option<crate::handoff::SessionAgentMeta>, CoreError> {
-    let sid = session_id.trim();
-    if sid.is_empty() || !db_path.exists() {
-        return Ok(None);
-    }
-    let conn = open_sqlite_readonly(db_path)?;
-    let mut stmt = match conn
-        .prepare("SELECT payload FROM kv_records WHERE bucket = 'session_agent_meta' AND id = ?1")
-    {
-        Ok(stmt) => stmt,
-        Err(err) if is_missing_kv_records_table(&err) => return Ok(None),
-        Err(err) => return Err(sqlite_err(err)),
-    };
-    let payload: Option<String> = stmt
-        .query_row([sid], |row| row.get(0))
-        .optional()
-        .map_err(sqlite_err)?;
-    let Some(raw) = payload else {
-        return Ok(None);
-    };
-    let meta = serde_json::from_str::<crate::handoff::SessionAgentMeta>(&raw).map_err(|err| {
-        CoreError::Parse(format!("corrupt hub.db session_agent_meta '{sid}': {err}"))
-    })?;
-    Ok(Some(meta))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    len: u64,
+    modified: Option<SystemTime>,
 }
 
-/// Scans `session_agent_meta` in legacy `hub.db` strictly read-only and returns `{ peer_id -> primary_id }`.
-pub fn load_hub_peer_owners(db_path: &Path) -> Result<HashMap<String, String>, CoreError> {
-    if !db_path.exists() {
-        return Ok(HashMap::new());
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HubDbFingerprint {
+    db: FileFingerprint,
+    wal: Option<FileFingerprint>,
+}
+
+fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileFingerprint {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
+fn hub_db_wal_path(db_path: &Path) -> PathBuf {
+    let mut wal = db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    PathBuf::from(wal)
+}
+
+fn hub_db_fingerprint(db_path: &Path) -> Option<HubDbFingerprint> {
+    let db = file_fingerprint(db_path)?;
+    let wal = file_fingerprint(&hub_db_wal_path(db_path));
+    Some(HubDbFingerprint { db, wal })
+}
+
+struct CachedHubAgentMetas {
+    fingerprint: HubDbFingerprint,
+    rows: HashMap<String, String>,
+    #[cfg(test)]
+    reload_count: usize,
+}
+
+fn hub_agent_meta_cache() -> &'static Mutex<HashMap<PathBuf, CachedHubAgentMetas>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedHubAgentMetas>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_hub_agent_meta_rows_from_db(db_path: &Path) -> Result<HashMap<String, String>, CoreError> {
     let conn = open_sqlite_readonly(db_path)?;
     let mut stmt = match conn
         .prepare("SELECT id, payload FROM kv_records WHERE bucket = 'session_agent_meta'")
@@ -444,7 +455,7 @@ pub fn load_hub_peer_owners(db_path: &Path) -> Result<HashMap<String, String>, C
         Err(err) => return Err(sqlite_err(err)),
     };
     let mut rows = stmt.query([]).map_err(sqlite_err)?;
-    let mut owners = HashMap::new();
+    let mut map = HashMap::new();
     while let Some(row) = rows.next().map_err(sqlite_err)? {
         let primary_id: String = row.get(0).map_err(sqlite_err)?;
         let primary_trimmed = primary_id.trim();
@@ -452,16 +463,114 @@ pub fn load_hub_peer_owners(db_path: &Path) -> Result<HashMap<String, String>, C
             continue;
         }
         let payload: String = row.get(1).map_err(sqlite_err)?;
-        let Ok(meta) = serde_json::from_str::<crate::handoff::SessionAgentMeta>(&payload) else {
-            continue;
-        };
-        for peer_id in meta.all_peer_session_ids() {
-            if peer_id != primary_trimmed {
-                owners.insert(peer_id, primary_trimmed.to_string());
-            }
+        map.insert(primary_trimmed.to_string(), payload);
+    }
+    Ok(map)
+}
+
+fn with_cached_hub_agent_meta_rows<T>(
+    db_path: &Path,
+    f: impl FnOnce(&HashMap<String, String>) -> Result<T, CoreError>,
+) -> Result<T, CoreError> {
+    let Some(fingerprint) = hub_db_fingerprint(db_path) else {
+        let mut cache = hub_agent_meta_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.remove(db_path);
+        let empty = HashMap::new();
+        return f(&empty);
+    };
+
+    {
+        let cache = hub_agent_meta_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = cache.get(db_path)
+            && entry.fingerprint == fingerprint
+        {
+            return f(&entry.rows);
         }
     }
-    Ok(owners)
+
+    let rows = load_hub_agent_meta_rows_from_db(db_path)?;
+    let result = f(&rows);
+
+    let mut cache = hub_agent_meta_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    #[cfg(test)]
+    let reload_count = cache
+        .get(db_path)
+        .map(|entry| entry.reload_count.saturating_add(1))
+        .unwrap_or(1);
+    cache.insert(
+        db_path.to_path_buf(),
+        CachedHubAgentMetas {
+            fingerprint,
+            rows,
+            #[cfg(test)]
+            reload_count,
+        },
+    );
+    result
+}
+
+#[cfg(test)]
+fn hub_agent_meta_reload_count(db_path: &Path) -> usize {
+    let cache = hub_agent_meta_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache
+        .get(db_path)
+        .map(|entry| entry.reload_count)
+        .unwrap_or(0)
+}
+
+/// Reads the full `session_agent_meta/{session_id}` record from legacy `hub.db` strictly read-only.
+///
+/// Results are served from an in-memory cache keyed by the `hub.db` and `hub.db-wal` file
+/// fingerprints so frequent pollers do not repeatedly open the large WAL database.
+pub fn load_hub_session_agent_meta(
+    db_path: &Path,
+    session_id: &str,
+) -> Result<Option<crate::handoff::SessionAgentMeta>, CoreError> {
+    let sid = session_id.trim();
+    if sid.is_empty() || !db_path.exists() {
+        return Ok(None);
+    }
+    with_cached_hub_agent_meta_rows(db_path, |rows| {
+        let Some(raw) = rows.get(sid) else {
+            return Ok(None);
+        };
+        let meta =
+            serde_json::from_str::<crate::handoff::SessionAgentMeta>(raw).map_err(|err| {
+                CoreError::Parse(format!("corrupt hub.db session_agent_meta '{sid}': {err}"))
+            })?;
+        Ok(Some(meta))
+    })
+}
+
+/// Scans `session_agent_meta` in legacy `hub.db` strictly read-only and returns `{ peer_id -> primary_id }`.
+///
+/// Reuses the same fingerprint-keyed in-memory cache as [`load_hub_session_agent_meta`].
+pub fn load_hub_peer_owners(db_path: &Path) -> Result<HashMap<String, String>, CoreError> {
+    if !db_path.exists() {
+        return Ok(HashMap::new());
+    }
+    with_cached_hub_agent_meta_rows(db_path, |rows| {
+        let mut owners = HashMap::new();
+        for (primary_id, payload) in rows {
+            let Ok(meta) = serde_json::from_str::<crate::handoff::SessionAgentMeta>(payload) else {
+                continue;
+            };
+            for peer_id in meta.all_peer_session_ids() {
+                if peer_id != *primary_id {
+                    owners.insert(peer_id, primary_id.clone());
+                }
+            }
+        }
+        Ok(owners)
+    })
 }
 
 fn load_branch_snapshot_messages(
@@ -1932,5 +2041,72 @@ mod tests {
         let (missing_jobs, missing_runs) = read_hub_automation_data(missing.path()).unwrap();
         assert!(missing_jobs.is_empty());
         assert!(missing_runs.is_empty());
+    }
+
+    #[test]
+    fn load_hub_session_agent_meta_caches_until_db_changes() {
+        let db = TempDb::new("agent-meta-cache");
+        let conn = db.create_kv_db();
+        insert_kv(
+            &conn,
+            "session_agent_meta",
+            "sess-1",
+            r#"{"activeAgent":"antigravity","peerSessions":{"antigravity":"agy-peer-1"},"isMultiAgent":true}"#,
+        );
+        insert_kv(&conn, "session_agent_meta", "sess-bad", "{not valid json");
+        drop(conn);
+
+        let before = hub_agent_meta_reload_count(db.path());
+        let first = load_hub_session_agent_meta(db.path(), "sess-1")
+            .unwrap()
+            .expect("sess-1 should exist");
+        assert_eq!(
+            first.peer_sessions.get("antigravity").map(String::as_str),
+            Some("agy-peer-1")
+        );
+        assert_eq!(hub_agent_meta_reload_count(db.path()), before + 1);
+
+        // Second lookup and missing session lookup must hit cache without reopening hub.db.
+        let second = load_hub_session_agent_meta(db.path(), "sess-1")
+            .unwrap()
+            .expect("sess-1 should still exist");
+        assert_eq!(second, first);
+        assert!(
+            load_hub_session_agent_meta(db.path(), "sess-missing")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(hub_agent_meta_reload_count(db.path()), before + 1);
+
+        // Peer owners lookup reuses the same cached snapshot.
+        let owners = load_hub_peer_owners(db.path()).unwrap();
+        assert_eq!(owners.get("agy-peer-1").map(String::as_str), Some("sess-1"));
+        assert_eq!(hub_agent_meta_reload_count(db.path()), before + 1);
+
+        // Corrupt row still returns CoreError::Parse without poisoning valid cached rows.
+        let err = load_hub_session_agent_meta(db.path(), "sess-bad")
+            .expect_err("corrupt JSON row must return parse error");
+        assert!(matches!(err, CoreError::Parse(_)));
+
+        // Updating hub.db invalidates the cache on the next read.
+        let conn = Connection::open(db.path()).unwrap();
+        conn.execute(
+            "UPDATE kv_records SET payload = ?2 WHERE bucket = 'session_agent_meta' AND id = ?1",
+            [
+                "sess-1",
+                r#"{"activeAgent":"antigravity","peerSessions":{"antigravity":"agy-peer-2"},"isMultiAgent":true}"#,
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let updated = load_hub_session_agent_meta(db.path(), "sess-1")
+            .unwrap()
+            .expect("sess-1 should exist after update");
+        assert_eq!(
+            updated.peer_sessions.get("antigravity").map(String::as_str),
+            Some("agy-peer-2")
+        );
+        assert_eq!(hub_agent_meta_reload_count(db.path()), before + 2);
     }
 }
