@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::{GitOpsError, exec, is_protected_branch};
+use super::{AheadBehind, GitOpsError, exec, is_protected_branch, read_repo_status};
 use crate::gitdiff::parse::{DiffCommitRange, GIT_EMPTY_TREE_HASH};
 
 /// Default number of recent commits requested by the commit log UI.
@@ -27,6 +27,32 @@ pub struct CommitOutcome {
     pub branch: Option<String>,
     pub is_protected_branch: bool,
     pub message: String,
+}
+
+/// Result of amending the current `HEAD` commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AmendOutcome {
+    pub commit_hash: String,
+    pub short_hash: String,
+    pub branch: Option<String>,
+    pub is_protected_branch: bool,
+    pub message: String,
+    pub previous_head_oid: String,
+    pub previous_head_pushed: bool,
+    /// Alias for [`AmendOutcome::previous_head_pushed`].
+    pub was_pushed: bool,
+}
+
+/// Result of fetching remote refs with pruning and the post-fetch tracking status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchOutcome {
+    pub branch: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead_behind: AheadBehind,
+    pub updated: bool,
+    pub is_protected_branch: bool,
 }
 
 /// Result of a safe (`--ff-only`) pull.
@@ -109,6 +135,81 @@ pub fn commit_staged(
         branch,
         is_protected_branch: protected,
         message: message.to_string(),
+    })
+}
+
+/// Rewrites the current `HEAD` commit with the staged changes and provided message.
+pub fn amend_commit(
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    message: &str,
+) -> Result<AmendOutcome, GitOpsError> {
+    let repo_root = exec::resolve_repo_root(workspace_path, allowed_roots)?;
+    let message = validate_commit_message(message)?;
+    if !exec::has_head(&repo_root)? {
+        return Err(GitOpsError::CommandFailed(
+            "cannot amend: repository has no commits yet (HEAD is unborn)".to_string(),
+        ));
+    }
+
+    let branch = current_branch(&repo_root)?;
+    let protected = branch.as_deref().is_some_and(is_protected_branch);
+    let previous_head_oid = exec::run_git_text(&repo_root, &["rev-parse", "HEAD"])?;
+    let previous_head_pushed = head_pushed_to_upstream(&repo_root, &previous_head_oid)?;
+
+    exec::run_git_timeout(
+        &repo_root,
+        &["commit", "--amend", "-m", message],
+        GIT_WRITE_TIMEOUT,
+    )?;
+
+    let commit_hash = exec::run_git_text(&repo_root, &["rev-parse", "HEAD"])?;
+    let short_hash = exec::run_git_text(&repo_root, &["rev-parse", "--short", "HEAD"])?;
+
+    Ok(AmendOutcome {
+        commit_hash,
+        short_hash,
+        branch,
+        is_protected_branch: protected,
+        message: message.to_string(),
+        previous_head_oid,
+        previous_head_pushed,
+        was_pushed: previous_head_pushed,
+    })
+}
+
+/// Fetches and prunes remote-tracking refs, then reports the updated ahead/behind status.
+///
+/// Repositories with no configured remotes are a no-op and return their current status.
+pub fn fetch(
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+) -> Result<FetchOutcome, GitOpsError> {
+    let repo_root = exec::resolve_repo_root(workspace_path, allowed_roots)?;
+    let remotes_raw = exec::run_git_text(&repo_root, &["remote"])?;
+    let remotes: Vec<&str> = remotes_raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    let mut updated = false;
+    if !remotes.is_empty() {
+        let before = remote_refs_snapshot(&repo_root)?;
+        let args = fetch_args(&repo_root, &remotes)?;
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        exec::run_git_timeout(&repo_root, &arg_refs, GIT_NETWORK_TIMEOUT)?;
+        let after = remote_refs_snapshot(&repo_root)?;
+        updated = before != after;
+    }
+
+    let status = read_repo_status(&repo_root, None)?;
+    Ok(FetchOutcome {
+        branch: status.branch,
+        upstream: status.upstream,
+        ahead_behind: status.ahead_behind,
+        updated,
+        is_protected_branch: status.is_protected_branch,
     })
 }
 
@@ -359,6 +460,67 @@ fn resolve_upstream(repo_root: &Path, branch: &str) -> Result<Option<UpstreamTar
         merge_ref,
         display,
     }))
+}
+
+fn head_pushed_to_upstream(repo_root: &Path, head_oid: &str) -> Result<bool, GitOpsError> {
+    let Some(upstream_oid) = exec::try_run_git_text(
+        repo_root,
+        &["rev-parse", "--verify", "--quiet", "@{upstream}"],
+    )?
+    else {
+        return Ok(false);
+    };
+    if upstream_oid.is_empty() {
+        return Ok(false);
+    }
+    let is_ancestor = exec::try_run_git_text(
+        repo_root,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            head_oid,
+            upstream_oid.as_str(),
+        ],
+    )?
+    .is_some();
+    Ok(is_ancestor)
+}
+
+fn fetch_args(repo_root: &Path, remotes: &[&str]) -> Result<Vec<String>, GitOpsError> {
+    let origin_present = remotes.contains(&"origin");
+    let has_remote_upstream = match current_branch(repo_root)? {
+        Some(branch) => resolve_upstream(repo_root, &branch)?.is_some_and(|upstream| {
+            upstream.remote != "." && remotes.contains(&upstream.remote.as_str())
+        }),
+        None => false,
+    };
+
+    if origin_present || has_remote_upstream {
+        return Ok(vec!["fetch".to_string(), "--prune".to_string()]);
+    }
+    if remotes.len() == 1 {
+        return Ok(vec![
+            "fetch".to_string(),
+            "--prune".to_string(),
+            remotes[0].to_string(),
+        ]);
+    }
+    Ok(vec![
+        "fetch".to_string(),
+        "--prune".to_string(),
+        "--all".to_string(),
+    ])
+}
+
+fn remote_refs_snapshot(repo_root: &Path) -> Result<Vec<u8>, GitOpsError> {
+    exec::run_git(
+        repo_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/remotes",
+        ],
+    )
 }
 
 fn is_fast_forward_violation(message: &str) -> bool {
@@ -1064,6 +1226,213 @@ mod tests {
         let plain = temp.path().join("plain");
         fs::create_dir_all(&plain).expect("create plain dir");
         let err = list_commits(&plain, None, 20).expect_err("non-git rejected");
+        assert!(matches!(err, GitOpsError::NotGitRepo(_)), "{err:?}");
+    }
+
+    #[test]
+    fn amend_commit_rejects_unborn_head_and_blank_messages() {
+        let temp = TempDir::new("amend-reject");
+        let repo = temp.path().join("repo");
+        init_repo(&repo, "main");
+        write_file(&repo, "a.txt", b"a\n");
+        git_ok(&repo, &["add", "a.txt"]);
+
+        let err = amend_commit(&repo, None, "cannot amend unborn").expect_err("unborn head");
+        assert!(matches!(err, GitOpsError::CommandFailed(_)), "{err:?}");
+        let message = err.to_string().to_ascii_lowercase();
+        assert!(message.contains("no commits"), "message: {message}");
+        assert!(
+            !exec::has_head(&repo).expect("check head"),
+            "no commit created"
+        );
+
+        let initial = commit_staged(&repo, None, "initial").expect("initial commit");
+        let head_before = initial.commit_hash;
+        for blank in ["", "   ", "\n\t  \n"] {
+            let err = amend_commit(&repo, None, blank).expect_err("blank message rejected");
+            assert!(
+                matches!(err, GitOpsError::EmptyCommitMessage(_)),
+                "unexpected error for {blank:?}: {err:?}"
+            );
+        }
+        assert_eq!(git_ok(&repo, &["rev-parse", "HEAD"]), head_before);
+    }
+
+    #[test]
+    fn amend_commit_rewrites_head_and_reports_branch_metadata() {
+        let temp = TempDir::new("amend-normal");
+        let repo = temp.path().join("repo");
+        init_repo(&repo, "main");
+        let base = 1_700_000_000i64;
+        let initial = commit_file_with_date(
+            &repo,
+            "first.txt",
+            "first\n",
+            "initial commit",
+            "Test User",
+            "test@example.com",
+            base,
+        );
+        let second = commit_file_with_date(
+            &repo,
+            "second.txt",
+            "second\n",
+            "second commit",
+            "Test User",
+            "test@example.com",
+            base + 60,
+        );
+
+        write_file(&repo, "amended.txt", b"amended\n");
+        git_ok(&repo, &["add", "amended.txt"]);
+        let outcome = amend_commit(&repo, None, "  feat: amended second  ").expect("amend commit");
+
+        let new_head = git_ok(&repo, &["rev-parse", "HEAD"]);
+        assert_ne!(new_head, second);
+        assert_eq!(outcome.commit_hash, new_head);
+        assert_eq!(
+            outcome.short_hash,
+            git_ok(&repo, &["rev-parse", "--short", "HEAD"])
+        );
+        assert_eq!(outcome.branch.as_deref(), Some("main"));
+        assert!(outcome.is_protected_branch);
+        assert_eq!(outcome.message, "feat: amended second");
+        assert_eq!(outcome.previous_head_oid, second);
+        assert!(!outcome.was_pushed);
+        assert!(!outcome.previous_head_pushed);
+        assert_eq!(
+            git_ok(&repo, &["log", "-1", "--format=%s"]),
+            "feat: amended second"
+        );
+        assert_eq!(git_ok(&repo, &["rev-parse", "HEAD^"]), initial);
+        assert_eq!(git_ok(&repo, &["show", "HEAD:amended.txt"]), "amended");
+
+        git_ok(&repo, &["checkout", "-b", "feature/amend"]);
+        let feature = amend_commit(&repo, None, "feat: amend on branch").expect("feature amend");
+        assert_eq!(feature.branch.as_deref(), Some("feature/amend"));
+        assert!(!feature.is_protected_branch);
+        assert!(!feature.was_pushed);
+    }
+
+    #[test]
+    fn amend_commit_reports_when_previous_head_was_already_pushed() {
+        let temp = TempDir::new("amend-pushed");
+        let (remote, _seed) = seed_remote(&temp);
+        let work = temp.path().join("work");
+        clone_repo(&remote, &work);
+
+        let old_head = git_ok(&work, &["rev-parse", "HEAD"]);
+        write_file(&work, "amend.txt", b"amend\n");
+        git_ok(&work, &["add", "amend.txt"]);
+        let outcome = amend_commit(&work, None, "amend pushed commit").expect("amend pushed");
+
+        assert!(outcome.was_pushed);
+        assert!(outcome.previous_head_pushed);
+        assert!(outcome.is_protected_branch);
+        assert_eq!(outcome.previous_head_oid, old_head);
+        assert_ne!(outcome.commit_hash, old_head);
+        assert_eq!(
+            git_ok(&remote, &["rev-parse", "refs/heads/main"]),
+            old_head,
+            "amend must stay local"
+        );
+
+        // Rewritten history diverges from upstream; safe push must reject it without forcing.
+        let err = push(&work, None).expect_err("amended pushed commit cannot fast-forward");
+        assert!(matches!(err, GitOpsError::NonFastForward(_)), "{err:?}");
+        assert_eq!(git_ok(&remote, &["rev-parse", "refs/heads/main"]), old_head);
+
+        // A subsequent local commit is not on upstream, so amending it reports false.
+        write_file(&work, "local.txt", b"local\n");
+        git_ok(&work, &["add", "local.txt"]);
+        commit_staged(&work, None, "local commit").expect("local commit");
+        write_file(&work, "local2.txt", b"local2\n");
+        git_ok(&work, &["add", "local2.txt"]);
+        let local_amend = amend_commit(&work, None, "local amended").expect("amend local commit");
+        assert!(!local_amend.was_pushed);
+        assert!(!local_amend.previous_head_pushed);
+    }
+
+    #[test]
+    fn fetch_prunes_remote_refs_and_returns_updated_ahead_behind_status() {
+        let temp = TempDir::new("fetch");
+        let (remote, _seed) = seed_remote(&temp);
+        let work = temp.path().join("work");
+        let other = temp.path().join("other");
+        clone_repo(&remote, &work);
+        clone_repo(&remote, &other);
+
+        git_ok(&other, &["checkout", "-b", "feature/old"]);
+        write_file(&other, "old.txt", b"old\n");
+        git_ok(&other, &["add", "-A"]);
+        git_ok(&other, &["commit", "-m", "old feature"]);
+        git_ok(&other, &["push", "-u", "origin", "feature/old"]);
+
+        let fetched = fetch(&work, None).expect("fetch remote branch");
+        assert!(fetched.updated);
+        assert_eq!(fetched.branch.as_deref(), Some("main"));
+        assert_eq!(fetched.upstream.as_deref(), Some("origin/main"));
+        assert!(fetched.is_protected_branch);
+        assert_eq!(fetched.ahead_behind, crate::gitops::AheadBehind::default());
+        assert!(
+            git_ok(&work, &["branch", "-r"]).contains("origin/feature/old"),
+            "remote branch should be fetched"
+        );
+
+        git_ok(&other, &["push", "origin", "--delete", "feature/old"]);
+        let pruned = fetch(&work, None).expect("fetch prune");
+        assert!(pruned.updated);
+        assert!(
+            !git_ok(&work, &["branch", "-r"]).contains("origin/feature/old"),
+            "deleted remote branch should be pruned"
+        );
+
+        git_ok(&other, &["checkout", "main"]);
+        write_file(&other, "remote.txt", b"remote\n");
+        git_ok(&other, &["add", "-A"]);
+        git_ok(&other, &["commit", "-m", "remote change"]);
+        git_ok(&other, &["push"]);
+
+        let updated = fetch(&work, None).expect("fetch remote commit");
+        assert!(updated.updated);
+        assert_eq!(
+            updated.ahead_behind,
+            crate::gitops::AheadBehind {
+                ahead: 0,
+                behind: 1
+            }
+        );
+
+        let up_to_date = fetch(&work, None).expect("no-op fetch");
+        assert!(!up_to_date.updated);
+        assert_eq!(
+            up_to_date.ahead_behind,
+            crate::gitops::AheadBehind {
+                ahead: 0,
+                behind: 1
+            }
+        );
+    }
+
+    #[test]
+    fn fetch_handles_repository_without_remotes_gracefully() {
+        let temp = TempDir::new("fetch-no-remotes");
+        let repo = temp.path().join("repo");
+        init_repo(&repo, "main");
+        write_file(&repo, "a.txt", b"a\n");
+        git_ok(&repo, &["add", "a.txt"]);
+        commit_staged(&repo, None, "initial").expect("initial commit");
+
+        let outcome = fetch(&repo, None).expect("fetch without remotes");
+        assert!(!outcome.updated);
+        assert_eq!(outcome.branch.as_deref(), Some("main"));
+        assert_eq!(outcome.upstream, None);
+        assert!(outcome.is_protected_branch);
+        assert_eq!(outcome.ahead_behind, crate::gitops::AheadBehind::default());
+
+        let plain = temp.path().join("plain");
+        fs::create_dir_all(&plain).expect("create plain dir");
+        let err = fetch(&plain, None).expect_err("non-git rejected");
         assert!(matches!(err, GitOpsError::NotGitRepo(_)), "{err:?}");
     }
 
