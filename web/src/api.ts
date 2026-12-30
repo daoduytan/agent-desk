@@ -34,6 +34,7 @@ import {
   type CommitOutcome,
   type CustomSubagent,
   type DeleteSessionResponse,
+  type DiffFileGroup,
   type DiffHunk,
   type DirListing,
   type EditorsSnapshot,
@@ -1930,6 +1931,31 @@ export function getGitCommitDiff(
 ): Promise<CommitDiff> {
   return requestJson<CommitDiff>(
     projectGitUrl(projectId, `commits/${encodeURIComponent(sha)}/diff`)
+  );
+}
+
+/**
+ * Loads the project's working-tree diff summary (staged/unstaged/untracked file lists).
+ */
+export function getProjectGitChanges(
+  projectId: string
+): Promise<SessionDiffSummary> {
+  return requestJson<SessionDiffSummary>(projectGitUrl(projectId, "diff"));
+}
+
+/**
+ * Loads a single file's parsed diff for a project working-tree group.
+ */
+export function getProjectGitFileDiff(
+  projectId: string,
+  path: string,
+  options?: { group?: DiffFileGroup; oldPath?: string }
+): Promise<SessionFileDiff> {
+  const params = new URLSearchParams({ path });
+  if (options?.group) params.set("group", options.group);
+  if (options?.oldPath?.trim()) params.set("oldPath", options.oldPath.trim());
+  return requestJson<SessionFileDiff>(
+    projectGitUrl(projectId, `diff/file?${params.toString()}`)
   );
 }
 

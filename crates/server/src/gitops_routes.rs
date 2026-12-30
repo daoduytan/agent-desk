@@ -3,7 +3,8 @@ use std::process::Command;
 use std::sync::Arc;
 
 use agent_desk_core::gitdiff::{
-    DiffFileGroup, DiffHunk, compute_workspace_file_diff_for_group, resolve_git_repo_root,
+    DiffFileGroup, DiffHunk, TaskDiffScope, compute_workspace_diff_summary,
+    compute_workspace_file_diff_for_group, resolve_git_repo_root,
 };
 use agent_desk_core::gitops::{
     GitOpsError, branches, commit, discard_file, discard_hunk, read_repo_status, stage_all,
@@ -150,6 +151,11 @@ pub(crate) fn build_gitops_router() -> Router<Arc<AppServerState>> {
         .route(
             "/api/projects/{id}/git/commits/{sha}/diff",
             get(project_commit_diff_handler),
+        )
+        .route("/api/projects/{id}/git/diff", get(project_get_diff_handler))
+        .route(
+            "/api/projects/{id}/git/diff/file",
+            get(project_get_diff_file_handler),
         )
         .layer(DefaultBodyLimit::max(MAX_GITOPS_BODY_BYTES))
 }
@@ -1205,6 +1211,78 @@ async fn project_commit_diff_handler(
     .await
     .map_err(join_err)??;
     Ok(axum::Json(json!(detail)))
+}
+
+async fn project_get_diff_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    let summary = tokio::task::spawn_blocking(move || {
+        compute_workspace_diff_summary(
+            &project_id,
+            &workspace,
+            allowed_roots.as_deref(),
+            &TaskDiffScope::default(),
+        )
+        .map_err(GitOpsApiError::from_core)
+    })
+    .await
+    .map_err(join_err)??;
+    Ok(axum::Json(json!(summary)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectDiffFileQuery {
+    path: Option<String>,
+    group: Option<DiffFileGroup>,
+    old_path: Option<String>,
+}
+
+async fn project_get_diff_file_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+    query: Result<Query<ProjectDiffFileQuery>, QueryRejection>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let Query(params) = query.map_err(|err| {
+        GitOpsApiError::new(StatusCode::BAD_REQUEST, "invalid_query", err.body_text())
+    })?;
+    let clean_path = params
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| {
+            GitOpsApiError::new(
+                StatusCode::BAD_REQUEST,
+                "missing_path",
+                "missing required path query parameter",
+            )
+        })?
+        .to_string();
+    let old_path = params
+        .old_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(str::to_string);
+    let group = params.group;
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    let file_diff = tokio::task::spawn_blocking(move || {
+        compute_workspace_file_diff_for_group(
+            &workspace,
+            allowed_roots.as_deref(),
+            &clean_path,
+            old_path.as_deref(),
+            None,
+            group,
+        )
+        .map_err(GitOpsApiError::from_core)
+    })
+    .await
+    .map_err(join_err)??;
+    Ok(axum::Json(json!(file_diff)))
 }
 
 #[derive(Debug, Default, Deserialize)]
