@@ -3427,10 +3427,17 @@ impl AgentDeskView {
                 }
             }),
             cx.observe(&git_commit_msg_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                if this.state.view_mode == ChatViewMode::PullRequests {
+                    if this.state.git_panel.commit_form.message != text {
+                        this.state.git_panel.commit_form.set_message(text);
+                        cx.notify();
+                    }
+                    return;
+                }
                 let Some(sid) = this.state.selected_session_id.clone() else {
                     return;
                 };
-                let text = input.read(cx).content().to_string();
                 let diff = this.state.diff_by_session.entry(sid).or_default();
                 if diff.workbench.commit_bar.draft_message != text {
                     diff.workbench.commit_bar.set_draft_message(text);
@@ -3438,10 +3445,27 @@ impl AgentDeskView {
                 }
             }),
             cx.observe(&git_branch_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                if this.state.view_mode == ChatViewMode::PullRequests {
+                    let mut changed = false;
+                    if let Some(dialog) = this.state.git_panel.branches.rename_dialog.as_mut() {
+                        if dialog.new_name != text {
+                            dialog.set_new_name(text);
+                            changed = true;
+                        }
+                    } else if this.state.git_panel.branches.filter != text {
+                        this.state.git_panel.branches.set_filter(text.clone());
+                        this.state.git_panel.branches.new_branch_name = text;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                    return;
+                }
                 let Some(sid) = this.state.selected_session_id.clone() else {
                     return;
                 };
-                let text = input.read(cx).content().to_string();
                 let diff = this.state.diff_by_session.entry(sid).or_default();
                 if diff.workbench.branch_switcher.filter != text {
                     diff.workbench.branch_switcher.set_filter(text.clone());
@@ -3450,10 +3474,20 @@ impl AgentDeskView {
                 }
             }),
             cx.observe(&git_stash_msg_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                if this.state.view_mode == ChatViewMode::PullRequests {
+                    if let Some(crate::git_panel_state::StashDialog::Push(dialog)) =
+                        this.state.git_panel.stash.dialog.as_mut()
+                        && dialog.message != text
+                    {
+                        dialog.message = text;
+                        cx.notify();
+                    }
+                    return;
+                }
                 let Some(sid) = this.state.selected_session_id.clone() else {
                     return;
                 };
-                let text = input.read(cx).content().to_string();
                 let diff = this.state.diff_by_session.entry(sid).or_default();
                 if diff.workbench.stash_list.draft_message != text {
                     diff.workbench.stash_list.draft_message = text;
