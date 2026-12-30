@@ -13,6 +13,7 @@ mod extensions_state;
 mod extensions_view;
 mod feature_state;
 mod feature_view;
+mod git_panel_state;
 mod git_workbench_state;
 mod gitforge_state;
 mod gitforge_view;
