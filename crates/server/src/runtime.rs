@@ -89,6 +89,17 @@ use crate::{AppliedServerSettings, LiveServerSettings, ServerConfig, ServerRunti
 
 const WS_BROADCAST_CAPACITY: usize = 256;
 
+/// Idle duration after which coding agent subprocesses are automatically reaped to free RAM.
+pub const IDLE_AGENT_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// Interval between automatic idle coding agent subprocess reap checks.
+pub const IDLE_AGENT_REAP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn reap_idle_agents_once(acp: Arc<AgentRuntime>, max_idle: std::time::Duration) -> usize {
+    tokio::task::spawn_blocking(move || acp.reap_idle_processes(max_idle))
+        .await
+        .unwrap_or(0)
+}
+
 struct NoopTunnelBackend;
 
 impl TunnelBackend for NoopTunnelBackend {
@@ -1764,6 +1775,8 @@ fn start_inner(
     let mut sweep_shutdown_rx = shutdown_rx.clone();
     let mut ls_poll_shutdown_rx = shutdown_rx.clone();
     let mut gitforge_poll_shutdown_rx = shutdown_rx.clone();
+    let mut reap_shutdown_rx = shutdown_rx.clone();
+    let reap_acp = Arc::clone(&handle_acp);
     let ls_poll_paths = paths.clone();
     let ls_poll_store = handle_settings_store.clone();
     let ls_poll_live = Arc::clone(&live);
@@ -1859,6 +1872,21 @@ fn start_inner(
                         }
                     });
                 }
+
+                // Periodic idle coding-agent subprocess reaper.
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = tokio::time::sleep(IDLE_AGENT_REAP_INTERVAL) => {}
+                            _ = wait_for_shutdown(&mut reap_shutdown_rx) => break,
+                        }
+                        let _ = reap_idle_agents_once(
+                            Arc::clone(&reap_acp),
+                            IDLE_AGENT_REAP_TIMEOUT,
+                        )
+                        .await;
+                    }
+                });
 
                 let ls_poll_worker = if enable_ls_poll {
                     Some(tokio::spawn(async move {
@@ -4170,5 +4198,36 @@ mod tests {
         handle.shutdown();
         acp.shutdown();
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn idle_agent_reap_constants_and_helper_reap_idle_runtime() {
+        assert_eq!(
+            IDLE_AGENT_REAP_TIMEOUT,
+            std::time::Duration::from_secs(15 * 60)
+        );
+        assert_eq!(
+            IDLE_AGENT_REAP_INTERVAL,
+            std::time::Duration::from_secs(60)
+        );
+        let (acp, _rx) = AgentRuntime::new(AcpConfig {
+            home_dir: None,
+            binary_path: Some(std::path::PathBuf::from("fake-agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: true,
+            agent_type: agent_desk_core::models::AgentType::Antigravity,
+            starter: Arc::new(agent_desk_core::acp::DefaultAcpStarter),
+        });
+        let acp = Arc::new(acp);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let reaped = rt.block_on(reap_idle_agents_once(
+            Arc::clone(&acp),
+            IDLE_AGENT_REAP_TIMEOUT,
+        ));
+        assert_eq!(reaped, 0);
+        acp.shutdown();
     }
 }

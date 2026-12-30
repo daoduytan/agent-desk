@@ -250,6 +250,7 @@ impl AcpStarter for FakeAcpStarter {
             stdin: Box::new(PipeWriter { tx: in_tx }),
             stdout: Box::new(PipeReader::new(out_rx)),
             stderr: Some(Box::new(Cursor::new(Vec::<u8>::new()))),
+            pid: None,
             shutdown: Box::new(move || {
                 if let Ok(mut guard) = shutdown_guard_for_cb.lock() {
                     guard.take();
@@ -3184,6 +3185,7 @@ impl AcpStarter for ControllableAcpStarter {
             stdin: Box::new(PipeWriter { tx: in_tx }),
             stdout: Box::new(PipeReader::new(out_rx)),
             stderr: Some(Box::new(Cursor::new(Vec::<u8>::new()))),
+            pid: None,
             shutdown: Box::new(move || {
                 let (lock, cvar) = &*hold_prompt_shutdown;
                 if let Ok(mut guard) = lock.lock() {
@@ -4569,6 +4571,7 @@ impl AcpStarter for RecordingAcpStarter {
             stdin: Box::new(PipeWriter { tx: in_tx }),
             stdout: Box::new(PipeReader::new(out_rx)),
             stderr: Some(Box::new(Cursor::new(Vec::<u8>::new()))),
+            pid: None,
             shutdown: Box::new(move || {
                 if let Ok(mut guard) = shutdown_guard_for_cb.lock() {
                     guard.take();
@@ -7265,6 +7268,7 @@ impl AcpStarter for SubagentAcpPermissionStarter {
             stdin: Box::new(PipeWriter { tx: in_tx }),
             stdout: Box::new(PipeReader::new(out_rx)),
             stderr: Some(Box::new(Cursor::new(Vec::<u8>::new()))),
+            pid: None,
             shutdown: Box::new(move || {
                 if let Ok(mut guard) = shutdown_guard_for_cb.lock() {
                     guard.take();
@@ -7945,6 +7949,7 @@ impl AcpStarter for RecordingWorkflowAcpStarter {
             stdin: Box::new(PipeWriter { tx: in_tx }),
             stdout: Box::new(PipeReader::new(out_rx)),
             stderr: Some(Box::new(Cursor::new(Vec::<u8>::new()))),
+            pid: None,
             shutdown: Box::new(move || {
                 if let Ok(mut guard) = shutdown_guard_for_cb.lock() {
                     guard.take();
@@ -10110,6 +10115,7 @@ impl AcpStarter for SequentialAcpStarter {
             stdin: Box::new(PipeWriter { tx: in_tx }),
             stdout: Box::new(PipeReader::new(out_rx)),
             stderr: Some(Box::new(Cursor::new(Vec::<u8>::new()))),
+            pid: None,
             shutdown: Box::new(move || {
                 if let Ok(mut guard) = shutdown_guard_for_cb.lock() {
                     guard.take();
