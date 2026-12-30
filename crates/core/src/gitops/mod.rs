@@ -8,9 +8,14 @@ use crate::models::CoreError;
 pub mod branches;
 pub mod commit;
 pub(crate) mod exec;
+pub mod graph;
 pub mod staging;
 pub mod stash;
 
+pub use graph::{
+    CommitGraphEntry, CommitGraphRow, CommitRefBadge, CommitRefKind, GraphEdge,
+    compute_commit_graph_layout, parse_ref_decorations, parse_ref_decorations_with_remotes,
+};
 pub use staging::{
     build_hunk_patch, discard_file, discard_hunk, stage_all, stage_file, stage_hunk, unstage_all,
     unstage_file, unstage_hunk,
