@@ -3047,8 +3047,12 @@ mod tests {
         assert!(!mgr.is_process_idle());
         assert!(!mgr.stop_idle_process().expect("stop without proc"));
 
-        mgr.send_prompt("codex-th-1".to_string(), "/ws".to_string(), "hi".to_string())
-            .expect("turn 1");
+        mgr.send_prompt(
+            "codex-th-1".to_string(),
+            "/ws".to_string(),
+            "hi".to_string(),
+        )
+        .expect("turn 1");
         while let Ok(ev) = rx.recv_timeout(Duration::from_secs(2)) {
             if matches!(ev, AcpEvent::TurnCompleted { .. }) {
                 break;

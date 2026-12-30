@@ -2384,8 +2384,16 @@ mod tests {
 
         let infos = runtime.running_process_infos();
         assert_eq!(infos.len(), 2, "got infos: {infos:?}");
-        assert!(infos.iter().any(|i| i.agent_type == "antigravity" && i.pid == 1001 && i.is_idle));
-        assert!(infos.iter().any(|i| i.agent_type == "opencode" && i.pid == 1002 && i.is_idle));
+        assert!(
+            infos
+                .iter()
+                .any(|i| i.agent_type == "antigravity" && i.pid == 1001 && i.is_idle)
+        );
+        assert!(
+            infos
+                .iter()
+                .any(|i| i.agent_type == "opencode" && i.pid == 1002 && i.is_idle)
+        );
 
         assert!(!runtime.stop_idle_process_by_pid(9999).expect("unknown pid"));
         assert!(runtime.stop_idle_process_by_pid(1001).expect("stop 1001"));

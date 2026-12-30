@@ -1880,11 +1880,9 @@ fn start_inner(
                             _ = tokio::time::sleep(IDLE_AGENT_REAP_INTERVAL) => {}
                             _ = wait_for_shutdown(&mut reap_shutdown_rx) => break,
                         }
-                        let _ = reap_idle_agents_once(
-                            Arc::clone(&reap_acp),
-                            IDLE_AGENT_REAP_TIMEOUT,
-                        )
-                        .await;
+                        let _ =
+                            reap_idle_agents_once(Arc::clone(&reap_acp), IDLE_AGENT_REAP_TIMEOUT)
+                                .await;
                     }
                 });
 
@@ -4206,10 +4204,7 @@ mod tests {
             IDLE_AGENT_REAP_TIMEOUT,
             std::time::Duration::from_secs(15 * 60)
         );
-        assert_eq!(
-            IDLE_AGENT_REAP_INTERVAL,
-            std::time::Duration::from_secs(60)
-        );
+        assert_eq!(IDLE_AGENT_REAP_INTERVAL, std::time::Duration::from_secs(60));
         let (acp, _rx) = AgentRuntime::new(AcpConfig {
             home_dir: None,
             binary_path: Some(std::path::PathBuf::from("fake-agy")),
