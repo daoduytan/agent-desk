@@ -5,6 +5,7 @@ use gpui::{Context, Div, ElementId, FontWeight, MouseButton, Rgba, Stateful, div
 
 use crate::bottom_bar::BOTTOM_BAR_HEIGHT;
 use crate::icons::{IconName, icon};
+use crate::system_metrics_state::{ChildProcessActionState, resolve_child_action};
 use crate::theme::ThemeTokens;
 use crate::ui_kit;
 use crate::view::AgentDeskView;
@@ -168,12 +169,19 @@ fn render_main_process_row(main: &ProcessMetric, p: &ThemeTokens) -> Stateful<Di
         )
 }
 
-fn render_subprocess_row(idx: usize, child: &ProcessMetric, p: &ThemeTokens) -> Stateful<Div> {
+fn render_subprocess_row(
+    idx: usize,
+    child: &ProcessMetric,
+    action: ChildProcessActionState,
+    p: &ThemeTokens,
+    cx: &mut Context<AgentDeskView>,
+) -> Stateful<Div> {
     let name = display_process_name(child);
     let cpu = format_cpu_percent(child.cpu_percent);
     let ram = format_memory_bytes(child.memory_bytes);
+    let pid = child.pid;
 
-    div()
+    let mut row = div()
         .id(ElementId::named_usize("system-metrics-child-row", idx))
         .w_full()
         .px(px(14.0))
@@ -223,7 +231,56 @@ fn render_subprocess_row(idx: usize, child: &ProcessMetric, p: &ThemeTokens) -> 
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.text_primary)
                 .child(ram),
-        )
+        );
+
+    match action {
+        ChildProcessActionState::None => {}
+        ChildProcessActionState::Idle { .. } => {
+            let stop_hover = token_alpha(p.status_negative, 0.24);
+            let view_entity = cx.entity();
+            row = row.child(
+                div()
+                    .id(ElementId::named_usize("system-metrics-stop-btn", idx))
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(p.status_negative_border)
+                    .bg(p.status_negative_surface)
+                    .hover(move |style| style.bg(stop_hover))
+                    .cursor_pointer()
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.status_negative_ink)
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        view_entity.update(cx, |this, cx| {
+                            this.handle_stop_idle_agent_process(pid, cx);
+                        });
+                    })
+                    .child("Stop"),
+            );
+        }
+        ChildProcessActionState::Busy { .. } => {
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_muted)
+                    .child("Busy"),
+            );
+        }
+    }
+
+    row
 }
 
 fn render_subprocess_empty_state(p: &ThemeTokens) -> Div {
@@ -482,8 +539,10 @@ impl AgentDeskView {
             if b.children.is_empty() {
                 list = list.child(render_subprocess_empty_state(p));
             } else {
+                let agent_processes = self.acp.running_process_infos();
                 for (idx, child) in b.children.iter().enumerate() {
-                    list = list.child(render_subprocess_row(idx, child, p));
+                    let action = resolve_child_action(child.pid, &agent_processes);
+                    list = list.child(render_subprocess_row(idx, child, action, p, cx));
                 }
             }
 

@@ -4701,6 +4701,30 @@ impl AgentDeskView {
         }));
     }
 
+    pub(crate) fn handle_stop_idle_agent_process(&mut self, pid: u32, cx: &mut Context<Self>) {
+        let acp = self.acp.clone();
+        let root_pid = std::process::id();
+        cx.spawn(async move |this, cx| {
+            let (stop_res, samples, sampled_at_ms) = cx
+                .background_executor()
+                .spawn(async move {
+                    let stop_res = acp.stop_idle_process_by_pid(pid);
+                    let samples = agent_desk_core::system_metrics::sample_all_processes();
+                    (stop_res, samples, now_epoch_ms())
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Err(err) = stop_res {
+                    view.state.load_error = Some(err.to_string());
+                }
+                view.system_metrics
+                    .apply_sample(root_pid, &samples, sampled_at_ms);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn handle_server_ui_event(&mut self, event: ServerUiEvent, cx: &mut Context<Self>) {
         match event {
             ServerUiEvent::KeepAwakeChanged(enabled) => {

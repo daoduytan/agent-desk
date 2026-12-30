@@ -2,7 +2,7 @@ pub mod client;
 pub mod manager;
 pub mod wire;
 
-pub use crate::agent_runtime::AgentRuntime;
+pub use crate::agent_runtime::{AgentProcessInfo, AgentRuntime};
 
 pub use client::{
     AcpProcess, AcpStarter, AcpTransport, DefaultAcpStarter, build_acp_args, build_cursor_acp_args,
