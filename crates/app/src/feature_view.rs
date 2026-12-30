@@ -23,15 +23,16 @@ use crate::feature_state::{
     EVALUATE_COMMAND_PRESETS, EvaluateResultSummary, ExecutionPolicyDraft, FeatureBannerEntry,
     FeatureDetailMeta, FeatureMenuState, FeatureProjectFilter, FeatureStatusFilter,
     FeatureTasksViewMode, KanbanColumn, KanbanTaskRef, MAX_CONCURRENCY, MIN_CONCURRENCY,
-    SupervisorBannerView, active_checkpoint_note_key, active_checkpoint_review_task_id,
-    autonomy_level_label, autonomy_level_short_label, build_evaluate_result_summary,
-    build_supervisor_banner, can_edit_task_status_row, can_run_task_row, collect_project_choices,
-    default_template_name, display_short_path, effective_task_editor_agent, failure_policy_label,
+    MergeBlockerKind, SupervisorBannerView, active_checkpoint_note_key,
+    active_checkpoint_review_task_id, autonomy_level_label, autonomy_level_short_label,
+    build_evaluate_result_summary, build_supervisor_banner, can_edit_task_status_row,
+    can_run_task_row, collect_merge_blockers, collect_project_choices, default_template_name,
+    display_short_path, effective_task_editor_agent, failure_policy_label,
     feature_offline_banner_text, feature_pre_confirm_step, feature_status_label,
     feature_task_status_label, format_dirty_workspace_warning, format_feature_description_preview,
     format_feature_error, format_merge_outcome, format_model_label, format_policy_summary,
     format_progress_summary, format_task_progress_of, format_wave_header, group_tasks_into_kanban,
-    group_tasks_into_waves, is_dag_mode, needs_fallback_checkpoint_card,
+    group_tasks_into_waves, is_dag_mode, merge_disabled_tooltip, needs_fallback_checkpoint_card,
     parallel_running_task_count, resolve_initial_project_selection, swap_task_order,
     task_row_primary_run_label, toggle_task_dependency, top_bar_feature_indicators,
 };
@@ -716,11 +717,17 @@ fn load_feature_detail_meta(
     feature: &agent_desk_core::feature::Feature,
 ) -> FeatureDetailMeta {
     let dirty_warning = fm.workspace_dirty_warning(&feature.id).ok().flatten();
+    let dirty_files = if dirty_warning.is_some() {
+        fm.workspace_dirty_files(&feature.id).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let (supervisor_events, run_evaluation_report) = find_latest_feature_run(engine, feature)
         .map(|run| (run.supervisor_events, run.evaluation_report))
         .unwrap_or_default();
     FeatureDetailMeta {
         dirty_warning,
+        dirty_files,
         supervisor_events,
         run_evaluation_report,
     }
@@ -1176,6 +1183,206 @@ impl AgentDeskView {
                                 view.state.features.action_error = Some(conflict);
                             }
                         }
+                        view.sync_feature_checkpoint_note_input(cx);
+                        view.refresh_spotlight_if_open();
+                    }
+                    Err(err) => {
+                        view.state.features.action_error = Some(format_feature_error(&err));
+                        view.refresh_features_from_manager(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_stash_feature_workspace(&mut self, feature_id: String, cx: &mut Context<Self>) {
+        let Some(handle) = self.server_handle.as_ref() else {
+            self.state.features.set_offline_unavailable(true);
+            self.state.features.action_error = Some(feature_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        };
+        let Some(fm) = handle.feature_manager() else {
+            self.state.features.set_offline_unavailable(true);
+            self.state.features.action_error = Some(feature_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        };
+        let engine = handle.workflow_engine();
+        self.state.features.action_pending = true;
+        self.state.features.action_error = None;
+        self.state.features.action_notice = None;
+        self.feature_refresh_generation = self.feature_refresh_generation.saturating_add(1);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let stashed = fm.stash_workspace_changes(&feature_id)?;
+                    let views = fm.list_views(None)?;
+                    let meta = views.iter().find(|v| v.feature.id == feature_id).map(|v| {
+                        (
+                            v.feature.id.clone(),
+                            load_feature_detail_meta(&fm, Some(&engine), &v.feature),
+                        )
+                    });
+                    Ok::<_, FeatureError>((stashed, views, meta))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.features.action_pending = false;
+                view.feature_refresh_generation = view.feature_refresh_generation.saturating_add(1);
+                match result {
+                    Ok((stashed, views, meta)) => {
+                        view.state.features.set_features(views);
+                        if let Some((fid, detail)) = meta {
+                            view.state.features.set_detail_meta(fid, detail);
+                        }
+                        view.state.features.action_notice = Some(match stashed {
+                            Some(reference) => format!(
+                                "Stashed uncommitted changes ({reference}). You can now merge into base."
+                            ),
+                            None => "Workspace is already clean.".to_string(),
+                        });
+                        view.sync_feature_checkpoint_note_input(cx);
+                        view.refresh_spotlight_if_open();
+                    }
+                    Err(err) => {
+                        view.state.features.action_error = Some(format_feature_error(&err));
+                        view.refresh_features_from_manager(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_stash_feature_file(
+        &mut self,
+        feature_id: String,
+        rel_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = self.server_handle.as_ref() else {
+            self.state.features.set_offline_unavailable(true);
+            self.state.features.action_error = Some(feature_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        };
+        let Some(fm) = handle.feature_manager() else {
+            self.state.features.set_offline_unavailable(true);
+            self.state.features.action_error = Some(feature_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        };
+        let engine = handle.workflow_engine();
+        let display_path = rel_path.clone();
+        self.state.features.action_pending = true;
+        self.state.features.action_error = None;
+        self.state.features.action_notice = None;
+        self.feature_refresh_generation = self.feature_refresh_generation.saturating_add(1);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let stashed = fm.stash_workspace_file(&feature_id, &rel_path)?;
+                    let views = fm.list_views(None)?;
+                    let meta = views.iter().find(|v| v.feature.id == feature_id).map(|v| {
+                        (
+                            v.feature.id.clone(),
+                            load_feature_detail_meta(&fm, Some(&engine), &v.feature),
+                        )
+                    });
+                    Ok::<_, FeatureError>((stashed, views, meta))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.features.action_pending = false;
+                view.feature_refresh_generation = view.feature_refresh_generation.saturating_add(1);
+                match result {
+                    Ok((stashed, views, meta)) => {
+                        view.state.features.set_features(views);
+                        if let Some((fid, detail)) = meta {
+                            view.state.features.set_detail_meta(fid, detail);
+                        }
+                        view.state.features.action_notice = Some(match stashed {
+                            Some(reference) => {
+                                format!("Stashed '{display_path}' ({reference}).")
+                            }
+                            None => format!("No local changes to stash for '{display_path}'."),
+                        });
+                        view.sync_feature_checkpoint_note_input(cx);
+                        view.refresh_spotlight_if_open();
+                    }
+                    Err(err) => {
+                        view.state.features.action_error = Some(format_feature_error(&err));
+                        view.refresh_features_from_manager(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_discard_feature_file(
+        &mut self,
+        feature_id: String,
+        rel_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = self.server_handle.as_ref() else {
+            self.state.features.set_offline_unavailable(true);
+            self.state.features.action_error = Some(feature_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        };
+        let Some(fm) = handle.feature_manager() else {
+            self.state.features.set_offline_unavailable(true);
+            self.state.features.action_error = Some(feature_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        };
+        let engine = handle.workflow_engine();
+        let display_path = rel_path.clone();
+        self.state.features.action_pending = true;
+        self.state.features.action_error = None;
+        self.state.features.action_notice = None;
+        self.feature_refresh_generation = self.feature_refresh_generation.saturating_add(1);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    fm.discard_workspace_file(&feature_id, &rel_path)?;
+                    let views = fm.list_views(None)?;
+                    let meta = views.iter().find(|v| v.feature.id == feature_id).map(|v| {
+                        (
+                            v.feature.id.clone(),
+                            load_feature_detail_meta(&fm, Some(&engine), &v.feature),
+                        )
+                    });
+                    Ok::<_, FeatureError>((views, meta))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.features.action_pending = false;
+                view.feature_refresh_generation = view.feature_refresh_generation.saturating_add(1);
+                match result {
+                    Ok((views, meta)) => {
+                        view.state.features.set_features(views);
+                        if let Some((fid, detail)) = meta {
+                            view.state.features.set_detail_meta(fid, detail);
+                        }
+                        view.state.features.action_notice =
+                            Some(format!("Discarded changes in '{display_path}'."));
                         view.sync_feature_checkpoint_note_input(cx);
                         view.refresh_spotlight_if_open();
                     }
@@ -3480,6 +3687,7 @@ impl AgentDeskView {
                         .flex()
                         .items_center()
                         .gap(px(4.5))
+                        .flex_shrink_0()
                         .min_w(px(0.0))
                         .child(icon(proj_icon, p_dot, px(11.0)).flex_shrink_0())
                         .child(
@@ -3499,6 +3707,7 @@ impl AgentDeskView {
             let title_row = div()
                 .flex()
                 .items_center()
+                .flex_shrink_0()
                 .w_full()
                 .min_w(px(0.0))
                 .overflow_hidden()
@@ -3524,6 +3733,7 @@ impl AgentDeskView {
                     div()
                         .flex()
                         .items_center()
+                        .flex_shrink_0()
                         .w_full()
                         .min_w(px(0.0))
                         .overflow_hidden()
@@ -3586,6 +3796,7 @@ impl AgentDeskView {
                 .flex()
                 .items_center()
                 .justify_between()
+                .flex_shrink_0()
                 .gap(px(6.0))
                 .w_full()
                 .child(meta_left)
@@ -3613,6 +3824,7 @@ impl AgentDeskView {
                     div()
                         .flex()
                         .items_center()
+                        .flex_shrink_0()
                         .gap(px(6.0))
                         .w_full()
                         .min_w(px(0.0))
@@ -3631,6 +3843,7 @@ impl AgentDeskView {
                                 .min_w(px(0.0))
                                 .truncate()
                                 .text_size(px(11.5))
+                                .line_height(px(15.0))
                                 .text_color(if is_running {
                                     p.status_positive_ink
                                 } else {
@@ -3643,6 +3856,7 @@ impl AgentDeskView {
             let card = div()
                 .id(gpui::ElementId::Name(format!("feat-card-{fid}").into()))
                 .relative()
+                .flex_shrink_0()
                 .overflow_hidden()
                 .w_full()
                 .px(px(12.0))
@@ -4218,6 +4432,7 @@ impl AgentDeskView {
         let has_dag = is_dag_mode(&feature.tasks);
         let dirty_warning =
             format_dirty_workspace_warning(meta.and_then(|m| m.dirty_warning.as_deref()), has_dag);
+        let dirty_fid = feature.id.clone();
         let supervisor_banner = meta
             .and_then(|m| build_supervisor_banner(&m.supervisor_events, ui.supervisor_expanded));
         let run_eval_report = meta.map(|m| m.run_evaluation_report.as_str()).unwrap_or("");
@@ -4325,6 +4540,7 @@ impl AgentDeskView {
                 )
             })
             .when_some(dirty_warning, |el, warning| {
+                let stash_fid = dirty_fid.clone();
                 el.child(
                     div()
                         .px(px(12.0))
@@ -4334,12 +4550,55 @@ impl AgentDeskView {
                         .border_color(p.accent_amber_border)
                         .bg(p.accent_amber_surface)
                         .flex()
-                        .items_start()
+                        .flex_wrap()
+                        .items_center()
                         .gap(px(8.0))
                         .text_size(px(12.0))
                         .text_color(p.accent_amber_ink)
                         .child(icon(IconName::AlertTriangle, p.accent_amber_ink, px(14.0)))
-                        .child(div().flex_1().min_w(px(0.0)).child(warning)),
+                        .child(div().flex_1().min_w(px(180.0)).child(warning))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    compact_button(
+                                        "feat-dirty-stash-btn",
+                                        "Stash Changes",
+                                        false,
+                                        false,
+                                        busy || is_run_busy,
+                                        p,
+                                    )
+                                    .when(
+                                        !(busy || is_run_busy),
+                                        |btn| {
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.handle_stash_feature_workspace(
+                                                    stash_fid.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    compact_button(
+                                        "feat-dirty-refresh-btn",
+                                        "Refresh",
+                                        false,
+                                        false,
+                                        busy,
+                                        p,
+                                    )
+                                    .when(!busy, |btn| {
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_features_from_manager(cx);
+                                        }))
+                                    }),
+                                ),
+                        ),
                 )
             })
             .when_some(supervisor_banner, |el, banner| {
@@ -5033,13 +5292,21 @@ impl AgentDeskView {
         let merge_fid = fid.clone();
         let merge_branch = summary.feature_branch.clone();
         let merge_base = summary.base_branch.clone();
-        let merge_tooltip = if summary.feature_branch.is_empty() || summary.base_branch.is_empty() {
-            "No feature/base branch to merge"
-        } else if !summary.can_merge {
-            "Commit or stash changes in the main workspace before merging"
-        } else {
-            "Merge feature branch into the base branch"
-        };
+        let merge_tooltip = merge_disabled_tooltip(summary);
+        let dirty_warning_text = self
+            .state
+            .features
+            .selected_detail_meta()
+            .and_then(|m| m.dirty_warning.as_deref());
+        let dirty_files = self
+            .state
+            .features
+            .selected_detail_meta()
+            .map(|m| m.dirty_files.as_slice())
+            .unwrap_or(&[]);
+        let merge_blockers = collect_merge_blockers(summary, dirty_warning_text, busy, is_run_busy);
+        let blocker_diff_sid = diff_sid.clone();
+        let blocker_fid = fid.clone();
 
         let tpl_fid = fid;
         let tpl_name = summary.template_name_default.clone();
@@ -5189,6 +5456,356 @@ impl AgentDeskView {
                         }),
                     ),
             )
+            .when(!merge_blockers.is_empty(), |el| {
+                let mut rows = div().flex().flex_col().gap(px(6.0));
+                for (idx, blocker) in merge_blockers.iter().enumerate() {
+                    let mut actions = div().flex().flex_shrink_0().items_center().gap(px(6.0));
+                    match blocker.kind {
+                        MergeBlockerKind::DirtyWorkspace => {
+                            let stash_fid = blocker_fid.clone();
+                            actions = actions
+                                .child(
+                                    compact_button(
+                                        ElementId::Name(
+                                            format!("feat-merge-blocker-stash-{idx}").into(),
+                                        ),
+                                        "Stash Changes",
+                                        false,
+                                        false,
+                                        busy || is_run_busy,
+                                        p,
+                                    )
+                                    .when(
+                                        !(busy || is_run_busy),
+                                        |btn| {
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.handle_stash_feature_workspace(
+                                                    stash_fid.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    compact_button(
+                                        ElementId::Name(
+                                            format!("feat-merge-blocker-refresh-{idx}").into(),
+                                        ),
+                                        "Refresh",
+                                        false,
+                                        false,
+                                        busy,
+                                        p,
+                                    )
+                                    .when(!busy, |btn| {
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_features_from_manager(cx);
+                                        }))
+                                    }),
+                                );
+                        }
+                        MergeBlockerKind::SameBranch => {
+                            let row_fid = blocker_fid.clone();
+                            let row_sid = blocker_diff_sid.clone();
+                            actions = actions
+                                .when(!diff_disabled, |row| {
+                                    row.child(
+                                        compact_button(
+                                            ElementId::Name(
+                                                format!("feat-merge-blocker-diff-{idx}").into(),
+                                            ),
+                                            "View Diff",
+                                            false,
+                                            false,
+                                            false,
+                                            p,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                if has_feature_branch {
+                                                    this.handle_toggle_feature_aggregate_diff(
+                                                        row_fid.clone(),
+                                                        cx,
+                                                    );
+                                                } else if let Some(ref sid) = row_sid {
+                                                    this.handle_open_feature_session(
+                                                        sid, true, window, cx,
+                                                    );
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .child(
+                                    compact_button(
+                                        ElementId::Name(
+                                            format!("feat-merge-blocker-refresh-{idx}").into(),
+                                        ),
+                                        "Refresh",
+                                        false,
+                                        false,
+                                        busy,
+                                        p,
+                                    )
+                                    .when(!busy, |btn| {
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_features_from_manager(cx);
+                                        }))
+                                    }),
+                                );
+                        }
+                        MergeBlockerKind::MissingBranches => {
+                            actions = actions.child(
+                                compact_button(
+                                    ElementId::Name(
+                                        format!("feat-merge-blocker-refresh-{idx}").into(),
+                                    ),
+                                    "Refresh",
+                                    false,
+                                    false,
+                                    busy,
+                                    p,
+                                )
+                                .when(!busy, |btn| {
+                                    btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_features_from_manager(cx);
+                                    }))
+                                }),
+                            );
+                        }
+                        MergeBlockerKind::Busy => {
+                            actions = actions.child(compact_button(
+                                ElementId::Name(format!("feat-merge-blocker-wait-{idx}").into()),
+                                "Waiting...",
+                                false,
+                                false,
+                                true,
+                                p,
+                            ));
+                        }
+                    }
+
+                    rows = rows.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_card)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(180.0))
+                                            .flex()
+                                            .items_start()
+                                            .gap(px(6.0))
+                                            .child(icon(
+                                                IconName::AlertTriangle,
+                                                p.accent_amber_ink,
+                                                px(13.0),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(1.5))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(p.text_primary)
+                                                            .child(blocker.title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .line_height(px(15.0))
+                                                            .text_color(p.text_muted)
+                                                            .child(blocker.detail.clone()),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(actions),
+                            )
+                            .when(
+                                blocker.kind == MergeBlockerKind::DirtyWorkspace
+                                    && !dirty_files.is_empty(),
+                                |card| {
+                                    const MAX_VISIBLE_DIRTY_FILES: usize = 20;
+                                    let mut file_list = div()
+                                        .pt(px(4.0))
+                                        .border_t_1()
+                                        .border_color(p.border_hairline)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0));
+                                    for (fidx, file) in dirty_files
+                                        .iter()
+                                        .take(MAX_VISIBLE_DIRTY_FILES)
+                                        .enumerate()
+                                    {
+                                        let stash_fid = blocker_fid.clone();
+                                        let stash_path = file.path.clone();
+                                        let discard_fid = blocker_fid.clone();
+                                        let discard_path = file.path.clone();
+                                        let disabled = busy || is_run_busy;
+                                        let status_tone = if file.status == "??" {
+                                            FeatureTone::Amber
+                                        } else if file.status.contains('D') {
+                                            FeatureTone::Negative
+                                        } else {
+                                            FeatureTone::Accent
+                                        };
+                                        file_list = file_list.child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(3.5))
+                                                .rounded(px(4.0))
+                                                .bg(p.bg_raised)
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(status_badge(
+                                                            file.status.clone(),
+                                                            status_tone,
+                                                            p,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w(px(0.0))
+                                                                .truncate()
+                                                                .text_size(px(11.0))
+                                                                .text_color(p.text_primary)
+                                                                .child(file.path.clone()),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_shrink_0()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .child(
+                                                            compact_button(
+                                                                ElementId::Name(
+                                                                    format!(
+                                                                        "feat-dirty-file-stash-{idx}-{fidx}"
+                                                                    )
+                                                                    .into(),
+                                                                ),
+                                                                "Stash",
+                                                                false,
+                                                                false,
+                                                                disabled,
+                                                                p,
+                                                            )
+                                                            .when(!disabled, |btn| {
+                                                                btn.on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.handle_stash_feature_file(
+                                                                            stash_fid.clone(),
+                                                                            stash_path.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            compact_button(
+                                                                ElementId::Name(
+                                                                    format!(
+                                                                        "feat-dirty-file-discard-{idx}-{fidx}"
+                                                                    )
+                                                                    .into(),
+                                                                ),
+                                                                "Discard",
+                                                                false,
+                                                                true,
+                                                                disabled,
+                                                                p,
+                                                            )
+                                                            .when(!disabled, |btn| {
+                                                                btn.on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.handle_discard_feature_file(
+                                                                            discard_fid.clone(),
+                                                                            discard_path.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                            }),
+                                                        ),
+                                                ),
+                                        );
+                                    }
+                                    if dirty_files.len() > MAX_VISIBLE_DIRTY_FILES {
+                                        let remaining =
+                                            dirty_files.len().saturating_sub(MAX_VISIBLE_DIRTY_FILES);
+                                        file_list = file_list.child(
+                                            div()
+                                                .px(px(6.0))
+                                                .text_size(px(10.5))
+                                                .text_color(p.text_muted)
+                                                .child(format!(
+                                                    "... and {remaining} more uncommitted file(s)"
+                                                )),
+                                        );
+                                    }
+                                    card.child(file_list)
+                                },
+                            ),
+                    );
+                }
+
+                el.child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(p.accent_amber_border)
+                        .bg(p.accent_amber_surface)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.accent_amber_ink)
+                                .child(format!(
+                                    "Merge into Base is blocked by {} issue{}:",
+                                    merge_blockers.len(),
+                                    if merge_blockers.len() == 1 { "" } else { "s" }
+                                )),
+                        )
+                        .child(rows),
+                )
+            })
             .when(show_agg_diff, |el| {
                 let mut panel = div()
                     .mt(px(6.0))

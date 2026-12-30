@@ -249,6 +249,42 @@ fn count_unified_diff_stats(diff: &str) -> (usize, usize, usize) {
     (files, additions, deletions)
 }
 
+/// One uncommitted file reported by `git status --porcelain` in a feature's primary workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirtyFileEntry {
+    pub status: String,
+    pub path: String,
+}
+
+fn parse_porcelain_dirty_files(raw: &[u8]) -> Vec<DirtyFileEntry> {
+    let mut files = Vec::new();
+    for line in String::from_utf8_lossy(raw).lines() {
+        if line.len() < 4 || crate::worktree::is_ignored_worktrees_status_line(line) {
+            continue;
+        }
+        let status = line[..2].trim().to_string();
+        let rest = line[3..].trim();
+        let path_part = rest.split(" -> ").last().unwrap_or(rest).trim();
+        let path = path_part
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(path_part)
+            .to_string();
+        if path.is_empty() || path == ".worktrees" || path.starts_with(".worktrees/") {
+            continue;
+        }
+        files.push(DirtyFileEntry {
+            status: if status.is_empty() {
+                "M".to_string()
+            } else {
+                status
+            },
+            path,
+        });
+    }
+    files
+}
+
 impl FeatureManager {
     /// Constructs a [`FeatureManager`] and registers it as the [`WorkflowTaskHook`] on
     /// `workflow_engine`.
@@ -996,6 +1032,131 @@ impl FeatureManager {
         } else {
             Ok(None)
         }
+    }
+
+    /// Lists uncommitted files in the feature's primary git workspace.
+    ///
+    /// Never holds `mu` across git subprocess calls. Returns `Ok(Vec::new())` when the workspace
+    /// is clean or is not a git repository.
+    pub fn workspace_dirty_files(
+        &self,
+        feature_id: &str,
+    ) -> Result<Vec<DirtyFileEntry>, FeatureError> {
+        let workspace_path = {
+            let _guard = self.lock_mu();
+            self.load_feature_or_err(feature_id)?.workspace_path
+        };
+        let trimmed = workspace_path.trim();
+        let ws_path = Path::new(trimmed);
+        if trimmed.is_empty() || !ws_path.is_dir() {
+            return Ok(Vec::new());
+        }
+        let Ok(out) = crate::gitops::exec::run_git(ws_path, &["status", "--porcelain", "-uall"])
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(parse_porcelain_dirty_files(&out))
+    }
+
+    /// Stashes uncommitted changes for a single repository-relative file path.
+    ///
+    /// Returns `Ok(Some(stash_ref))` when a stash entry was created, or `Ok(None)` when there
+    /// were no local changes for that path. Never holds `mu` across git subprocess calls.
+    pub fn stash_workspace_file(
+        &self,
+        feature_id: &str,
+        rel_path: &str,
+    ) -> Result<Option<String>, FeatureError> {
+        let fid = feature_id.trim().to_string();
+        let (feature, guard) = self.ensure_not_busy_and_reserve(&fid)?;
+        let ws = feature.workspace_path.trim().to_string();
+        let ws_path = Path::new(&ws);
+        if ws.is_empty() || !ws_path.is_dir() {
+            drop(guard);
+            return Err(FeatureError::InvalidInput {
+                code: "invalid_workspace",
+                message: "Workspace directory does not exist".to_string(),
+            });
+        }
+        let result = (|| {
+            let (clean_rel, _) = crate::gitops::exec::validate_repo_path(ws_path, rel_path)?;
+            let message = format!("agent-desk: stash {clean_rel}");
+            let out = crate::gitops::exec::run_git_timeout(
+                ws_path,
+                &["stash", "push", "-u", "-m", &message, "--", &clean_rel],
+                std::time::Duration::from_secs(30),
+            )?;
+            if String::from_utf8_lossy(&out).contains("No local changes to save") {
+                return Ok(None);
+            }
+            let stashes = crate::gitops::stash::list_stashes(ws_path, None)?;
+            Ok(stashes.into_iter().next().map(|entry| entry.reference))
+        })()
+        .map_err(|err: crate::gitops::GitOpsError| FeatureError::Conflict {
+            code: "stash_failed",
+            message: err.to_string(),
+        });
+        drop(guard);
+        result
+    }
+
+    /// Discards working-tree changes for a single repository-relative file path (or deletes an
+    /// untracked file). Never holds `mu` across git subprocess calls.
+    pub fn discard_workspace_file(
+        &self,
+        feature_id: &str,
+        rel_path: &str,
+    ) -> Result<(), FeatureError> {
+        let fid = feature_id.trim().to_string();
+        let (feature, guard) = self.ensure_not_busy_and_reserve(&fid)?;
+        let ws = feature.workspace_path.trim().to_string();
+        let ws_path = Path::new(&ws);
+        if ws.is_empty() || !ws_path.is_dir() {
+            drop(guard);
+            return Err(FeatureError::InvalidInput {
+                code: "invalid_workspace",
+                message: "Workspace directory does not exist".to_string(),
+            });
+        }
+        let result = crate::gitops::staging::discard_file(ws_path, rel_path).map_err(|err| {
+            FeatureError::Conflict {
+                code: "discard_failed",
+                message: err.to_string(),
+            }
+        });
+        drop(guard);
+        result
+    }
+
+    /// Stashes uncommitted changes (including untracked files) in the feature's primary git
+    /// workspace so a blocked merge into `base_branch` can proceed safely.
+    ///
+    /// Returns `Ok(Some(stash_ref))` when a stash entry was created, or `Ok(None)` when the
+    /// workspace was already clean. Never holds `mu` across git subprocess calls.
+    pub fn stash_workspace_changes(
+        &self,
+        feature_id: &str,
+    ) -> Result<Option<String>, FeatureError> {
+        let fid = feature_id.trim().to_string();
+        let (feature, guard) = self.ensure_not_busy_and_reserve(&fid)?;
+        let ws = feature.workspace_path.trim().to_string();
+        let ws_path = Path::new(&ws);
+        if ws.is_empty() || !ws_path.is_dir() {
+            drop(guard);
+            return Err(FeatureError::InvalidInput {
+                code: "invalid_workspace",
+                message: "Workspace directory does not exist".to_string(),
+            });
+        }
+        let message = format!("agent-desk: stash before merging {fid}");
+        let result = crate::gitops::stash::push_stash(ws_path, None, Some(&message), true)
+            .map(|opt| opt.map(|entry| entry.reference))
+            .map_err(|err: crate::gitops::GitOpsError| FeatureError::Conflict {
+                code: "stash_failed",
+                message: err.to_string(),
+            });
+        drop(guard);
+        result
     }
 
     /// Merges the feature's `feature_branch` into `base_branch` after verifying a clean primary
@@ -5674,6 +5835,27 @@ mod tests {
             git_ok(&ws, &["branch", "--list", feature_branch]),
             feature_branch
         );
+
+        std::fs::write(ws.join("scratch.tmp"), "temp untracked\n").unwrap();
+        let dirty_files = env.manager.workspace_dirty_files(&fid).unwrap();
+        assert!(dirty_files.iter().any(|f| f.path == "README.md"));
+        assert!(
+            dirty_files
+                .iter()
+                .any(|f| f.path == "scratch.tmp" && f.status == "??")
+        );
+
+        env.manager
+            .discard_workspace_file(&fid, "scratch.tmp")
+            .unwrap();
+        assert!(!ws.join("scratch.tmp").exists());
+
+        let stashed = env.manager.stash_workspace_file(&fid, "README.md").unwrap();
+        assert!(stashed.is_some());
+        assert!(env.manager.workspace_dirty_warning(&fid).unwrap().is_none());
+
+        let outcome = env.manager.merge_feature_branch_into_base(&fid).unwrap();
+        assert_eq!(outcome, MergeOutcome::Merged);
     }
 
     #[test]

@@ -501,7 +501,7 @@ fn validate_branch_name(raw: &str) -> Result<&str, CoreError> {
     Ok(raw)
 }
 
-fn is_ignored_worktrees_status_line(line: &str) -> bool {
+pub(crate) fn is_ignored_worktrees_status_line(line: &str) -> bool {
     let Some(rest) = line.strip_prefix("?? ") else {
         return false;
     };

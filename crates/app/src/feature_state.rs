@@ -268,6 +268,7 @@ pub enum FeatureMenuState {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FeatureDetailMeta {
     pub dirty_warning: Option<String>,
+    pub dirty_files: Vec<agent_desk_core::feature::DirtyFileEntry>,
     pub supervisor_events: Vec<SupervisorEvent>,
     pub run_evaluation_report: String,
 }
@@ -1639,6 +1640,7 @@ pub struct EvaluateResultSummary {
     pub feature_branch: String,
     pub base_branch: String,
     pub can_merge: bool,
+    pub is_dirty: bool,
     pub can_view_diff: bool,
     pub diff_session_id: Option<String>,
     pub template_name_default: String,
@@ -1684,10 +1686,94 @@ pub fn build_evaluate_result_summary(
         feature_branch: feature_branch.to_string(),
         base_branch: base_branch.to_string(),
         can_merge,
+        is_dirty,
         can_view_diff,
         diff_session_id,
         template_name_default: default_template_name(&view.feature.title),
     })
+}
+
+/// Category of condition currently preventing **Merge into Base**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeBlockerKind {
+    MissingBranches,
+    SameBranch,
+    DirtyWorkspace,
+    Busy,
+}
+
+/// One active condition blocking **Merge into Base**, rendered in the Evaluate Result checklist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeBlocker {
+    pub kind: MergeBlockerKind,
+    pub title: &'static str,
+    pub detail: String,
+}
+
+/// Collects every active condition currently blocking **Merge into Base**.
+pub fn collect_merge_blockers(
+    summary: &EvaluateResultSummary,
+    dirty_warning: Option<&str>,
+    busy: bool,
+    is_run_busy: bool,
+) -> Vec<MergeBlocker> {
+    let mut blockers = Vec::new();
+    let feature_branch = summary.feature_branch.trim();
+    let base_branch = summary.base_branch.trim();
+
+    if feature_branch.is_empty() || base_branch.is_empty() {
+        blockers.push(MergeBlocker {
+            kind: MergeBlockerKind::MissingBranches,
+            title: "Missing branch information",
+            detail: "Both feature_branch and base_branch are required before merging.".to_string(),
+        });
+    } else if feature_branch == base_branch {
+        blockers.push(MergeBlocker {
+            kind: MergeBlockerKind::SameBranch,
+            title: "Feature branch equals base branch",
+            detail: format!("Cannot merge '{feature_branch}' into itself."),
+        });
+    }
+
+    if summary.is_dirty {
+        let detail = dirty_warning
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .unwrap_or("Commit or stash changes in the main workspace before merging.")
+            .to_string();
+        blockers.push(MergeBlocker {
+            kind: MergeBlockerKind::DirtyWorkspace,
+            title: "Uncommitted changes in main workspace",
+            detail,
+        });
+    }
+
+    if busy || is_run_busy {
+        blockers.push(MergeBlocker {
+            kind: MergeBlockerKind::Busy,
+            title: "Operation in progress",
+            detail: if is_run_busy {
+                "Wait for the active workflow run to finish before merging.".to_string()
+            } else {
+                "Wait for the current action to finish before merging.".to_string()
+            },
+        });
+    }
+
+    blockers
+}
+
+/// Returns an accurate tooltip explaining why **Merge into Base** is enabled or disabled.
+pub fn merge_disabled_tooltip(summary: &EvaluateResultSummary) -> &'static str {
+    if summary.feature_branch.is_empty() || summary.base_branch.is_empty() {
+        "No feature/base branch to merge"
+    } else if summary.feature_branch == summary.base_branch {
+        "Feature branch and base branch are the same"
+    } else if summary.is_dirty {
+        "Commit or stash changes in the main workspace before merging"
+    } else {
+        "Merge feature branch into the base branch"
+    }
 }
 
 /// Formats a [`MergeOutcome`] into either a success notice (`Ok`) or conflict error (`Err`).
@@ -2682,6 +2768,10 @@ mod tests {
         assert!(eval_pass.can_view_diff);
         assert_eq!(eval_pass.diff_session_id.as_deref(), Some("sess-1"));
         assert_eq!(eval_pass.template_name_default, "Hybrid DAG Template");
+        assert_eq!(
+            merge_disabled_tooltip(&eval_pass),
+            "Merge feature branch into the base branch"
+        );
 
         let eval_dirty =
             build_evaluate_result_summary(&view, "[FAIL] clippy failed", Some("dirty workspace"))
@@ -2689,6 +2779,35 @@ mod tests {
         assert_eq!(eval_dirty.passed, Some(false));
         assert_eq!(eval_dirty.status_label, "Failed");
         assert!(!eval_dirty.can_merge);
+        assert!(eval_dirty.is_dirty);
+        assert_eq!(
+            merge_disabled_tooltip(&eval_dirty),
+            "Commit or stash changes in the main workspace before merging"
+        );
+
+        let mut same_branch_view = view.clone();
+        same_branch_view.feature.feature_branch = "main".to_string();
+        same_branch_view.feature.base_branch = "main".to_string();
+        let eval_same = build_evaluate_result_summary(&same_branch_view, "[PASS] ok", None)
+            .expect("same branch evaluate summary");
+        assert!(!eval_same.can_merge);
+        assert_eq!(
+            merge_disabled_tooltip(&eval_same),
+            "Feature branch and base branch are the same"
+        );
+
+        let dirty_blockers =
+            collect_merge_blockers(&eval_dirty, Some("dirty workspace"), false, true);
+        assert_eq!(dirty_blockers.len(), 2);
+        assert_eq!(dirty_blockers[0].kind, MergeBlockerKind::DirtyWorkspace);
+        assert_eq!(dirty_blockers[0].detail, "dirty workspace");
+        assert_eq!(dirty_blockers[1].kind, MergeBlockerKind::Busy);
+
+        let same_blockers = collect_merge_blockers(&eval_same, None, false, false);
+        assert_eq!(same_blockers.len(), 1);
+        assert_eq!(same_blockers[0].kind, MergeBlockerKind::SameBranch);
+
+        assert!(collect_merge_blockers(&eval_pass, None, false, false).is_empty());
 
         assert_eq!(
             format_merge_outcome(&MergeOutcome::Merged, "ad-feat-1", "main"),
