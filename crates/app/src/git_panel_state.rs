@@ -5,6 +5,7 @@
 
 #![allow(dead_code)]
 
+use agent_desk_core::gitdiff::parse::{DiffFileGroup, DiffFileSummary, DiffHunk, SessionFileDiff};
 use agent_desk_core::gitops::branches::{BranchInfo, DirtyWorkingTree};
 use agent_desk_core::gitops::commit::{
     CommitDiffDetail, CommitGraphQuery, DEFAULT_COMMIT_GRAPH_LIMIT,
@@ -976,6 +977,167 @@ impl StashPanelState {
     }
 }
 
+/// Pending destructive discard confirmation for a file or a single hunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingDiscard {
+    File {
+        path: String,
+        group: DiffFileGroup,
+    },
+    Hunk {
+        path: String,
+        hunk_index: usize,
+        hunk: DiffHunk,
+    },
+}
+
+impl PendingDiscard {
+    pub fn label(&self) -> String {
+        match self {
+            Self::File { path, group } => {
+                let kind = match group {
+                    DiffFileGroup::Untracked => "Delete untracked file",
+                    DiffFileGroup::Staged | DiffFileGroup::Unstaged => "Discard changes in",
+                };
+                format!("{kind} {path}?")
+            }
+            Self::Hunk {
+                path, hunk_index, ..
+            } => format!("Discard hunk #{} in {path}?", hunk_index.saturating_add(1)),
+        }
+    }
+}
+
+/// Pure state for the Changes sub-tab (file list, selected diff, and discard/push guards).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChangesPanelState {
+    pub files: Vec<DiffFileSummary>,
+    pub loading_files: bool,
+    pub files_error: Option<String>,
+    pub selected_file: Option<(DiffFileGroup, String, String)>,
+    pub selected_diff: Option<SessionFileDiff>,
+    pub diff_loading: bool,
+    pub diff_error: Option<String>,
+    pub busy_action: bool,
+    pub action_error: Option<String>,
+    pub action_status: Option<String>,
+    pub confirm_discard: Option<PendingDiscard>,
+    pub push_protected_warning: bool,
+}
+
+impl ChangesPanelState {
+    /// Stores the latest working-tree diff file summaries and clears stale selection if gone.
+    pub fn set_files(&mut self, files: Vec<DiffFileSummary>) {
+        self.files = files;
+        self.loading_files = false;
+        self.files_error = None;
+
+        if let Some((sel_group, ref sel_path, _)) = self.selected_file
+            && !self
+                .files
+                .iter()
+                .any(|f| f.group == sel_group && f.path == *sel_path)
+        {
+            self.selected_file = None;
+            self.selected_diff = None;
+            self.diff_loading = false;
+            self.diff_error = None;
+        }
+    }
+
+    /// Groups files into `(staged, unstaged, untracked)`.
+    pub fn grouped_files(
+        &self,
+    ) -> (
+        Vec<&DiffFileSummary>,
+        Vec<&DiffFileSummary>,
+        Vec<&DiffFileSummary>,
+    ) {
+        let mut staged = Vec::new();
+        let mut unstaged = Vec::new();
+        let mut untracked = Vec::new();
+        for file in &self.files {
+            match file.group {
+                DiffFileGroup::Staged => staged.push(file),
+                DiffFileGroup::Unstaged => unstaged.push(file),
+                DiffFileGroup::Untracked => untracked.push(file),
+            }
+        }
+        (staged, unstaged, untracked)
+    }
+
+    /// Returns the number of staged files currently listed.
+    pub fn staged_count(&self) -> usize {
+        self.files
+            .iter()
+            .filter(|f| f.group == DiffFileGroup::Staged)
+            .count()
+    }
+
+    /// Selects a file entry and resets any stale diff preview when the selection changes.
+    /// Returns `true` when the selection changed.
+    pub fn select_file(&mut self, group: DiffFileGroup, path: String, old_path: String) -> bool {
+        let next = Some((group, path, old_path));
+        if self.selected_file == next {
+            return false;
+        }
+        self.selected_file = next;
+        self.selected_diff = None;
+        self.diff_error = None;
+        self.diff_loading = true;
+        true
+    }
+
+    /// Stores a loaded file diff only if it matches the currently selected path and group.
+    pub fn set_diff(&mut self, group: DiffFileGroup, path: &str, diff: SessionFileDiff) -> bool {
+        let matches = self
+            .selected_file
+            .as_ref()
+            .is_some_and(|(g, p, _)| *g == group && p == path);
+        if !matches {
+            return false;
+        }
+        self.selected_diff = Some(diff);
+        self.diff_loading = false;
+        self.diff_error = None;
+        true
+    }
+
+    /// Stores a diff load error only if it matches the currently selected path and group.
+    pub fn set_diff_error(
+        &mut self,
+        group: DiffFileGroup,
+        path: &str,
+        error: impl Into<String>,
+    ) -> bool {
+        let matches = self
+            .selected_file
+            .as_ref()
+            .is_some_and(|(g, p, _)| *g == group && p == path);
+        if !matches {
+            return false;
+        }
+        self.diff_loading = false;
+        self.diff_error = Some(error.into());
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.files.clear();
+        self.loading_files = false;
+        self.files_error = None;
+        self.selected_file = None;
+        self.selected_diff = None;
+        self.diff_loading = false;
+        self.diff_error = None;
+        self.busy_action = false;
+        self.action_error = None;
+        self.action_status = None;
+        self.confirm_discard = None;
+        self.push_protected_warning = false;
+    }
+}
+
 /// Aggregate pure state for the unified Git tab.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GitPanelState {
@@ -985,6 +1147,7 @@ pub struct GitPanelState {
     pub repo_status: Option<GitRepoStatus>,
     pub loading_status: bool,
     pub status_error: Option<String>,
+    pub changes: ChangesPanelState,
     pub commit_form: CommitFormState,
     pub graph: GitGraphState,
     pub branches: BranchesPanelState,
@@ -1018,6 +1181,7 @@ impl GitPanelState {
         self.repo_status = None;
         self.loading_status = false;
         self.status_error = None;
+        self.changes.clear();
         self.commit_form = CommitFormState::default();
         self.graph.clear_results();
         self.branches.clear();
@@ -1545,5 +1709,67 @@ index 3333333..4444444 100644
         assert_eq!(classify_diff_line("+added"), DiffLineKind::Added);
         assert_eq!(classify_diff_line("-removed"), DiffLineKind::Deleted);
         assert_eq!(classify_diff_line(" context"), DiffLineKind::Context);
+    }
+
+    #[test]
+    fn changes_panel_groups_files_and_guards_stale_diffs() {
+        use agent_desk_core::gitdiff::parse::DiffFileStatus;
+
+        let make_file = |path: &str, group: DiffFileGroup| DiffFileSummary {
+            path: path.to_string(),
+            old_path: String::new(),
+            status: DiffFileStatus::Modified,
+            group,
+            additions: 1,
+            deletions: 0,
+            is_binary: false,
+            touched_by_task: false,
+        };
+
+        let mut changes = ChangesPanelState::default();
+        changes.set_files(vec![
+            make_file("a.rs", DiffFileGroup::Staged),
+            make_file("b.rs", DiffFileGroup::Unstaged),
+            make_file("c.rs", DiffFileGroup::Untracked),
+        ]);
+        let (staged, unstaged, untracked) = changes.grouped_files();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(unstaged.len(), 1);
+        assert_eq!(untracked.len(), 1);
+        assert_eq!(changes.staged_count(), 1);
+
+        assert!(changes.select_file(DiffFileGroup::Unstaged, "b.rs".into(), String::new()));
+        assert!(changes.diff_loading);
+
+        // Stale diff for another group/path is ignored.
+        assert!(!changes.set_diff(DiffFileGroup::Staged, "a.rs", SessionFileDiff::default(),));
+        assert!(changes.selected_diff.is_none());
+        assert!(changes.diff_loading);
+
+        // Matching diff populates preview.
+        assert!(changes.set_diff(
+            DiffFileGroup::Unstaged,
+            "b.rs",
+            SessionFileDiff {
+                path: "b.rs".into(),
+                ..SessionFileDiff::default()
+            },
+        ));
+        assert!(!changes.diff_loading);
+        assert_eq!(
+            changes.selected_diff.as_ref().map(|d| d.path.as_str()),
+            Some("b.rs")
+        );
+
+        // Dropping the selected file from the summary clears selection & diff.
+        changes.set_files(vec![make_file("a.rs", DiffFileGroup::Staged)]);
+        assert!(changes.selected_file.is_none());
+        assert!(changes.selected_diff.is_none());
+
+        let pending = PendingDiscard::File {
+            path: "c.rs".into(),
+            group: DiffFileGroup::Untracked,
+        };
+        assert_eq!(pending.label(), "Delete untracked file c.rs?");
     }
 }
