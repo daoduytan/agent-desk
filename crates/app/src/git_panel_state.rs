@@ -41,7 +41,7 @@ impl GitSubTab {
             Self::Graph => "Graph",
             Self::Branches => "Branches",
             Self::Stash => "Stash",
-            Self::PullRequests => "Pull Requests",
+            Self::PullRequests => "PR / MR",
         }
     }
 
@@ -967,7 +967,7 @@ mod tests {
         assert_eq!(GitSubTab::Graph.label(), "Graph");
         assert_eq!(GitSubTab::Branches.label(), "Branches");
         assert_eq!(GitSubTab::Stash.label(), "Stash");
-        assert_eq!(GitSubTab::PullRequests.label(), "Pull Requests");
+        assert_eq!(GitSubTab::PullRequests.label(), "PR / MR");
 
         let mut panel = GitPanelState::default();
         assert_eq!(panel.active_tab, GitSubTab::Changes);

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::extensions_state::{ExtensionsTab, ExtensionsUiState, SkillModelHintState};
+use crate::git_panel_state::GitPanelState;
 use crate::git_workbench_state::{DIFF_GROUP_ORDER, GitWorkbenchState, InlineReviewCommentEntry};
 use crate::gitforge_state::GitForgeUiState;
 use crate::inbox_state::DEFAULT_VISIBLE_RECENT_THREADS;
@@ -1368,6 +1369,7 @@ pub struct WorkspaceState {
     pub features: FeatureUiState,
     pub remote_access: RemoteAccessModalState,
     pub project_manager: ProjectManagerState,
+    pub git_panel: GitPanelState,
     pub gitforge: GitForgeUiState,
     pub extensions: ExtensionsUiState,
     pub voice: DesktopVoiceState,
@@ -1507,6 +1509,7 @@ impl WorkspaceState {
             features: FeatureUiState::default(),
             remote_access: RemoteAccessModalState::default(),
             project_manager: ProjectManagerState::default(),
+            git_panel: GitPanelState::default(),
             gitforge: GitForgeUiState::default(),
             extensions: ExtensionsUiState::default(),
             voice: DesktopVoiceState::default(),
