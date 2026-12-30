@@ -5566,6 +5566,33 @@ pub(crate) async fn resolve_session(
     Ok(session)
 }
 
+pub(crate) async fn resolve_project(
+    state: &Arc<AppServerState>,
+    project_id: &str,
+) -> Result<Project, ApiError> {
+    let not_found = || {
+        ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "project_not_found",
+            "project not found",
+        )
+    };
+
+    let trimmed = project_id.trim();
+    if trimmed.is_empty() {
+        return Err(not_found());
+    }
+
+    let (snapshot, _overrides) = load_merged_snapshot(state).await?;
+
+    snapshot
+        .projects
+        .iter()
+        .find(|project| project.id.trim() == trimmed)
+        .cloned()
+        .ok_or_else(not_found)
+}
+
 fn map_metadata_error(err: MetadataError) -> ApiError {
     match err {
         MetadataError::InvalidInput { code, message } => {
