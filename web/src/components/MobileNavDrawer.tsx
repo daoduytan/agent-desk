@@ -42,7 +42,7 @@ interface MobileNavDrawerProps {
   onOpenNewSession: () => void;
   onOpenFeatures?: () => void;
   onOpenWorkflows: () => void;
-  onOpenPullRequests: () => void;
+  onOpenGit: () => void;
   onOpenProjects: () => void;
   onOpenExtensions: () => void;
   onOpenSettings: () => void;
@@ -71,7 +71,7 @@ export function MobileNavDrawer({
   onOpenNewSession,
   onOpenFeatures,
   onOpenWorkflows,
-  onOpenPullRequests,
+  onOpenGit,
   onOpenProjects,
   onOpenExtensions,
   onOpenSettings,
@@ -214,11 +214,11 @@ export function MobileNavDrawer({
             <button
               type="button"
               className="drawer-nav-row"
-              onClick={() => handleAction(onOpenPullRequests)}
+              onClick={() => handleAction(onOpenGit)}
             >
               <span className="drawer-nav-main">
                 <GitPullRequestIcon size={17} />
-                <span>PR / MR</span>
+                <span>Git</span>
               </span>
               {openPrCount > 0 && (
                 <span className="drawer-nav-badge">{openPrCount}</span>

@@ -791,3 +791,108 @@ async fn project_gitops_full_flow_status_commit_amend_fetch_branches_stash_graph
     assert_eq!(unknown_diff.status(), StatusCode::BAD_REQUEST);
     assert_eq!(read_json(unknown_diff).await["code"], "invalid_ref");
 }
+
+#[tokio::test]
+async fn project_git_diff_lists_groups_and_returns_group_scoped_file_diffs() {
+    let harness = TestHarness::start("proj-diff", None);
+    let base = format!("/api/projects/{}/git", harness.project_id);
+
+    fs::write(harness.repo.join("README.md"), "hello\nunstaged line\n").unwrap();
+    fs::write(harness.repo.join("staged.txt"), "staged line\n").unwrap();
+    git_in(&harness.repo, &["add", "staged.txt"]);
+    fs::write(harness.repo.join("untracked.txt"), "untracked line\n").unwrap();
+
+    let summary_resp = harness
+        .client
+        .get(harness.url(&format!("{base}/diff")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(summary_resp.status(), StatusCode::OK);
+    let summary = read_json(summary_resp).await;
+    assert_eq!(summary["isGitRepo"], true);
+    let files = summary["files"].as_array().unwrap();
+    assert!(files.iter().any(|f| {
+        f["path"] == "staged.txt" && f["group"] == "staged" && f["status"] == "added"
+    }));
+    assert!(files.iter().any(|f| {
+        f["path"] == "README.md" && f["group"] == "unstaged" && f["status"] == "modified"
+    }));
+    assert!(files.iter().any(|f| {
+        f["path"] == "untracked.txt" && f["group"] == "untracked" && f["status"] == "untracked"
+    }));
+
+    let staged_resp = harness
+        .client
+        .get(harness.url(&format!("{base}/diff/file?path=staged.txt&group=staged")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(staged_resp.status(), StatusCode::OK);
+    let staged_diff = read_json(staged_resp).await;
+    assert_eq!(staged_diff["status"], "added");
+    assert!(
+        staged_diff["hunks"]
+            .as_array()
+            .is_some_and(|h| !h.is_empty())
+    );
+
+    let unstaged_resp = harness
+        .client
+        .get(harness.url(&format!("{base}/diff/file?path=README.md&group=unstaged")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unstaged_resp.status(), StatusCode::OK);
+    let unstaged_diff = read_json(unstaged_resp).await;
+    assert_eq!(unstaged_diff["status"], "modified");
+    assert!(
+        unstaged_diff["hunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|h| h["lines"].as_array().unwrap())
+            .any(|line| line["type"] == "add" && line["content"] == "unstaged line")
+    );
+
+    let untracked_resp = harness
+        .client
+        .get(harness.url(&format!(
+            "{base}/diff/file?path=untracked.txt&group=untracked"
+        )))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(untracked_resp.status(), StatusCode::OK);
+    let untracked_diff = read_json(untracked_resp).await;
+    assert_eq!(untracked_diff["status"], "untracked");
+    assert!(
+        untracked_diff["hunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|h| h["lines"].as_array().unwrap())
+            .any(|line| line["type"] == "add" && line["content"] == "untracked line")
+    );
+
+    let missing_path = harness
+        .client
+        .get(harness.url(&format!("{base}/diff/file")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_path.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(read_json(missing_path).await["code"], "missing_path");
+
+    let nongit_resp = harness
+        .client
+        .get(harness.url(&format!(
+            "/api/projects/{}/git/diff",
+            harness.nongit_project_id
+        )))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nongit_resp.status(), StatusCode::OK);
+    assert_eq!(read_json(nongit_resp).await["isGitRepo"], false);
+}

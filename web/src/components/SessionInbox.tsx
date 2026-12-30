@@ -91,7 +91,7 @@ interface SessionInboxProps {
   activeFeatureCount?: number;
   waitingFeatureConfirmCount?: number;
   onOpenProjects: () => void;
-  onOpenPullRequests: () => void;
+  onOpenGit: () => void;
   onOpenExtensions: () => void;
   onOpenWorkflows: () => void;
   onOpenFeatures?: () => void;
@@ -201,7 +201,7 @@ export function SessionInbox({
   activeFeatureCount = 0,
   waitingFeatureConfirmCount = 0,
   onOpenProjects,
-  onOpenPullRequests,
+  onOpenGit,
   onOpenExtensions,
   onOpenWorkflows,
   onOpenFeatures,
@@ -1224,7 +1224,7 @@ export function SessionInbox({
         onOpenNewSession={handleOpenCreateSession}
         onOpenFeatures={onOpenFeatures}
         onOpenWorkflows={onOpenWorkflows}
-        onOpenPullRequests={onOpenPullRequests}
+        onOpenGit={onOpenGit}
         onOpenProjects={onOpenProjects}
         onOpenExtensions={onOpenExtensions}
         onOpenSettings={onOpenSettings}

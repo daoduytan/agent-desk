@@ -657,6 +657,8 @@ export type DiffFileStatus =
   | "renamed"
   | "untracked";
 
+export type DiffFileGroup = "unstaged" | "staged" | "untracked";
+
 export type DiffLineType = "context" | "add" | "del";
 
 export interface DiffLine {
@@ -675,6 +677,8 @@ export interface DiffFileSummary {
   path: string;
   oldPath: string;
   status: DiffFileStatus;
+  /** Working-tree section group; omitted by older endpoints defaults to unstaged. */
+  group?: DiffFileGroup;
   additions: number;
   deletions: number;
   isBinary: boolean;
