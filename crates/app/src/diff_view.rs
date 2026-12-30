@@ -13,12 +13,13 @@ use gpui::{
     div, list, prelude::*, px,
 };
 
+use crate::git_panel_state::{GitSubTab, resolve_git_tab_project_target};
 use crate::git_workbench_state::{
     DiscardTarget, ReviewSessionMode, diff_line_anchor, format_diff_context_from_state,
 };
 use crate::icons::{IconName, icon};
 use crate::project_manager_state::ProjectManagerState;
-use crate::state::{ActiveModal, DiffFilter, DiffRow, WorkspaceState};
+use crate::state::{ActiveModal, ChatViewMode, DiffFilter, DiffRow, WorkspaceState};
 use crate::theme::ThemeTokens;
 use crate::view::{AgentDeskView, split_diff_path};
 
@@ -148,6 +149,25 @@ fn english_diff_empty_msg(raw: &str) -> SharedString {
 }
 
 impl AgentDeskView {
+    /// Opens the unified Git tab focused on the active session's project root.
+    ///
+    /// The Diff panel keeps operating on the session worktree; the top-level
+    /// Git tab is project-root scoped, so a worktree session maps back to its
+    /// parent repository root.
+    pub(crate) fn open_git_tab_for_active_session(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.state.active_session().and_then(|session| {
+            resolve_git_tab_project_target(session, &self.state.snapshot.projects)
+        }) else {
+            return;
+        };
+        self.state
+            .git_panel
+            .select_project(target.project_id, Some(target.repo_root));
+        self.state.git_panel.set_active_tab(GitSubTab::Changes);
+        self.handle_set_chat_view_mode(ChatViewMode::PullRequests, cx);
+        cx.notify();
+    }
+
     pub(crate) fn render_diff_body(
         &self,
         p: &'static ThemeTokens,
@@ -1577,6 +1597,49 @@ impl AgentDeskView {
             .flex_wrap()
             .gap(px(6.0))
             .flex_shrink_0();
+
+        let active_session = self.state.active_session();
+        if let Some(target) = active_session.and_then(|session| {
+            resolve_git_tab_project_target(session, &self.state.snapshot.projects)
+        }) {
+            let has_worktree = active_session
+                .and_then(|session| session.worktree.as_ref())
+                .is_some_and(|wt| !wt.worktree_path.trim().is_empty());
+            let tooltip = if has_worktree {
+                format!(
+                    "Open project root {} in Git tab — Diff panel stays on this session worktree",
+                    target.repo_root
+                )
+            } else {
+                format!("Open project root {} in Git tab", target.repo_root)
+            };
+            let open_git_entity = view_entity.clone();
+            let open_git_btn = div()
+                .id("diff-open-in-git-tab-btn")
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(p.border_hairline)
+                .bg(p.bg_raised)
+                .hover(|s| s.bg(p.bg_hover))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_secondary)
+                .child(icon(IconName::GitBranch, p.text_muted, px(12.0)))
+                .child("Open in Git tab")
+                .on_click(move |_event, _window, cx| {
+                    cx.stop_propagation();
+                    open_git_entity.update(cx, |this, cx| {
+                        this.open_git_tab_for_active_session(cx);
+                    });
+                });
+            right = right.child(crate::ui_kit::with_tooltip(open_git_btn, tooltip, p));
+        }
 
         if diff.loading {
             right = right.child(
