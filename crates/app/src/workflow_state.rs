@@ -2152,6 +2152,25 @@ pub fn workflow_step_status_label(status: WorkflowStepStatus) -> &'static str {
     }
 }
 
+/// Returns the localized Vietnamese label for a [`WorkflowStepStatus`] in the context of its run.
+///
+/// When the run is not actively running (`Failed`, `Cancelled`, `Completed`, or `Paused`),
+/// a `Pending` step is not queued to execute and displays `"Chưa chạy"` instead of `"Chờ chạy"`.
+pub fn workflow_step_status_label_for_run(
+    status: WorkflowStepStatus,
+    run_status: WorkflowRunStatus,
+) -> &'static str {
+    if status == WorkflowStepStatus::Pending
+        && !matches!(
+            run_status,
+            WorkflowRunStatus::Running | WorkflowRunStatus::WaitingCheckpoint
+        )
+    {
+        return "Chưa chạy";
+    }
+    workflow_step_status_label(status)
+}
+
 /// Returns the localized Vietnamese label for a [`WorkflowSessionMode`].
 pub fn workflow_session_mode_label(mode: WorkflowSessionMode) -> &'static str {
     match mode {
@@ -2955,6 +2974,43 @@ mod tests {
             workflow_step_status_label(WorkflowStepStatus::Skipped),
             "Bỏ qua"
         );
+    }
+
+    #[test]
+    fn workflow_step_status_label_for_run_shows_not_run_for_pending_in_non_running_runs() {
+        for status in [
+            WorkflowRunStatus::Running,
+            WorkflowRunStatus::WaitingCheckpoint,
+        ] {
+            assert_eq!(
+                workflow_step_status_label_for_run(WorkflowStepStatus::Pending, status),
+                "Chờ chạy"
+            );
+        }
+
+        for status in [
+            WorkflowRunStatus::Failed,
+            WorkflowRunStatus::Cancelled,
+            WorkflowRunStatus::Completed,
+            WorkflowRunStatus::Paused,
+        ] {
+            assert_eq!(
+                workflow_step_status_label_for_run(WorkflowStepStatus::Pending, status),
+                "Chưa chạy"
+            );
+            assert_eq!(
+                workflow_step_status_label_for_run(WorkflowStepStatus::Failed, status),
+                "Lỗi"
+            );
+            assert_eq!(
+                workflow_step_status_label_for_run(WorkflowStepStatus::Completed, status),
+                "Hoàn tất"
+            );
+            assert_eq!(
+                workflow_step_status_label_for_run(WorkflowStepStatus::Skipped, status),
+                "Bỏ qua"
+            );
+        }
     }
 
     #[test]
