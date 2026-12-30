@@ -28,6 +28,7 @@ pub struct AcpTransport {
     pub stdin: Box<dyn Write + Send>,
     pub stdout: Box<dyn Read + Send>,
     pub stderr: Option<Box<dyn Read + Send>>,
+    pub pid: Option<u32>,
     pub shutdown: Box<dyn FnOnce() + Send>,
 }
 
@@ -35,6 +36,7 @@ impl fmt::Debug for AcpTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AcpTransport")
             .field("has_stderr", &self.stderr.is_some())
+            .field("pid", &self.pid)
             .finish_non_exhaustive()
     }
 }
@@ -101,11 +103,13 @@ impl AcpStarter for DefaultAcpStarter {
             .stderr
             .take()
             .map(|r| Box::new(r) as Box<dyn Read + Send>);
+        let pid = Some(child.id());
 
         Ok(AcpTransport {
             stdin: Box::new(stdin),
             stdout: Box::new(stdout),
             stderr,
+            pid,
             shutdown: Box::new(move || {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -328,6 +332,7 @@ struct PendingState {
 }
 
 struct AcpProcessInner {
+    pid: Option<u32>,
     closed_flag: AtomicBool,
     exit_notified: AtomicBool,
     state: Mutex<PendingState>,
@@ -486,6 +491,7 @@ impl AcpProcess {
         on_exit: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Self {
         let inner = Arc::new(AcpProcessInner {
+            pid: transport.pid,
             closed_flag: AtomicBool::new(false),
             exit_notified: AtomicBool::new(false),
             state: Mutex::new(PendingState {
@@ -656,6 +662,11 @@ impl AcpProcess {
     /// Returns a UTF-8-safe bounded tail (up to 4 KiB) of captured stderr output.
     pub fn stderr_tail(&self) -> String {
         format_stderr_tail(&self.inner.stderr_ring)
+    }
+
+    /// Returns the OS process ID of the backing subprocess, if known.
+    pub fn pid(&self) -> Option<u32> {
+        self.inner.pid
     }
 
     /// Closes stdin, invokes the shutdown hook once, and joins background reader threads safely.
@@ -1274,6 +1285,7 @@ mod tests {
             stdin: Box::new(stdin_w),
             stdout: Box::new(stdout_r),
             stderr: Some(Box::new(stderr_r)),
+            pid: None,
             shutdown: Box::new(move || {
                 stdin_ctrl.force_close();
                 stdout_ctrl.force_close();
@@ -1510,6 +1522,7 @@ mod tests {
             stdin: Box::new(stdin_w),
             stdout: Box::new(stdout_r),
             stderr: None,
+            pid: None,
             shutdown: Box::new(move || {
                 stdin_ctrl.force_close();
                 stdout_ctrl.force_close();
@@ -1601,6 +1614,7 @@ mod tests {
             stdin: Box::new(stdin_w),
             stdout: Box::new(stdout_r),
             stderr: Some(Box::new(stderr_r)),
+            pid: None,
             shutdown: Box::new(move || {
                 stdin_ctrl.force_close();
                 stdout_ctrl.force_close();
@@ -1697,6 +1711,7 @@ mod tests {
             stdin: Box::new(stdin_w),
             stdout: Box::new(stdout_r),
             stderr: None,
+            pid: None,
             shutdown: Box::new(move || {
                 stdin_ctrl.force_close();
                 stdout_ctrl.force_close();
@@ -1796,6 +1811,7 @@ mod tests {
             }),
             stdout: Box::new(stdout_r),
             stderr: None,
+            pid: None,
             shutdown: Box::new(move || {
                 let (lock, cvar) = &*gate_for_shutdown;
                 let mut unblocked = lock.lock().expect("shutdown gate lock");
@@ -1871,5 +1887,31 @@ mod tests {
         assert!(elapsed < Duration::from_millis(600));
         assert!(lock_unpoisoned(&slot).is_none());
         let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn acp_process_exposes_transport_pid() {
+        for expected in [Some(4242), None] {
+            let (_stdin_r, stdin_w, stdin_ctrl) = mem_pipe();
+            let (stdout_r, _stdout_w, stdout_ctrl) = mem_pipe();
+            let transport = AcpTransport {
+                stdin: Box::new(stdin_w),
+                stdout: Box::new(stdout_r),
+                stderr: None,
+                pid: expected,
+                shutdown: Box::new(move || {
+                    stdin_ctrl.force_close();
+                    stdout_ctrl.force_close();
+                }),
+            };
+            let proc = AcpProcess::spawn(
+                transport,
+                Arc::new(|_, _, _| {}),
+                Arc::new(|_, _| {}),
+                Arc::new(|_| {}),
+            );
+            assert_eq!(proc.pid(), expected);
+            proc.close();
+        }
     }
 }

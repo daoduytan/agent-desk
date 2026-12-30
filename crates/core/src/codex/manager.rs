@@ -1501,6 +1501,7 @@ mod tests {
                 stdin: Box::new(stdin_w),
                 stdout: Box::new(stdout_r),
                 stderr: None,
+                pid: None,
                 shutdown: Box::new(move || {
                     stdin_ctrl.force_close();
                     stdout_ctrl.force_close();

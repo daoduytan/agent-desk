@@ -97,6 +97,7 @@ pub type CodexIncomingHandler = Arc<dyn Fn(CodexIncoming) + Send + Sync>;
 pub type CodexExitHandler = Arc<dyn Fn() + Send + Sync>;
 
 struct ClientInner {
+    pid: Option<u32>,
     stdin: Mutex<Box<dyn Write + Send>>,
     pending: Mutex<HashMap<u64, mpsc::Sender<Result<Value, CoreError>>>>,
     next_id: AtomicU64,
@@ -249,6 +250,7 @@ impl CodexClient {
             stdin,
             stdout,
             stderr,
+            pid,
             shutdown,
         } = transport;
         let stderr_tail = Arc::new(Mutex::new(String::new()));
@@ -280,6 +282,7 @@ impl CodexClient {
                 });
         }
         let inner = Arc::new(ClientInner {
+            pid,
             stdin: Mutex::new(stdin),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
@@ -418,6 +421,11 @@ impl CodexClient {
     /// Returns whether the subprocess has exited or been closed.
     pub fn is_closed(&self) -> bool {
         self.inner.closed.load(Ordering::Acquire)
+    }
+
+    /// Returns the OS process ID of the backing subprocess, if known.
+    pub fn pid(&self) -> Option<u32> {
+        self.inner.pid
     }
 
     /// Closes stdin and kills the subprocess.
@@ -606,6 +614,7 @@ mod tests {
                 stdin: Box::new(stdin_w),
                 stdout: Box::new(stdout_r),
                 stderr: None,
+                pid: None,
                 shutdown: Box::new(move || {
                     stdin_ctrl.force_close();
                     stdout_ctrl.force_close();
@@ -864,5 +873,26 @@ mod tests {
             err.to_string().contains("codex app-server stopped"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn codex_client_exposes_transport_pid() {
+        for expected in [Some(5151), None] {
+            let (_stdin_r, stdin_w, stdin_ctrl) = mem_pipe();
+            let (stdout_r, _stdout_w, stdout_ctrl) = mem_pipe();
+            let transport = AcpTransport {
+                stdin: Box::new(stdin_w),
+                stdout: Box::new(stdout_r),
+                stderr: None,
+                pid: expected,
+                shutdown: Box::new(move || {
+                    stdin_ctrl.force_close();
+                    stdout_ctrl.force_close();
+                }),
+            };
+            let client = CodexClient::from_transport(transport).expect("from_transport");
+            assert_eq!(client.pid(), expected);
+            client.close();
+        }
     }
 }

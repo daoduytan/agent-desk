@@ -381,6 +381,7 @@ impl AcpStarter for FakeCodexStarter {
             stdin: Box::new(client_in),
             stdout: Box::new(client_out),
             stderr: None,
+            pid: None,
             shutdown: Box::new(move || {
                 let _ = in_shutdown.shutdown(Shutdown::Both);
                 let _ = out_shutdown.shutdown(Shutdown::Both);
@@ -12375,6 +12376,7 @@ async fn models_refresh_endpoint_updates_state_db_ws_ui_and_forwards_models() {
                 stdin: Box::new(client_in),
                 stdout: Box::new(client_out),
                 stderr: None,
+                pid: None,
                 shutdown: Box::new(move || {
                     let _ = in_shutdown.shutdown(std::net::Shutdown::Both);
                     let _ = out_shutdown.shutdown(std::net::Shutdown::Both);
@@ -12856,6 +12858,7 @@ impl AcpStarter for HandoffTestStarter {
             stdin: Box::new(HandoffPipeWriter(to_srv_shut.clone())),
             stdout: Box::new(HandoffPipeReader(to_cli_shut.clone())),
             stderr: None,
+            pid: None,
             shutdown: Box::new(move || {
                 to_srv_shut.close();
                 to_cli_shut.close();

@@ -1806,6 +1806,7 @@ mod tests {
                     stdin: Box::new(c2s_w),
                     stdout: Box::new(s2c_r),
                     stderr: None,
+                    pid: None,
                     shutdown: Box::new(move || {
                         for ctrl in [c2s_ctrl, s2c_ctrl] {
                             let (m, cv) = &*ctrl;
@@ -2112,6 +2113,7 @@ mod tests {
                     stdin: Box::new(client_write),
                     stdout: Box::new(client_sock),
                     stderr: None,
+                    pid: None,
                     shutdown: Box::new(move || {
                         let _ = client_shutdown.shutdown(std::net::Shutdown::Both);
                     }),

@@ -2664,6 +2664,7 @@ mod tests {
                 stdin: Box::new(stdin_w),
                 stdout: Box::new(stdout_r),
                 stderr: None,
+                pid: None,
                 shutdown: Box::new(move || {
                     shutdowns.fetch_add(1, Ordering::AcqRel);
                     stdin_ctrl.force_close();
