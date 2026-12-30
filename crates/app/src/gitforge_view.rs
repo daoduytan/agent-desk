@@ -2,13 +2,14 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_desk_core::coding_agents::is_integrated_coding_agent;
-use agent_desk_core::gitdiff::DiffLineType;
+use agent_desk_core::gitdiff::{DiffLine, DiffLineType};
 use agent_desk_core::gitforge::models::PRCreateInput;
 use agent_desk_core::gitforge::{
-    CreateRemoteRepoInput, GitAccountPublic, GitProvider, PRAgentReviewContextMode,
-    PRAgentReviewRun, PRAgentReviewStatus, PRCherryPickInput, PRMergeInput, PRReviewDraft,
-    PRReviewInput, PRReviewSubmitResult, PRReviewVerdict, PullRequestDetail, PullRequestSummary,
-    prepare_review_submission_payload, redact_token,
+    CreateRemoteRepoInput, GitAccountPublic, GitForgeError, GitProvider, PRAgentReviewContextMode,
+    PRAgentReviewRun, PRAgentReviewStatus, PRCherryPickInput, PRDraftComment, PRDraftCommentSource,
+    PRDraftSeverity, PRMergeInput, PRReviewDraft, PRReviewInput, PRReviewSubmitResult,
+    PRReviewVerdict, PullRequestDetail, PullRequestReviewThread, PullRequestSummary,
+    ReviewLineSide, prepare_review_submission_payload, redact_token,
 };
 use agent_desk_core::models::{AgentType, SessionWorktreeInfo};
 use agent_desk_core::review_prompt::ReviewFocusPreset;
@@ -19,9 +20,9 @@ use gpui::{
 };
 
 use crate::gitforge_state::{
-    GitForgeAccountsTab, GitForgeDetailTab, GitForgePrStateFilter, GitForgeReviewMode,
-    GitForgeUiState, author_initial, can_quick_merge_pr, normalize_pr_body_markdown,
-    parse_cli_token_args, pr_number_prefix, short_repo_name,
+    GitForgeAccountsTab, GitForgeDetailTab, GitForgeInlineComposerState, GitForgePrStateFilter,
+    GitForgeReviewMode, GitForgeUiState, author_initial, can_quick_merge_pr,
+    normalize_pr_body_markdown, parse_cli_token_args, pr_number_prefix, short_repo_name,
 };
 use crate::icons::{IconName, icon};
 use crate::markdown::{MarkdownRenderCtx, render_markdown_with_ctx};
@@ -44,6 +45,106 @@ fn tinted(color: Rgba, alpha: f32) -> Rgba {
 
 fn short_commit_sha(sha: &str) -> String {
     sha.trim().chars().take(7).collect()
+}
+
+fn diff_line_anchor(line: &DiffLine) -> Option<(u32, ReviewLineSide)> {
+    match line.line_type {
+        DiffLineType::Del => (line.old_line > 0).then_some((line.old_line, ReviewLineSide::Old)),
+        DiffLineType::Add => (line.new_line > 0).then_some((line.new_line, ReviewLineSide::New)),
+        DiffLineType::Context => {
+            if line.new_line > 0 {
+                Some((line.new_line, ReviewLineSide::New))
+            } else if line.old_line > 0 {
+                Some((line.old_line, ReviewLineSide::Old))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn diff_line_anchors(line: &DiffLine) -> Vec<(u32, ReviewLineSide)> {
+    let mut out = Vec::with_capacity(2);
+    if let Some(primary) = diff_line_anchor(line) {
+        out.push(primary);
+    }
+    if line.line_type == DiffLineType::Context && line.old_line > 0 {
+        let old_anchor = (line.old_line, ReviewLineSide::Old);
+        if !out.contains(&old_anchor) {
+            out.push(old_anchor);
+        }
+    }
+    out
+}
+
+fn draft_severity_badge(severity: PRDraftSeverity) -> (u32, &'static str) {
+    match severity {
+        PRDraftSeverity::Info => (0x38bdf8, "info"),
+        PRDraftSeverity::Suggestion => (0x22c55e, "suggestion"),
+        PRDraftSeverity::Warning => (0xf59e0b, "warning"),
+        PRDraftSeverity::Critical => (0xef4444, "critical"),
+    }
+}
+
+fn thread_resolve_target_id(thread: &PullRequestReviewThread) -> String {
+    thread
+        .graphql_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| thread.id.trim())
+        .to_string()
+}
+
+fn format_file_thread_badge(unresolved: usize, resolved: usize) -> Option<String> {
+    let total = unresolved.saturating_add(resolved);
+    if total == 0 {
+        return None;
+    }
+    if unresolved > 0 && resolved > 0 {
+        Some(format!("{total} threads ({unresolved} open)"))
+    } else if unresolved > 0 {
+        Some(if unresolved == 1 {
+            "1 thread".to_string()
+        } else {
+            format!("{unresolved} threads")
+        })
+    } else {
+        Some(if resolved == 1 {
+            "1 resolved".to_string()
+        } else {
+            format!("{resolved} resolved")
+        })
+    }
+}
+
+fn format_file_draft_badge(draft_comments: usize) -> Option<String> {
+    if draft_comments == 0 {
+        return None;
+    }
+    Some(if draft_comments == 1 {
+        "1 draft".to_string()
+    } else {
+        format!("{draft_comments} drafts")
+    })
+}
+
+fn normalize_diff_review_path(path: &str) -> &str {
+    path.trim().trim_start_matches("./")
+}
+
+fn is_inline_composer_anchored_to(
+    composer: &GitForgeInlineComposerState,
+    file_path: &str,
+    line: u32,
+    side: ReviewLineSide,
+) -> bool {
+    let norm_target = normalize_diff_review_path(file_path);
+    if norm_target.is_empty() {
+        return false;
+    }
+    let norm_composer = normalize_diff_review_path(&composer.file_path);
+    norm_composer == norm_target && composer.line == line && composer.side == side
 }
 
 fn should_reload_detail_after_draft_refresh(
@@ -4407,9 +4508,66 @@ impl AgentDeskView {
             );
         }
 
+        let now_ms = current_epoch_ms();
+
         for (idx, file) in detail.files.iter().enumerate() {
             let expanded = gf.expanded_file.as_deref() == Some(file.path.as_str());
             let path = file.path.clone();
+            let counts = gf.file_review_counts(&file.path);
+            let thread_badge =
+                format_file_thread_badge(counts.unresolved_threads, counts.resolved_threads);
+            let draft_badge = format_file_draft_badge(counts.draft_comments);
+
+            let mut header_right = div()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(6.0))
+                .text_size(px(10.5));
+
+            if let Some(tb) = thread_badge {
+                let is_open = counts.unresolved_threads > 0;
+                let badge_col = if is_open { 0xf59e0b } else { 0x22c55e };
+                header_right = header_right.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(999.0))
+                        .bg(rgb_alpha(badge_col, 0x22))
+                        .text_color(rgb(badge_col))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(tb),
+                );
+            }
+            if let Some(db) = draft_badge {
+                header_right = header_right.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(999.0))
+                        .bg(rgb_alpha(0x38bdf8, 0x22))
+                        .text_color(rgb(0x38bdf8))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(db),
+                );
+            }
+
+            header_right = header_right
+                .child(
+                    div()
+                        .font_family("Menlo")
+                        .text_size(px(11.0))
+                        .text_color(p.diff_add_ink)
+                        .child(format!("+{}", file.additions)),
+                )
+                .child(
+                    div()
+                        .font_family("Menlo")
+                        .text_size(px(11.0))
+                        .text_color(p.diff_del_ink)
+                        .child(format!("-{}", file.deletions)),
+                );
+
             let mut card = div()
                 .rounded(px(7.0))
                 .border_1()
@@ -4455,28 +4613,15 @@ impl AgentDeskView {
                                         .child(file.path.clone()),
                                 ),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_shrink_0()
-                                .gap(px(6.0))
-                                .font_family("Menlo")
-                                .text_size(px(11.0))
-                                .child(
-                                    div()
-                                        .text_color(p.diff_add_ink)
-                                        .child(format!("+{}", file.additions)),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(p.diff_del_ink)
-                                        .child(format!("-{}", file.deletions)),
-                                ),
-                        ),
+                        .child(header_right),
                 );
 
             if expanded {
+                let unanchored_threads = gf.unanchored_threads_for_file(&file.path);
+                let unanchored_drafts = gf.unanchored_drafts_for_file(&file.path);
+                let has_unanchored =
+                    !unanchored_threads.is_empty() || !unanchored_drafts.is_empty();
+
                 if gf.file_loading.as_deref() == Some(file.path.as_str()) {
                     card = card.child(
                         div()
@@ -4485,50 +4630,225 @@ impl AgentDeskView {
                             .text_color(p.text_muted)
                             .child("Loading patch..."),
                     );
-                } else if let Some(diff) = gf.file_diffs.get(&file.path) {
+                } else {
                     let mut body = div()
                         .border_t_1()
                         .border_color(p.border_hairline)
                         .p(px(8.0))
                         .flex()
                         .flex_col()
-                        .gap(px(1.0));
-                    if diff.is_binary {
-                        body = body.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(p.text_muted)
-                                .child("Binary file."),
-                        );
-                    } else {
-                        for hunk in &diff.hunks {
+                        .gap(px(2.0));
+
+                    if has_unanchored {
+                        let mut unanchored_box = div()
+                            .mb(px(6.0))
+                            .p(px(8.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(rgb_alpha(0xf59e0b, 0x55))
+                            .bg(rgb_alpha(0xf59e0b, 0x10))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xf59e0b))
+                                    .child("Outdated / unanchored review items"),
+                            );
+
+                        for thread in &unanchored_threads {
+                            unanchored_box =
+                                unanchored_box.child(self.render_gitforge_review_thread_card(
+                                    detail.summary.number,
+                                    thread,
+                                    now_ms,
+                                    cx,
+                                ));
+                        }
+                        for draft in &unanchored_drafts {
+                            unanchored_box = unanchored_box.child(
+                                self.render_gitforge_draft_comment_card(draft, now_ms, idx, cx),
+                            );
+                            if let Some(composer) = gf.inline_composer.as_ref()
+                                && composer.editing_comment_id.as_deref() == Some(draft.id.as_str())
+                            {
+                                unanchored_box = unanchored_box
+                                    .child(self.render_gitforge_inline_composer_card(composer, cx));
+                            }
+                        }
+
+                        body = body.child(unanchored_box);
+                    }
+
+                    if let Some(diff) = gf.file_diffs.get(&file.path) {
+                        if diff.is_binary {
                             body = body.child(
                                 div()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .bg(p.diff_hunk_bg)
-                                    .font_family("Menlo")
-                                    .text_size(px(11.0))
-                                    .text_color(p.diff_hunk_ink)
-                                    .child(hunk.header.clone()),
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_muted)
+                                    .child("Binary file."),
                             );
-                            for line in &hunk.lines {
-                                let (bg, fg, prefix) = match line.line_type {
-                                    DiffLineType::Add => (p.diff_add_bg, p.diff_add_ink, "+"),
-                                    DiffLineType::Del => (p.diff_del_bg, p.diff_del_ink, "-"),
-                                    DiffLineType::Context => {
-                                        (p.bg_session_detail, p.text_secondary, " ")
-                                    }
-                                };
+                        } else {
+                            for (h_idx, hunk) in diff.hunks.iter().enumerate() {
                                 body = body.child(
                                     div()
                                         .px(px(6.0))
+                                        .py(px(3.0))
+                                        .mt(if h_idx > 0 { px(4.0) } else { px(0.0) })
+                                        .rounded(px(3.0))
+                                        .bg(p.diff_hunk_bg)
+                                        .font_family("Menlo")
+                                        .text_size(px(11.0))
+                                        .text_color(p.diff_hunk_ink)
+                                        .child(hunk.header.clone()),
+                                );
+                                for (l_idx, line) in hunk.lines.iter().enumerate() {
+                                    let (bg, fg, prefix) = match line.line_type {
+                                        DiffLineType::Add => (p.diff_add_bg, p.diff_add_ink, "+"),
+                                        DiffLineType::Del => (p.diff_del_bg, p.diff_del_ink, "-"),
+                                        DiffLineType::Context => {
+                                            (p.bg_session_detail, p.text_secondary, " ")
+                                        }
+                                    };
+                                    let old_num = if line.old_line > 0 {
+                                        line.old_line.to_string()
+                                    } else {
+                                        String::new()
+                                    };
+                                    let new_num = if line.new_line > 0 {
+                                        line.new_line.to_string()
+                                    } else {
+                                        String::new()
+                                    };
+                                    let anchor = diff_line_anchor(line);
+                                    let anchors = diff_line_anchors(line);
+
+                                    let mut row = div()
+                                        .flex()
+                                        .items_start()
+                                        .gap(px(4.0))
+                                        .px(px(4.0))
+                                        .py(px(0.5))
                                         .bg(bg)
                                         .font_family("Menlo")
                                         .text_size(px(11.0))
-                                        .text_color(fg)
-                                        .child(format!("{prefix}{}", line.content)),
-                                );
+                                        .child(
+                                            div()
+                                                .w(px(36.0))
+                                                .flex_shrink_0()
+                                                .text_right()
+                                                .text_color(p.text_muted)
+                                                .child(old_num),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(36.0))
+                                                .flex_shrink_0()
+                                                .text_right()
+                                                .text_color(p.text_muted)
+                                                .child(new_num),
+                                        );
+
+                                    if let Some((a_line, a_side)) = anchor {
+                                        let f_path = file.path.clone();
+                                        let f_old_path = file.old_path.clone();
+                                        row = row.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "gf-diff-add-{idx}-{h_idx}-{l_idx}"
+                                                )))
+                                                .w(px(18.0))
+                                                .h(px(16.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(3.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(p.text_muted)
+                                                .hover(|s| {
+                                                    s.bg(p.btn_primary_bg)
+                                                        .text_color(p.btn_primary_ink)
+                                                })
+                                                .child("+")
+                                                .on_click(cx.listener(
+                                                    move |this, _e, window, cx| {
+                                                        this.open_gitforge_inline_composer(
+                                                            f_path.clone(),
+                                                            f_old_path.clone(),
+                                                            a_line,
+                                                            a_side,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                        );
+                                    } else {
+                                        row = row.child(div().w(px(18.0)).flex_shrink_0());
+                                    }
+
+                                    row = row.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .text_color(fg)
+                                            .child(format!("{prefix}{}", line.content)),
+                                    );
+
+                                    body = body.child(row);
+
+                                    for (a_line, a_side) in &anchors {
+                                        for thread in
+                                            gf.threads_for_file_line(&file.path, *a_line, *a_side)
+                                        {
+                                            body = body.child(
+                                                div().pl(px(28.0)).pr(px(4.0)).py(px(4.0)).child(
+                                                    self.render_gitforge_review_thread_card(
+                                                        detail.summary.number,
+                                                        thread,
+                                                        now_ms,
+                                                        cx,
+                                                    ),
+                                                ),
+                                            );
+                                        }
+                                        for draft in
+                                            gf.drafts_for_file_line(&file.path, *a_line, *a_side)
+                                        {
+                                            body = body.child(
+                                                div().pl(px(28.0)).pr(px(4.0)).py(px(3.0)).child(
+                                                    self.render_gitforge_draft_comment_card(
+                                                        draft, now_ms, idx, cx,
+                                                    ),
+                                                ),
+                                            );
+                                        }
+                                    }
+
+                                    if let Some(composer) = gf.inline_composer.as_ref()
+                                        && anchors.iter().any(|(a_line, a_side)| {
+                                            is_inline_composer_anchored_to(
+                                                composer, &file.path, *a_line, *a_side,
+                                            )
+                                        })
+                                    {
+                                        body = body.child(
+                                            div().pl(px(28.0)).pr(px(4.0)).py(px(4.0)).child(
+                                                self.render_gitforge_inline_composer_card(
+                                                    composer, cx,
+                                                ),
+                                            ),
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -4538,6 +4858,874 @@ impl AgentDeskView {
             list = list.child(card);
         }
         list
+    }
+
+    fn render_gitforge_review_thread_card(
+        &self,
+        pr_number: i64,
+        thread: &PullRequestReviewThread,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let gf = &self.state.gitforge;
+        let is_replying = gf.replying_thread_id.as_deref() == Some(thread.id.as_str());
+        let is_busy = gf.thread_action_busy_id.as_deref() == Some(thread.id.as_str());
+
+        let mut header_badges =
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(10.5))
+                .child(div().font_family("Menlo").text_color(p.text_muted).child(
+                    if thread.line > 0 {
+                        format!(
+                            "L{} ({})",
+                            thread.line,
+                            if thread.side == ReviewLineSide::Old {
+                                "old"
+                            } else {
+                                "new"
+                            }
+                        )
+                    } else {
+                        "thread".to_string()
+                    },
+                ));
+
+        if thread.is_resolved {
+            header_badges = header_badges.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(999.0))
+                    .bg(rgb_alpha(0x22c55e, 0x22))
+                    .text_color(rgb(0x22c55e))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Resolved"),
+            );
+        }
+        if thread.is_outdated {
+            header_badges = header_badges.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(999.0))
+                    .bg(rgb_alpha(0xf59e0b, 0x22))
+                    .text_color(rgb(0xf59e0b))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Outdated"),
+            );
+        }
+
+        let tid_reply = thread.id.clone();
+        let tid_resolve = thread.id.clone();
+        let resolve_target_id = thread_resolve_target_id(thread);
+        let next_resolved = !thread.is_resolved;
+
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .id(SharedString::from(format!("gf-thread-reply-{}", thread.id)))
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .hover(|s| s.bg(p.bg_hover))
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .text_color(p.text_secondary)
+                    .child(if is_replying { "Hide reply" } else { "Reply" })
+                    .on_click(cx.listener(move |this, _e, window, cx| {
+                        this.toggle_gitforge_thread_reply(tid_reply.clone(), window, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "gf-thread-resolve-{}",
+                        thread.id
+                    )))
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .hover(|s| s.bg(p.bg_hover))
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .text_color(if thread.is_resolved {
+                        p.text_muted
+                    } else {
+                        rgb(0x22c55e)
+                    })
+                    .child(if is_busy {
+                        "..."
+                    } else if thread.is_resolved {
+                        "Unresolve"
+                    } else {
+                        "Resolve"
+                    })
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.resolve_gitforge_review_thread(
+                            tid_resolve.clone(),
+                            resolve_target_id.clone(),
+                            next_resolved,
+                            cx,
+                        );
+                    })),
+            );
+
+        let mut card = div()
+            .p(px(10.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if thread.is_resolved {
+                rgb_alpha(0x22c55e, 0x44)
+            } else {
+                p.border_strong
+            })
+            .bg(p.bg_raised)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(header_badges)
+                    .child(actions),
+            );
+
+        for (c_ix, c) in thread.comments.iter().enumerate() {
+            let comment_md = normalize_pr_body_markdown(&c.body);
+            let rel = format_relative_time(c.created_at, now_ms);
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .pt(if c_ix > 0 { px(6.0) } else { px(0.0) })
+                    .border_t_1()
+                    .border_color(if c_ix > 0 {
+                        p.border_hairline
+                    } else {
+                        tinted(p.border_hairline, 0.0)
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded_full()
+                                    .bg(p.bg_hover)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(author_initial(&c.author)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(format!("@{}", c.author)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_muted)
+                                    .child(rel),
+                            ),
+                    )
+                    .child(render_markdown_with_ctx(
+                        &comment_md,
+                        &format!("gf-thread-{pr_number}-{}-{c_ix}", thread.id),
+                        p,
+                        p.text_primary,
+                        MarkdownRenderCtx::default(),
+                    )),
+            );
+        }
+
+        if is_replying {
+            card = card.child(
+                div()
+                    .pt(px(6.0))
+                    .border_t_1()
+                    .border_color(p.border_hairline)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(self.gf_thread_reply_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "gf-thread-reply-cancel-{}",
+                                        thread.id
+                                    )))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(p.bg_hover)
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_secondary)
+                                    .child("Cancel")
+                                    .on_click(cx.listener(|this, _e, window, cx| {
+                                        this.cancel_gitforge_thread_reply(window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "gf-thread-reply-send-{}",
+                                        thread.id
+                                    )))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(p.btn_primary_bg)
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.btn_primary_ink)
+                                    .child(if is_busy { "Sending..." } else { "Send Reply" })
+                                    .on_click(cx.listener(|this, _e, window, cx| {
+                                        this.submit_gitforge_thread_reply(window, cx);
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        card
+    }
+
+    fn render_gitforge_draft_comment_card(
+        &self,
+        draft: &PRDraftComment,
+        now_ms: i64,
+        file_idx: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let (source_col, source_lbl) = match draft.source {
+            PRDraftCommentSource::Human => (0x38bdf8, "Human"),
+            PRDraftCommentSource::Agent => (0xa855f7, "Agent"),
+        };
+        let (sev_col, sev_lbl) = draft_severity_badge(draft.severity);
+        let body_md = normalize_pr_body_markdown(&draft.body);
+        let rel = if draft.created_at > 0 {
+            format_relative_time(draft.created_at, now_ms)
+        } else {
+            String::new()
+        };
+
+        let id_toggle = draft.id.clone();
+        let id_edit = draft.id.clone();
+        let id_del = draft.id.clone();
+
+        let mut header_left = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(5.0))
+            .text_size(px(10.5))
+            .child(
+                div()
+                    .id(SharedString::from(format!("gf-draft-inc-{}", draft.id)))
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(if draft.included {
+                        p.btn_primary_bg
+                    } else {
+                        p.border_strong
+                    })
+                    .bg(if draft.included {
+                        tinted(p.btn_primary_bg, 0.2)
+                    } else {
+                        p.bg_raised
+                    })
+                    .cursor_pointer()
+                    .text_color(if draft.included {
+                        p.text_primary
+                    } else {
+                        p.text_muted
+                    })
+                    .child(if draft.included {
+                        "✓ Include"
+                    } else {
+                        "Skip"
+                    })
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.toggle_gitforge_draft_comment_included(id_toggle.clone(), cx);
+                    })),
+            )
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(999.0))
+                    .bg(rgb_alpha(source_col, 0x22))
+                    .text_color(rgb(source_col))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(source_lbl),
+            )
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(999.0))
+                    .bg(rgb_alpha(sev_col, 0x22))
+                    .text_color(rgb(sev_col))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(sev_lbl),
+            );
+
+        if draft.out_of_diff {
+            header_left = header_left.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(999.0))
+                    .bg(rgb_alpha(0xf59e0b, 0x22))
+                    .text_color(rgb(0xf59e0b))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Out of diff"),
+            );
+        }
+
+        if draft.line > 0 {
+            header_left =
+                header_left.child(div().font_family("Menlo").text_color(p.text_muted).child(
+                    format!(
+                        "L{} ({})",
+                        draft.line,
+                        if draft.side == ReviewLineSide::Old {
+                            "old"
+                        } else {
+                            "new"
+                        }
+                    ),
+                ));
+        }
+        if !rel.is_empty() {
+            header_left = header_left.child(div().text_color(p.text_muted).child(rel));
+        }
+
+        let header_right = div()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .text_size(px(10.5))
+            .child(
+                div()
+                    .id(SharedString::from(format!("gf-draft-edit-{}", draft.id)))
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(4.0))
+                    .bg(p.bg_raised)
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .hover(|s| s.bg(p.bg_hover))
+                    .cursor_pointer()
+                    .text_color(p.text_secondary)
+                    .child("Edit")
+                    .on_click(cx.listener(move |this, _e, window, cx| {
+                        this.open_gitforge_edit_draft_comment(id_edit.clone(), window, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("gf-draft-del-{}", draft.id)))
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(4.0))
+                    .bg(p.bg_raised)
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .hover(|s| s.bg(rgb_alpha(0xef4444, 0x22)))
+                    .cursor_pointer()
+                    .text_color(p.status_negative_ink)
+                    .child("Delete")
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.delete_gitforge_draft_comment(id_del.clone(), cx);
+                    })),
+            );
+
+        div()
+            .p(px(9.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if draft.included {
+                rgb_alpha(source_col, 0x66)
+            } else {
+                p.border_hairline
+            })
+            .bg(if draft.included {
+                rgb_alpha(source_col, 0x0d)
+            } else {
+                p.bg_card
+            })
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(header_left)
+                    .child(header_right),
+            )
+            .child(render_markdown_with_ctx(
+                &body_md,
+                &format!("gf-draft-{file_idx}-{}", draft.id),
+                p,
+                if draft.included {
+                    p.text_primary
+                } else {
+                    p.text_muted
+                },
+                MarkdownRenderCtx::default(),
+            ))
+    }
+
+    fn render_gitforge_inline_composer_card(
+        &self,
+        composer: &GitForgeInlineComposerState,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let is_editing = composer.is_editing();
+        let can_submit = composer.can_submit().is_ok();
+        let side_label = if composer.side == ReviewLineSide::Old {
+            "old"
+        } else {
+            "new"
+        };
+
+        div()
+            .p(px(10.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(p.btn_primary_bg)
+            .bg(p.bg_raised)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(format!(
+                                "{} · L{} ({side_label})",
+                                if is_editing {
+                                    "Edit draft comment"
+                                } else {
+                                    "New draft comment"
+                                },
+                                composer.line
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(p.text_muted)
+                            .child("Saved to review draft"),
+                    ),
+            )
+            .child(self.gf_inline_comment_input.clone())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("gf-inline-composer-cancel")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(p.bg_hover)
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(p.text_secondary)
+                            .child("Cancel")
+                            .on_click(cx.listener(|this, _e, window, cx| {
+                                this.cancel_gitforge_inline_composer(window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("gf-inline-composer-save")
+                            .px(px(10.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if can_submit {
+                                p.btn_primary_bg
+                            } else {
+                                p.bg_hover
+                            })
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if can_submit {
+                                p.btn_primary_ink
+                            } else {
+                                p.text_muted
+                            })
+                            .child(if is_editing { "Update" } else { "Save" })
+                            .on_click(cx.listener(|this, _e, window, cx| {
+                                this.save_gitforge_inline_comment(window, cx);
+                            })),
+                    ),
+            )
+    }
+
+    pub(crate) fn open_gitforge_inline_composer(
+        &mut self,
+        file_path: String,
+        old_path: String,
+        line: u32,
+        side: ReviewLineSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .gitforge
+            .open_inline_composer(file_path, old_path, line, side);
+        self.gf_inline_comment_input.update(cx, |input, cx| {
+            input.restore_text(String::new(), cx);
+        });
+        let fh = self.gf_inline_comment_input.read(cx).focus_handle().clone();
+        window.focus(&fh);
+        cx.notify();
+    }
+
+    pub(crate) fn open_gitforge_edit_draft_comment(
+        &mut self,
+        comment_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.gitforge.open_edit_draft_comment(&comment_id) {
+            return;
+        }
+        let body = self
+            .state
+            .gitforge
+            .inline_composer
+            .as_ref()
+            .map(|c| c.body_draft.clone())
+            .unwrap_or_default();
+        self.gf_inline_comment_input.update(cx, |input, cx| {
+            input.restore_text(body, cx);
+        });
+        let fh = self.gf_inline_comment_input.read(cx).focus_handle().clone();
+        window.focus(&fh);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_gitforge_inline_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.gitforge.close_inline_composer();
+        self.gf_inline_comment_input.update(cx, |input, cx| {
+            input.restore_text(String::new(), cx);
+        });
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub(crate) fn save_gitforge_inline_comment(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let body = self.gf_inline_comment_input.read(cx).content().to_string();
+        if let Some(composer) = self.state.gitforge.inline_composer.as_mut() {
+            composer.body_draft = body;
+        }
+        match self.state.gitforge.commit_inline_composer() {
+            Ok(_) => {
+                self.gf_inline_comment_input.update(cx, |input, cx| {
+                    input.restore_text(String::new(), cx);
+                });
+                window.focus(&self.focus_handle);
+                self.state.gitforge.detail_error = None;
+                self.persist_gitforge_review_draft(cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.state.gitforge.detail_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn toggle_gitforge_draft_comment_included(
+        &mut self,
+        comment_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .state
+            .gitforge
+            .toggle_draft_comment_included(&comment_id)
+            .is_some()
+        {
+            self.persist_gitforge_review_draft(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn delete_gitforge_draft_comment(
+        &mut self,
+        comment_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.gitforge.delete_draft_comment(&comment_id) {
+            if self.state.gitforge.inline_composer.is_none() {
+                self.gf_inline_comment_input.update(cx, |input, cx| {
+                    input.restore_text(String::new(), cx);
+                });
+            }
+            self.persist_gitforge_review_draft(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn persist_gitforge_review_draft(&mut self, cx: &mut Context<Self>) {
+        let Some((repo_id, number)) = self.state.gitforge.selected_pr.clone() else {
+            return;
+        };
+        let Some(draft) = self.state.gitforge.review_draft.clone() else {
+            return;
+        };
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
+            self.state.gitforge.detail_error = Some("Embedded server is not ready.".to_string());
+            cx.notify();
+            return;
+        };
+        self.state.gitforge.draft_saving = true;
+        cx.notify();
+
+        let repo_id_bg = repo_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { mgr.save_review_draft(&repo_id_bg, number, draft) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.state.gitforge.selected_pr.as_ref() != Some(&(repo_id, number)) {
+                    return;
+                }
+                view.state.gitforge.draft_saving = false;
+                match res {
+                    Ok(saved) => {
+                        view.state.gitforge.review_draft = Some(saved);
+                    }
+                    Err(err) => {
+                        view.state.gitforge.detail_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_gitforge_thread_reply(
+        &mut self,
+        thread_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.gitforge.replying_thread_id.as_deref() == Some(thread_id.as_str()) {
+            self.cancel_gitforge_thread_reply(window, cx);
+            return;
+        }
+        self.state.gitforge.open_thread_reply(thread_id);
+        self.gf_thread_reply_input.update(cx, |input, cx| {
+            input.restore_text(String::new(), cx);
+        });
+        let fh = self.gf_thread_reply_input.read(cx).focus_handle().clone();
+        window.focus(&fh);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_gitforge_thread_reply(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.gitforge.close_thread_reply();
+        self.gf_thread_reply_input.update(cx, |input, cx| {
+            input.restore_text(String::new(), cx);
+        });
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub(crate) fn submit_gitforge_thread_reply(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let reply_text = self.gf_thread_reply_input.read(cx).content().to_string();
+        self.state.gitforge.thread_reply_draft = reply_text.clone();
+        if let Err(err) = self.state.gitforge.can_submit_thread_reply() {
+            self.state.gitforge.detail_error = Some(err.to_string());
+            cx.notify();
+            return;
+        }
+        let Some((repo_id, number)) = self.state.gitforge.selected_pr.clone() else {
+            return;
+        };
+        let Some(thread_id) = self.state.gitforge.replying_thread_id.clone() else {
+            return;
+        };
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
+            self.state.gitforge.detail_error = Some("Embedded server is not ready.".to_string());
+            cx.notify();
+            return;
+        };
+
+        self.state.gitforge.thread_action_busy_id = Some(thread_id.clone());
+        self.state.gitforge.detail_error = None;
+        window.focus(&self.focus_handle);
+        cx.notify();
+
+        let repo_id_bg = repo_id.clone();
+        let tid_bg = thread_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    mgr.reply_review_thread(&repo_id_bg, number, &tid_bg, reply_text.trim())
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.state.gitforge.selected_pr.as_ref() != Some(&(repo_id.clone(), number)) {
+                    return;
+                }
+                view.state.gitforge.thread_action_busy_id = None;
+                match res {
+                    Ok(()) => {
+                        view.state.gitforge.close_thread_reply();
+                        view.gf_thread_reply_input.update(cx, |input, cx| {
+                            input.restore_text(String::new(), cx);
+                        });
+                        view.state.gitforge.notice = Some("Reply posted.".to_string());
+                        view.load_gitforge_pr_detail(repo_id, number, cx);
+                    }
+                    Err(GitForgeError::NotSupported(msg)) => {
+                        view.state.gitforge.notice =
+                            Some(format!("Replying to threads is not supported here: {msg}"));
+                    }
+                    Err(err) => {
+                        view.state.gitforge.detail_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn resolve_gitforge_review_thread(
+        &mut self,
+        thread_id: String,
+        resolve_target_id: String,
+        resolved: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.gitforge.thread_action_busy_id.is_some() {
+            return;
+        }
+        let Some((repo_id, number)) = self.state.gitforge.selected_pr.clone() else {
+            return;
+        };
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.git_forge()) else {
+            self.state.gitforge.detail_error = Some("Embedded server is not ready.".to_string());
+            cx.notify();
+            return;
+        };
+
+        self.state.gitforge.thread_action_busy_id = Some(thread_id);
+        self.state.gitforge.detail_error = None;
+        cx.notify();
+
+        let repo_id_bg = repo_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    mgr.resolve_review_thread(&repo_id_bg, number, &resolve_target_id, resolved)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.state.gitforge.selected_pr.as_ref() != Some(&(repo_id.clone(), number)) {
+                    return;
+                }
+                view.state.gitforge.thread_action_busy_id = None;
+                match res {
+                    Ok(()) => {
+                        view.state.gitforge.notice = Some(if resolved {
+                            "Thread resolved.".to_string()
+                        } else {
+                            "Thread unresolved.".to_string()
+                        });
+                        view.load_gitforge_pr_detail(repo_id, number, cx);
+                    }
+                    Err(GitForgeError::NotSupported(msg)) => {
+                        view.state.gitforge.notice =
+                            Some(format!("Resolving threads is not supported here: {msg}"));
+                    }
+                    Err(err) => {
+                        view.state.gitforge.detail_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn render_gitforge_accounts_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -6988,5 +8176,85 @@ mod tests {
             fallback_warn.as_deref(),
             Some("2 inline comments failed to submit and were kept in your draft.")
         );
+    }
+
+    #[test]
+    fn diff_line_anchor_and_anchors_cover_add_del_context_lines() {
+        let add = DiffLine {
+            line_type: DiffLineType::Add,
+            old_line: 0,
+            new_line: 12,
+            content: "let x = 1;".to_string(),
+        };
+        assert_eq!(diff_line_anchor(&add), Some((12, ReviewLineSide::New)));
+        assert_eq!(diff_line_anchors(&add), vec![(12, ReviewLineSide::New)]);
+
+        let del = DiffLine {
+            line_type: DiffLineType::Del,
+            old_line: 7,
+            new_line: 0,
+            content: "let old = 0;".to_string(),
+        };
+        assert_eq!(diff_line_anchor(&del), Some((7, ReviewLineSide::Old)));
+        assert_eq!(diff_line_anchors(&del), vec![(7, ReviewLineSide::Old)]);
+
+        let ctx = DiffLine {
+            line_type: DiffLineType::Context,
+            old_line: 5,
+            new_line: 9,
+            content: "fn main() {}".to_string(),
+        };
+        assert_eq!(diff_line_anchor(&ctx), Some((9, ReviewLineSide::New)));
+        assert_eq!(
+            diff_line_anchors(&ctx),
+            vec![(9, ReviewLineSide::New), (5, ReviewLineSide::Old)]
+        );
+    }
+
+    #[test]
+    fn file_review_badges_and_thread_resolve_target_helpers() {
+        assert_eq!(format_file_thread_badge(0, 0), None);
+        assert_eq!(format_file_thread_badge(1, 0).as_deref(), Some("1 thread"));
+        assert_eq!(
+            format_file_thread_badge(2, 1).as_deref(),
+            Some("3 threads (2 open)")
+        );
+        assert_eq!(
+            format_file_thread_badge(0, 2).as_deref(),
+            Some("2 resolved")
+        );
+        assert_eq!(format_file_draft_badge(0), None);
+        assert_eq!(format_file_draft_badge(1).as_deref(), Some("1 draft"));
+        assert_eq!(format_file_draft_badge(4).as_deref(), Some("4 drafts"));
+
+        let mut thread = PullRequestReviewThread {
+            id: "101".to_string(),
+            graphql_id: None,
+            ..Default::default()
+        };
+        assert_eq!(thread_resolve_target_id(&thread), "101");
+        thread.graphql_id = Some("PRRT_xyz".to_string());
+        assert_eq!(thread_resolve_target_id(&thread), "PRRT_xyz");
+
+        let composer = GitForgeInlineComposerState {
+            file_path: "./src/main.rs".to_string(),
+            old_path: String::new(),
+            line: 14,
+            side: ReviewLineSide::New,
+            editing_comment_id: None,
+            body_draft: "nit".to_string(),
+        };
+        assert!(is_inline_composer_anchored_to(
+            &composer,
+            "src/main.rs",
+            14,
+            ReviewLineSide::New
+        ));
+        assert!(!is_inline_composer_anchored_to(
+            &composer,
+            "src/main.rs",
+            14,
+            ReviewLineSide::Old
+        ));
     }
 }
