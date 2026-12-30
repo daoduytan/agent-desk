@@ -1222,23 +1222,35 @@ impl FeatureManager {
         if matches!(outcome, MergeOutcome::Merged) {
             let _ = self.workflow_engine.cleanup_inactive_dag_worktrees(ws_path);
             let branch_deleted = delete_merged_branch(ws_path, &feature_branch);
-            if branch_deleted {
-                let now_ms = current_epoch_ms();
-                let changed = {
-                    let _mu = self.lock_mu();
-                    if let Ok(mut current) = self.load_feature_or_err(&fid)
-                        && current.feature_branch.trim() == feature_branch
-                    {
+            let now_ms = current_epoch_ms();
+            let changed = {
+                let _mu = self.lock_mu();
+                if let Ok(mut current) = self.load_feature_or_err(&fid) {
+                    let mut row_changed = false;
+                    if current.merged_branch != feature_branch {
+                        current.merged_branch = feature_branch.clone();
+                        row_changed = true;
+                    }
+                    if current.merged_at_ms.is_none() {
+                        current.merged_at_ms = Some(now_ms);
+                        row_changed = true;
+                    }
+                    if branch_deleted && current.feature_branch.trim() == feature_branch {
                         current.feature_branch.clear();
+                        row_changed = true;
+                    }
+                    if row_changed {
                         current.updated_at_ms = now_ms;
                         upsert_feature(&self.settings_store, &current).is_ok()
                     } else {
                         false
                     }
-                };
-                if changed {
-                    self.notify_changed();
+                } else {
+                    false
                 }
+            };
+            if changed {
+                self.notify_changed();
             }
         }
 
@@ -3508,6 +3520,8 @@ fn apply_run_sync_fields(feature: &mut Feature, sync: Option<&(String, String, S
     let mut changed = false;
     if !feature_branch.is_empty() && feature.feature_branch != *feature_branch {
         feature.feature_branch = feature_branch.clone();
+        feature.merged_branch.clear();
+        feature.merged_at_ms = None;
         changed = true;
     }
     if !base_branch.is_empty() && feature.base_branch != *base_branch {

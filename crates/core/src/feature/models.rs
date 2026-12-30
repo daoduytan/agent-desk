@@ -359,6 +359,21 @@ pub struct Feature {
     pub base_branch: String,
     #[serde(
         default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub merged_branch: String,
+    #[serde(
+        default,
+        rename = "mergedAt",
+        alias = "mergedAtMs",
+        alias = "merged_at_ms",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_timestamp_ms"
+    )]
+    pub merged_at_ms: Option<i64>,
+    #[serde(
+        default,
         skip_serializing_if = "is_default_execution_policy",
         deserialize_with = "deserialize_null_default"
     )]

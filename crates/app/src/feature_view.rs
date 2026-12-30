@@ -5260,8 +5260,18 @@ impl AgentDeskView {
                 "{} → {}",
                 summary.feature_branch, summary.base_branch
             ))
+        } else if summary.is_merged
+            && !summary.merged_branch.is_empty()
+            && !summary.base_branch.is_empty()
+        {
+            Some(format!(
+                "{} → {}",
+                summary.merged_branch, summary.base_branch
+            ))
         } else if !summary.feature_branch.is_empty() {
             Some(summary.feature_branch.clone())
+        } else if summary.is_merged && !summary.base_branch.is_empty() {
+            Some(summary.base_branch.clone())
         } else {
             None
         };
@@ -5346,6 +5356,9 @@ impl AgentDeskView {
                                     .child("Evaluate Result"),
                             )
                             .child(status_badge(summary.status_label, status_tone, p))
+                            .when(summary.is_merged, |el| {
+                                el.child(status_badge("Merged", FeatureTone::Positive, p))
+                            })
                             .when_some(branch_label, |el, br| {
                                 el.child(status_badge(br, FeatureTone::Accent, p))
                             }),

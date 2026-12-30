@@ -1681,6 +1681,9 @@ pub struct EvaluateResultSummary {
     pub passed: Option<bool>,
     pub feature_branch: String,
     pub base_branch: String,
+    pub merged_branch: String,
+    pub merged_at_ms: Option<i64>,
+    pub is_merged: bool,
     pub can_merge: bool,
     pub is_dirty: bool,
     pub can_view_diff: bool,
@@ -1697,6 +1700,12 @@ pub fn build_evaluate_result_summary(
     let report = effective_evaluation_report(&view.feature.evaluation_report, run_eval_report);
     let feature_branch = view.feature.feature_branch.trim();
     let base_branch = view.feature.base_branch.trim();
+    let merged_branch = view.feature.merged_branch.trim();
+    let merged_at_ms = view.feature.merged_at_ms;
+    let is_merged = merged_at_ms.is_some()
+        || (feature_branch.is_empty()
+            && !base_branch.is_empty()
+            && view.progress.status == FeatureStatus::Done);
     if report.is_empty() && feature_branch.is_empty() && view.progress.status != FeatureStatus::Done
     {
         return None;
@@ -1714,7 +1723,8 @@ pub fn build_evaluate_result_summary(
     };
 
     let is_dirty = dirty_warning.is_some_and(|w| !w.trim().is_empty());
-    let can_merge = !feature_branch.is_empty()
+    let can_merge = !is_merged
+        && !feature_branch.is_empty()
         && !base_branch.is_empty()
         && feature_branch != base_branch
         && !is_dirty;
@@ -1727,6 +1737,9 @@ pub fn build_evaluate_result_summary(
         passed,
         feature_branch: feature_branch.to_string(),
         base_branch: base_branch.to_string(),
+        merged_branch: merged_branch.to_string(),
+        merged_at_ms,
+        is_merged,
         can_merge,
         is_dirty,
         can_view_diff,
@@ -1759,15 +1772,31 @@ pub fn collect_merge_blockers(
     busy: bool,
     is_run_busy: bool,
 ) -> Vec<MergeBlocker> {
+    if summary.is_merged {
+        return Vec::new();
+    }
+
     let mut blockers = Vec::new();
     let feature_branch = summary.feature_branch.trim();
     let base_branch = summary.base_branch.trim();
 
     if feature_branch.is_empty() || base_branch.is_empty() {
+        let detail = match (feature_branch.is_empty(), base_branch.is_empty()) {
+            (true, true) => {
+                "Both feature_branch and base_branch are missing before merging.".to_string()
+            }
+            (true, false) => format!(
+                "feature_branch is missing (base_branch is '{base_branch}'). Run the feature workflow with a branch or merge manually."
+            ),
+            (false, true) => {
+                format!("base_branch is missing (feature_branch is '{feature_branch}').")
+            }
+            (false, false) => unreachable!(),
+        };
         blockers.push(MergeBlocker {
             kind: MergeBlockerKind::MissingBranches,
             title: "Missing branch information",
-            detail: "Both feature_branch and base_branch are required before merging.".to_string(),
+            detail,
         });
     } else if feature_branch == base_branch {
         blockers.push(MergeBlocker {
@@ -1807,8 +1836,14 @@ pub fn collect_merge_blockers(
 
 /// Returns an accurate tooltip explaining why **Merge into Base** is enabled or disabled.
 pub fn merge_disabled_tooltip(summary: &EvaluateResultSummary) -> &'static str {
-    if summary.feature_branch.is_empty() || summary.base_branch.is_empty() {
+    if summary.is_merged {
+        "Feature branch already merged into base branch"
+    } else if summary.feature_branch.is_empty() && summary.base_branch.is_empty() {
         "No feature/base branch to merge"
+    } else if summary.feature_branch.is_empty() {
+        "Missing feature_branch to merge"
+    } else if summary.base_branch.is_empty() {
+        "Missing base_branch to merge"
     } else if summary.feature_branch == summary.base_branch {
         "Feature branch and base branch are the same"
     } else if summary.is_dirty {
@@ -2850,6 +2885,83 @@ mod tests {
         assert_eq!(same_blockers[0].kind, MergeBlockerKind::SameBranch);
 
         assert!(collect_merge_blockers(&eval_pass, None, false, false).is_empty());
+
+        // Explicitly merged feature: no blocker banner, Merge disabled with merged tooltip.
+        let mut explicit_merged_view = view.clone();
+        explicit_merged_view.feature.feature_branch.clear();
+        explicit_merged_view.feature.merged_branch = "ad-feat-1".to_string();
+        explicit_merged_view.feature.merged_at_ms = Some(1_700_000_000_000);
+        let eval_merged = build_evaluate_result_summary(&explicit_merged_view, "[PASS] ok", None)
+            .expect("merged summary");
+        assert!(eval_merged.is_merged);
+        assert!(!eval_merged.can_merge);
+        assert_eq!(eval_merged.merged_branch, "ad-feat-1");
+        assert!(collect_merge_blockers(&eval_merged, Some("dirty"), true, true).is_empty());
+        assert_eq!(
+            merge_disabled_tooltip(&eval_merged),
+            "Feature branch already merged into base branch"
+        );
+
+        // Legacy already-merged feature (branch cleared on merge before merged_at_ms existed).
+        let mut legacy_merged_view = view.clone();
+        legacy_merged_view.feature.feature_branch.clear();
+        legacy_merged_view.feature.base_branch = "main".to_string();
+        legacy_merged_view.feature.merged_at_ms = None;
+        let eval_legacy_merged =
+            build_evaluate_result_summary(&legacy_merged_view, "[PASS] ok", None)
+                .expect("legacy merged summary");
+        assert!(eval_legacy_merged.is_merged);
+        assert!(!eval_legacy_merged.can_merge);
+        assert!(collect_merge_blockers(&eval_legacy_merged, None, false, false).is_empty());
+
+        // Truly missing feature_branch on an unfinished feature reports which field is missing.
+        let mut missing_feat_view = make_view(
+            "feat-missing-branch",
+            "agent-desk",
+            true,
+            vec![make_task(
+                "t1",
+                "Build",
+                FeatureTaskStatus::Doing,
+                0,
+                "sess-1",
+            )],
+            "",
+            None,
+            100,
+        );
+        missing_feat_view.feature.base_branch = "main".to_string();
+        let eval_missing_feat =
+            build_evaluate_result_summary(&missing_feat_view, "[PASS] ok", None)
+                .expect("missing feature branch summary");
+        assert!(!eval_missing_feat.is_merged);
+        let missing_feat_blockers = collect_merge_blockers(&eval_missing_feat, None, false, false);
+        assert_eq!(missing_feat_blockers.len(), 1);
+        assert_eq!(
+            missing_feat_blockers[0].kind,
+            MergeBlockerKind::MissingBranches
+        );
+        assert!(missing_feat_blockers[0].detail.contains("feature_branch"));
+        assert!(missing_feat_blockers[0].detail.contains("main"));
+        assert_eq!(
+            merge_disabled_tooltip(&eval_missing_feat),
+            "Missing feature_branch to merge"
+        );
+
+        // Missing base_branch reports base_branch specifically.
+        let mut missing_base_view = view.clone();
+        missing_base_view.feature.base_branch.clear();
+        let eval_missing_base =
+            build_evaluate_result_summary(&missing_base_view, "[PASS] ok", None)
+                .expect("missing base branch summary");
+        let missing_base_blockers = collect_merge_blockers(&eval_missing_base, None, false, false);
+        assert_eq!(missing_base_blockers.len(), 1);
+        assert!(missing_base_blockers[0].detail.contains("base_branch"));
+        assert!(missing_base_blockers[0].detail.contains("ad-feat-1"));
+        assert_eq!(
+            merge_disabled_tooltip(&eval_missing_base),
+            "Missing base_branch to merge"
+        );
 
         assert_eq!(
             format_merge_outcome(&MergeOutcome::Merged, "ad-feat-1", "main"),
