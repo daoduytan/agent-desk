@@ -2124,6 +2124,7 @@ pub struct AgentDeskView {
     pub(crate) git_commit_msg_input: Entity<ComposerView>,
     pub(crate) git_branch_input: Entity<ComposerView>,
     pub(crate) git_stash_msg_input: Entity<ComposerView>,
+    pub(crate) git_graph_search_input: Entity<ComposerView>,
     pub(crate) gf_account_label_input: Entity<ComposerView>,
     pub(crate) gf_account_base_url_input: Entity<ComposerView>,
     pub(crate) gf_account_token_input: Entity<ComposerView>,
@@ -3175,6 +3176,24 @@ impl AgentDeskView {
                 input
             })
         };
+        let git_graph_search_input = {
+            let submit_weak = cx.entity().downgrade();
+            cx.new(|cx| {
+                let mut input = ComposerView::new(
+                    "Search SHA, message, author...",
+                    move |_text, _window, cx| {
+                        let _ = submit_weak.update(cx, |this, cx| {
+                            this.load_git_graph(false, cx);
+                        });
+                    },
+                    cx,
+                );
+                input.set_single_line(true);
+                input.set_allow_empty_submit(true);
+                input.set_clear_on_submit(false);
+                input
+            })
+        };
         let gf_account_base_url_input = make_wf_modal_input(
             "Base URL (để trống cho github.com / gitlab.com hoặc domain tự host)...",
             true,
@@ -3458,6 +3477,16 @@ impl AgentDeskView {
                 if diff.workbench.stash_list.draft_message != text {
                     diff.workbench.stash_list.draft_message = text;
                     cx.notify();
+                }
+            }),
+            cx.observe(&git_graph_search_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                if this.state.git_panel.graph.set_search(text) {
+                    if this.state.git_panel.active_tab == crate::git_panel_state::GitSubTab::Graph {
+                        this.load_git_graph(false, cx);
+                    } else {
+                        cx.notify();
+                    }
                 }
             }),
             cx.observe(&gf_branch_search_input, |this, input, cx| {
@@ -4118,6 +4147,7 @@ impl AgentDeskView {
             git_commit_msg_input,
             git_branch_input,
             git_stash_msg_input,
+            git_graph_search_input,
             gf_account_label_input,
             gf_account_base_url_input,
             gf_account_token_input,
@@ -5415,6 +5445,7 @@ impl AgentDeskView {
             self.git_commit_msg_input.read(cx).focus_handle(),
             self.git_branch_input.read(cx).focus_handle(),
             self.git_stash_msg_input.read(cx).focus_handle(),
+            self.git_graph_search_input.read(cx).focus_handle(),
             self.gf_account_label_input.read(cx).focus_handle(),
             self.gf_account_base_url_input.read(cx).focus_handle(),
             self.gf_account_token_input.read(cx).focus_handle(),
@@ -23424,6 +23455,7 @@ impl AgentDeskView {
             &self.git_commit_msg_input,
             &self.git_branch_input,
             &self.git_stash_msg_input,
+            &self.git_graph_search_input,
             &self.gf_account_label_input,
             &self.gf_account_base_url_input,
             &self.gf_account_token_input,

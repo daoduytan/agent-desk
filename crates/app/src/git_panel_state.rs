@@ -9,7 +9,7 @@ use agent_desk_core::gitops::branches::{BranchInfo, DirtyWorkingTree};
 use agent_desk_core::gitops::commit::{
     CommitDiffDetail, CommitGraphQuery, DEFAULT_COMMIT_GRAPH_LIMIT,
 };
-use agent_desk_core::gitops::graph::CommitGraphRow;
+use agent_desk_core::gitops::graph::{CommitGraphRow, CommitRefBadge, CommitRefKind};
 use agent_desk_core::gitops::stash::StashEntry;
 use agent_desk_core::gitops::{GitRepoStatus, is_protected_branch};
 
@@ -210,6 +210,8 @@ pub struct GitGraphState {
     pub diff_preview: Option<CommitDiffDetail>,
     pub diff_loading: bool,
     pub diff_error: Option<String>,
+    pub branch_filter_open: bool,
+    pub selected_diff_file: Option<String>,
 }
 
 impl Default for GitGraphState {
@@ -230,6 +232,8 @@ impl Default for GitGraphState {
             diff_preview: None,
             diff_loading: false,
             diff_error: None,
+            branch_filter_open: false,
+            selected_diff_file: None,
         }
     }
 }
@@ -335,6 +339,7 @@ impl GitGraphState {
         self.selected_sha = next;
         self.diff_preview = None;
         self.diff_error = None;
+        self.selected_diff_file = None;
         self.diff_loading = self.selected_sha.is_some();
         true
     }
@@ -345,6 +350,17 @@ impl GitGraphState {
         self.rows.iter().find(|row| row.entry.sha == sha)
     }
 
+    /// Toggles the selected changed file filter inside the commit diff preview.
+    pub fn select_diff_file(&mut self, path: Option<String>) -> bool {
+        let next = normalize_optional(path);
+        if self.selected_diff_file == next {
+            self.selected_diff_file = None;
+            return true;
+        }
+        self.selected_diff_file = next;
+        true
+    }
+
     /// Stores a loaded commit diff preview only if it matches the currently selected SHA.
     pub fn set_diff_preview(&mut self, detail: CommitDiffDetail) -> bool {
         if self.selected_sha.as_deref() != Some(detail.sha.as_str()) {
@@ -353,6 +369,7 @@ impl GitGraphState {
         self.diff_preview = Some(detail);
         self.diff_loading = false;
         self.diff_error = None;
+        self.selected_diff_file = None;
         true
     }
 
@@ -377,8 +394,195 @@ impl GitGraphState {
         self.diff_preview = None;
         self.diff_loading = false;
         self.diff_error = None;
+        self.branch_filter_open = false;
+        self.selected_diff_file = None;
         self.query.skip = 0;
     }
+
+    /// Returns `true` when either a ref filter or a search filter is active.
+    pub fn has_active_filters(&self) -> bool {
+        self.query.ref_filter.is_some() || self.query.search.is_some()
+    }
+}
+
+/// Horizontal spacing per commit graph lane column in pixels.
+pub const GRAPH_LANE_WIDTH_PX: f32 = 16.0;
+/// Left/right padding around commit graph lanes in pixels.
+pub const GRAPH_LANE_PADDING_PX: f32 = 10.0;
+/// Deterministic color palette for commit graph lanes and nodes.
+pub const GRAPH_LANE_COLORS: [u32; 8] = [
+    0x3b82f6, // blue
+    0x10b981, // emerald
+    0xf59e0b, // amber
+    0xa855f7, // purple
+    0xec4899, // pink
+    0x06b6d4, // cyan
+    0xf97316, // orange
+    0x84cc16, // lime
+];
+
+/// Returns the deterministic RGB hex color for a lane `color_index`.
+pub fn graph_lane_color_hex(color_index: usize) -> u32 {
+    GRAPH_LANE_COLORS[color_index % GRAPH_LANE_COLORS.len()]
+}
+
+/// Computes the width (in pixels) needed to render `active_lanes` lane columns.
+pub fn graph_canvas_width(active_lanes: usize) -> f32 {
+    let lanes = active_lanes.max(1) as f32;
+    GRAPH_LANE_PADDING_PX * 2.0 + lanes * GRAPH_LANE_WIDTH_PX
+}
+
+/// Computes the X coordinate (in pixels) for the center of a lane column.
+pub fn graph_lane_center_x(lane: usize) -> f32 {
+    GRAPH_LANE_PADDING_PX + (lane as f32 + 0.5) * GRAPH_LANE_WIDTH_PX
+}
+
+/// Computes the maximum `active_lanes` across all visible commit graph rows.
+pub fn graph_max_active_lanes(rows: &[CommitGraphRow]) -> usize {
+    rows.iter()
+        .map(|row| row.active_lanes)
+        .max()
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Derives incoming `(lane, color_index)` connectors entering the top of each row
+/// from the outgoing edges of the row directly above it.
+pub fn compute_incoming_lanes(rows: &[CommitGraphRow]) -> Vec<Vec<(usize, usize)>> {
+    let mut incoming: Vec<Vec<(usize, usize)>> = Vec::with_capacity(rows.len());
+    for (idx, _row) in rows.iter().enumerate() {
+        if idx == 0 {
+            incoming.push(Vec::new());
+            continue;
+        }
+        let prev = &rows[idx - 1];
+        let mut lanes: Vec<(usize, usize)> = Vec::new();
+        for edge in &prev.edges {
+            if !lanes.iter().any(|(lane, _)| *lane == edge.to_lane) {
+                lanes.push((edge.to_lane, edge.color_index));
+            }
+        }
+        incoming.push(lanes);
+    }
+    incoming
+}
+
+/// Visual classification of a Git ref badge in the commit graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphRefBadgeStyle {
+    Head,
+    LocalBranch,
+    RemoteBranch,
+    Tag,
+    Stash,
+    Other,
+}
+
+/// Maps a [`CommitRefBadge`] to its visual style category.
+///
+/// Current branch (`HEAD -> branch`) and detached `HEAD` both receive `Head`
+/// styling so the user can always spot the active checkout immediately.
+pub fn classify_ref_badge_style(badge: &CommitRefBadge) -> GraphRefBadgeStyle {
+    if badge.kind == CommitRefKind::Head || badge.is_current {
+        return GraphRefBadgeStyle::Head;
+    }
+    match badge.kind {
+        CommitRefKind::Head => GraphRefBadgeStyle::Head,
+        CommitRefKind::LocalBranch => GraphRefBadgeStyle::LocalBranch,
+        CommitRefKind::RemoteBranch => GraphRefBadgeStyle::RemoteBranch,
+        CommitRefKind::Tag => GraphRefBadgeStyle::Tag,
+        CommitRefKind::Stash => GraphRefBadgeStyle::Stash,
+        CommitRefKind::Other => GraphRefBadgeStyle::Other,
+    }
+}
+
+/// Formats the display label of a commit ref badge.
+pub fn format_ref_badge_label(badge: &CommitRefBadge) -> String {
+    if badge.kind == CommitRefKind::LocalBranch && badge.is_current {
+        format!("HEAD → {}", badge.label)
+    } else {
+        badge.label.clone()
+    }
+}
+
+/// Visual classification of a single line in a unified diff preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffLineKind {
+    FileHeader,
+    HunkHeader,
+    Added,
+    Deleted,
+    Context,
+}
+
+/// Classifies a unified diff line for syntax-tinted rendering.
+pub fn classify_diff_line(line: &str) -> DiffLineKind {
+    if line.starts_with("diff --git ")
+        || line.starts_with("index ")
+        || line.starts_with("--- ")
+        || line.starts_with("+++ ")
+        || line.starts_with("new file mode ")
+        || line.starts_with("deleted file mode ")
+        || line.starts_with("similarity index ")
+        || line.starts_with("rename from ")
+        || line.starts_with("rename to ")
+        || line.starts_with("Binary files ")
+    {
+        DiffLineKind::FileHeader
+    } else if line.starts_with("@@ ") {
+        DiffLineKind::HunkHeader
+    } else if line.starts_with('+') {
+        DiffLineKind::Added
+    } else if line.starts_with('-') {
+        DiffLineKind::Deleted
+    } else {
+        DiffLineKind::Context
+    }
+}
+
+/// Extracts the `diff --git` section matching `file_path` from a multi-file unified diff.
+///
+/// Returns an empty string if the file section is not present (e.g. truncated diff).
+pub fn filter_diff_for_file(full_diff: &str, file_path: &str) -> String {
+    let target = file_path.trim();
+    if target.is_empty() {
+        return full_diff.to_string();
+    }
+    let suffix_a = format!(" a/{target}");
+    let suffix_b = format!(" b/{target}");
+    let mut collecting = false;
+    let mut out = String::new();
+
+    for line in full_diff.split_inclusive('\n') {
+        let stripped = line.trim_end_matches(['\r', '\n']);
+        if stripped.starts_with("diff --git ") {
+            let matches = stripped.ends_with(&suffix_b)
+                || stripped
+                    .split_once(" b/")
+                    .is_some_and(|(lhs, rhs)| lhs.ends_with(&suffix_a) || rhs == target);
+            if matches {
+                collecting = true;
+            } else if collecting {
+                break;
+            }
+        }
+        if collecting {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Formats parent SHAs as a comma-separated short SHA list (or `"None (root commit)"`).
+pub fn format_short_parents(parents: &[String]) -> String {
+    if parents.is_empty() {
+        return "None (root commit)".to_string();
+    }
+    parents
+        .iter()
+        .map(|sha| sha.chars().take(7).collect::<String>())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Confirmation dialog state for renaming a local branch.
@@ -1204,5 +1408,142 @@ mod tests {
         stash.dismiss_dialog();
         assert!(stash.dialog.is_none());
         assert!(!stash.confirm_drop(true));
+    }
+
+    #[test]
+    fn graph_helpers_compute_incoming_lanes_geometry_and_badge_styles() {
+        use agent_desk_core::gitops::graph::{compute_commit_graph_layout, parse_ref_decorations};
+
+        let entries = vec![
+            CommitGraphEntry {
+                sha: "m".to_string(),
+                short_sha: "m".to_string(),
+                parents: vec!["b".to_string(), "c".to_string()],
+                subject: "merge".to_string(),
+                author: "Dev".to_string(),
+                author_email: "dev@example.com".to_string(),
+                timestamp: 1_700_000_003,
+                date: "2026-12-30T00:00:03Z".to_string(),
+                refs: parse_ref_decorations("HEAD -> main, origin/main, tag: v1.0"),
+            },
+            CommitGraphEntry {
+                sha: "c".to_string(),
+                short_sha: "c".to_string(),
+                parents: vec!["a".to_string()],
+                subject: "branch".to_string(),
+                author: "Dev".to_string(),
+                author_email: "dev@example.com".to_string(),
+                timestamp: 1_700_000_002,
+                date: "2026-12-30T00:00:02Z".to_string(),
+                refs: parse_ref_decorations("feature/x"),
+            },
+            CommitGraphEntry {
+                sha: "b".to_string(),
+                short_sha: "b".to_string(),
+                parents: vec!["a".to_string()],
+                subject: "main line".to_string(),
+                author: "Dev".to_string(),
+                author_email: "dev@example.com".to_string(),
+                timestamp: 1_700_000_001,
+                date: "2026-12-30T00:00:01Z".to_string(),
+                refs: Vec::new(),
+            },
+            CommitGraphEntry {
+                sha: "a".to_string(),
+                short_sha: "a".to_string(),
+                parents: Vec::new(),
+                subject: "root".to_string(),
+                author: "Dev".to_string(),
+                author_email: "dev@example.com".to_string(),
+                timestamp: 1_700_000_000,
+                date: "2026-12-30T00:00:00Z".to_string(),
+                refs: Vec::new(),
+            },
+        ];
+
+        let rows = compute_commit_graph_layout(entries);
+        assert_eq!(graph_max_active_lanes(&rows), 2);
+        assert!(graph_canvas_width(2) > graph_canvas_width(1));
+        assert!(graph_lane_center_x(1) > graph_lane_center_x(0));
+        assert_ne!(graph_lane_color_hex(0), graph_lane_color_hex(1));
+
+        let incoming = compute_incoming_lanes(&rows);
+        assert_eq!(incoming.len(), 4);
+        assert!(incoming[0].is_empty());
+        assert_eq!(incoming[1], vec![(0, 0), (1, 1)]);
+        assert_eq!(incoming[2], vec![(0, 0), (1, 1)]);
+        assert_eq!(incoming[3], vec![(1, 1)]);
+
+        // Ref badge styles distinguish HEAD, local branch, remote branch, and tag.
+        let refs = &rows[0].entry.refs;
+        assert_eq!(classify_ref_badge_style(&refs[0]), GraphRefBadgeStyle::Head);
+        assert_eq!(format_ref_badge_label(&refs[0]), "HEAD → main");
+        assert_eq!(
+            classify_ref_badge_style(&refs[1]),
+            GraphRefBadgeStyle::RemoteBranch
+        );
+        assert_eq!(classify_ref_badge_style(&refs[2]), GraphRefBadgeStyle::Tag);
+        assert_eq!(
+            classify_ref_badge_style(&rows[1].entry.refs[0]),
+            GraphRefBadgeStyle::LocalBranch
+        );
+
+        let detached = CommitRefBadge {
+            kind: CommitRefKind::Head,
+            label: "HEAD".to_string(),
+            is_current: true,
+        };
+        assert_eq!(
+            classify_ref_badge_style(&detached),
+            GraphRefBadgeStyle::Head
+        );
+        assert_eq!(format_ref_badge_label(&detached), "HEAD");
+
+        // Parent formatting.
+        assert_eq!(format_short_parents(&[]), "None (root commit)");
+        assert_eq!(
+            format_short_parents(&["abcdef123456".into(), "9876543210ff".into()]),
+            "abcdef1, 9876543"
+        );
+    }
+
+    #[test]
+    fn graph_diff_helpers_classify_and_filter_files() {
+        let diff = "\
+diff --git a/src/a.rs b/src/a.rs
+index 1111111..2222222 100644
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1,2 +1,2 @@
+-old a
++new a
+ ctx
+diff --git a/src/b.rs b/src/b.rs
+index 3333333..4444444 100644
+--- a/src/b.rs
++++ b/src/b.rs
+@@ -1 +1 @@
+-old b
++new b
+";
+        let section_a = filter_diff_for_file(diff, "src/a.rs");
+        assert!(section_a.contains("+new a"));
+        assert!(!section_a.contains("new b"));
+
+        let section_b = filter_diff_for_file(diff, "src/b.rs");
+        assert!(section_b.contains("+new b"));
+        assert!(!section_b.contains("new a"));
+
+        assert_eq!(
+            classify_diff_line("diff --git a/x b/x"),
+            DiffLineKind::FileHeader
+        );
+        assert_eq!(
+            classify_diff_line("@@ -1,2 +1,2 @@"),
+            DiffLineKind::HunkHeader
+        );
+        assert_eq!(classify_diff_line("+added"), DiffLineKind::Added);
+        assert_eq!(classify_diff_line("-removed"), DiffLineKind::Deleted);
+        assert_eq!(classify_diff_line(" context"), DiffLineKind::Context);
     }
 }
