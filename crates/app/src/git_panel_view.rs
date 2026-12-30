@@ -4305,6 +4305,7 @@ impl AgentDeskView {
 
         if state.loading && state.branches.is_empty() {
             list = div()
+                .id("git-branches-loading")
                 .flex_1()
                 .flex()
                 .items_center()
