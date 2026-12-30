@@ -55,6 +55,7 @@ impl SystemMetricsState {
     }
 
     /// Opens the system metrics breakdown popover.
+    #[cfg(test)]
     pub fn open_popover(&mut self) {
         self.popover_open = true;
     }

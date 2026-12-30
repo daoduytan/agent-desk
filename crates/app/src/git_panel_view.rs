@@ -675,7 +675,7 @@ impl AgentDeskView {
         active_tab: GitSubTab,
         p: &ThemeTokens,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let open_pr_count = self.state.gitforge.open_pr_count;
         let mut bar = div()
             .id("git-panel-sub-tab-bar")
@@ -962,7 +962,7 @@ impl AgentDeskView {
         root.child(split)
     }
 
-    fn render_git_graph_toolbar(&self, p: &ThemeTokens, cx: &mut Context<Self>) -> Div {
+    fn render_git_graph_toolbar(&self, p: &ThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
         let graph = &self.state.git_panel.graph;
         let active_ref = graph.query.ref_filter.as_deref();
         let has_filters = graph.has_active_filters();
@@ -1149,7 +1149,11 @@ impl AgentDeskView {
             )
     }
 
-    fn render_git_graph_branch_dropdown(&self, p: &ThemeTokens, cx: &mut Context<Self>) -> Div {
+    fn render_git_graph_branch_dropdown(
+        &self,
+        p: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let active_ref = self.state.git_panel.graph.query.ref_filter.as_deref();
         let branches = &self.state.git_panel.branches.branches;
         let local_branches: Vec<_> = branches.iter().filter(|b| !b.is_remote).collect();
@@ -1863,9 +1867,10 @@ impl AgentDeskView {
         for (idx, file) in detail.files.iter().enumerate() {
             let (code, color) = file_status_badge(file.status, p);
             let file_path = file.path.clone();
-            let display_path = match file.old_path.as_deref() {
-                Some(old) if old != file.path => format!("{old} → {}", file.path),
-                _ => file.path.clone(),
+            let display_path = if !file.old_path.is_empty() && file.old_path != file.path {
+                format!("{} → {}", file.old_path, file.path)
+            } else {
+                file.path.clone()
             };
             let is_active = selected_file == Some(file.path.as_str());
 

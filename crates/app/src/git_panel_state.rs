@@ -13,6 +13,10 @@ use agent_desk_core::gitops::commit::{
 use agent_desk_core::gitops::graph::{CommitGraphRow, CommitRefBadge, CommitRefKind};
 use agent_desk_core::gitops::stash::StashEntry;
 use agent_desk_core::gitops::{GitRepoStatus, is_protected_branch};
+use agent_desk_core::metadata::{
+    effective_session_project_path, normalize_project_path, session_belongs_to_project,
+};
+use agent_desk_core::models::{Project, Session};
 
 /// Canonical display order for the unified Git tab sub-tabs.
 pub const GIT_SUB_TAB_ORDER: [GitSubTab; 5] = [
@@ -1205,6 +1209,61 @@ impl GitPanelState {
     }
 }
 
+/// Target selected in the unified Git tab when jumping from a session's Diff panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitTabProjectTarget {
+    pub project_id: Option<String>,
+    pub repo_root: String,
+}
+
+/// Resolves the project root and matching project row that the unified Git tab
+/// should focus on for `session`.
+///
+/// The session Diff panel stays scoped to the session worktree, while the Git
+/// tab manages the parent project repository. Worktree sessions therefore map
+/// back to their parent repository root and project id.
+pub fn resolve_git_tab_project_target(
+    session: &Session,
+    projects: &[Project],
+) -> Option<GitTabProjectTarget> {
+    let worktree_root = session
+        .worktree
+        .as_ref()
+        .map(|worktree| worktree.repo_root.trim())
+        .filter(|root| !root.is_empty());
+
+    let project_by_repo_root = worktree_root.and_then(|root| {
+        let root_key = normalize_project_path(root);
+        projects.iter().find(|project| {
+            !project.path.trim().is_empty() && normalize_project_path(&project.path) == root_key
+        })
+    });
+    let project = project_by_repo_root.or_else(|| {
+        projects
+            .iter()
+            .find(|project| session_belongs_to_project(session, project))
+    });
+
+    let effective_root = effective_session_project_path(session).trim();
+    let project_path = project
+        .map(|project| project.path.trim())
+        .unwrap_or_default();
+    let repo_root = worktree_root
+        .or_else(|| (!project_path.is_empty()).then_some(project_path))
+        .unwrap_or(effective_root);
+    if repo_root.is_empty() {
+        return None;
+    }
+    let project_id = project
+        .map(|project| project.id.trim())
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    Some(GitTabProjectTarget {
+        project_id,
+        repo_root: repo_root.to_string(),
+    })
+}
+
 fn normalize_optional(value: Option<String>) -> Option<String> {
     value.and_then(|raw| {
         let trimmed = raw.trim();
@@ -1771,5 +1830,91 @@ index 3333333..4444444 100644
             group: DiffFileGroup::Untracked,
         };
         assert_eq!(pending.label(), "Delete untracked file c.rs?");
+    }
+
+    fn sample_project(id: &str, name: &str, path: &str) -> Project {
+        Project {
+            id: id.to_string(),
+            name: name.to_string(),
+            path: path.to_string(),
+            ..Project::default()
+        }
+    }
+
+    fn sample_session(workspace_path: &str, project_name: &str) -> Session {
+        Session {
+            id: "sess-1".to_string(),
+            workspace_path: workspace_path.to_string(),
+            project_name: project_name.to_string(),
+            ..Session::default()
+        }
+    }
+
+    #[test]
+    fn git_tab_target_for_worktree_session_resolves_parent_project_root() {
+        let projects = vec![sample_project("proj-a", "alpha", "/repo/alpha")];
+        let mut session = sample_session("/repo/alpha/.worktrees/ad-task-1", "alpha");
+        session.worktree = Some(agent_desk_core::models::SessionWorktreeInfo {
+            repo_root: "/repo/alpha".to_string(),
+            worktree_path: "/repo/alpha/.worktrees/ad-task-1".to_string(),
+            worktree_branch: "feat/task-1".to_string(),
+            base_branch: "main".to_string(),
+        });
+
+        let target = resolve_git_tab_project_target(&session, &projects)
+            .expect("worktree session resolves to parent project");
+        assert_eq!(target.project_id.as_deref(), Some("proj-a"));
+        assert_eq!(target.repo_root, "/repo/alpha");
+    }
+
+    #[test]
+    fn git_tab_target_matches_regular_session_by_path_and_falls_back_without_project() {
+        let projects = vec![sample_project("proj-a", "Alpha", "/work/alpha")];
+        let session = sample_session("/work/alpha/", "Alpha");
+        let target = resolve_git_tab_project_target(&session, &projects)
+            .expect("regular session resolves by path");
+        assert_eq!(target.project_id.as_deref(), Some("proj-a"));
+        assert_eq!(target.repo_root, "/work/alpha");
+
+        let unmatched = sample_session("/tmp/unlisted", "Unlisted");
+        let target = resolve_git_tab_project_target(&unmatched, &projects)
+            .expect("unmatched session falls back to its workspace root");
+        assert_eq!(target.project_id, None);
+        assert_eq!(target.repo_root, "/tmp/unlisted");
+
+        let empty = sample_session("   ", "");
+        assert!(resolve_git_tab_project_target(&empty, &projects).is_none());
+    }
+
+    #[test]
+    fn git_tab_target_prefers_explicit_worktree_repo_root() {
+        let projects = vec![sample_project("proj-a", "alpha", "/repo/alpha")];
+        let mut session = sample_session("", "alpha");
+        session.worktree = Some(agent_desk_core::models::SessionWorktreeInfo {
+            repo_root: "/repo/alpha".to_string(),
+            worktree_path: "/repo/alpha/.worktrees/ad-task-2".to_string(),
+            worktree_branch: "feat/task-2".to_string(),
+            base_branch: "main".to_string(),
+        });
+
+        let target = resolve_git_tab_project_target(&session, &projects)
+            .expect("explicit worktree repo root resolves the project");
+        assert_eq!(target.project_id.as_deref(), Some("proj-a"));
+        assert_eq!(target.repo_root, "/repo/alpha");
+
+        let target = resolve_git_tab_project_target(&session, &[])
+            .expect("explicit worktree repo root works without a project row");
+        assert_eq!(target.project_id, None);
+        assert_eq!(target.repo_root, "/repo/alpha");
+    }
+
+    #[test]
+    fn git_tab_target_infers_parent_repo_for_managed_worktree_path() {
+        let projects = vec![sample_project("proj-b", "beta", "/work/beta")];
+        let session = sample_session("/work/beta/.worktrees/ad-managed", "beta");
+        let target = resolve_git_tab_project_target(&session, &projects)
+            .expect("managed worktree infers parent repo root");
+        assert_eq!(target.project_id.as_deref(), Some("proj-b"));
+        assert_eq!(target.repo_root, "/work/beta");
     }
 }
