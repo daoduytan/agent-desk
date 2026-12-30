@@ -184,7 +184,7 @@ pub fn status_spinner_color(tone: StatusSpinnerTone, p: &ThemeTokens) -> Rgba {
     }
 }
 
-/// Rotating circular status spinner SVG animated continuously on the GPU.
+/// Rotating circular status spinner SVG animated on the GPU while the window is active.
 pub fn status_spinner(
     id: impl Into<ElementId>,
     tone: StatusSpinnerTone,
@@ -192,9 +192,9 @@ pub fn status_spinner(
     p: &ThemeTokens,
 ) -> AnyElement {
     let color = status_spinner_color(tone, p);
-    icon(IconName::StatusSpinner, color, size)
-        .flex_shrink_0()
-        .with_animation(
+    let svg = icon(IconName::StatusSpinner, color, size).flex_shrink_0();
+    if crate::motion::should_animate_repeating() {
+        svg.with_animation(
             id,
             crate::motion::spinner_rotation_animation(),
             |el, delta| {
@@ -204,6 +204,9 @@ pub fn status_spinner(
             },
         )
         .into_any_element()
+    } else {
+        svg.into_any_element()
+    }
 }
 
 /// Renders a resolved [`SessionStatusIndicator`], returning `None` for `Hidden`.

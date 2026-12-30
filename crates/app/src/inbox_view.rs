@@ -2875,20 +2875,25 @@ impl AgentDeskView {
                     .w_full()
                     .min_w(px(0.0))
                     .overflow_hidden()
-                    .child(if effective_status == SessionStatus::Running {
-                        let dot_id = ElementId::Name(
-                            format!("anim-run-dot-{section_prefix}-{idx}-{}", sess.id).into(),
-                        );
-                        ui_kit::status_dot(p.status_positive, px(6.0))
-                            .with_animation(
-                                dot_id,
-                                crate::motion::running_pulse_animation(),
-                                |el, delta| el.opacity(delta),
-                            )
-                            .into_any_element()
-                    } else {
-                        ui_kit::status_dot(p.status_positive, px(6.0)).into_any_element()
-                    })
+                    .child(
+                        if crate::motion::should_pulse_running_dot(
+                            effective_status == SessionStatus::Running,
+                            crate::motion::should_animate_repeating(),
+                        ) {
+                            let dot_id = ElementId::Name(
+                                format!("anim-run-dot-{section_prefix}-{idx}-{}", sess.id).into(),
+                            );
+                            ui_kit::status_dot(p.status_positive, px(6.0))
+                                .with_animation(
+                                    dot_id,
+                                    crate::motion::running_pulse_animation(),
+                                    |el, delta| el.opacity(delta),
+                                )
+                                .into_any_element()
+                        } else {
+                            ui_kit::status_dot(p.status_positive, px(6.0)).into_any_element()
+                        },
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -3380,19 +3385,24 @@ impl AgentDeskView {
                     .w_full()
                     .min_w(px(0.0))
                     .overflow_hidden()
-                    .child(if effective_status == SessionStatus::Running {
-                        let dot_id =
-                            ElementId::Name(format!("anim-sub-run-dot-{}", sess.id).into());
-                        ui_kit::status_dot(p.status_positive, px(5.5))
-                            .with_animation(
-                                dot_id,
-                                crate::motion::running_pulse_animation(),
-                                |el, delta| el.opacity(delta),
-                            )
-                            .into_any_element()
-                    } else {
-                        ui_kit::status_dot(p.status_positive, px(5.5)).into_any_element()
-                    })
+                    .child(
+                        if crate::motion::should_pulse_running_dot(
+                            effective_status == SessionStatus::Running,
+                            crate::motion::should_animate_repeating(),
+                        ) {
+                            let dot_id =
+                                ElementId::Name(format!("anim-sub-run-dot-{}", sess.id).into());
+                            ui_kit::status_dot(p.status_positive, px(5.5))
+                                .with_animation(
+                                    dot_id,
+                                    crate::motion::running_pulse_animation(),
+                                    |el, delta| el.opacity(delta),
+                                )
+                                .into_any_element()
+                        } else {
+                            ui_kit::status_dot(p.status_positive, px(5.5)).into_any_element()
+                        },
+                    )
                     .child(
                         div()
                             .flex_1()

@@ -3925,8 +3925,12 @@ impl AgentDeskView {
                 }
             }
         });
-        let window_activation_sub = cx.observe_window_activation(window, |this, window, _cx| {
-            if window.is_window_active() {
+        let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            let active = window.is_window_active();
+            if crate::motion::set_window_active(active) {
+                cx.notify();
+            }
+            if active {
                 this.desktop_notifications.refresh_permission();
             }
         });
@@ -19404,24 +19408,32 @@ impl AgentDeskView {
                             .items_center()
                             .justify_center()
                             .group_hover(group_id.clone(), |s| s.opacity(0.0))
-                            .child(
-                                crate::icons::icon(
+                            .child({
+                                let ring_svg = crate::icons::icon(
                                     crate::icons::IconName::StopRingSpinner,
                                     rc,
                                     px(32.0),
-                                )
-                                .with_animation(
-                                    "composer-stop-ring-spin",
-                                    crate::motion::composer_stop_spin_animation(),
-                                    |svg, delta| {
-                                        svg.with_transformation(gpui::Transformation::rotate(
-                                            gpui::radians(crate::motion::spinner_rotation_radians(
-                                                delta,
-                                            )),
-                                        ))
-                                    },
-                                ),
-                            ),
+                                );
+                                if crate::motion::should_animate_repeating() {
+                                    ring_svg
+                                        .with_animation(
+                                            "composer-stop-ring-spin",
+                                            crate::motion::composer_stop_spin_animation(),
+                                            |svg, delta| {
+                                                svg.with_transformation(
+                                                    gpui::Transformation::rotate(gpui::radians(
+                                                        crate::motion::spinner_rotation_radians(
+                                                            delta,
+                                                        ),
+                                                    )),
+                                                )
+                                            },
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    ring_svg.into_any_element()
+                                }
+                            }),
                     )
                 })
                 .child(
@@ -23389,6 +23401,7 @@ impl AgentDeskView {
 
 impl Render for AgentDeskView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::motion::set_window_active(window.is_window_active());
         let now_ms = now_epoch_ms();
         let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
         self.sync_all_input_themes(p, cx);

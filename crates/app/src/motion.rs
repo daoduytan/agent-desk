@@ -6,12 +6,33 @@
 //! the built-in `gpui 0.2.2` `Animation` / `AnimationExt::with_animation` API
 //! with crisp, restrained macOS/Linear timings (no bounce).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::{
     Animation, AnimationElement, AnimationExt, ElementId, IntoElement, Styled, pulsating_between,
     px,
 };
+
+static WINDOW_ACTIVE: AtomicBool = AtomicBool::new(true);
+
+/// Updates whether the main desktop window is currently active/focused.
+/// Returns `true` when the value changed from the previous state.
+pub fn set_window_active(active: bool) -> bool {
+    WINDOW_ACTIVE.swap(active, Ordering::Relaxed) != active
+}
+
+/// Returns whether repeating animations (spinners, running pulses) should run.
+/// Pauses GPU animation frame requests while the window is unfocused to prevent
+/// sustained background CPU usage.
+pub fn should_animate_repeating() -> bool {
+    WINDOW_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Pure helper deciding whether a running status dot should pulse.
+pub fn should_pulse_running_dot(is_running: bool, window_active: bool) -> bool {
+    is_running && window_active
+}
 
 /// Micro-feedback duration (e.g., `"Copied"` badge).
 pub const MICRO_MS: u64 = 110;
@@ -302,6 +323,21 @@ mod tests {
         assert_eq!(slide_offset_px(0.5, 8.0), 4.0);
         assert_eq!(slide_offset_px(1.0, 8.0), 0.0);
         assert_eq!(slide_offset_px(0.5, f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn window_active_gates_repeating_animations_and_reports_changes() {
+        let prev = should_animate_repeating();
+        let _ = set_window_active(true);
+        assert!(should_animate_repeating());
+        assert!(!set_window_active(true));
+        assert!(set_window_active(false));
+        assert!(!should_animate_repeating());
+        assert!(!set_window_active(false));
+        assert!(!should_pulse_running_dot(true, false));
+        assert!(!should_pulse_running_dot(false, true));
+        assert!(should_pulse_running_dot(true, true));
+        let _ = set_window_active(prev);
     }
 
     #[test]
