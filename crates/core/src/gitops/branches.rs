@@ -111,6 +111,73 @@ pub fn create_branch(
         })
 }
 
+/// Renames the local branch `old_name` to `new_name`.
+///
+/// Both names are validated before running `git branch -m`, so invalid names return
+/// [`GitOpsError::InvalidRef`] without touching the repository.
+pub fn rename_branch(
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    old_name: &str,
+    new_name: &str,
+) -> Result<BranchInfo, GitOpsError> {
+    let repo_root = exec::resolve_repo_root(workspace_path, allowed_roots)?;
+    let old_branch = validate_branch_name(&repo_root, old_name)?;
+    let new_branch = validate_branch_name(&repo_root, new_name)?;
+
+    exec::run_git_timeout(
+        &repo_root,
+        &[
+            "branch",
+            "-m",
+            "--",
+            old_branch.as_str(),
+            new_branch.as_str(),
+        ],
+        GIT_WRITE_TIMEOUT,
+    )?;
+
+    let branches = list_branches(&repo_root, None)?;
+    branches
+        .into_iter()
+        .find(|b| !b.is_remote && b.name == new_branch)
+        .ok_or_else(|| {
+            GitOpsError::CommandFailed(format!(
+                "branch {old_branch:?} was renamed to {new_branch:?} but could not be read back"
+            ))
+        })
+}
+
+/// Deletes the local branch `name`.
+///
+/// Refuses to delete the currently checked-out branch. Unless `force` is `true`, uses
+/// `git branch -d` so unmerged branches are rejected; `force = true` uses `git branch -D`.
+pub fn delete_branch(
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    name: &str,
+    force: bool,
+) -> Result<(), GitOpsError> {
+    let repo_root = exec::resolve_repo_root(workspace_path, allowed_roots)?;
+    let branch = validate_branch_name(&repo_root, name)?;
+    let current =
+        exec::try_run_git_text(&repo_root, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+
+    if current.as_deref() == Some(branch.as_str()) {
+        return Err(GitOpsError::CommandFailed(format!(
+            "cannot delete the currently checked-out branch: {branch:?}"
+        )));
+    }
+
+    let flag = if force { "-D" } else { "-d" };
+    exec::run_git_timeout(
+        &repo_root,
+        &["branch", flag, "--", branch.as_str()],
+        GIT_WRITE_TIMEOUT,
+    )?;
+    Ok(())
+}
+
 /// Switches `HEAD` to `target_branch`.
 ///
 /// When the working tree has uncommitted changes (staged, unstaged, untracked, or conflicted)
@@ -440,6 +507,101 @@ mod tests {
         init_repo(&repo, "main");
 
         let err = switch_branch(&repo, None, "-bad").expect_err("reject leading dash");
+        assert!(matches!(err, GitOpsError::InvalidRef(_)));
+    }
+
+    #[test]
+    fn rename_branch_renames_and_validates_names() {
+        let temp = TempDir::new("rename");
+        let repo = temp.path().join("repo");
+        init_repo(&repo, "main");
+        create_branch(&repo, None, "feature/old", None).expect("create feature/old");
+
+        let renamed = rename_branch(&repo, None, "feature/old", "feature/new")
+            .expect("rename non-current branch");
+        assert_eq!(renamed.name, "feature/new");
+        assert!(!renamed.is_current);
+        assert_eq!(renamed.last_commit_subject, "initial commit");
+        let names: Vec<String> = list_branches(&repo, None)
+            .expect("list branches")
+            .into_iter()
+            .filter(|b| !b.is_remote)
+            .map(|b| b.name)
+            .collect();
+        assert!(names.contains(&"feature/new".to_string()));
+        assert!(!names.contains(&"feature/old".to_string()));
+
+        let current_renamed =
+            rename_branch(&repo, None, "main", "trunk").expect("rename current branch");
+        assert_eq!(current_renamed.name, "trunk");
+        assert!(current_renamed.is_current);
+        assert_eq!(git_in(&repo, &["symbolic-ref", "--short", "HEAD"]), "trunk");
+
+        for bad in [
+            "",
+            "-flag",
+            "has space",
+            "a..b",
+            "HEAD",
+            "@",
+            "bad~1",
+            "trailing/",
+        ] {
+            let old_err =
+                rename_branch(&repo, None, bad, "valid-name").expect_err("reject invalid old name");
+            assert!(
+                matches!(old_err, GitOpsError::InvalidRef(_)),
+                "expected InvalidRef for old {bad:?}, got {old_err:?}"
+            );
+            let new_err =
+                rename_branch(&repo, None, "trunk", bad).expect_err("reject invalid new name");
+            assert!(
+                matches!(new_err, GitOpsError::InvalidRef(_)),
+                "expected InvalidRef for new {bad:?}, got {new_err:?}"
+            );
+        }
+
+        let missing = rename_branch(&repo, None, "does-not-exist", "renamed")
+            .expect_err("reject missing source branch");
+        assert!(matches!(missing, GitOpsError::CommandFailed(_)));
+        assert_eq!(git_in(&repo, &["symbolic-ref", "--short", "HEAD"]), "trunk");
+    }
+
+    #[test]
+    fn delete_branch_handles_merged_unmerged_force_and_current_branch() {
+        let temp = TempDir::new("delete");
+        let repo = temp.path().join("repo");
+        init_repo(&repo, "main");
+
+        create_branch(&repo, None, "feature/merged", None).expect("create merged branch");
+        delete_branch(&repo, None, "feature/merged", false).expect("delete merged branch safely");
+
+        create_branch(&repo, None, "feature/unmerged", None).expect("create unmerged branch");
+        switch_branch(&repo, None, "feature/unmerged").expect("switch to unmerged branch");
+        fs::write(repo.join("unmerged.txt"), b"work\n").expect("write unmerged file");
+        git_in(&repo, &["add", "-A"]);
+        git_in(&repo, &["commit", "-m", "unmerged work"]);
+        switch_branch(&repo, None, "main").expect("switch back to main");
+
+        let err = delete_branch(&repo, None, "feature/unmerged", false)
+            .expect_err("refuse to delete unmerged branch without force");
+        assert!(matches!(err, GitOpsError::CommandFailed(_)));
+        assert!(
+            git_in(&repo, &["branch", "--list", "feature/unmerged"]).contains("feature/unmerged")
+        );
+
+        delete_branch(&repo, None, "feature/unmerged", true).expect("force delete unmerged branch");
+        assert!(
+            !git_in(&repo, &["branch", "--list", "feature/unmerged"]).contains("feature/unmerged")
+        );
+
+        let err = delete_branch(&repo, None, "main", true)
+            .expect_err("refuse to delete currently checked-out branch");
+        assert!(matches!(err, GitOpsError::CommandFailed(_)));
+        assert_eq!(git_in(&repo, &["symbolic-ref", "--short", "HEAD"]), "main");
+
+        let err =
+            delete_branch(&repo, None, "-bad", false).expect_err("reject invalid branch name");
         assert!(matches!(err, GitOpsError::InvalidRef(_)));
     }
 }

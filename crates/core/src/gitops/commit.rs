@@ -3,17 +3,31 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::{GitOpsError, exec, is_protected_branch};
-use crate::gitdiff::parse::{DiffCommitRange, GIT_EMPTY_TREE_HASH};
+use super::graph::{
+    CommitGraphEntry, CommitGraphRow, CommitRefBadge, compute_commit_graph_layout,
+    parse_ref_decorations_with_remotes,
+};
+use super::{AheadBehind, GitOpsError, exec, is_protected_branch, read_repo_status};
+use crate::gitdiff::parse::{
+    DiffCommitRange, DiffFileSummary, GIT_EMPTY_TREE_HASH, MAX_DIFF_FILE_BYTES,
+    MAX_DIFF_SUMMARY_FILES, parse_name_status_z, parse_numstat_z,
+};
 
 /// Default number of recent commits requested by the commit log UI.
 pub const DEFAULT_COMMIT_LOG_LIMIT: usize = 20;
 /// Upper bound enforced by [`list_commits`] so responses stay bounded.
 pub const MAX_COMMIT_LOG_LIMIT: usize = 100;
+/// Default number of commits returned by [`list_commit_graph`].
+pub const DEFAULT_COMMIT_GRAPH_LIMIT: usize = 50;
+/// Upper bound enforced by [`list_commit_graph`] so responses stay bounded.
+pub const MAX_COMMIT_GRAPH_LIMIT: usize = 500;
 
 const GIT_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(120);
 const COMMIT_LOG_FORMAT: &str = "%H%x00%h%x00%an%x00%ae%x00%at%x00%aI%x00%s%x00";
+const COMMIT_GRAPH_FORMAT: &str = "%H%x00%h%x00%P%x00%an%x00%ae%x00%at%x00%aI%x00%D%x00%s%x00";
+const COMMIT_DETAIL_FORMAT: &str =
+    "%H%x00%h%x00%P%x00%an%x00%ae%x00%at%x00%aI%x00%D%x00%s%x00%b%x00";
 
 /// Force-push flags that safe push operations must never pass to `git push`.
 pub const FORBIDDEN_PUSH_FLAGS: &[&str] = &["--force", "-f", "--force-with-lease"];
@@ -27,6 +41,32 @@ pub struct CommitOutcome {
     pub branch: Option<String>,
     pub is_protected_branch: bool,
     pub message: String,
+}
+
+/// Result of amending the current `HEAD` commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AmendOutcome {
+    pub commit_hash: String,
+    pub short_hash: String,
+    pub branch: Option<String>,
+    pub is_protected_branch: bool,
+    pub message: String,
+    pub previous_head_oid: String,
+    pub previous_head_pushed: bool,
+    /// Alias for [`AmendOutcome::previous_head_pushed`].
+    pub was_pushed: bool,
+}
+
+/// Result of fetching remote refs with pruning and the post-fetch tracking status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchOutcome {
+    pub branch: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead_behind: AheadBehind,
+    pub updated: bool,
+    pub is_protected_branch: bool,
 }
 
 /// Result of a safe (`--ff-only`) pull.
@@ -72,6 +112,41 @@ pub struct CommitLogEntry {
     pub date: String,
 }
 
+/// Query options for [`list_commit_graph`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitGraphQuery {
+    pub limit: Option<usize>,
+    pub skip: usize,
+    pub ref_filter: Option<String>,
+    pub search: Option<String>,
+}
+
+/// Detailed metadata and changed files/diff for a single commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitDiffDetail {
+    pub sha: String,
+    pub short_sha: String,
+    pub parents: Vec<String>,
+    pub base_ref: String,
+    pub is_merge: bool,
+    pub is_root: bool,
+    pub subject: String,
+    pub body: String,
+    pub author: String,
+    pub author_email: String,
+    pub timestamp: i64,
+    pub date: String,
+    pub refs: Vec<CommitRefBadge>,
+    pub total_files: usize,
+    pub total_additions: usize,
+    pub total_deletions: usize,
+    pub truncated: bool,
+    pub files: Vec<DiffFileSummary>,
+    pub diff: String,
+}
+
 /// Commits everything currently staged, requiring a non-blank message and a non-empty index.
 pub fn commit_staged(
     workspace_path: &Path,
@@ -109,6 +184,81 @@ pub fn commit_staged(
         branch,
         is_protected_branch: protected,
         message: message.to_string(),
+    })
+}
+
+/// Rewrites the current `HEAD` commit with the staged changes and provided message.
+pub fn amend_commit(
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    message: &str,
+) -> Result<AmendOutcome, GitOpsError> {
+    let repo_root = exec::resolve_repo_root(workspace_path, allowed_roots)?;
+    let message = validate_commit_message(message)?;
+    if !exec::has_head(&repo_root)? {
+        return Err(GitOpsError::CommandFailed(
+            "cannot amend: repository has no commits yet (HEAD is unborn)".to_string(),
+        ));
+    }
+
+    let branch = current_branch(&repo_root)?;
+    let protected = branch.as_deref().is_some_and(is_protected_branch);
+    let previous_head_oid = exec::run_git_text(&repo_root, &["rev-parse", "HEAD"])?;
+    let previous_head_pushed = head_pushed_to_upstream(&repo_root, &previous_head_oid)?;
+
+    exec::run_git_timeout(
+        &repo_root,
+        &["commit", "--amend", "-m", message],
+        GIT_WRITE_TIMEOUT,
+    )?;
+
+    let commit_hash = exec::run_git_text(&repo_root, &["rev-parse", "HEAD"])?;
+    let short_hash = exec::run_git_text(&repo_root, &["rev-parse", "--short", "HEAD"])?;
+
+    Ok(AmendOutcome {
+        commit_hash,
+        short_hash,
+        branch,
+        is_protected_branch: protected,
+        message: message.to_string(),
+        previous_head_oid,
+        previous_head_pushed,
+        was_pushed: previous_head_pushed,
+    })
+}
+
+/// Fetches and prunes remote-tracking refs, then reports the updated ahead/behind status.
+///
+/// Repositories with no configured remotes are a no-op and return their current status.
+pub fn fetch(
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+) -> Result<FetchOutcome, GitOpsError> {
+    let repo_root = exec::resolve_repo_root(workspace_path, allowed_roots)?;
+    let remotes_raw = exec::run_git_text(&repo_root, &["remote"])?;
+    let remotes: Vec<&str> = remotes_raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    let mut updated = false;
+    if !remotes.is_empty() {
+        let before = remote_refs_snapshot(&repo_root)?;
+        let args = fetch_args(&repo_root, &remotes)?;
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        exec::run_git_timeout(&repo_root, &arg_refs, GIT_NETWORK_TIMEOUT)?;
+        let after = remote_refs_snapshot(&repo_root)?;
+        updated = before != after;
+    }
+
+    let status = read_repo_status(&repo_root, None)?;
+    Ok(FetchOutcome {
+        branch: status.branch,
+        upstream: status.upstream,
+        ahead_behind: status.ahead_behind,
+        updated,
+        is_protected_branch: status.is_protected_branch,
     })
 }
 
@@ -249,6 +399,240 @@ pub fn list_commits(
     Ok(entries)
 }
 
+/// Lists commit graph rows with parent SHAs, ref decoration badges, and lane-layout edges.
+///
+/// Supports empty repositories (unborn `HEAD`), pagination (`limit`/`skip`), optional ref
+/// filtering, and case-insensitive substring search across commit SHA, subject, author name,
+/// and author email.
+pub fn list_commit_graph(
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    query: &CommitGraphQuery,
+) -> Result<Vec<CommitGraphRow>, GitOpsError> {
+    let repo_root = exec::resolve_repo_root(workspace_path, allowed_roots)?;
+    if !exec::has_head(&repo_root)? {
+        return Ok(Vec::new());
+    }
+
+    let effective_limit = query
+        .limit
+        .unwrap_or(DEFAULT_COMMIT_GRAPH_LIMIT)
+        .min(MAX_COMMIT_GRAPH_LIMIT);
+    if effective_limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let ref_filter = match query
+        .ref_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(exec::validate_ref(raw)?),
+        None => None,
+    };
+
+    let search = query
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let remote_names = read_remote_names(&repo_root)?;
+    let remote_refs: Vec<&str> = remote_names.iter().map(String::as_str).collect();
+
+    let format_arg = format!("--format={COMMIT_GRAPH_FORMAT}");
+    let skip_arg = format!("--skip={}", query.skip);
+    let limit_arg = format!("-n{effective_limit}");
+
+    let mut args = vec![
+        "log",
+        "--topo-order",
+        "--decorate=short",
+        "--no-color",
+        "--no-show-signature",
+        format_arg.as_str(),
+    ];
+
+    if search.is_none() {
+        args.push(skip_arg.as_str());
+        args.push(limit_arg.as_str());
+    }
+
+    if let Some(ref target_ref) = ref_filter {
+        args.push(target_ref.as_str());
+    } else {
+        args.push("--all");
+        args.push("HEAD");
+    }
+    args.push("--");
+
+    let out = exec::run_git(&repo_root, &args)?;
+    let mut entries = parse_commit_graph_entries(&out, &remote_refs)?;
+
+    if let Some(needle) = search {
+        entries.retain(|entry| commit_graph_entry_matches(entry, &needle));
+        entries = entries
+            .into_iter()
+            .skip(query.skip)
+            .take(effective_limit)
+            .collect();
+    } else {
+        entries.truncate(effective_limit);
+    }
+
+    Ok(compute_commit_graph_layout(entries))
+}
+
+/// Reads metadata, changed file summaries, and the unified diff for a single commit.
+///
+/// Compares against the commit's first parent, or [`GIT_EMPTY_TREE_HASH`] for root commits.
+pub fn read_commit_diff(
+    workspace_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    sha: &str,
+) -> Result<CommitDiffDetail, GitOpsError> {
+    let repo_root = exec::resolve_repo_root(workspace_path, allowed_roots)?;
+    let clean_ref = exec::validate_ref(sha)?;
+
+    let commit_spec = format!("{clean_ref}^{{commit}}");
+    let commit_sha = match exec::try_run_git_text(
+        &repo_root,
+        &["rev-parse", "--verify", "--quiet", commit_spec.as_str()],
+    )? {
+        Some(resolved) if !resolved.is_empty() => resolved,
+        _ => {
+            return Err(GitOpsError::InvalidRef(format!("unknown commit: {sha}")));
+        }
+    };
+
+    let remote_names = read_remote_names(&repo_root)?;
+    let remote_refs: Vec<&str> = remote_names.iter().map(String::as_str).collect();
+
+    let format_arg = format!("--format={COMMIT_DETAIL_FORMAT}");
+    let meta_out = exec::run_git(
+        &repo_root,
+        &[
+            "show",
+            "-s",
+            "--no-color",
+            "--no-show-signature",
+            "--decorate=short",
+            format_arg.as_str(),
+            commit_sha.as_str(),
+            "--",
+        ],
+    )?;
+    let meta = parse_commit_detail_meta(&meta_out, &remote_refs)?;
+
+    let is_root = meta.parents.is_empty();
+    let is_merge = meta.parents.len() > 1;
+    let base_ref = meta
+        .parents
+        .first()
+        .cloned()
+        .unwrap_or_else(|| GIT_EMPTY_TREE_HASH.to_string());
+
+    let ns_out = exec::run_git(
+        &repo_root,
+        &[
+            "diff",
+            "--name-status",
+            "-z",
+            "-M",
+            base_ref.as_str(),
+            commit_sha.as_str(),
+        ],
+    )?;
+    let status_entries = parse_name_status_z(&ns_out);
+
+    let numstat_out = exec::run_git(
+        &repo_root,
+        &[
+            "diff",
+            "--numstat",
+            "-z",
+            "-M",
+            base_ref.as_str(),
+            commit_sha.as_str(),
+        ],
+    )?;
+    let numstats = parse_numstat_z(&numstat_out);
+
+    let mut files = Vec::with_capacity(status_entries.len());
+    let mut total_additions: usize = 0;
+    let mut total_deletions: usize = 0;
+
+    for entry in status_entries {
+        let mut item = DiffFileSummary {
+            path: entry.path.clone(),
+            old_path: entry.old_path,
+            status: entry.status,
+            additions: 0,
+            deletions: 0,
+            is_binary: false,
+            touched_by_task: false,
+            ..DiffFileSummary::default()
+        };
+        if let Some(stat) = numstats.get(&entry.path) {
+            item.additions = stat.additions;
+            item.deletions = stat.deletions;
+            item.is_binary = stat.is_binary;
+        }
+        total_additions = total_additions.saturating_add(item.additions);
+        total_deletions = total_deletions.saturating_add(item.deletions);
+        files.push(item);
+    }
+
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let total_files = files.len();
+    let mut truncated = false;
+    if files.len() > MAX_DIFF_SUMMARY_FILES {
+        truncated = true;
+        files.truncate(MAX_DIFF_SUMMARY_FILES);
+    }
+
+    let raw_diff = exec::run_git(
+        &repo_root,
+        &[
+            "diff",
+            "--no-color",
+            "-M",
+            base_ref.as_str(),
+            commit_sha.as_str(),
+        ],
+    )?;
+    let diff = if raw_diff.len() > MAX_DIFF_FILE_BYTES {
+        truncated = true;
+        String::from_utf8_lossy(&raw_diff[..MAX_DIFF_FILE_BYTES]).into_owned()
+    } else {
+        String::from_utf8_lossy(&raw_diff).into_owned()
+    };
+
+    Ok(CommitDiffDetail {
+        sha: meta.sha,
+        short_sha: meta.short_sha,
+        parents: meta.parents,
+        base_ref,
+        is_merge,
+        is_root,
+        subject: meta.subject,
+        body: meta.body,
+        author: meta.author,
+        author_email: meta.author_email,
+        timestamp: meta.timestamp,
+        date: meta.date,
+        refs: meta.refs,
+        total_files,
+        total_additions,
+        total_deletions,
+        truncated,
+        files,
+        diff,
+    })
+}
+
 /// Resolves the diff range that isolates a single commit for the diff viewer.
 pub fn commit_diff_range(
     workspace_path: &Path,
@@ -361,6 +745,67 @@ fn resolve_upstream(repo_root: &Path, branch: &str) -> Result<Option<UpstreamTar
     }))
 }
 
+fn head_pushed_to_upstream(repo_root: &Path, head_oid: &str) -> Result<bool, GitOpsError> {
+    let Some(upstream_oid) = exec::try_run_git_text(
+        repo_root,
+        &["rev-parse", "--verify", "--quiet", "@{upstream}"],
+    )?
+    else {
+        return Ok(false);
+    };
+    if upstream_oid.is_empty() {
+        return Ok(false);
+    }
+    let is_ancestor = exec::try_run_git_text(
+        repo_root,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            head_oid,
+            upstream_oid.as_str(),
+        ],
+    )?
+    .is_some();
+    Ok(is_ancestor)
+}
+
+fn fetch_args(repo_root: &Path, remotes: &[&str]) -> Result<Vec<String>, GitOpsError> {
+    let origin_present = remotes.contains(&"origin");
+    let has_remote_upstream = match current_branch(repo_root)? {
+        Some(branch) => resolve_upstream(repo_root, &branch)?.is_some_and(|upstream| {
+            upstream.remote != "." && remotes.contains(&upstream.remote.as_str())
+        }),
+        None => false,
+    };
+
+    if origin_present || has_remote_upstream {
+        return Ok(vec!["fetch".to_string(), "--prune".to_string()]);
+    }
+    if remotes.len() == 1 {
+        return Ok(vec![
+            "fetch".to_string(),
+            "--prune".to_string(),
+            remotes[0].to_string(),
+        ]);
+    }
+    Ok(vec![
+        "fetch".to_string(),
+        "--prune".to_string(),
+        "--all".to_string(),
+    ])
+}
+
+fn remote_refs_snapshot(repo_root: &Path) -> Result<Vec<u8>, GitOpsError> {
+    exec::run_git(
+        repo_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/remotes",
+        ],
+    )
+}
+
 fn is_fast_forward_violation(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("non-fast-forward")
@@ -455,6 +900,161 @@ fn parse_commit_log(raw: &[u8]) -> Result<Vec<CommitLogEntry>, GitOpsError> {
     }
 
     Ok(entries)
+}
+
+fn read_remote_names(repo_root: &Path) -> Result<Vec<String>, GitOpsError> {
+    let raw = exec::run_git_text(repo_root, &["remote"])?;
+    Ok(raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+fn commit_graph_entry_matches(entry: &CommitGraphEntry, needle_lower: &str) -> bool {
+    entry.sha.to_ascii_lowercase().contains(needle_lower)
+        || entry.short_sha.to_ascii_lowercase().contains(needle_lower)
+        || entry.subject.to_ascii_lowercase().contains(needle_lower)
+        || entry.author.to_ascii_lowercase().contains(needle_lower)
+        || entry
+            .author_email
+            .to_ascii_lowercase()
+            .contains(needle_lower)
+}
+
+fn parse_commit_graph_entries(
+    raw: &[u8],
+    remote_names: &[&str],
+) -> Result<Vec<CommitGraphEntry>, GitOpsError> {
+    let text = String::from_utf8_lossy(raw);
+    let mut tokens = text.split('\0');
+    let mut entries = Vec::new();
+
+    while let Some(sha_raw) = tokens.next() {
+        let sha = sha_raw.trim_start_matches(['\r', '\n']);
+        if sha.is_empty() {
+            break;
+        }
+        let (
+            Some(short_sha),
+            Some(parents_raw),
+            Some(author),
+            Some(author_email),
+            Some(timestamp_raw),
+            Some(date),
+            Some(refs_raw),
+            Some(subject),
+        ) = (
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+        )
+        else {
+            return Err(GitOpsError::Parse(format!(
+                "incomplete commit graph record for {sha}"
+            )));
+        };
+        let timestamp = timestamp_raw.trim().parse::<i64>().map_err(|_| {
+            GitOpsError::Parse(format!(
+                "invalid commit timestamp for {sha}: {timestamp_raw:?}"
+            ))
+        })?;
+        let parents = parents_raw.split_whitespace().map(str::to_string).collect();
+        let refs = parse_ref_decorations_with_remotes(refs_raw, remote_names);
+        entries.push(CommitGraphEntry {
+            sha: sha.to_string(),
+            short_sha: short_sha.to_string(),
+            parents,
+            subject: subject.to_string(),
+            author: author.to_string(),
+            author_email: author_email.to_string(),
+            timestamp,
+            date: date.to_string(),
+            refs,
+        });
+    }
+
+    Ok(entries)
+}
+
+struct CommitDetailMeta {
+    sha: String,
+    short_sha: String,
+    parents: Vec<String>,
+    subject: String,
+    body: String,
+    author: String,
+    author_email: String,
+    timestamp: i64,
+    date: String,
+    refs: Vec<CommitRefBadge>,
+}
+
+fn parse_commit_detail_meta(
+    raw: &[u8],
+    remote_names: &[&str],
+) -> Result<CommitDetailMeta, GitOpsError> {
+    let text = String::from_utf8_lossy(raw);
+    let mut tokens = text.split('\0');
+    let sha = tokens
+        .next()
+        .map(|s| s.trim_start_matches(['\r', '\n']))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| GitOpsError::Parse("empty commit metadata output".to_string()))?;
+
+    let (
+        Some(short_sha),
+        Some(parents_raw),
+        Some(author),
+        Some(author_email),
+        Some(timestamp_raw),
+        Some(date),
+        Some(refs_raw),
+        Some(subject),
+        Some(body),
+    ) = (
+        tokens.next(),
+        tokens.next(),
+        tokens.next(),
+        tokens.next(),
+        tokens.next(),
+        tokens.next(),
+        tokens.next(),
+        tokens.next(),
+        tokens.next(),
+    )
+    else {
+        return Err(GitOpsError::Parse(format!(
+            "incomplete commit metadata record for {sha}"
+        )));
+    };
+
+    let timestamp = timestamp_raw.trim().parse::<i64>().map_err(|_| {
+        GitOpsError::Parse(format!(
+            "invalid commit timestamp for {sha}: {timestamp_raw:?}"
+        ))
+    })?;
+    let parents = parents_raw.split_whitespace().map(str::to_string).collect();
+    let refs = parse_ref_decorations_with_remotes(refs_raw, remote_names);
+
+    Ok(CommitDetailMeta {
+        sha: sha.to_string(),
+        short_sha: short_sha.to_string(),
+        parents,
+        subject: subject.to_string(),
+        body: body.trim_end_matches(['\r', '\n']).to_string(),
+        author: author.to_string(),
+        author_email: author_email.to_string(),
+        timestamp,
+        date: date.to_string(),
+        refs,
+    })
 }
 
 #[cfg(test)]
@@ -1068,6 +1668,213 @@ mod tests {
     }
 
     #[test]
+    fn amend_commit_rejects_unborn_head_and_blank_messages() {
+        let temp = TempDir::new("amend-reject");
+        let repo = temp.path().join("repo");
+        init_repo(&repo, "main");
+        write_file(&repo, "a.txt", b"a\n");
+        git_ok(&repo, &["add", "a.txt"]);
+
+        let err = amend_commit(&repo, None, "cannot amend unborn").expect_err("unborn head");
+        assert!(matches!(err, GitOpsError::CommandFailed(_)), "{err:?}");
+        let message = err.to_string().to_ascii_lowercase();
+        assert!(message.contains("no commits"), "message: {message}");
+        assert!(
+            !exec::has_head(&repo).expect("check head"),
+            "no commit created"
+        );
+
+        let initial = commit_staged(&repo, None, "initial").expect("initial commit");
+        let head_before = initial.commit_hash;
+        for blank in ["", "   ", "\n\t  \n"] {
+            let err = amend_commit(&repo, None, blank).expect_err("blank message rejected");
+            assert!(
+                matches!(err, GitOpsError::EmptyCommitMessage(_)),
+                "unexpected error for {blank:?}: {err:?}"
+            );
+        }
+        assert_eq!(git_ok(&repo, &["rev-parse", "HEAD"]), head_before);
+    }
+
+    #[test]
+    fn amend_commit_rewrites_head_and_reports_branch_metadata() {
+        let temp = TempDir::new("amend-normal");
+        let repo = temp.path().join("repo");
+        init_repo(&repo, "main");
+        let base = 1_700_000_000i64;
+        let initial = commit_file_with_date(
+            &repo,
+            "first.txt",
+            "first\n",
+            "initial commit",
+            "Test User",
+            "test@example.com",
+            base,
+        );
+        let second = commit_file_with_date(
+            &repo,
+            "second.txt",
+            "second\n",
+            "second commit",
+            "Test User",
+            "test@example.com",
+            base + 60,
+        );
+
+        write_file(&repo, "amended.txt", b"amended\n");
+        git_ok(&repo, &["add", "amended.txt"]);
+        let outcome = amend_commit(&repo, None, "  feat: amended second  ").expect("amend commit");
+
+        let new_head = git_ok(&repo, &["rev-parse", "HEAD"]);
+        assert_ne!(new_head, second);
+        assert_eq!(outcome.commit_hash, new_head);
+        assert_eq!(
+            outcome.short_hash,
+            git_ok(&repo, &["rev-parse", "--short", "HEAD"])
+        );
+        assert_eq!(outcome.branch.as_deref(), Some("main"));
+        assert!(outcome.is_protected_branch);
+        assert_eq!(outcome.message, "feat: amended second");
+        assert_eq!(outcome.previous_head_oid, second);
+        assert!(!outcome.was_pushed);
+        assert!(!outcome.previous_head_pushed);
+        assert_eq!(
+            git_ok(&repo, &["log", "-1", "--format=%s"]),
+            "feat: amended second"
+        );
+        assert_eq!(git_ok(&repo, &["rev-parse", "HEAD^"]), initial);
+        assert_eq!(git_ok(&repo, &["show", "HEAD:amended.txt"]), "amended");
+
+        git_ok(&repo, &["checkout", "-b", "feature/amend"]);
+        let feature = amend_commit(&repo, None, "feat: amend on branch").expect("feature amend");
+        assert_eq!(feature.branch.as_deref(), Some("feature/amend"));
+        assert!(!feature.is_protected_branch);
+        assert!(!feature.was_pushed);
+    }
+
+    #[test]
+    fn amend_commit_reports_when_previous_head_was_already_pushed() {
+        let temp = TempDir::new("amend-pushed");
+        let (remote, _seed) = seed_remote(&temp);
+        let work = temp.path().join("work");
+        clone_repo(&remote, &work);
+
+        let old_head = git_ok(&work, &["rev-parse", "HEAD"]);
+        write_file(&work, "amend.txt", b"amend\n");
+        git_ok(&work, &["add", "amend.txt"]);
+        let outcome = amend_commit(&work, None, "amend pushed commit").expect("amend pushed");
+
+        assert!(outcome.was_pushed);
+        assert!(outcome.previous_head_pushed);
+        assert!(outcome.is_protected_branch);
+        assert_eq!(outcome.previous_head_oid, old_head);
+        assert_ne!(outcome.commit_hash, old_head);
+        assert_eq!(
+            git_ok(&remote, &["rev-parse", "refs/heads/main"]),
+            old_head,
+            "amend must stay local"
+        );
+
+        // Rewritten history diverges from upstream; safe push must reject it without forcing.
+        let err = push(&work, None).expect_err("amended pushed commit cannot fast-forward");
+        assert!(matches!(err, GitOpsError::NonFastForward(_)), "{err:?}");
+        assert_eq!(git_ok(&remote, &["rev-parse", "refs/heads/main"]), old_head);
+
+        // A subsequent local commit is not on upstream, so amending it reports false.
+        write_file(&work, "local.txt", b"local\n");
+        git_ok(&work, &["add", "local.txt"]);
+        commit_staged(&work, None, "local commit").expect("local commit");
+        write_file(&work, "local2.txt", b"local2\n");
+        git_ok(&work, &["add", "local2.txt"]);
+        let local_amend = amend_commit(&work, None, "local amended").expect("amend local commit");
+        assert!(!local_amend.was_pushed);
+        assert!(!local_amend.previous_head_pushed);
+    }
+
+    #[test]
+    fn fetch_prunes_remote_refs_and_returns_updated_ahead_behind_status() {
+        let temp = TempDir::new("fetch");
+        let (remote, _seed) = seed_remote(&temp);
+        let work = temp.path().join("work");
+        let other = temp.path().join("other");
+        clone_repo(&remote, &work);
+        clone_repo(&remote, &other);
+
+        git_ok(&other, &["checkout", "-b", "feature/old"]);
+        write_file(&other, "old.txt", b"old\n");
+        git_ok(&other, &["add", "-A"]);
+        git_ok(&other, &["commit", "-m", "old feature"]);
+        git_ok(&other, &["push", "-u", "origin", "feature/old"]);
+
+        let fetched = fetch(&work, None).expect("fetch remote branch");
+        assert!(fetched.updated);
+        assert_eq!(fetched.branch.as_deref(), Some("main"));
+        assert_eq!(fetched.upstream.as_deref(), Some("origin/main"));
+        assert!(fetched.is_protected_branch);
+        assert_eq!(fetched.ahead_behind, crate::gitops::AheadBehind::default());
+        assert!(
+            git_ok(&work, &["branch", "-r"]).contains("origin/feature/old"),
+            "remote branch should be fetched"
+        );
+
+        git_ok(&other, &["push", "origin", "--delete", "feature/old"]);
+        let pruned = fetch(&work, None).expect("fetch prune");
+        assert!(pruned.updated);
+        assert!(
+            !git_ok(&work, &["branch", "-r"]).contains("origin/feature/old"),
+            "deleted remote branch should be pruned"
+        );
+
+        git_ok(&other, &["checkout", "main"]);
+        write_file(&other, "remote.txt", b"remote\n");
+        git_ok(&other, &["add", "-A"]);
+        git_ok(&other, &["commit", "-m", "remote change"]);
+        git_ok(&other, &["push"]);
+
+        let updated = fetch(&work, None).expect("fetch remote commit");
+        assert!(updated.updated);
+        assert_eq!(
+            updated.ahead_behind,
+            crate::gitops::AheadBehind {
+                ahead: 0,
+                behind: 1
+            }
+        );
+
+        let up_to_date = fetch(&work, None).expect("no-op fetch");
+        assert!(!up_to_date.updated);
+        assert_eq!(
+            up_to_date.ahead_behind,
+            crate::gitops::AheadBehind {
+                ahead: 0,
+                behind: 1
+            }
+        );
+    }
+
+    #[test]
+    fn fetch_handles_repository_without_remotes_gracefully() {
+        let temp = TempDir::new("fetch-no-remotes");
+        let repo = temp.path().join("repo");
+        init_repo(&repo, "main");
+        write_file(&repo, "a.txt", b"a\n");
+        git_ok(&repo, &["add", "a.txt"]);
+        commit_staged(&repo, None, "initial").expect("initial commit");
+
+        let outcome = fetch(&repo, None).expect("fetch without remotes");
+        assert!(!outcome.updated);
+        assert_eq!(outcome.branch.as_deref(), Some("main"));
+        assert_eq!(outcome.upstream, None);
+        assert!(outcome.is_protected_branch);
+        assert_eq!(outcome.ahead_behind, crate::gitops::AheadBehind::default());
+
+        let plain = temp.path().join("plain");
+        fs::create_dir_all(&plain).expect("create plain dir");
+        let err = fetch(&plain, None).expect_err("non-git rejected");
+        assert!(matches!(err, GitOpsError::NotGitRepo(_)), "{err:?}");
+    }
+
+    #[test]
     fn commit_diff_range_isolates_single_commit_including_root() {
         let temp = TempDir::new("range");
         let repo = temp.path().join("repo");
@@ -1142,6 +1949,308 @@ mod tests {
             "",
         ] {
             let err = commit_diff_range(&repo, None, bad).expect_err("invalid ref rejected");
+            assert!(
+                matches!(err, GitOpsError::InvalidRef(_)),
+                "bad ref {bad:?} produced {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_commit_graph_handles_empty_repo_and_non_git() {
+        let temp = TempDir::new("graph-empty");
+        let unborn = temp.path().join("unborn");
+        init_repo(&unborn, "main");
+        let rows = list_commit_graph(&unborn, None, &CommitGraphQuery::default())
+            .expect("unborn repo returns empty graph");
+        assert!(rows.is_empty());
+
+        let plain = temp.path().join("plain");
+        fs::create_dir_all(&plain).expect("create plain dir");
+        let err = list_commit_graph(&plain, None, &CommitGraphQuery::default())
+            .expect_err("non-git rejected");
+        assert!(matches!(err, GitOpsError::NotGitRepo(_)), "{err:?}");
+    }
+
+    #[test]
+    fn list_commit_graph_parses_parents_badges_pagination_and_filters() {
+        let temp = TempDir::new("graph-full");
+        let repo = temp.path().join("repo");
+        init_repo(&repo, "main");
+        let base = 1_700_000_000i64;
+
+        let root = commit_file_with_date(
+            &repo,
+            "root.txt",
+            "root\n",
+            "chore: initial root",
+            "Alice",
+            "alice@example.com",
+            base,
+        );
+        git_ok(&repo, &["tag", "v0.1.0"]);
+
+        git_ok(&repo, &["checkout", "-b", "feature/graph"]);
+        let feat = commit_file_with_date(
+            &repo,
+            "feat.txt",
+            "feat\n",
+            "feat: add graph layout",
+            "Bob",
+            "bob@example.com",
+            base + 60,
+        );
+
+        git_ok(&repo, &["checkout", "main"]);
+        let main_c2 = commit_file_with_date(
+            &repo,
+            "main.txt",
+            "main\n",
+            "fix: stabilize main",
+            "Carol",
+            "carol@example.com",
+            base + 120,
+        );
+
+        let merge_date = format!("{} +0000", base + 180);
+        git_ok_env(
+            &repo,
+            &[
+                "merge",
+                "--no-ff",
+                "-m",
+                "merge: feature/graph into main",
+                "feature/graph",
+            ],
+            &[
+                ("GIT_AUTHOR_DATE", merge_date.as_str()),
+                ("GIT_COMMITTER_DATE", merge_date.as_str()),
+            ],
+        );
+        let merge_sha = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        let rows = list_commit_graph(&repo, None, &CommitGraphQuery::default())
+            .expect("list full commit graph");
+        assert_eq!(rows.len(), 4);
+
+        let merge_row = &rows[0];
+        assert_eq!(merge_row.entry.sha, merge_sha);
+        assert_eq!(merge_row.entry.parents, vec![main_c2.clone(), feat.clone()]);
+        assert_eq!(merge_row.entry.subject, "merge: feature/graph into main");
+        assert!(merge_row.entry.refs.iter().any(|r| {
+            r.kind == crate::gitops::CommitRefKind::LocalBranch && r.label == "main" && r.is_current
+        }));
+        assert!(merge_row.edges.iter().any(|e| e.is_merge));
+
+        let feat_row = rows
+            .iter()
+            .find(|r| r.entry.sha == feat)
+            .expect("feature commit present");
+        assert_eq!(feat_row.entry.parents, vec![root.clone()]);
+        assert!(feat_row.entry.refs.iter().any(|r| {
+            r.kind == crate::gitops::CommitRefKind::LocalBranch && r.label == "feature/graph"
+        }));
+
+        let root_row = rows
+            .iter()
+            .find(|r| r.entry.sha == root)
+            .expect("root commit present");
+        assert!(root_row.entry.parents.is_empty());
+        assert!(
+            root_row
+                .entry
+                .refs
+                .iter()
+                .any(|r| { r.kind == crate::gitops::CommitRefKind::Tag && r.label == "v0.1.0" })
+        );
+
+        // Pagination (limit / skip)
+        let page1 = list_commit_graph(
+            &repo,
+            None,
+            &CommitGraphQuery {
+                limit: Some(2),
+                skip: 0,
+                ..CommitGraphQuery::default()
+            },
+        )
+        .expect("page 1");
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0].entry.sha, merge_sha);
+
+        let page2 = list_commit_graph(
+            &repo,
+            None,
+            &CommitGraphQuery {
+                limit: Some(2),
+                skip: 2,
+                ..CommitGraphQuery::default()
+            },
+        )
+        .expect("page 2");
+        assert_eq!(page2.len(), 2);
+        assert_ne!(page2[0].entry.sha, page1[0].entry.sha);
+        assert_ne!(page2[0].entry.sha, page1[1].entry.sha);
+
+        // Ref filter
+        let branch_only = list_commit_graph(
+            &repo,
+            None,
+            &CommitGraphQuery {
+                ref_filter: Some("feature/graph".to_string()),
+                ..CommitGraphQuery::default()
+            },
+        )
+        .expect("ref filter");
+        let branch_shas: Vec<&str> = branch_only.iter().map(|r| r.entry.sha.as_str()).collect();
+        assert_eq!(branch_shas, vec![feat.as_str(), root.as_str()]);
+
+        // Search filter (case-insensitive substring across subject/author)
+        let by_subject = list_commit_graph(
+            &repo,
+            None,
+            &CommitGraphQuery {
+                search: Some("GRAPH LAYOUT".to_string()),
+                ..CommitGraphQuery::default()
+            },
+        )
+        .expect("search subject");
+        assert_eq!(by_subject.len(), 1);
+        assert_eq!(by_subject[0].entry.sha, feat);
+
+        let by_author = list_commit_graph(
+            &repo,
+            None,
+            &CommitGraphQuery {
+                search: Some("carol".to_string()),
+                ..CommitGraphQuery::default()
+            },
+        )
+        .expect("search author");
+        assert_eq!(by_author.len(), 1);
+        assert_eq!(by_author[0].entry.sha, main_c2);
+    }
+
+    #[test]
+    fn list_commit_graph_classifies_custom_remote_branches() {
+        let temp = TempDir::new("graph-remote");
+        let (remote, _seed) = seed_remote(&temp);
+        let work = temp.path().join("work");
+        clone_repo(&remote, &work);
+
+        let rows = list_commit_graph(&work, None, &CommitGraphQuery::default())
+            .expect("list graph with remote");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].entry.refs.iter().any(|r| {
+            r.kind == crate::gitops::CommitRefKind::LocalBranch && r.label == "main" && r.is_current
+        }));
+        assert!(rows[0].entry.refs.iter().any(|r| {
+            r.kind == crate::gitops::CommitRefKind::RemoteBranch && r.label == "origin/main"
+        }));
+
+        // Rename origin to a custom remote name and verify classification still marks it remote.
+        git_ok(&work, &["remote", "rename", "origin", "corp"]);
+        let rows_custom = list_commit_graph(&work, None, &CommitGraphQuery::default())
+            .expect("list graph with custom remote");
+        assert!(rows_custom[0].entry.refs.iter().any(|r| {
+            r.kind == crate::gitops::CommitRefKind::RemoteBranch && r.label == "corp/main"
+        }));
+    }
+
+    #[test]
+    fn read_commit_diff_handles_root_normal_and_merge_commits() {
+        let temp = TempDir::new("commit-diff");
+        let repo = temp.path().join("repo");
+        init_repo(&repo, "main");
+        let base = 1_700_000_000i64;
+
+        let root = commit_file_with_date(
+            &repo,
+            "root.txt",
+            "alpha\nbeta\n",
+            "initial root",
+            "Alice",
+            "alice@example.com",
+            base,
+        );
+        let second = commit_file_with_date(
+            &repo,
+            "root.txt",
+            "alpha\ngamma\n",
+            "update root file",
+            "Bob",
+            "bob@example.com",
+            base + 60,
+        );
+
+        git_ok(&repo, &["checkout", "-b", "topic"]);
+        let topic = commit_file_with_date(
+            &repo,
+            "topic.txt",
+            "topic line\n",
+            "add topic file",
+            "Carol",
+            "carol@example.com",
+            base + 120,
+        );
+
+        git_ok(&repo, &["checkout", "main"]);
+        let main_next = commit_file_with_date(
+            &repo,
+            "main.txt",
+            "main line\n",
+            "add main file",
+            "Dave",
+            "dave@example.com",
+            base + 180,
+        );
+
+        git_ok(
+            &repo,
+            &["merge", "--no-ff", "-m", "merge topic into main", "topic"],
+        );
+        let merge = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // Root commit diffs against GIT_EMPTY_TREE_HASH.
+        let root_diff = read_commit_diff(&repo, None, &root).expect("root commit diff");
+        assert!(root_diff.is_root);
+        assert!(!root_diff.is_merge);
+        assert!(root_diff.parents.is_empty());
+        assert_eq!(root_diff.base_ref, GIT_EMPTY_TREE_HASH);
+        assert_eq!(root_diff.total_files, 1);
+        assert_eq!(root_diff.total_additions, 2);
+        assert_eq!(root_diff.total_deletions, 0);
+        assert_eq!(root_diff.files[0].path, "root.txt");
+        assert_eq!(root_diff.files[0].status, DiffFileStatus::Added);
+        assert!(root_diff.diff.contains("+alpha"));
+
+        // Normal commit diffs against its single parent.
+        let normal_diff = read_commit_diff(&repo, None, &second).expect("normal commit diff");
+        assert!(!normal_diff.is_root);
+        assert!(!normal_diff.is_merge);
+        assert_eq!(normal_diff.parents, vec![root]);
+        assert_eq!(normal_diff.base_ref, normal_diff.parents[0]);
+        assert_eq!(normal_diff.total_files, 1);
+        assert_eq!(normal_diff.total_additions, 1);
+        assert_eq!(normal_diff.total_deletions, 1);
+        assert_eq!(normal_diff.files[0].status, DiffFileStatus::Modified);
+        assert!(normal_diff.diff.contains("-beta"));
+        assert!(normal_diff.diff.contains("+gamma"));
+
+        // Merge commit diffs against its first parent (main_next), showing topic.txt added.
+        let merge_diff = read_commit_diff(&repo, None, &merge).expect("merge commit diff");
+        assert!(!merge_diff.is_root);
+        assert!(merge_diff.is_merge);
+        assert_eq!(merge_diff.parents, vec![main_next.clone(), topic]);
+        assert_eq!(merge_diff.base_ref, main_next);
+        assert_eq!(merge_diff.total_files, 1);
+        assert_eq!(merge_diff.files[0].path, "topic.txt");
+        assert_eq!(merge_diff.files[0].status, DiffFileStatus::Added);
+        assert!(merge_diff.diff.contains("+topic line"));
+
+        // Invalid ref rejected.
+        for bad in ["unknown-sha", "--upload-pack=evil", ""] {
+            let err = read_commit_diff(&repo, None, bad).expect_err("invalid ref rejected");
             assert!(
                 matches!(err, GitOpsError::InvalidRef(_)),
                 "bad ref {bad:?} produced {err:?}"

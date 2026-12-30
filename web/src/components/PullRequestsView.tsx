@@ -43,6 +43,8 @@ interface PullRequestsViewProps {
   onBackToList: () => void;
   onOpenGitSettings: () => void;
   onStateChanged: () => Promise<void>;
+  /** Hides the standalone back-to-sessions header when hosted inside GitView. */
+  embedded?: boolean;
 }
 
 const VISIBILITY_REFRESH_COOLDOWN_MS = 8000;
@@ -58,6 +60,7 @@ export function PullRequestsView({
   onBackToList,
   onOpenGitSettings,
   onStateChanged,
+  embedded = false,
 }: PullRequestsViewProps) {
   const [stateTab, setStateTab] = useState<PrStateTab>("open");
   const [repoFilter, setRepoFilter] = useState<string>("");
@@ -881,9 +884,11 @@ export function PullRequestsView({
       ) : (
         <div className="pr-list-shell">
           <header className="top-bar">
-            <button type="button" className="ghost-btn" onClick={onBackToInbox}>
-              ← Sessions
-            </button>
+            {!embedded && (
+              <button type="button" className="ghost-btn" onClick={onBackToInbox}>
+                ← Sessions
+              </button>
+            )}
             <div className="top-bar-title">GitHub &amp; GitLab PR / MR</div>
             <div className="top-bar-actions">
               <button

@@ -657,6 +657,8 @@ export type DiffFileStatus =
   | "renamed"
   | "untracked";
 
+export type DiffFileGroup = "unstaged" | "staged" | "untracked";
+
 export type DiffLineType = "context" | "add" | "del";
 
 export interface DiffLine {
@@ -675,6 +677,8 @@ export interface DiffFileSummary {
   path: string;
   oldPath: string;
   status: DiffFileStatus;
+  /** Working-tree section group; omitted by older endpoints defaults to unstaged. */
+  group?: DiffFileGroup;
   additions: number;
   deletions: number;
   isBinary: boolean;
@@ -1109,6 +1113,227 @@ export interface PRCherryPickResult {
   mergeRequestNumber?: number;
   mergeRequestWebUrl?: string;
   message?: string;
+}
+
+// --- Project Git panel (core gitops) ---
+
+export interface GitAheadBehind {
+  ahead: number;
+  behind: number;
+}
+
+export interface GitRepoStatus {
+  repoRoot: string;
+  branch: string | null;
+  detachedHead: boolean;
+  headOid: string;
+  upstream: string | null;
+  aheadBehind: GitAheadBehind;
+  isDirty: boolean;
+  stagedCount: number;
+  unstagedCount: number;
+  untrackedCount: number;
+  conflictedCount: number;
+  isProtectedBranch: boolean;
+}
+
+export type CommitRefKind =
+  | "head"
+  | "localBranch"
+  | "remoteBranch"
+  | "tag"
+  | "stash"
+  | "other";
+
+export interface CommitRefBadge {
+  kind: CommitRefKind;
+  label: string;
+  isCurrent: boolean;
+}
+
+export interface CommitGraphEntry {
+  sha: string;
+  shortSha: string;
+  parents: string[];
+  subject: string;
+  author: string;
+  authorEmail: string;
+  timestamp: number;
+  date: string;
+  refs: CommitRefBadge[];
+}
+
+export interface GraphEdge {
+  fromLane: number;
+  toLane: number;
+  colorIndex: number;
+  isMerge: boolean;
+  isPassThrough: boolean;
+}
+
+export interface CommitGraphRow {
+  entry: CommitGraphEntry;
+  lane: number;
+  colorIndex: number;
+  activeLanes: number;
+  edges: GraphEdge[];
+}
+
+export interface CommitDiff {
+  sha: string;
+  shortSha: string;
+  parents: string[];
+  baseRef: string;
+  isMerge: boolean;
+  isRoot: boolean;
+  subject: string;
+  body: string;
+  author: string;
+  authorEmail: string;
+  timestamp: number;
+  date: string;
+  refs: CommitRefBadge[];
+  totalFiles: number;
+  totalAdditions: number;
+  totalDeletions: number;
+  truncated: boolean;
+  files: DiffFileSummary[];
+  diff: string;
+}
+
+/** Alias matching the Rust `CommitDiffDetail` response type. */
+export type CommitDiffDetail = CommitDiff;
+
+export interface BranchInfo {
+  name: string;
+  isCurrent: boolean;
+  isRemote: boolean;
+  upstream: string | null;
+  aheadBehind: GitAheadBehind;
+  lastCommitOid: string;
+  lastCommitSubject: string;
+  isProtected: boolean;
+}
+
+export interface DirtyWorkingTree {
+  currentBranch: string | null;
+  targetBranch: string;
+  stagedCount: number;
+  unstagedCount: number;
+  untrackedCount: number;
+  conflictedCount: number;
+}
+
+export interface SwitchGitBranchSwitched {
+  status: "switched";
+  branch: string;
+  previousBranch: string | null;
+}
+
+export interface SwitchGitBranchDirty {
+  status: "dirtyTree";
+  error: string;
+  code: "dirty_working_tree";
+  dirty: DirtyWorkingTree;
+}
+
+export type SwitchGitBranchResult =
+  | SwitchGitBranchSwitched
+  | SwitchGitBranchDirty;
+
+export interface StashEntry {
+  index: number;
+  reference: string;
+  branch: string | null;
+  message: string;
+  oid: string;
+  timestamp: number;
+  date: string;
+}
+
+export interface CommitOutcome {
+  commitHash: string;
+  shortHash: string;
+  branch: string | null;
+  isProtectedBranch: boolean;
+  message: string;
+}
+
+export interface AmendOutcome extends CommitOutcome {
+  previousHeadOid: string;
+  previousHeadPushed: boolean;
+  wasPushed: boolean;
+}
+
+export interface FetchOutcome {
+  branch: string | null;
+  upstream: string | null;
+  aheadBehind: GitAheadBehind;
+  updated: boolean;
+  isProtectedBranch: boolean;
+}
+
+export interface PullOutcome {
+  branch: string;
+  upstream: string;
+  headOid: string;
+  updated: boolean;
+  isProtectedBranch: boolean;
+}
+
+export interface PushOutcome {
+  branch: string;
+  remote: string;
+  upstreamRef: string;
+  headOid: string;
+  isProtectedBranch: boolean;
+}
+
+export interface CommitAndPushOutcome {
+  commit: CommitOutcome;
+  push: PushOutcome;
+}
+
+export interface GitStageRequest {
+  path?: string;
+  all?: boolean;
+}
+
+export interface GitCreateBranchInput {
+  name: string;
+  startPoint?: string;
+}
+
+export interface GitRenameBranchInput {
+  oldName: string;
+  newName: string;
+}
+
+export interface GitDeleteBranchInput {
+  name: string;
+  force?: boolean;
+}
+
+export interface GitDeleteBranchResult {
+  ok: boolean;
+  deleted: string;
+}
+
+export interface GitPushStashInput {
+  message?: string;
+  includeUntracked?: boolean;
+}
+
+export interface GitPushStashResult {
+  saved: boolean;
+  stash: StashEntry | null;
+}
+
+export interface GitGraphQuery {
+  limit?: number;
+  skip?: number;
+  ref?: string;
+  search?: string;
 }
 
 export type WorkflowStepKind =

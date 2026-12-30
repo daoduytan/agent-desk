@@ -518,6 +518,9 @@ impl AgentDeskView {
             });
         }
 
+        self.state
+            .git_panel
+            .set_active_tab(crate::git_panel_state::GitSubTab::PullRequests);
         self.open_pull_requests_view(false, cx);
     }
 
@@ -2058,11 +2061,10 @@ impl AgentDeskView {
         .detach();
     }
 
-    /// Renders the 3-column PR / MR workspace matching the Conversation shell
-    /// (no top sub-header bar; resizable Columns 1 & 2 with Conversation headers).
-    pub(crate) fn render_pull_requests_view(
+    /// Renders the PR / MR content pane (empty setup prompt or 2-column list + detail view)
+    /// without Column 1 sidebar, for embedding inside the unified Git tab shell.
+    pub(crate) fn render_pull_requests_content(
         &self,
-        sidebar_w: f32,
         inbox_w: f32,
         surfaces: &ContentSurfaces,
         cx: &mut Context<Self>,
@@ -2073,7 +2075,8 @@ impl AgentDeskView {
         let root = div()
             .flex_1()
             .min_w(px(0.0))
-            .h_full()
+            .min_h(px(0.0))
+            .w_full()
             .bg(surfaces.col3_bg)
             .flex()
             .flex_col();
@@ -2154,30 +2157,12 @@ impl AgentDeskView {
             );
         }
 
-        // 3-column layout matching Conversation:
-        // Column 1 (Repos sidebar) · resize gutter · Column 2 (PR/MR list) · resize gutter · Column 3 (Detail).
-        let mut columns = div().flex_1().min_h(px(0.0)).w_full().flex().flex_row();
-
-        if !gf.sidebar_collapsed {
-            columns = columns
-                .child(self.render_gitforge_sidebar_pane(sidebar_w, cx))
-                .child(
-                    ui_kit::column_resize_handle(
-                        "column-resize-sidebar",
-                        self.column_drag
-                            .is_some_and(|drag| drag.column == ResizeColumn::Sidebar),
-                        p,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                            this.on_column_resize_down(ResizeColumn::Sidebar, event, cx);
-                        }),
-                    ),
-                );
-        }
-
-        columns = columns
+        let columns = div()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .flex()
+            .flex_row()
             .child(self.render_gitforge_list_pane(inbox_w, surfaces, cx))
             .child(
                 ui_kit::column_resize_handle(
@@ -2198,7 +2183,54 @@ impl AgentDeskView {
         root.child(columns)
     }
 
-    fn render_gitforge_sidebar_pane(&self, sidebar_w: f32, cx: &mut Context<Self>) -> Div {
+    /// Renders the 3-column PR / MR workspace matching the Conversation shell
+    /// (no top sub-header bar; resizable Columns 1 & 2 with Conversation headers).
+    #[allow(dead_code)]
+    pub(crate) fn render_pull_requests_view(
+        &self,
+        sidebar_w: f32,
+        inbox_w: f32,
+        surfaces: &ContentSurfaces,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let gf = &self.state.gitforge;
+
+        let mut root = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .bg(surfaces.col3_bg)
+            .flex()
+            .flex_row();
+
+        if !gf.sidebar_collapsed && !gf.accounts.is_empty() && !gf.watched_repos.is_empty() {
+            root = root
+                .child(self.render_gitforge_sidebar_pane(sidebar_w, cx))
+                .child(
+                    ui_kit::column_resize_handle(
+                        "column-resize-sidebar",
+                        self.column_drag
+                            .is_some_and(|drag| drag.column == ResizeColumn::Sidebar),
+                        p,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                            this.on_column_resize_down(ResizeColumn::Sidebar, event, cx);
+                        }),
+                    ),
+                );
+        }
+
+        root.child(self.render_pull_requests_content(inbox_w, surfaces, cx))
+    }
+
+    pub(crate) fn render_gitforge_sidebar_pane(
+        &self,
+        sidebar_w: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let gf = &self.state.gitforge;
         let all_selected = gf.repo_filter_id.is_none();

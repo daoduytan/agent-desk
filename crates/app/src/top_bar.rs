@@ -150,7 +150,7 @@ pub fn build_top_bar_nav_tabs(input: TopBarNavInput) -> [TopBarTabItem; 5] {
         },
         TopBarTabItem {
             id: TopBarTabId::PullRequests,
-            label: "PR / MR",
+            label: "Git",
             icon: IconName::GitPullRequest,
             active: pr_active,
             dot: ToolDotKind::None,
@@ -928,13 +928,7 @@ mod tests {
         );
         assert_eq!(
             tabs.iter().map(|t| t.label).collect::<Vec<_>>(),
-            vec![
-                "Conversation",
-                "Features",
-                "Workflows",
-                "PR / MR",
-                "Extensions"
-            ]
+            vec!["Conversation", "Features", "Workflows", "Git", "Extensions"]
         );
         assert_eq!(
             tabs.iter().map(|t| t.icon).collect::<Vec<_>>(),

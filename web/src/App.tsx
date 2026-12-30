@@ -31,7 +31,7 @@ import { PinGate } from "./components/PinGate";
 import { ProjectsSheet } from "./components/ProjectsSheet";
 import { ExtensionsView } from "./components/ExtensionsView";
 import { FeaturesView } from "./components/FeaturesView";
-import { PullRequestsView } from "./components/PullRequestsView";
+import { GitView } from "./components/GitView";
 import { SessionDetail } from "./components/SessionDetail";
 import { SessionInbox } from "./components/SessionInbox";
 import { SettingsSheet } from "./components/SettingsSheet";
@@ -89,10 +89,15 @@ import {
 } from "./lib/features";
 import {
   hashForPrDetail,
-  hashForPrList,
   parsePrRouteFromHash,
   type ParsedPrRoute,
 } from "./lib/gitforge";
+import {
+  hashForGit,
+  parseGitRouteFromHash,
+  type GitPanelTab,
+  type ParsedGitRoute,
+} from "./lib/gitPanel";
 import {
   hashForWorkflows,
   parseWorkflowRouteFromHash,
@@ -343,6 +348,9 @@ export function App() {
   );
   const [prRoute, setPrRoute] = useState<ParsedPrRoute>(() =>
     parsePrRouteFromHash(window.location.hash)
+  );
+  const [gitRoute, setGitRoute] = useState<ParsedGitRoute>(() =>
+    parseGitRouteFromHash(window.location.hash)
   );
   const [extRoute, setExtRoute] = useState<ParsedExtensionsRoute>(() =>
     parseExtensionsRouteFromHash(window.location.hash)
@@ -781,6 +789,7 @@ export function App() {
       setRoute(parseRouteFromHash(window.location.hash));
       setWorkflowRoute(parseWorkflowRouteFromHash(window.location.hash));
       setPrRoute(parsePrRouteFromHash(window.location.hash));
+      setGitRoute(parseGitRouteFromHash(window.location.hash));
       setExtRoute(parseExtensionsRouteFromHash(window.location.hash));
       setFeatureRoute(parseFeatureRouteFromHash(window.location.hash));
     };
@@ -796,6 +805,7 @@ export function App() {
           setRoute(parseRouteFromHash(parsed.hash));
           setWorkflowRoute(parseWorkflowRouteFromHash(parsed.hash));
           setPrRoute(parsePrRouteFromHash(parsed.hash));
+          setGitRoute(parseGitRouteFromHash(parsed.hash));
           setExtRoute(parseExtensionsRouteFromHash(parsed.hash));
           setFeatureRoute(parseFeatureRouteFromHash(parsed.hash));
         }
@@ -893,6 +903,7 @@ export function App() {
             setRoute({ sessionId, subagentId: null });
             setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
             setPrRoute({ open: false, repoId: null, number: null });
+            setGitRoute({ open: false, tab: "changes" });
             setExtRoute({ open: false, tab: "subagents" });
             setFeatureRoute({ isFeatures: false, featureId: null });
           }
@@ -1535,6 +1546,7 @@ export function App() {
       setRoute({ sessionId, subagentId: null });
       setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
       setPrRoute({ open: false, repoId: null, number: null });
+      setGitRoute({ open: false, tab: "changes" });
       setExtRoute({ open: false, tab: "subagents" });
       setFeatureRoute({ isFeatures: false, featureId: null });
     },
@@ -1552,6 +1564,7 @@ export function App() {
       setRoute({ sessionId: parentSessionId, subagentId });
       setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
       setPrRoute({ open: false, repoId: null, number: null });
+      setGitRoute({ open: false, tab: "changes" });
       setExtRoute({ open: false, tab: "subagents" });
       setFeatureRoute({ isFeatures: false, featureId: null });
     },
@@ -1835,6 +1848,7 @@ export function App() {
       setRoute(nextRoute);
       setWorkflowRoute(parseWorkflowRouteFromHash(hash));
       setPrRoute(parsePrRouteFromHash(hash));
+      setGitRoute(parseGitRouteFromHash(hash));
       setExtRoute(parseExtensionsRouteFromHash(hash));
       setFeatureRoute(parseFeatureRouteFromHash(hash));
       if (nextRoute.sessionId) {
@@ -1853,6 +1867,7 @@ export function App() {
     setRoute({ sessionId: null, subagentId: null });
     setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
     setPrRoute({ open: false, repoId: null, number: null });
+    setGitRoute({ open: false, tab: "changes" });
     setExtRoute({ open: false, tab: "subagents" });
     setFeatureRoute({ isFeatures: false, featureId: null });
   }, []);
@@ -1867,6 +1882,7 @@ export function App() {
       navigateToHash(nextHash);
       setRoute({ sessionId: null, subagentId: null });
       setPrRoute({ open: false, repoId: null, number: null });
+      setGitRoute({ open: false, tab: "changes" });
       setExtRoute({ open: false, tab: "subagents" });
       setFeatureRoute({ isFeatures: false, featureId: null });
       setWorkflowRoute(parseWorkflowRouteFromHash(nextHash));
@@ -1885,6 +1901,7 @@ export function App() {
     setRoute({ sessionId: null, subagentId: null });
     setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
     setPrRoute({ open: false, repoId: null, number: null });
+    setGitRoute({ open: false, tab: "changes" });
     setExtRoute({ open: false, tab: "subagents" });
     setFeatureRoute({ isFeatures: true, featureId: cleanId });
   }, []);
@@ -1894,6 +1911,48 @@ export function App() {
     setRoute({ sessionId: parentSessionId, subagentId: null });
     setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
     setPrRoute({ open: false, repoId: null, number: null });
+    setGitRoute({ open: false, tab: "changes" });
+    setExtRoute({ open: false, tab: "subagents" });
+    setFeatureRoute({ isFeatures: false, featureId: null });
+  }, []);
+
+  const handleSelectGitTab = useCallback((tab: GitPanelTab) => {
+    if (awaitingCreateKindRef.current === "branch") {
+      awaitingCreateKindRef.current = null;
+      setPendingCreateError(null);
+    }
+    const nextHash = hashForGit(tab);
+    navigateToHash(nextHash);
+    setRoute({ sessionId: null, subagentId: null });
+    setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
+    setPrRoute({ open: false, repoId: null, number: null });
+    setGitRoute({ open: true, tab });
+    setExtRoute({ open: false, tab: "subagents" });
+    setFeatureRoute({ isFeatures: false, featureId: null });
+  }, []);
+
+  const handleSelectGitPr = useCallback((repoId: string, number: number) => {
+    if (awaitingCreateKindRef.current === "branch") {
+      awaitingCreateKindRef.current = null;
+      setPendingCreateError(null);
+    }
+    const nextHash = hashForPrDetail(repoId, number);
+    navigateToHash(nextHash);
+    setRoute({ sessionId: null, subagentId: null });
+    setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
+    setPrRoute({ open: true, repoId, number });
+    setGitRoute({ open: true, tab: "prs" });
+    setExtRoute({ open: false, tab: "subagents" });
+    setFeatureRoute({ isFeatures: false, featureId: null });
+  }, []);
+
+  const handleGitPrBackToList = useCallback(() => {
+    const nextHash = hashForGit("prs");
+    navigateToHash(nextHash);
+    setRoute({ sessionId: null, subagentId: null });
+    setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
+    setPrRoute({ open: false, repoId: null, number: null });
+    setGitRoute({ open: true, tab: "prs" });
     setExtRoute({ open: false, tab: "subagents" });
     setFeatureRoute({ isFeatures: false, featureId: null });
   }, []);
@@ -2005,6 +2064,7 @@ export function App() {
       setRoute({ sessionId: null, subagentId: null });
       setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
       setPrRoute({ open: false, repoId: null, number: null });
+      setGitRoute({ open: false, tab: "changes" });
       setExtRoute({ open: false, tab: "subagents" });
       setFeatureRoute({ isFeatures: false, featureId: null });
       await loadState();
@@ -2162,6 +2222,7 @@ export function App() {
     setRoute({ sessionId: null, subagentId: null });
     setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
     setPrRoute({ open: false, repoId: null, number: null });
+    setGitRoute({ open: false, tab: "changes" });
     setExtRoute({ open: false, tab: "subagents" });
     setFeatureRoute({ isFeatures: false, featureId: null });
     navigateToHash("#/");
@@ -2358,24 +2419,19 @@ export function App() {
           onBackToInbox={handleBackToInbox}
           onStateChanged={handleMetadataUpdated}
         />
-      ) : prRoute.open ? (
-        <PullRequestsView
+      ) : gitRoute.open || prRoute.open ? (
+        <GitView
+          projects={projects}
+          tab={gitRoute.open ? gitRoute.tab : "prs"}
+          selectedPrRepoId={prRoute.open ? prRoute.repoId : null}
+          selectedPrNumber={prRoute.open ? prRoute.number : null}
           accounts={gitAccounts}
           watchedRepos={watchedRepos}
-          selectedRepoId={prRoute.repoId}
-          selectedNumber={prRoute.number}
-          refreshSignal={prRefreshSignal}
+          prRefreshSignal={prRefreshSignal}
+          onChangeTab={handleSelectGitTab}
+          onSelectPr={handleSelectGitPr}
+          onBackToList={handleGitPrBackToList}
           onBackToInbox={handleBackToInbox}
-          onSelectPr={(repoId, number) => {
-            const hash = hashForPrDetail(repoId, number);
-            navigateToHash(hash);
-            setPrRoute({ open: true, repoId, number });
-          }}
-          onBackToList={() => {
-            const hash = hashForPrList();
-            navigateToHash(hash);
-            setPrRoute({ open: true, repoId: null, number: null });
-          }}
           onOpenGitSettings={() => setSettingsOpen(true)}
           onStateChanged={handleMetadataUpdated}
         />
@@ -2471,19 +2527,22 @@ export function App() {
           activeFeatureCount={activeFeatureCount}
           waitingFeatureConfirmCount={waitingFeatureConfirmCount}
           onOpenProjects={() => setProjectsSheetOpen(true)}
-          onOpenPullRequests={() => {
-            const hash = hashForPrList();
+          onOpenGit={() => {
+            const hash = hashForGit("changes");
             navigateToHash(hash);
+            setRoute({ sessionId: null, subagentId: null });
             setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
             setExtRoute({ open: false, tab: "subagents" });
             setFeatureRoute({ isFeatures: false, featureId: null });
-            setPrRoute({ open: true, repoId: null, number: null });
+            setPrRoute({ open: false, repoId: null, number: null });
+            setGitRoute({ open: true, tab: "changes" });
           }}
           onOpenExtensions={() => {
             const hash = hashForExtensions("subagents");
             navigateToHash(hash);
             setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
             setPrRoute({ open: false, repoId: null, number: null });
+            setGitRoute({ open: false, tab: "changes" });
             setFeatureRoute({ isFeatures: false, featureId: null });
             setExtRoute({ open: true, tab: "subagents" });
           }}

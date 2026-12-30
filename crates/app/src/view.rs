@@ -2124,6 +2124,7 @@ pub struct AgentDeskView {
     pub(crate) git_commit_msg_input: Entity<ComposerView>,
     pub(crate) git_branch_input: Entity<ComposerView>,
     pub(crate) git_stash_msg_input: Entity<ComposerView>,
+    pub(crate) git_graph_search_input: Entity<ComposerView>,
     pub(crate) gf_account_label_input: Entity<ComposerView>,
     pub(crate) gf_account_base_url_input: Entity<ComposerView>,
     pub(crate) gf_account_token_input: Entity<ComposerView>,
@@ -3175,6 +3176,24 @@ impl AgentDeskView {
                 input
             })
         };
+        let git_graph_search_input = {
+            let submit_weak = cx.entity().downgrade();
+            cx.new(|cx| {
+                let mut input = ComposerView::new(
+                    "Search SHA, message, author...",
+                    move |_text, _window, cx| {
+                        let _ = submit_weak.update(cx, |this, cx| {
+                            this.load_git_graph(false, cx);
+                        });
+                    },
+                    cx,
+                );
+                input.set_single_line(true);
+                input.set_allow_empty_submit(true);
+                input.set_clear_on_submit(false);
+                input
+            })
+        };
         let gf_account_base_url_input = make_wf_modal_input(
             "Base URL (để trống cho github.com / gitlab.com hoặc domain tự host)...",
             true,
@@ -3427,10 +3446,17 @@ impl AgentDeskView {
                 }
             }),
             cx.observe(&git_commit_msg_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                if this.state.chat_view_mode == ChatViewMode::PullRequests {
+                    if this.state.git_panel.commit_form.message != text {
+                        this.state.git_panel.commit_form.set_message(text);
+                        cx.notify();
+                    }
+                    return;
+                }
                 let Some(sid) = this.state.selected_session_id.clone() else {
                     return;
                 };
-                let text = input.read(cx).content().to_string();
                 let diff = this.state.diff_by_session.entry(sid).or_default();
                 if diff.workbench.commit_bar.draft_message != text {
                     diff.workbench.commit_bar.set_draft_message(text);
@@ -3438,10 +3464,27 @@ impl AgentDeskView {
                 }
             }),
             cx.observe(&git_branch_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                if this.state.chat_view_mode == ChatViewMode::PullRequests {
+                    let mut changed = false;
+                    if let Some(dialog) = this.state.git_panel.branches.rename_dialog.as_mut() {
+                        if dialog.new_name != text {
+                            dialog.set_new_name(text);
+                            changed = true;
+                        }
+                    } else if this.state.git_panel.branches.filter != text {
+                        this.state.git_panel.branches.set_filter(text.clone());
+                        this.state.git_panel.branches.new_branch_name = text;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                    return;
+                }
                 let Some(sid) = this.state.selected_session_id.clone() else {
                     return;
                 };
-                let text = input.read(cx).content().to_string();
                 let diff = this.state.diff_by_session.entry(sid).or_default();
                 if diff.workbench.branch_switcher.filter != text {
                     diff.workbench.branch_switcher.set_filter(text.clone());
@@ -3450,14 +3493,34 @@ impl AgentDeskView {
                 }
             }),
             cx.observe(&git_stash_msg_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                if this.state.chat_view_mode == ChatViewMode::PullRequests {
+                    if let Some(crate::git_panel_state::StashDialog::Push(dialog)) =
+                        this.state.git_panel.stash.dialog.as_mut()
+                        && dialog.message != text
+                    {
+                        dialog.message = text;
+                        cx.notify();
+                    }
+                    return;
+                }
                 let Some(sid) = this.state.selected_session_id.clone() else {
                     return;
                 };
-                let text = input.read(cx).content().to_string();
                 let diff = this.state.diff_by_session.entry(sid).or_default();
                 if diff.workbench.stash_list.draft_message != text {
                     diff.workbench.stash_list.draft_message = text;
                     cx.notify();
+                }
+            }),
+            cx.observe(&git_graph_search_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                if this.state.git_panel.graph.set_search(text) {
+                    if this.state.git_panel.active_tab == crate::git_panel_state::GitSubTab::Graph {
+                        this.load_git_graph(false, cx);
+                    } else {
+                        cx.notify();
+                    }
                 }
             }),
             cx.observe(&gf_branch_search_input, |this, input, cx| {
@@ -4118,6 +4181,7 @@ impl AgentDeskView {
             git_commit_msg_input,
             git_branch_input,
             git_stash_msg_input,
+            git_graph_search_input,
             gf_account_label_input,
             gf_account_base_url_input,
             gf_account_token_input,
@@ -5415,6 +5479,7 @@ impl AgentDeskView {
             self.git_commit_msg_input.read(cx).focus_handle(),
             self.git_branch_input.read(cx).focus_handle(),
             self.git_stash_msg_input.read(cx).focus_handle(),
+            self.git_graph_search_input.read(cx).focus_handle(),
             self.gf_account_label_input.read(cx).focus_handle(),
             self.gf_account_base_url_input.read(cx).focus_handle(),
             self.gf_account_token_input.read(cx).focus_handle(),
@@ -23424,6 +23489,7 @@ impl AgentDeskView {
             &self.git_commit_msg_input,
             &self.git_branch_input,
             &self.git_stash_msg_input,
+            &self.git_graph_search_input,
             &self.gf_account_label_input,
             &self.gf_account_base_url_input,
             &self.gf_account_token_input,
@@ -23643,7 +23709,7 @@ impl Render for AgentDeskView {
         let col3: AnyElement = if self.state.chat_view_mode == ChatViewMode::Workflows {
             self.render_workflows_view(now_ms, cx).into_any_element()
         } else if self.state.chat_view_mode == ChatViewMode::PullRequests {
-            self.render_pull_requests_view(sidebar_w, inbox_w, &surfaces, cx)
+            self.render_git_panel_view(sidebar_w, inbox_w, &surfaces, cx)
                 .into_any_element()
         } else if self.state.chat_view_mode == ChatViewMode::Extensions {
             self.render_extensions_view(cx).into_any_element()
