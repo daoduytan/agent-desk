@@ -3447,7 +3447,7 @@ impl AgentDeskView {
             }),
             cx.observe(&git_commit_msg_input, |this, input, cx| {
                 let text = input.read(cx).content().to_string();
-                if this.state.view_mode == ChatViewMode::PullRequests {
+                if this.state.chat_view_mode == ChatViewMode::PullRequests {
                     if this.state.git_panel.commit_form.message != text {
                         this.state.git_panel.commit_form.set_message(text);
                         cx.notify();
@@ -3465,7 +3465,7 @@ impl AgentDeskView {
             }),
             cx.observe(&git_branch_input, |this, input, cx| {
                 let text = input.read(cx).content().to_string();
-                if this.state.view_mode == ChatViewMode::PullRequests {
+                if this.state.chat_view_mode == ChatViewMode::PullRequests {
                     let mut changed = false;
                     if let Some(dialog) = this.state.git_panel.branches.rename_dialog.as_mut() {
                         if dialog.new_name != text {
@@ -3494,7 +3494,7 @@ impl AgentDeskView {
             }),
             cx.observe(&git_stash_msg_input, |this, input, cx| {
                 let text = input.read(cx).content().to_string();
-                if this.state.view_mode == ChatViewMode::PullRequests {
+                if this.state.chat_view_mode == ChatViewMode::PullRequests {
                     if let Some(crate::git_panel_state::StashDialog::Push(dialog)) =
                         this.state.git_panel.stash.dialog.as_mut()
                         && dialog.message != text
