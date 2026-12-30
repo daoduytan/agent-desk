@@ -2101,6 +2101,7 @@ pub struct AgentDeskView {
     pub(crate) update_repo_draft: String,
     pub(crate) update_repo_error: Option<String>,
     pub(crate) update_state: crate::update_state::AppUpdateState,
+    pub(crate) system_metrics: crate::system_metrics_state::SystemMetricsState,
     pub(crate) update_transport: Arc<dyn agent_desk_core::updater::UpdateHttpTransport>,
     pub(crate) update_event_tx: mpsc::Sender<crate::update_state::UpdateBackgroundEvent>,
     pub(crate) pm_create_name_input: Entity<ComposerView>,
@@ -2258,6 +2259,7 @@ pub struct AgentDeskView {
     pub(crate) skill_picker_scroll: ScrollHandle,
     /// Scroll handle for the Composer Draft Project picker list.
     pub(crate) draft_project_scroll: ScrollHandle,
+    pub(crate) system_metrics_scroll: ScrollHandle,
     /// Currently hovered tick index on the right-edge user-message bookmark rail.
     pub(crate) toc_hovered_index: Option<usize>,
     /// Active `"Copied"` chip key (cleared automatically after 1.8s).
@@ -2298,6 +2300,7 @@ pub struct AgentDeskView {
     reload_queued: bool,
     reload_clear_errors_pending: bool,
     _subagent_poll_task: Option<Task<()>>,
+    _system_metrics_poll_task: Option<Task<()>>,
     last_stream_flush_at: Option<Instant>,
     stream_flush_dirty: bool,
     _stream_flush_task: Option<Task<()>>,
@@ -4092,6 +4095,7 @@ impl AgentDeskView {
             update_repo_draft: initial_update_repo_draft,
             update_repo_error: None,
             update_state,
+            system_metrics: crate::system_metrics_state::SystemMetricsState::new(),
             update_transport,
             update_event_tx,
             pm_create_name_input,
@@ -4214,6 +4218,7 @@ impl AgentDeskView {
             model_picker_scroll: ScrollHandle::new(),
             skill_picker_scroll: ScrollHandle::new(),
             draft_project_scroll: ScrollHandle::new(),
+            system_metrics_scroll: ScrollHandle::new(),
             toc_hovered_index: None,
             copied_feedback_key: None,
             copied_feedback_seq: 0,
@@ -4246,6 +4251,7 @@ impl AgentDeskView {
             reload_queued: false,
             reload_clear_errors_pending: false,
             _subagent_poll_task: None,
+            _system_metrics_poll_task: None,
             last_stream_flush_at: None,
             stream_flush_dirty: false,
             _stream_flush_task: None,
@@ -4276,6 +4282,7 @@ impl AgentDeskView {
         view.request_uncommitted_files_refresh(cx);
         view.sync_extensions_summary(cx);
         view.sync_subagent_polling(cx);
+        view.start_system_metrics_polling(cx);
         view.refresh_workflows_from_engine(cx);
         view.refresh_automations_from_engine(cx);
         view.refresh_features_from_manager(cx);
@@ -4592,6 +4599,41 @@ impl AgentDeskView {
                 }
                 view.sync_subagent_polling(cx);
             });
+        }));
+    }
+
+    pub(crate) fn start_system_metrics_polling(&mut self, cx: &mut Context<Self>) {
+        if self._system_metrics_poll_task.is_some() {
+            return;
+        }
+        let root_pid = std::process::id();
+        self._system_metrics_poll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let (samples, sampled_at_ms) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let samples = agent_desk_core::system_metrics::sample_all_processes();
+                        (samples, now_epoch_ms())
+                    })
+                    .await;
+                if this
+                    .update(cx, |view, cx| {
+                        if view
+                            .system_metrics
+                            .apply_sample(root_pid, &samples, sampled_at_ms)
+                            .is_some()
+                        {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(crate::system_metrics_state::SYSTEM_METRICS_POLL_INTERVAL)
+                    .await;
+            }
         }));
     }
 
@@ -7369,6 +7411,7 @@ impl AgentDeskView {
                     self.inbox_filter_open,
                     self.sidebar_popover.is_some(),
                     self.state.notification_center.open,
+                    self.system_metrics.popover_open,
                 ) {
                     OverlayEscapeTarget::SessionMenu => {
                         self.close_session_context_menu(cx);
@@ -7388,6 +7431,11 @@ impl AgentDeskView {
                     OverlayEscapeTarget::NotificationPopover => {
                         self.state.notification_center.close();
                         cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    OverlayEscapeTarget::SystemMetricsPopover => {
+                        self.close_system_metrics_popover(cx);
                         cx.stop_propagation();
                         return;
                     }
@@ -23493,6 +23541,9 @@ impl Render for AgentDeskView {
                 {
                     root = root.child(sel_popover);
                 }
+                if self.system_metrics.popover_open {
+                    root = root.child(self.render_system_metrics_popover(p, cx));
+                }
             }
 
             if let Some(modal) = self.render_active_modal(window, cx) {
@@ -23756,6 +23807,9 @@ impl Render for AgentDeskView {
             }
             if self.state.notification_center.open {
                 root = root.child(self.render_notification_center_popover(now_ms, window, cx));
+            }
+            if self.system_metrics.popover_open {
+                root = root.child(self.render_system_metrics_popover(p, cx));
             }
         }
 

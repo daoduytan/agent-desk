@@ -816,6 +816,7 @@ pub enum OverlayEscapeTarget {
     InboxFilter,
     SidebarPopover,
     NotificationPopover,
+    SystemMetricsPopover,
 }
 
 /// Resolves which floating overlay `Escape` closes first.
@@ -824,6 +825,7 @@ pub fn resolve_overlay_escape(
     has_inbox_filter: bool,
     has_sidebar_popover: bool,
     has_notification_popover: bool,
+    has_system_metrics_popover: bool,
 ) -> OverlayEscapeTarget {
     if has_session_menu {
         OverlayEscapeTarget::SessionMenu
@@ -833,6 +835,8 @@ pub fn resolve_overlay_escape(
         OverlayEscapeTarget::SidebarPopover
     } else if has_notification_popover {
         OverlayEscapeTarget::NotificationPopover
+    } else if has_system_metrics_popover {
+        OverlayEscapeTarget::SystemMetricsPopover
     } else {
         OverlayEscapeTarget::None
     }
@@ -1266,32 +1270,38 @@ mod tests {
     }
 
     #[test]
-    fn overlay_dismiss_priority_closes_context_menu_then_filter_then_sidebar_then_notifications() {
+    fn overlay_dismiss_priority_closes_context_menu_then_filter_then_sidebar_then_notifications_then_system_metrics()
+     {
         for has_session_menu in [false, true] {
             for has_inbox_filter in [false, true] {
                 for has_sidebar_popover in [false, true] {
                     for has_notification_popover in [false, true] {
-                        let expected = if has_session_menu {
-                            OverlayEscapeTarget::SessionMenu
-                        } else if has_inbox_filter {
-                            OverlayEscapeTarget::InboxFilter
-                        } else if has_sidebar_popover {
-                            OverlayEscapeTarget::SidebarPopover
-                        } else if has_notification_popover {
-                            OverlayEscapeTarget::NotificationPopover
-                        } else {
-                            OverlayEscapeTarget::None
-                        };
-                        assert_eq!(
-                            resolve_overlay_escape(
-                                has_session_menu,
-                                has_inbox_filter,
-                                has_sidebar_popover,
-                                has_notification_popover,
-                            ),
-                            expected,
-                            "mismatch for ({has_session_menu}, {has_inbox_filter}, {has_sidebar_popover}, {has_notification_popover})"
-                        );
+                        for has_system_metrics_popover in [false, true] {
+                            let expected = if has_session_menu {
+                                OverlayEscapeTarget::SessionMenu
+                            } else if has_inbox_filter {
+                                OverlayEscapeTarget::InboxFilter
+                            } else if has_sidebar_popover {
+                                OverlayEscapeTarget::SidebarPopover
+                            } else if has_notification_popover {
+                                OverlayEscapeTarget::NotificationPopover
+                            } else if has_system_metrics_popover {
+                                OverlayEscapeTarget::SystemMetricsPopover
+                            } else {
+                                OverlayEscapeTarget::None
+                            };
+                            assert_eq!(
+                                resolve_overlay_escape(
+                                    has_session_menu,
+                                    has_inbox_filter,
+                                    has_sidebar_popover,
+                                    has_notification_popover,
+                                    has_system_metrics_popover,
+                                ),
+                                expected,
+                                "mismatch for ({has_session_menu}, {has_inbox_filter}, {has_sidebar_popover}, {has_notification_popover}, {has_system_metrics_popover})"
+                            );
+                        }
                     }
                 }
             }
