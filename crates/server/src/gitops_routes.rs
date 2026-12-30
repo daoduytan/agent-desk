@@ -23,11 +23,14 @@ use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::routes::{ApiError, AppServerState, resolve_session, validate_workspace_dir};
+use crate::routes::{
+    ApiError, AppServerState, resolve_project, resolve_session, validate_workspace_dir,
+};
 
 const MAX_GITOPS_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-/// Builds the protected `/api/sessions/{id}/git/*` sub-router (body-limited to 2 MiB).
+/// Builds the protected `/api/sessions/{id}/git/*` and `/api/projects/{id}/git/*` sub-router
+/// (body-limited to 2 MiB).
 pub(crate) fn build_gitops_router() -> Router<Arc<AppServerState>> {
     Router::new()
         .route("/api/sessions/{id}/git/status", get(get_git_status_handler))
@@ -71,6 +74,82 @@ pub(crate) fn build_gitops_router() -> Router<Arc<AppServerState>> {
         .route(
             "/api/sessions/{id}/git/commit-message-prompt",
             post(commit_message_prompt_handler),
+        )
+        .route(
+            "/api/projects/{id}/git/status",
+            get(project_get_git_status_handler),
+        )
+        .route("/api/projects/{id}/git/stage", post(project_stage_handler))
+        .route(
+            "/api/projects/{id}/git/unstage",
+            post(project_unstage_handler),
+        )
+        .route(
+            "/api/projects/{id}/git/discard",
+            post(project_discard_handler),
+        )
+        .route(
+            "/api/projects/{id}/git/stage/hunk",
+            post(project_stage_hunk_handler),
+        )
+        .route(
+            "/api/projects/{id}/git/unstage/hunk",
+            post(project_unstage_hunk_handler),
+        )
+        .route(
+            "/api/projects/{id}/git/discard/hunk",
+            post(project_discard_hunk_handler),
+        )
+        .route(
+            "/api/projects/{id}/git/commit",
+            post(project_commit_handler),
+        )
+        .route(
+            "/api/projects/{id}/git/commit/amend",
+            post(project_amend_commit_handler),
+        )
+        .route("/api/projects/{id}/git/fetch", post(project_fetch_handler))
+        .route("/api/projects/{id}/git/pull", post(project_pull_handler))
+        .route("/api/projects/{id}/git/push", post(project_push_handler))
+        .route(
+            "/api/projects/{id}/git/branches",
+            get(project_list_branches_handler).post(project_create_branch_handler),
+        )
+        .route(
+            "/api/projects/{id}/git/branches/switch",
+            post(project_switch_branch_handler),
+        )
+        .route(
+            "/api/projects/{id}/git/branches/rename",
+            post(project_rename_branch_handler),
+        )
+        .route(
+            "/api/projects/{id}/git/branches/delete",
+            post(project_delete_branch_handler),
+        )
+        .route(
+            "/api/projects/{id}/git/stash",
+            get(project_list_stashes_handler),
+        )
+        .route(
+            "/api/projects/{id}/git/stash/push",
+            post(project_push_stash_handler),
+        )
+        .route(
+            "/api/projects/{id}/git/stash/pop",
+            post(project_pop_stash_handler),
+        )
+        .route(
+            "/api/projects/{id}/git/stash/drop",
+            post(project_drop_stash_handler),
+        )
+        .route(
+            "/api/projects/{id}/git/graph",
+            get(project_list_graph_handler),
+        )
+        .route(
+            "/api/projects/{id}/git/commits/{sha}/diff",
+            get(project_commit_diff_handler),
         )
         .layer(DefaultBodyLimit::max(MAX_GITOPS_BODY_BYTES))
 }
@@ -190,19 +269,17 @@ fn join_err(err: tokio::task::JoinError) -> GitOpsApiError {
     )
 }
 
-async fn resolve_session_workspace(
+async fn validate_workspace_and_roots(
     state: &Arc<AppServerState>,
-    session_id: &str,
+    raw_workspace: &str,
+    missing_message: &'static str,
 ) -> Result<(PathBuf, Option<Vec<PathBuf>>), GitOpsApiError> {
-    let session = resolve_session(state, session_id)
-        .await
-        .map_err(GitOpsApiError::from_api_error)?;
-    let raw_ws = session.workspace_path.trim().to_string();
+    let raw_ws = raw_workspace.trim().to_string();
     if raw_ws.is_empty() {
         return Err(GitOpsApiError::new(
             StatusCode::BAD_REQUEST,
             "missing_workspace",
-            "session does not have a workspace path",
+            missing_message,
         ));
     }
 
@@ -224,6 +301,31 @@ async fn resolve_session_workspace(
     Ok((workspace, allowed_roots))
 }
 
+async fn resolve_session_workspace(
+    state: &Arc<AppServerState>,
+    session_id: &str,
+) -> Result<(PathBuf, Option<Vec<PathBuf>>), GitOpsApiError> {
+    let session = resolve_session(state, session_id)
+        .await
+        .map_err(GitOpsApiError::from_api_error)?;
+    validate_workspace_and_roots(
+        state,
+        &session.workspace_path,
+        "session does not have a workspace path",
+    )
+    .await
+}
+
+async fn resolve_project_workspace(
+    state: &Arc<AppServerState>,
+    project_id: &str,
+) -> Result<(PathBuf, Option<Vec<PathBuf>>), GitOpsApiError> {
+    let project = resolve_project(state, project_id)
+        .await
+        .map_err(GitOpsApiError::from_api_error)?;
+    validate_workspace_and_roots(state, &project.path, "project does not have a path").await
+}
+
 fn resolve_repo_root_blocking(
     workspace: &Path,
     allowed_roots: Option<&[PathBuf]>,
@@ -239,17 +341,32 @@ fn resolve_repo_root_blocking(
         })
 }
 
-async fn get_git_status_handler(
-    State(state): State<Arc<AppServerState>>,
-    AxumPath(session_id): AxumPath<String>,
+async fn exec_get_status(
+    workspace: PathBuf,
+    allowed_roots: Option<Vec<PathBuf>>,
 ) -> Result<axum::Json<Value>, GitOpsApiError> {
-    let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
     let status =
         tokio::task::spawn_blocking(move || read_repo_status(&workspace, allowed_roots.as_deref()))
             .await
             .map_err(join_err)?
             .map_err(GitOpsApiError::from_gitops)?;
     Ok(axum::Json(json!(status)))
+}
+
+async fn get_git_status_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(session_id): AxumPath<String>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
+    exec_get_status(workspace, allowed_roots).await
+}
+
+async fn project_get_git_status_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    exec_get_status(workspace, allowed_roots).await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -261,13 +378,11 @@ struct StageRequest {
     all: bool,
 }
 
-async fn stage_handler(
-    State(state): State<Arc<AppServerState>>,
-    AxumPath(session_id): AxumPath<String>,
-    payload: Result<axum::Json<StageRequest>, JsonRejection>,
+async fn exec_stage(
+    workspace: PathBuf,
+    allowed_roots: Option<Vec<PathBuf>>,
+    body: StageRequest,
 ) -> Result<axum::Json<Value>, GitOpsApiError> {
-    let body = parse_json(payload)?;
-    let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
     let status = tokio::task::spawn_blocking(move || {
         let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
         if body.all {
@@ -294,13 +409,31 @@ async fn stage_handler(
     Ok(axum::Json(json!(status)))
 }
 
-async fn unstage_handler(
+async fn stage_handler(
     State(state): State<Arc<AppServerState>>,
     AxumPath(session_id): AxumPath<String>,
     payload: Result<axum::Json<StageRequest>, JsonRejection>,
 ) -> Result<axum::Json<Value>, GitOpsApiError> {
     let body = parse_json(payload)?;
     let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
+    exec_stage(workspace, allowed_roots, body).await
+}
+
+async fn project_stage_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+    payload: Result<axum::Json<StageRequest>, JsonRejection>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let body = parse_json(payload)?;
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    exec_stage(workspace, allowed_roots, body).await
+}
+
+async fn exec_unstage(
+    workspace: PathBuf,
+    allowed_roots: Option<Vec<PathBuf>>,
+    body: StageRequest,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
     let status = tokio::task::spawn_blocking(move || {
         let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
         if body.all {
@@ -327,11 +460,46 @@ async fn unstage_handler(
     Ok(axum::Json(json!(status)))
 }
 
+async fn unstage_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(session_id): AxumPath<String>,
+    payload: Result<axum::Json<StageRequest>, JsonRejection>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let body = parse_json(payload)?;
+    let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
+    exec_unstage(workspace, allowed_roots, body).await
+}
+
+async fn project_unstage_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+    payload: Result<axum::Json<StageRequest>, JsonRejection>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let body = parse_json(payload)?;
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    exec_unstage(workspace, allowed_roots, body).await
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DiscardFileRequest {
     #[serde(default)]
     path: String,
+}
+
+async fn exec_discard(
+    workspace: PathBuf,
+    allowed_roots: Option<Vec<PathBuf>>,
+    body: DiscardFileRequest,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let status = tokio::task::spawn_blocking(move || {
+        let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
+        discard_file(&repo_root, body.path.trim()).map_err(GitOpsApiError::from_gitops)?;
+        read_repo_status(&repo_root, allowed_roots.as_deref()).map_err(GitOpsApiError::from_gitops)
+    })
+    .await
+    .map_err(join_err)??;
+    Ok(axum::Json(json!(status)))
 }
 
 async fn discard_handler(
@@ -348,14 +516,24 @@ async fn discard_handler(
         ));
     }
     let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
-    let status = tokio::task::spawn_blocking(move || {
-        let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
-        discard_file(&repo_root, body.path.trim()).map_err(GitOpsApiError::from_gitops)?;
-        read_repo_status(&repo_root, allowed_roots.as_deref()).map_err(GitOpsApiError::from_gitops)
-    })
-    .await
-    .map_err(join_err)??;
-    Ok(axum::Json(json!(status)))
+    exec_discard(workspace, allowed_roots, body).await
+}
+
+async fn project_discard_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+    payload: Result<axum::Json<DiscardFileRequest>, JsonRejection>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let body = parse_json(payload)?;
+    if body.path.trim().is_empty() {
+        return Err(GitOpsApiError::new(
+            StatusCode::BAD_REQUEST,
+            "missing_path",
+            "path is required",
+        ));
+    }
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    exec_discard(workspace, allowed_roots, body).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -370,7 +548,9 @@ async fn stage_hunk_handler(
     AxumPath(session_id): AxumPath<String>,
     payload: Result<axum::Json<HunkActionRequest>, JsonRejection>,
 ) -> Result<axum::Json<Value>, GitOpsApiError> {
-    run_hunk_action(state, session_id, payload, stage_hunk).await
+    let body = parse_json(payload)?;
+    let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
+    exec_hunk_action(workspace, allowed_roots, body, stage_hunk).await
 }
 
 async fn unstage_hunk_handler(
@@ -378,7 +558,9 @@ async fn unstage_hunk_handler(
     AxumPath(session_id): AxumPath<String>,
     payload: Result<axum::Json<HunkActionRequest>, JsonRejection>,
 ) -> Result<axum::Json<Value>, GitOpsApiError> {
-    run_hunk_action(state, session_id, payload, unstage_hunk).await
+    let body = parse_json(payload)?;
+    let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
+    exec_hunk_action(workspace, allowed_roots, body, unstage_hunk).await
 }
 
 async fn discard_hunk_handler(
@@ -386,16 +568,47 @@ async fn discard_hunk_handler(
     AxumPath(session_id): AxumPath<String>,
     payload: Result<axum::Json<HunkActionRequest>, JsonRejection>,
 ) -> Result<axum::Json<Value>, GitOpsApiError> {
-    run_hunk_action(state, session_id, payload, discard_hunk).await
+    let body = parse_json(payload)?;
+    let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
+    exec_hunk_action(workspace, allowed_roots, body, discard_hunk).await
 }
 
-async fn run_hunk_action(
-    state: Arc<AppServerState>,
-    session_id: String,
+async fn project_stage_hunk_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
     payload: Result<axum::Json<HunkActionRequest>, JsonRejection>,
-    op: fn(&Path, &str, &DiffHunk) -> Result<(), GitOpsError>,
 ) -> Result<axum::Json<Value>, GitOpsApiError> {
     let body = parse_json(payload)?;
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    exec_hunk_action(workspace, allowed_roots, body, stage_hunk).await
+}
+
+async fn project_unstage_hunk_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+    payload: Result<axum::Json<HunkActionRequest>, JsonRejection>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let body = parse_json(payload)?;
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    exec_hunk_action(workspace, allowed_roots, body, unstage_hunk).await
+}
+
+async fn project_discard_hunk_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+    payload: Result<axum::Json<HunkActionRequest>, JsonRejection>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let body = parse_json(payload)?;
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    exec_hunk_action(workspace, allowed_roots, body, discard_hunk).await
+}
+
+async fn exec_hunk_action(
+    workspace: PathBuf,
+    allowed_roots: Option<Vec<PathBuf>>,
+    body: HunkActionRequest,
+    op: fn(&Path, &str, &DiffHunk) -> Result<(), GitOpsError>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
     if body.path.trim().is_empty() {
         return Err(GitOpsApiError::new(
             StatusCode::BAD_REQUEST,
@@ -403,7 +616,6 @@ async fn run_hunk_action(
             "path is required",
         ));
     }
-    let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
     let status = tokio::task::spawn_blocking(move || {
         let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
         op(&repo_root, body.path.trim(), &body.hunk).map_err(GitOpsApiError::from_gitops)?;
@@ -421,6 +633,21 @@ struct CommitRequest {
     message: String,
 }
 
+async fn exec_commit(
+    workspace: PathBuf,
+    allowed_roots: Option<Vec<PathBuf>>,
+    body: CommitRequest,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let outcome = tokio::task::spawn_blocking(move || {
+        let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
+        commit::commit_staged(&repo_root, allowed_roots.as_deref(), &body.message)
+            .map_err(GitOpsApiError::from_gitops)
+    })
+    .await
+    .map_err(join_err)??;
+    Ok(axum::Json(json!(outcome)))
+}
+
 async fn commit_handler(
     State(state): State<Arc<AppServerState>>,
     AxumPath(session_id): AxumPath<String>,
@@ -428,12 +655,60 @@ async fn commit_handler(
 ) -> Result<axum::Json<Value>, GitOpsApiError> {
     let body = parse_json(payload)?;
     let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
+    exec_commit(workspace, allowed_roots, body).await
+}
+
+async fn project_commit_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+    payload: Result<axum::Json<CommitRequest>, JsonRejection>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let body = parse_json(payload)?;
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    exec_commit(workspace, allowed_roots, body).await
+}
+
+async fn project_amend_commit_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+    payload: Result<axum::Json<CommitRequest>, JsonRejection>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let body = parse_json(payload)?;
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
     let outcome = tokio::task::spawn_blocking(move || {
-        commit::commit_staged(&workspace, allowed_roots.as_deref(), &body.message)
+        let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
+        commit::amend_commit(&repo_root, allowed_roots.as_deref(), &body.message)
+            .map_err(GitOpsApiError::from_gitops)
     })
     .await
-    .map_err(join_err)?
-    .map_err(GitOpsApiError::from_gitops)?;
+    .map_err(join_err)??;
+    Ok(axum::Json(json!(outcome)))
+}
+
+async fn project_fetch_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    let outcome = tokio::task::spawn_blocking(move || {
+        let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
+        commit::fetch(&repo_root, allowed_roots.as_deref()).map_err(GitOpsApiError::from_gitops)
+    })
+    .await
+    .map_err(join_err)??;
+    Ok(axum::Json(json!(outcome)))
+}
+
+async fn exec_push(
+    workspace: PathBuf,
+    allowed_roots: Option<Vec<PathBuf>>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let outcome = tokio::task::spawn_blocking(move || {
+        let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
+        commit::push(&repo_root, allowed_roots.as_deref()).map_err(GitOpsApiError::from_gitops)
+    })
+    .await
+    .map_err(join_err)??;
     Ok(axum::Json(json!(outcome)))
 }
 
@@ -442,11 +717,27 @@ async fn push_handler(
     AxumPath(session_id): AxumPath<String>,
 ) -> Result<axum::Json<Value>, GitOpsApiError> {
     let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
-    let outcome =
-        tokio::task::spawn_blocking(move || commit::push(&workspace, allowed_roots.as_deref()))
-            .await
-            .map_err(join_err)?
-            .map_err(GitOpsApiError::from_gitops)?;
+    exec_push(workspace, allowed_roots).await
+}
+
+async fn project_push_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    exec_push(workspace, allowed_roots).await
+}
+
+async fn exec_pull(
+    workspace: PathBuf,
+    allowed_roots: Option<Vec<PathBuf>>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let outcome = tokio::task::spawn_blocking(move || {
+        let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
+        commit::pull(&repo_root, allowed_roots.as_deref()).map_err(GitOpsApiError::from_gitops)
+    })
+    .await
+    .map_err(join_err)??;
     Ok(axum::Json(json!(outcome)))
 }
 
@@ -455,12 +746,29 @@ async fn pull_handler(
     AxumPath(session_id): AxumPath<String>,
 ) -> Result<axum::Json<Value>, GitOpsApiError> {
     let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
-    let outcome =
-        tokio::task::spawn_blocking(move || commit::pull(&workspace, allowed_roots.as_deref()))
-            .await
-            .map_err(join_err)?
-            .map_err(GitOpsApiError::from_gitops)?;
-    Ok(axum::Json(json!(outcome)))
+    exec_pull(workspace, allowed_roots).await
+}
+
+async fn project_pull_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    exec_pull(workspace, allowed_roots).await
+}
+
+async fn exec_list_branches(
+    workspace: PathBuf,
+    allowed_roots: Option<Vec<PathBuf>>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let list = tokio::task::spawn_blocking(move || {
+        let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
+        branches::list_branches(&repo_root, allowed_roots.as_deref())
+            .map_err(GitOpsApiError::from_gitops)
+    })
+    .await
+    .map_err(join_err)??;
+    Ok(axum::Json(json!({ "branches": list })))
 }
 
 async fn list_branches_handler(
@@ -468,13 +776,15 @@ async fn list_branches_handler(
     AxumPath(session_id): AxumPath<String>,
 ) -> Result<axum::Json<Value>, GitOpsApiError> {
     let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
-    let list = tokio::task::spawn_blocking(move || {
-        branches::list_branches(&workspace, allowed_roots.as_deref())
-    })
-    .await
-    .map_err(join_err)?
-    .map_err(GitOpsApiError::from_gitops)?;
-    Ok(axum::Json(json!({ "branches": list })))
+    exec_list_branches(workspace, allowed_roots).await
+}
+
+async fn project_list_branches_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    exec_list_branches(workspace, allowed_roots).await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -486,12 +796,11 @@ struct CreateBranchRequest {
     start_point: Option<String>,
 }
 
-async fn create_branch_handler(
-    State(state): State<Arc<AppServerState>>,
-    AxumPath(session_id): AxumPath<String>,
-    payload: Result<axum::Json<CreateBranchRequest>, JsonRejection>,
+async fn exec_create_branch(
+    workspace: PathBuf,
+    allowed_roots: Option<Vec<PathBuf>>,
+    body: CreateBranchRequest,
 ) -> Result<(StatusCode, axum::Json<Value>), GitOpsApiError> {
-    let body = parse_json(payload)?;
     if body.name.trim().is_empty() {
         return Err(GitOpsApiError::new(
             StatusCode::BAD_REQUEST,
@@ -499,19 +808,39 @@ async fn create_branch_handler(
             "branch name is required",
         ));
     }
-    let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
     let created = tokio::task::spawn_blocking(move || {
+        let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
         branches::create_branch(
-            &workspace,
+            &repo_root,
             allowed_roots.as_deref(),
             &body.name,
             body.start_point.as_deref(),
         )
+        .map_err(GitOpsApiError::from_gitops)
     })
     .await
-    .map_err(join_err)?
-    .map_err(GitOpsApiError::from_gitops)?;
+    .map_err(join_err)??;
     Ok((StatusCode::CREATED, axum::Json(json!(created))))
+}
+
+async fn create_branch_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(session_id): AxumPath<String>,
+    payload: Result<axum::Json<CreateBranchRequest>, JsonRejection>,
+) -> Result<(StatusCode, axum::Json<Value>), GitOpsApiError> {
+    let body = parse_json(payload)?;
+    let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
+    exec_create_branch(workspace, allowed_roots, body).await
+}
+
+async fn project_create_branch_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+    payload: Result<axum::Json<CreateBranchRequest>, JsonRejection>,
+) -> Result<(StatusCode, axum::Json<Value>), GitOpsApiError> {
+    let body = parse_json(payload)?;
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    exec_create_branch(workspace, allowed_roots, body).await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -521,12 +850,11 @@ struct SwitchBranchRequest {
     name: String,
 }
 
-async fn switch_branch_handler(
-    State(state): State<Arc<AppServerState>>,
-    AxumPath(session_id): AxumPath<String>,
-    payload: Result<axum::Json<SwitchBranchRequest>, JsonRejection>,
+async fn exec_switch_branch(
+    workspace: PathBuf,
+    allowed_roots: Option<Vec<PathBuf>>,
+    body: SwitchBranchRequest,
 ) -> Result<Response, GitOpsApiError> {
-    let body = parse_json(payload)?;
     if body.name.trim().is_empty() {
         return Err(GitOpsApiError::new(
             StatusCode::BAD_REQUEST,
@@ -534,13 +862,13 @@ async fn switch_branch_handler(
             "branch name is required",
         ));
     }
-    let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
     let outcome = tokio::task::spawn_blocking(move || {
-        branches::switch_branch(&workspace, allowed_roots.as_deref(), &body.name)
+        let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
+        branches::switch_branch(&repo_root, allowed_roots.as_deref(), &body.name)
+            .map_err(GitOpsApiError::from_gitops)
     })
     .await
-    .map_err(join_err)?
-    .map_err(GitOpsApiError::from_gitops)?;
+    .map_err(join_err)??;
 
     match outcome {
         branches::SwitchBranchOutcome::Switched {
@@ -568,18 +896,132 @@ async fn switch_branch_handler(
     }
 }
 
+async fn switch_branch_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(session_id): AxumPath<String>,
+    payload: Result<axum::Json<SwitchBranchRequest>, JsonRejection>,
+) -> Result<Response, GitOpsApiError> {
+    let body = parse_json(payload)?;
+    let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
+    exec_switch_branch(workspace, allowed_roots, body).await
+}
+
+async fn project_switch_branch_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+    payload: Result<axum::Json<SwitchBranchRequest>, JsonRejection>,
+) -> Result<Response, GitOpsApiError> {
+    let body = parse_json(payload)?;
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    exec_switch_branch(workspace, allowed_roots, body).await
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenameBranchRequest {
+    #[serde(default)]
+    old_name: String,
+    #[serde(default)]
+    new_name: String,
+}
+
+async fn project_rename_branch_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+    payload: Result<axum::Json<RenameBranchRequest>, JsonRejection>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let body = parse_json(payload)?;
+    if body.old_name.trim().is_empty() || body.new_name.trim().is_empty() {
+        return Err(GitOpsApiError::new(
+            StatusCode::BAD_REQUEST,
+            "missing_branch_name",
+            "oldName and newName are required",
+        ));
+    }
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    let renamed = tokio::task::spawn_blocking(move || {
+        let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
+        branches::rename_branch(
+            &repo_root,
+            allowed_roots.as_deref(),
+            &body.old_name,
+            &body.new_name,
+        )
+        .map_err(GitOpsApiError::from_gitops)
+    })
+    .await
+    .map_err(join_err)??;
+    Ok(axum::Json(json!(renamed)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteBranchRequest {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn project_delete_branch_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+    payload: Result<axum::Json<DeleteBranchRequest>, JsonRejection>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let body = parse_json(payload)?;
+    let branch_name = body.name.trim().to_string();
+    if branch_name.is_empty() {
+        return Err(GitOpsApiError::new(
+            StatusCode::BAD_REQUEST,
+            "missing_branch_name",
+            "branch name is required",
+        ));
+    }
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    let name_for_task = branch_name.clone();
+    tokio::task::spawn_blocking(move || {
+        let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
+        branches::delete_branch(
+            &repo_root,
+            allowed_roots.as_deref(),
+            &name_for_task,
+            body.force,
+        )
+        .map_err(GitOpsApiError::from_gitops)
+    })
+    .await
+    .map_err(join_err)??;
+    Ok(axum::Json(json!({ "ok": true, "deleted": branch_name })))
+}
+
+async fn exec_list_stashes(
+    workspace: PathBuf,
+    allowed_roots: Option<Vec<PathBuf>>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let stashes = tokio::task::spawn_blocking(move || {
+        let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
+        stash::list_stashes(&repo_root, allowed_roots.as_deref())
+            .map_err(GitOpsApiError::from_gitops)
+    })
+    .await
+    .map_err(join_err)??;
+    Ok(axum::Json(json!({ "stashes": stashes })))
+}
+
 async fn list_stashes_handler(
     State(state): State<Arc<AppServerState>>,
     AxumPath(session_id): AxumPath<String>,
 ) -> Result<axum::Json<Value>, GitOpsApiError> {
     let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
-    let stashes = tokio::task::spawn_blocking(move || {
-        stash::list_stashes(&workspace, allowed_roots.as_deref())
-    })
-    .await
-    .map_err(join_err)?
-    .map_err(GitOpsApiError::from_gitops)?;
-    Ok(axum::Json(json!({ "stashes": stashes })))
+    exec_list_stashes(workspace, allowed_roots).await
+}
+
+async fn project_list_stashes_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    exec_list_stashes(workspace, allowed_roots).await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -591,6 +1033,29 @@ struct PushStashRequest {
     include_untracked: bool,
 }
 
+async fn exec_push_stash(
+    workspace: PathBuf,
+    allowed_roots: Option<Vec<PathBuf>>,
+    body: PushStashRequest,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let entry = tokio::task::spawn_blocking(move || {
+        let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
+        stash::push_stash(
+            &repo_root,
+            allowed_roots.as_deref(),
+            body.message.as_deref(),
+            body.include_untracked,
+        )
+        .map_err(GitOpsApiError::from_gitops)
+    })
+    .await
+    .map_err(join_err)??;
+    Ok(axum::Json(json!({
+        "saved": entry.is_some(),
+        "stash": entry,
+    })))
+}
+
 async fn push_stash_handler(
     State(state): State<Arc<AppServerState>>,
     AxumPath(session_id): AxumPath<String>,
@@ -598,21 +1063,17 @@ async fn push_stash_handler(
 ) -> Result<axum::Json<Value>, GitOpsApiError> {
     let body = parse_json(payload)?;
     let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
-    let entry = tokio::task::spawn_blocking(move || {
-        stash::push_stash(
-            &workspace,
-            allowed_roots.as_deref(),
-            body.message.as_deref(),
-            body.include_untracked,
-        )
-    })
-    .await
-    .map_err(join_err)?
-    .map_err(GitOpsApiError::from_gitops)?;
-    Ok(axum::Json(json!({
-        "saved": entry.is_some(),
-        "stash": entry,
-    })))
+    exec_push_stash(workspace, allowed_roots, body).await
+}
+
+async fn project_push_stash_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+    payload: Result<axum::Json<PushStashRequest>, JsonRejection>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let body = parse_json(payload)?;
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    exec_push_stash(workspace, allowed_roots, body).await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -622,9 +1083,9 @@ struct PopStashRequest {
     stash_ref: Option<String>,
 }
 
-async fn pop_stash_handler(
-    State(state): State<Arc<AppServerState>>,
-    AxumPath(session_id): AxumPath<String>,
+async fn exec_pop_stash(
+    workspace: PathBuf,
+    allowed_roots: Option<Vec<PathBuf>>,
     raw_body: axum::body::Bytes,
 ) -> Result<axum::Json<Value>, GitOpsApiError> {
     let body: PopStashRequest = if raw_body.iter().all(|b| b.is_ascii_whitespace()) {
@@ -634,18 +1095,116 @@ async fn pop_stash_handler(
             GitOpsApiError::new(StatusCode::BAD_REQUEST, "invalid_json", err.to_string())
         })?
     };
-    let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
     tokio::task::spawn_blocking(move || {
+        let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
         stash::pop_stash(
-            &workspace,
+            &repo_root,
             allowed_roots.as_deref(),
             body.stash_ref.as_deref(),
         )
+        .map_err(GitOpsApiError::from_gitops)
     })
     .await
-    .map_err(join_err)?
-    .map_err(GitOpsApiError::from_gitops)?;
+    .map_err(join_err)??;
     Ok(axum::Json(json!({ "ok": true })))
+}
+
+async fn pop_stash_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(session_id): AxumPath<String>,
+    raw_body: axum::body::Bytes,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let (workspace, allowed_roots) = resolve_session_workspace(&state, &session_id).await?;
+    exec_pop_stash(workspace, allowed_roots, raw_body).await
+}
+
+async fn project_pop_stash_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+    raw_body: axum::body::Bytes,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    exec_pop_stash(workspace, allowed_roots, raw_body).await
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DropStashRequest {
+    #[serde(default, rename = "ref")]
+    stash_ref: String,
+}
+
+async fn project_drop_stash_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+    payload: Result<axum::Json<DropStashRequest>, JsonRejection>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let body = parse_json(payload)?;
+    if body.stash_ref.trim().is_empty() {
+        return Err(GitOpsApiError::new(
+            StatusCode::BAD_REQUEST,
+            "missing_stash_ref",
+            "stash ref is required",
+        ));
+    }
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    tokio::task::spawn_blocking(move || {
+        let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
+        stash::drop_stash(&repo_root, allowed_roots.as_deref(), &body.stash_ref)
+            .map_err(GitOpsApiError::from_gitops)
+    })
+    .await
+    .map_err(join_err)??;
+    Ok(axum::Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CommitGraphQueryParams {
+    limit: Option<usize>,
+    skip: Option<usize>,
+    #[serde(rename = "ref")]
+    ref_filter: Option<String>,
+    search: Option<String>,
+}
+
+async fn project_list_graph_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+    query: Result<Query<CommitGraphQueryParams>, QueryRejection>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let Query(params) = query.map_err(|err| {
+        GitOpsApiError::new(StatusCode::BAD_REQUEST, "invalid_query", err.body_text())
+    })?;
+    let graph_query = commit::CommitGraphQuery {
+        limit: params.limit,
+        skip: params.skip.unwrap_or(0),
+        ref_filter: params.ref_filter,
+        search: params.search,
+    };
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    let rows = tokio::task::spawn_blocking(move || {
+        let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
+        commit::list_commit_graph(&repo_root, allowed_roots.as_deref(), &graph_query)
+            .map_err(GitOpsApiError::from_gitops)
+    })
+    .await
+    .map_err(join_err)??;
+    Ok(axum::Json(json!({ "commits": rows })))
+}
+
+async fn project_commit_diff_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath((project_id, sha)): AxumPath<(String, String)>,
+) -> Result<axum::Json<Value>, GitOpsApiError> {
+    let (workspace, allowed_roots) = resolve_project_workspace(&state, &project_id).await?;
+    let detail = tokio::task::spawn_blocking(move || {
+        let repo_root = resolve_repo_root_blocking(&workspace, allowed_roots.as_deref())?;
+        commit::read_commit_diff(&repo_root, allowed_roots.as_deref(), &sha)
+            .map_err(GitOpsApiError::from_gitops)
+    })
+    .await
+    .map_err(join_err)??;
+    Ok(axum::Json(json!(detail)))
 }
 
 #[derive(Debug, Default, Deserialize)]
