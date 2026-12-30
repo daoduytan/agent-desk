@@ -9,7 +9,10 @@ import type {
   Project,
   WatchedRepo,
 } from "../types";
+import { GitBranchesTab } from "./GitBranchesTab";
 import { GitChangesView } from "./GitChangesView";
+import { GitGraphTab } from "./GitGraphTab";
+import { GitStashTab } from "./GitStashTab";
 import { PullRequestsView } from "./PullRequestsView";
 
 const GIT_PROJECT_STORAGE_KEY = "agent-desk.git.selectedProjectId";
@@ -48,30 +51,6 @@ interface GitViewProps {
   onBackToInbox: () => void;
   onOpenGitSettings: () => void;
   onStateChanged: () => Promise<void>;
-}
-
-const TAB_DESCRIPTIONS: Record<Exclude<GitPanelTab, "changes" | "prs">, string> = {
-  graph:
-    "Browse commit history and inspect commit diffs. The mobile Graph tab is not available yet.",
-  branches:
-    "Manage local and remote branches, switches, renames, and deletions. The mobile Branches tab is not available yet.",
-  stash:
-    "Save, pop, and drop stashes. The mobile Stash tab is not available yet.",
-};
-
-function GitTabPlaceholder({
-  tab,
-}: {
-  tab: Exclude<GitPanelTab, "changes" | "prs">;
-}) {
-  return (
-    <div className="git-tab-placeholder">
-      <div className="empty-state">
-        <p className="empty-state-title">{gitPanelTabLabel(tab)}</p>
-        <p className="empty-state-desc">{TAB_DESCRIPTIONS[tab]}</p>
-      </div>
-    </div>
-  );
 }
 
 export function GitView({
@@ -201,9 +180,26 @@ export function GitView({
               onStateChanged={onStateChanged}
             />
           )}
-          {tab === "graph" && <GitTabPlaceholder tab="graph" />}
-          {tab === "branches" && <GitTabPlaceholder tab="branches" />}
-          {tab === "stash" && <GitTabPlaceholder tab="stash" />}
+          {tab === "graph" && (
+            <GitGraphTab
+              projectId={selectedProject?.id ?? null}
+              refreshSignal={refreshSignal}
+            />
+          )}
+          {tab === "branches" && (
+            <GitBranchesTab
+              projectId={selectedProject?.id ?? null}
+              refreshSignal={refreshSignal}
+              onStateChanged={onStateChanged}
+            />
+          )}
+          {tab === "stash" && (
+            <GitStashTab
+              projectId={selectedProject?.id ?? null}
+              refreshSignal={refreshSignal}
+              onStateChanged={onStateChanged}
+            />
+          )}
           {tab === "prs" && (
             <PullRequestsView
               embedded
