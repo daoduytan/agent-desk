@@ -599,6 +599,7 @@ pub struct FeatureUiState {
     pub aggregate_diff_error: Option<String>,
     pub tasks_view_mode: FeatureTasksViewMode,
     pub expanded_kanban_task_ids: HashSet<String>,
+    pub list_task_expand_overrides: HashMap<String, bool>,
     pub dag_canvas: DagCanvasState,
     pub new_modal_open: bool,
     pub new_draft: NewFeatureDraft,
@@ -637,6 +638,7 @@ impl Default for FeatureUiState {
             aggregate_diff_error: None,
             tasks_view_mode: FeatureTasksViewMode::WaveList,
             expanded_kanban_task_ids: HashSet::new(),
+            list_task_expand_overrides: HashMap::new(),
             dag_canvas: DagCanvasState::default(),
             new_modal_open: false,
             new_draft: NewFeatureDraft::default(),
@@ -658,6 +660,46 @@ impl FeatureUiState {
 
     pub fn is_kanban_task_expanded(&self, task_id: &str) -> bool {
         self.expanded_kanban_task_ids.contains(task_id)
+    }
+
+    /// Returns whether a task card in the WaveList view should start expanded by default.
+    pub fn default_list_task_expanded(task: &FeatureTask) -> bool {
+        if !task.last_error.trim().is_empty() {
+            return true;
+        }
+        task.status != FeatureTaskStatus::Done
+    }
+
+    pub fn is_list_task_expanded(&self, task: &FeatureTask) -> bool {
+        self.list_task_expand_overrides
+            .get(&task.id)
+            .copied()
+            .unwrap_or_else(|| Self::default_list_task_expanded(task))
+    }
+
+    pub fn toggle_list_task_expanded(&mut self, task: &FeatureTask) {
+        let next = !self.is_list_task_expanded(task);
+        self.list_task_expand_overrides
+            .insert(task.id.clone(), next);
+    }
+
+    pub fn are_all_list_tasks_expanded(&self, tasks: &[FeatureTask]) -> bool {
+        let collapsible: Vec<&FeatureTask> = tasks
+            .iter()
+            .filter(|t| {
+                !t.description.trim().is_empty()
+                    || !t.depends_on.is_empty()
+                    || !t.last_error.trim().is_empty()
+            })
+            .collect();
+        !collapsible.is_empty() && collapsible.iter().all(|t| self.is_list_task_expanded(t))
+    }
+
+    pub fn set_all_list_tasks_expanded(&mut self, tasks: &[FeatureTask], expanded: bool) {
+        for task in tasks {
+            self.list_task_expand_overrides
+                .insert(task.id.clone(), expanded);
+        }
     }
 
     /// Replaces cached feature views and reconciles selection and pending delete state.
@@ -2924,6 +2966,66 @@ mod tests {
         assert!(ui.is_kanban_task_expanded("t3"));
         ui.toggle_kanban_task_expanded("t3");
         assert!(!ui.is_kanban_task_expanded("t3"));
+    }
+
+    #[test]
+    fn test_list_task_expand_smart_defaults_and_bulk_toggle() {
+        let done_task = FeatureTask {
+            id: "t-done".to_string(),
+            title: "Done task".to_string(),
+            description: "Long details".to_string(),
+            status: FeatureTaskStatus::Done,
+            ..Default::default()
+        };
+        let doing_task = FeatureTask {
+            id: "t-doing".to_string(),
+            title: "Doing task".to_string(),
+            description: "Active details".to_string(),
+            status: FeatureTaskStatus::Doing,
+            ..Default::default()
+        };
+        let done_with_error = FeatureTask {
+            id: "t-done-err".to_string(),
+            title: "Done with error".to_string(),
+            description: "Details".to_string(),
+            status: FeatureTaskStatus::Done,
+            last_error: "Something failed".to_string(),
+            ..Default::default()
+        };
+        let tasks = vec![
+            done_task.clone(),
+            doing_task.clone(),
+            done_with_error.clone(),
+        ];
+
+        let mut ui = FeatureUiState::default();
+        // Done collapses by default; Doing and tasks with last_error expand by default.
+        assert!(!ui.is_list_task_expanded(&done_task));
+        assert!(ui.is_list_task_expanded(&doing_task));
+        assert!(ui.is_list_task_expanded(&done_with_error));
+        assert!(!ui.are_all_list_tasks_expanded(&tasks));
+
+        // Individual toggles override the smart default.
+        ui.toggle_list_task_expanded(&done_task);
+        assert!(ui.is_list_task_expanded(&done_task));
+        assert!(ui.are_all_list_tasks_expanded(&tasks));
+
+        ui.toggle_list_task_expanded(&doing_task);
+        assert!(!ui.is_list_task_expanded(&doing_task));
+        assert!(!ui.are_all_list_tasks_expanded(&tasks));
+
+        // Bulk collapse / expand sets all tasks.
+        ui.set_all_list_tasks_expanded(&tasks, false);
+        assert!(!ui.is_list_task_expanded(&done_task));
+        assert!(!ui.is_list_task_expanded(&doing_task));
+        assert!(!ui.is_list_task_expanded(&done_with_error));
+        assert!(!ui.are_all_list_tasks_expanded(&tasks));
+
+        ui.set_all_list_tasks_expanded(&tasks, true);
+        assert!(ui.is_list_task_expanded(&done_task));
+        assert!(ui.is_list_task_expanded(&doing_task));
+        assert!(ui.is_list_task_expanded(&done_with_error));
+        assert!(ui.are_all_list_tasks_expanded(&tasks));
     }
 
     #[test]

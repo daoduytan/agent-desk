@@ -6260,6 +6260,18 @@ impl AgentDeskView {
 
         let has_dag = is_dag_mode(&feature.tasks);
         let parallel_count = parallel_running_task_count(&feature.tasks);
+        let has_collapsible_list_tasks = self.state.features.tasks_view_mode
+            == FeatureTasksViewMode::WaveList
+            && feature.tasks.iter().any(|t| {
+                !t.description.trim().is_empty()
+                    || !t.depends_on.is_empty()
+                    || !t.last_error.trim().is_empty()
+            });
+        let all_list_tasks_expanded = self
+            .state
+            .features
+            .are_all_list_tasks_expanded(&feature.tasks);
+        let bulk_tasks_snapshot = feature.tasks.clone();
 
         let mut section = div().flex().flex_col().gap(px(8.0)).child(
             div()
@@ -6305,6 +6317,33 @@ impl AgentDeskView {
                         .flex()
                         .items_center()
                         .gap(px(8.0))
+                        .when(has_collapsible_list_tasks, |el| {
+                            let tasks_for_toggle = bulk_tasks_snapshot.clone();
+                            let next_expanded = !all_list_tasks_expanded;
+                            el.child(
+                                compact_button(
+                                    "feat-tasks-toggle-all",
+                                    if all_list_tasks_expanded {
+                                        "Collapse all"
+                                    } else {
+                                        "Expand all"
+                                    },
+                                    false,
+                                    false,
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.state.features.set_all_list_tasks_expanded(
+                                            &tasks_for_toggle,
+                                            next_expanded,
+                                        );
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        })
                         .child(
                             div()
                                 .flex()
@@ -7579,6 +7618,10 @@ impl AgentDeskView {
         let deps_menu_open =
             self.state.features.open_menu == FeatureMenuState::TaskDepsPicker(tid.clone());
         let effective_agent = task.agent_type.as_ref().unwrap_or(&feature.default_agent);
+        let has_details = !dependency_labels.is_empty()
+            || !task.description.trim().is_empty()
+            || !task.last_error.trim().is_empty();
+        let expanded = self.state.features.is_list_task_expanded(task);
 
         let override_label = match (&task.agent_type, task.model.trim()) {
             (Some(ag), "") => Some(ag.display_name().to_string()),
@@ -7863,6 +7906,37 @@ impl AgentDeskView {
             more_anchor = more_anchor.child(deferred(deps_panel));
         }
 
+        if has_details {
+            let task_for_btn = task.clone();
+            actions = actions.child(
+                div()
+                    .id(gpui::ElementId::Name(
+                        format!("feat-task-toggle-{tid}").into(),
+                    ))
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.bg_raised))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.features.toggle_list_task_expanded(&task_for_btn);
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        },
+                        p.text_muted,
+                        px(12.0),
+                    )),
+            );
+        }
+
         actions = actions.child(more_anchor);
 
         let mut card = div()
@@ -7927,9 +8001,25 @@ impl AgentDeskView {
                                             .gap(px(6.0))
                                             .child(
                                                 div()
+                                                    .id(gpui::ElementId::Name(
+                                                        format!("feat-task-title-{tid}").into(),
+                                                    ))
                                                     .text_size(px(13.0))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(p.text_primary)
+                                                    .when(has_details, |el| {
+                                                        let task_for_title = task.clone();
+                                                        el.cursor_pointer().on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.state
+                                                                    .features
+                                                                    .toggle_list_task_expanded(
+                                                                        &task_for_title,
+                                                                    );
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                    })
                                                     .child(task.title.clone()),
                                             )
                                             .child(status_badge(
@@ -7992,7 +8082,23 @@ impl AgentDeskView {
                                                 ))
                                             }),
                                     )
-                                    .when(!dependency_labels.is_empty(), |el| {
+                                    .when(!expanded && !task.last_error.trim().is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .mt(px(2.0))
+                                                .px(px(8.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(p.status_negative_border)
+                                                .bg(p.status_negative_surface)
+                                                .text_size(px(11.0))
+                                                .text_color(p.status_negative_ink)
+                                                .truncate()
+                                                .child(task.last_error.clone()),
+                                        )
+                                    })
+                                    .when(expanded && !dependency_labels.is_empty(), |el| {
                                         let mut dep_row = div()
                                             .flex()
                                             .flex_wrap()
@@ -8013,7 +8119,7 @@ impl AgentDeskView {
                                         }
                                         el.child(dep_row)
                                     })
-                                    .when(!task.description.trim().is_empty(), |el| {
+                                    .when(expanded && !task.description.trim().is_empty(), |el| {
                                         el.child(render_markdown_compact(
                                             &task.description,
                                             &format!("feat-task-desc-{tid}"),
@@ -8021,7 +8127,7 @@ impl AgentDeskView {
                                             p.text_secondary,
                                         ))
                                     })
-                                    .when(!task.last_error.trim().is_empty(), |el| {
+                                    .when(expanded && !task.last_error.trim().is_empty(), |el| {
                                         el.child(
                                             div()
                                                 .mt(px(2.0))
