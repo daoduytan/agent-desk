@@ -4,6 +4,8 @@ import {
   MAX_TASK_TITLE_CHARS,
   type AcceptedResponse,
   type AgentType,
+  type AmendOutcome,
+  type BranchInfo,
   type CodingAgentsSettingsResponse,
   type CreateFeatureInput,
   type CreateTaskInput,
@@ -27,8 +29,12 @@ import {
   type AutomationsResponse,
   type CancelWorkflowRunInput,
   type CheckpointDecisionInput,
+  type CommitDiff,
+  type CommitGraphRow,
+  type CommitOutcome,
   type CustomSubagent,
   type DeleteSessionResponse,
+  type DiffHunk,
   type DirListing,
   type EditorsSnapshot,
   type ExtensionModelBinding,
@@ -38,9 +44,19 @@ import {
   type ExtensionsSnapshot,
   type CreateRemoteRepoInput,
   type CreatedRemoteRepo,
+  type FetchOutcome,
   type GitAccountPublic,
+  type GitCreateBranchInput,
+  type GitDeleteBranchInput,
+  type GitDeleteBranchResult,
+  type GitGraphQuery,
   type GitNamespace,
   type GitProvider,
+  type GitPushStashInput,
+  type GitPushStashResult,
+  type GitRenameBranchInput,
+  type GitRepoStatus,
+  type GitStageRequest,
   type GroupsResponse,
   type HealthResponse,
   type KeepAwakeResponse,
@@ -70,8 +86,10 @@ import {
   type Project,
   type ProjectCloneJob,
   type PromptAttachment,
+  type PullOutcome,
   type PullRequestDetail,
   type PullRequestSummary,
+  type PushOutcome,
   type PushSubscriptionPayload,
   type PushTestResponse,
   type RemoteInterceptResponse,
@@ -93,8 +111,10 @@ import {
   type SetGroupSessionsResponse,
   type SkillContentResult,
   type SkillsResponse,
+  type StashEntry,
   type StartWorkflowRunInput,
   type StateResponse,
+  type SwitchGitBranchResult,
   type StopSubagentResponse,
   type SubagentInput,
   type SubagentMessagesResponse,
@@ -1635,6 +1655,281 @@ export async function cherryPickPullRequest(
       method: "POST",
       body: JSON.stringify(input),
     }
+  );
+}
+
+// --- Project Git panel (core gitops) ---
+
+function projectGitUrl(projectId: string, suffix: string): string {
+  return `/api/projects/${encodeURIComponent(projectId)}/git/${suffix}`;
+}
+
+export function getGitStatus(projectId: string): Promise<GitRepoStatus> {
+  return requestJson<GitRepoStatus>(projectGitUrl(projectId, "status"));
+}
+
+export function stageGitChanges(
+  projectId: string,
+  input: GitStageRequest
+): Promise<GitRepoStatus> {
+  return requestJson<GitRepoStatus>(projectGitUrl(projectId, "stage"), {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function unstageGitChanges(
+  projectId: string,
+  input: GitStageRequest
+): Promise<GitRepoStatus> {
+  return requestJson<GitRepoStatus>(projectGitUrl(projectId, "unstage"), {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function discardGitChanges(
+  projectId: string,
+  path: string
+): Promise<GitRepoStatus> {
+  return requestJson<GitRepoStatus>(projectGitUrl(projectId, "discard"), {
+    method: "POST",
+    body: JSON.stringify({ path }),
+  });
+}
+
+export function stageGitHunk(
+  projectId: string,
+  path: string,
+  hunk: DiffHunk
+): Promise<GitRepoStatus> {
+  return requestJson<GitRepoStatus>(projectGitUrl(projectId, "stage/hunk"), {
+    method: "POST",
+    body: JSON.stringify({ path, hunk }),
+  });
+}
+
+export function unstageGitHunk(
+  projectId: string,
+  path: string,
+  hunk: DiffHunk
+): Promise<GitRepoStatus> {
+  return requestJson<GitRepoStatus>(projectGitUrl(projectId, "unstage/hunk"), {
+    method: "POST",
+    body: JSON.stringify({ path, hunk }),
+  });
+}
+
+export function discardGitHunk(
+  projectId: string,
+  path: string,
+  hunk: DiffHunk
+): Promise<GitRepoStatus> {
+  return requestJson<GitRepoStatus>(projectGitUrl(projectId, "discard/hunk"), {
+    method: "POST",
+    body: JSON.stringify({ path, hunk }),
+  });
+}
+
+export function commitGitChanges(
+  projectId: string,
+  message: string
+): Promise<CommitOutcome> {
+  return requestJson<CommitOutcome>(projectGitUrl(projectId, "commit"), {
+    method: "POST",
+    body: JSON.stringify({ message }),
+  });
+}
+
+export function amendGitCommit(
+  projectId: string,
+  message: string
+): Promise<AmendOutcome> {
+  return requestJson<AmendOutcome>(projectGitUrl(projectId, "commit/amend"), {
+    method: "POST",
+    body: JSON.stringify({ message }),
+  });
+}
+
+export function fetchGitRemote(projectId: string): Promise<FetchOutcome> {
+  return requestJson<FetchOutcome>(projectGitUrl(projectId, "fetch"), {
+    method: "POST",
+  });
+}
+
+export function pullGit(projectId: string): Promise<PullOutcome> {
+  return requestJson<PullOutcome>(projectGitUrl(projectId, "pull"), {
+    method: "POST",
+  });
+}
+
+export function pushGit(projectId: string): Promise<PushOutcome> {
+  return requestJson<PushOutcome>(projectGitUrl(projectId, "push"), {
+    method: "POST",
+  });
+}
+
+export async function listGitBranches(projectId: string): Promise<BranchInfo[]> {
+  const res = await requestJson<{ branches: BranchInfo[] }>(
+    projectGitUrl(projectId, "branches")
+  );
+  return res.branches ?? [];
+}
+
+export function createGitBranch(
+  projectId: string,
+  input: GitCreateBranchInput
+): Promise<BranchInfo> {
+  return requestJson<BranchInfo>(projectGitUrl(projectId, "branches"), {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function switchGitBranch(
+  projectId: string,
+  name: string
+): Promise<SwitchGitBranchResult> {
+  const headers = new Headers();
+  headers.set("ngrok-skip-browser-warning", "true");
+  headers.set("Content-Type", "application/json");
+  const res = await fetch(projectGitUrl(projectId, "branches/switch"), {
+    method: "POST",
+    credentials: "same-origin",
+    headers,
+    body: JSON.stringify({ name }),
+  });
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    let code: string | undefined;
+    let parsed:
+      | {
+          error?: unknown;
+          code?: unknown;
+          status?: unknown;
+          dirty?: unknown;
+        }
+      | undefined;
+    try {
+      parsed = (await res.json()) as {
+        error?: unknown;
+        code?: unknown;
+        status?: unknown;
+        dirty?: unknown;
+      };
+      if (typeof parsed.error === "string" && parsed.error.trim().length > 0) {
+        message = parsed.error.trim();
+      }
+      if (typeof parsed.code === "string" && parsed.code.trim().length > 0) {
+        code = parsed.code.trim();
+      }
+    } catch {
+      parsed = undefined;
+    }
+    if (
+      res.status === 409 &&
+      parsed?.status === "dirtyTree" &&
+      parsed.dirty !== null &&
+      typeof parsed.dirty === "object"
+    ) {
+      return parsed as unknown as SwitchGitBranchResult;
+    }
+    throw new ApiRequestError(res.status, message, code);
+  }
+  return (await res.json()) as SwitchGitBranchResult;
+}
+
+export function renameGitBranch(
+  projectId: string,
+  input: GitRenameBranchInput
+): Promise<BranchInfo> {
+  return requestJson<BranchInfo>(
+    projectGitUrl(projectId, "branches/rename"),
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function deleteGitBranch(
+  projectId: string,
+  input: GitDeleteBranchInput
+): Promise<GitDeleteBranchResult> {
+  return requestJson<GitDeleteBranchResult>(
+    projectGitUrl(projectId, "branches/delete"),
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export async function listGitStashes(projectId: string): Promise<StashEntry[]> {
+  const res = await requestJson<{ stashes: StashEntry[] }>(
+    projectGitUrl(projectId, "stash")
+  );
+  return res.stashes ?? [];
+}
+
+export function pushGitStash(
+  projectId: string,
+  input: GitPushStashInput = {}
+): Promise<GitPushStashResult> {
+  return requestJson<GitPushStashResult>(
+    projectGitUrl(projectId, "stash/push"),
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function popGitStash(
+  projectId: string,
+  stashRef?: string
+): Promise<OkResponse> {
+  const clean = stashRef?.trim() ?? "";
+  return requestJson<OkResponse>(projectGitUrl(projectId, "stash/pop"), {
+    method: "POST",
+    body: JSON.stringify(clean ? { ref: clean } : {}),
+  });
+}
+
+export function dropGitStash(
+  projectId: string,
+  stashRef: string
+): Promise<OkResponse> {
+  return requestJson<OkResponse>(projectGitUrl(projectId, "stash/drop"), {
+    method: "POST",
+    body: JSON.stringify({ ref: stashRef }),
+  });
+}
+
+export async function listGitGraph(
+  projectId: string,
+  query: GitGraphQuery = {}
+): Promise<CommitGraphRow[]> {
+  const params = new URLSearchParams();
+  if (query.limit !== undefined) params.set("limit", String(query.limit));
+  if (query.skip !== undefined) params.set("skip", String(query.skip));
+  if (query.ref && query.ref.trim()) params.set("ref", query.ref.trim());
+  if (query.search && query.search.trim()) {
+    params.set("search", query.search.trim());
+  }
+  const qs = params.toString();
+  const res = await requestJson<{ commits: CommitGraphRow[] }>(
+    `${projectGitUrl(projectId, "graph")}${qs ? `?${qs}` : ""}`
+  );
+  return res.commits ?? [];
+}
+
+export function getGitCommitDiff(
+  projectId: string,
+  sha: string
+): Promise<CommitDiff> {
+  return requestJson<CommitDiff>(
+    projectGitUrl(projectId, `commits/${encodeURIComponent(sha)}/diff`)
   );
 }
 
