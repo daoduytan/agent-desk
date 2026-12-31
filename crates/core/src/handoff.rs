@@ -1446,6 +1446,7 @@ mod tests {
                 stdin: Box::new(PipeWriter(to_srv_shut.clone())),
                 stdout: Box::new(PipeReader(to_cli_shut.clone())),
                 stderr: None,
+                pid: None,
                 shutdown: Box::new(move || {
                     to_srv_shut.close();
                     to_cli_shut.close();
@@ -1543,6 +1544,7 @@ mod tests {
                 stdin: Box::new(PipeWriter(to_srv_shut.clone())),
                 stdout: Box::new(PipeReader(to_cli_shut.clone())),
                 stderr: None,
+                pid: None,
                 shutdown: Box::new(move || {
                     to_srv_shut.close();
                     to_cli_shut.close();

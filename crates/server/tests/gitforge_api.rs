@@ -658,6 +658,7 @@ impl AcpStarter for ScriptedBlockingAcpStarter {
             stdin: Box::new(c2s_w),
             stdout: Box::new(s2c_r),
             stderr: None,
+            pid: None,
             shutdown: Box::new(move || {
                 {
                     let (m, cv) = &*cancel_release_shutdown;

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -61,7 +61,19 @@ struct ManagerState {
     pending_permissions: HashMap<String, PendingPermission>,
     cached_models: Vec<AgentModelInfo>,
     session_projects: HashMap<String, String>,
+    last_activity_at: Option<Instant>,
     worker_handles: Vec<JoinHandle<()>>,
+}
+
+fn is_state_idle(state: &ManagerState) -> bool {
+    state.proc.is_some() && state.active_turns.is_empty() && state.pending_permissions.is_empty()
+}
+
+fn take_proc_for_idle_stop(state: &mut ManagerState) -> Option<Arc<CodexClient>> {
+    state.loaded_threads.clear();
+    state.session_projects.clear();
+    state.last_activity_at = None;
+    state.proc.take()
 }
 
 struct ManagerInner {
@@ -106,6 +118,7 @@ impl ManagerInner {
         {
             let mut state = lock_unpoisoned(&self.state);
             state.proc = None;
+            state.last_activity_at = None;
             state.loaded_threads.clear();
         }
 
@@ -163,6 +176,7 @@ impl ManagerInner {
                 return Err(CoreError::Acp("codex manager closed".to_string()));
             }
             state.proc = Some(Arc::clone(&client));
+            state.last_activity_at = Some(Instant::now());
         }
         Ok(client)
     }
@@ -354,6 +368,7 @@ impl ManagerInner {
                 return;
             }
             state.proc = None;
+            state.last_activity_at = None;
             state.loaded_threads.clear();
             let turns: Vec<(String, bool)> = state
                 .active_turns
@@ -384,6 +399,7 @@ impl ManagerInner {
         let pending = {
             let mut state = lock_unpoisoned(&self.state);
             state.active_turns.remove(session_id);
+            state.last_activity_at = Some(Instant::now());
             let ids: Vec<String> = state
                 .pending_permissions
                 .iter()
@@ -773,6 +789,7 @@ impl CodexManager {
                 cancel_flag: Arc::clone(&cancel_flag),
             },
         );
+        state.last_activity_at = Some(Instant::now());
         self.inner.emit_event(AcpEvent::TurnStarted {
             session_id: sid.clone(),
             prompt: prompt.clone(),
@@ -1000,6 +1017,67 @@ impl CodexManager {
         session_projects: &HashMap<String, String>,
     ) -> usize {
         self.inner.sweep_auto_approve_pending(cfg, session_projects)
+    }
+
+    /// Returns the OS PID of the currently running Codex subprocess, if any.
+    pub fn process_pid(&self) -> Option<u32> {
+        lock_unpoisoned(&self.inner.state)
+            .proc
+            .as_ref()
+            .and_then(|c| c.pid())
+    }
+
+    /// Returns whether a Codex subprocess is running and completely idle.
+    pub fn is_process_idle(&self) -> bool {
+        let state = lock_unpoisoned(&self.inner.state);
+        !state.closed && !self.inner.shutting_down.load(Ordering::Acquire) && is_state_idle(&state)
+    }
+
+    /// Closes the Codex subprocess if idle without closing the manager,
+    /// allowing the next turn to respawn lazily.
+    pub fn stop_idle_process(&self) -> Result<bool, CoreError> {
+        let proc = {
+            let mut state = lock_unpoisoned(&self.inner.state);
+            if state.closed
+                || self.inner.shutting_down.load(Ordering::Acquire)
+                || state.proc.is_none()
+            {
+                return Ok(false);
+            }
+            if !is_state_idle(&state) {
+                return Err(CoreError::Acp("codex subprocess is busy".to_string()));
+            }
+            take_proc_for_idle_stop(&mut state)
+        };
+        if let Some(proc) = proc {
+            proc.close();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Closes the Codex subprocess if it has been continuously idle for at least `max_idle`.
+    pub fn reap_idle_process(&self, max_idle: Duration) -> bool {
+        let proc = {
+            let mut state = lock_unpoisoned(&self.inner.state);
+            if state.closed
+                || self.inner.shutting_down.load(Ordering::Acquire)
+                || !is_state_idle(&state)
+                || state
+                    .last_activity_at
+                    .is_none_or(|t| t.elapsed() < max_idle)
+            {
+                return false;
+            }
+            take_proc_for_idle_stop(&mut state)
+        };
+        if let Some(proc) = proc {
+            proc.close();
+            true
+        } else {
+            false
+        }
     }
 
     /// Shuts down the manager, subprocess, and workers.
@@ -1501,6 +1579,7 @@ mod tests {
                 stdin: Box::new(stdin_w),
                 stdout: Box::new(stdout_r),
                 stderr: None,
+                pid: None,
                 shutdown: Box::new(move || {
                     stdin_ctrl.force_close();
                     stdout_ctrl.force_close();
@@ -2923,5 +3002,131 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "gpt-5-cache");
         cache_mgr.shutdown();
+    }
+
+    #[test]
+    fn stop_idle_process_closes_idle_codex_proc_and_respawns() {
+        let starter = ScriptedCodexStarter::new(|_, _| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                while let Some(msg) = read_json_line(&mut reader) {
+                    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                    match msg.get("method").and_then(Value::as_str) {
+                        Some("initialize") => {
+                            write_json_line(
+                                &mut writer,
+                                &json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                            );
+                        }
+                        Some("thread/start") | Some("thread/resume") => {
+                            write_json_line(
+                                &mut writer,
+                                &json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "th-1" } } }),
+                            );
+                        }
+                        Some("turn/start") => {
+                            write_json_line(
+                                &mut writer,
+                                &json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "t-1" } } }),
+                            );
+                            write_json_line(
+                                &mut writer,
+                                &json!({ "jsonrpc": "2.0", "method": "turn/completed", "params": { "threadId": "th-1", "turn": { "id": "t-1", "status": "completed" } } }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }))
+        });
+        let (mgr, rx) = CodexManager::new(CodexConfig {
+            binary_path: Some(PathBuf::from("/fake/codex")),
+            home_dir: None,
+            decision_timeout: Duration::from_secs(5),
+            starter: starter.clone(),
+        });
+        assert!(!mgr.is_process_idle());
+        assert!(!mgr.stop_idle_process().expect("stop without proc"));
+
+        mgr.send_prompt(
+            "codex-th-1".to_string(),
+            "/ws".to_string(),
+            "hi".to_string(),
+        )
+        .expect("turn 1");
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(2)) {
+            if matches!(ev, AcpEvent::TurnCompleted { .. }) {
+                break;
+            }
+        }
+        assert!(mgr.is_process_idle());
+        assert!(mgr.stop_idle_process().expect("stop idle codex"));
+        assert!(!mgr.is_process_idle());
+        assert!(lock_unpoisoned(&mgr.inner.state).loaded_threads.is_empty());
+
+        mgr.send_prompt(
+            "codex-th-1".to_string(),
+            "/ws".to_string(),
+            "hi again".to_string(),
+        )
+        .expect("turn 2");
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(2)) {
+            if matches!(ev, AcpEvent::TurnCompleted { .. }) {
+                break;
+            }
+        }
+        assert_eq!(starter.start_count(), 2);
+        mgr.shutdown();
+    }
+
+    #[test]
+    fn stop_idle_process_and_reap_skip_when_codex_busy() {
+        let starter = ScriptedCodexStarter::new(|_, _| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                while let Some(msg) = read_json_line(&mut reader) {
+                    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                    if msg.get("method").and_then(Value::as_str) == Some("initialize") {
+                        write_json_line(
+                            &mut writer,
+                            &json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                        );
+                    }
+                }
+            }))
+        });
+        let (mgr, _rx) = CodexManager::new(CodexConfig {
+            binary_path: Some(PathBuf::from("/fake/codex")),
+            home_dir: None,
+            decision_timeout: Duration::from_secs(5),
+            starter: starter.clone(),
+        });
+        let _client = mgr
+            .inner
+            .ensure_process(Some(&AtomicBool::new(false)))
+            .expect("spawn");
+        {
+            let mut st = lock_unpoisoned(&mgr.inner.state);
+            st.active_turns.insert(
+                "codex-th-busy".to_string(),
+                ActiveTurn {
+                    thread_id: "th-busy".to_string(),
+                    turn_id: Some("t-1".to_string()),
+                    cancel_flag: Arc::new(AtomicBool::new(false)),
+                },
+            );
+        }
+        assert!(!mgr.is_process_idle());
+        assert!(mgr.stop_idle_process().is_err());
+        assert!(!mgr.reap_idle_process(Duration::ZERO));
+
+        {
+            let mut st = lock_unpoisoned(&mgr.inner.state);
+            st.active_turns.clear();
+            st.last_activity_at = Some(Instant::now() - Duration::from_secs(120));
+        }
+        assert!(mgr.is_process_idle());
+        assert!(!mgr.reap_idle_process(Duration::from_secs(300)));
+        assert!(mgr.reap_idle_process(Duration::from_secs(60)));
+        assert!(!mgr.reap_idle_process(Duration::ZERO));
+        mgr.shutdown();
     }
 }

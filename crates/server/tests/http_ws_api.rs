@@ -250,6 +250,7 @@ impl AcpStarter for FakeAcpStarter {
             stdin: Box::new(PipeWriter { tx: in_tx }),
             stdout: Box::new(PipeReader::new(out_rx)),
             stderr: Some(Box::new(Cursor::new(Vec::<u8>::new()))),
+            pid: None,
             shutdown: Box::new(move || {
                 if let Ok(mut guard) = shutdown_guard_for_cb.lock() {
                     guard.take();
@@ -381,6 +382,7 @@ impl AcpStarter for FakeCodexStarter {
             stdin: Box::new(client_in),
             stdout: Box::new(client_out),
             stderr: None,
+            pid: None,
             shutdown: Box::new(move || {
                 let _ = in_shutdown.shutdown(Shutdown::Both);
                 let _ = out_shutdown.shutdown(Shutdown::Both);
@@ -3183,6 +3185,7 @@ impl AcpStarter for ControllableAcpStarter {
             stdin: Box::new(PipeWriter { tx: in_tx }),
             stdout: Box::new(PipeReader::new(out_rx)),
             stderr: Some(Box::new(Cursor::new(Vec::<u8>::new()))),
+            pid: None,
             shutdown: Box::new(move || {
                 let (lock, cvar) = &*hold_prompt_shutdown;
                 if let Ok(mut guard) = lock.lock() {
@@ -4568,6 +4571,7 @@ impl AcpStarter for RecordingAcpStarter {
             stdin: Box::new(PipeWriter { tx: in_tx }),
             stdout: Box::new(PipeReader::new(out_rx)),
             stderr: Some(Box::new(Cursor::new(Vec::<u8>::new()))),
+            pid: None,
             shutdown: Box::new(move || {
                 if let Ok(mut guard) = shutdown_guard_for_cb.lock() {
                     guard.take();
@@ -7264,6 +7268,7 @@ impl AcpStarter for SubagentAcpPermissionStarter {
             stdin: Box::new(PipeWriter { tx: in_tx }),
             stdout: Box::new(PipeReader::new(out_rx)),
             stderr: Some(Box::new(Cursor::new(Vec::<u8>::new()))),
+            pid: None,
             shutdown: Box::new(move || {
                 if let Ok(mut guard) = shutdown_guard_for_cb.lock() {
                     guard.take();
@@ -7944,6 +7949,7 @@ impl AcpStarter for RecordingWorkflowAcpStarter {
             stdin: Box::new(PipeWriter { tx: in_tx }),
             stdout: Box::new(PipeReader::new(out_rx)),
             stderr: Some(Box::new(Cursor::new(Vec::<u8>::new()))),
+            pid: None,
             shutdown: Box::new(move || {
                 if let Ok(mut guard) = shutdown_guard_for_cb.lock() {
                     guard.take();
@@ -10109,6 +10115,7 @@ impl AcpStarter for SequentialAcpStarter {
             stdin: Box::new(PipeWriter { tx: in_tx }),
             stdout: Box::new(PipeReader::new(out_rx)),
             stderr: Some(Box::new(Cursor::new(Vec::<u8>::new()))),
+            pid: None,
             shutdown: Box::new(move || {
                 if let Ok(mut guard) = shutdown_guard_for_cb.lock() {
                     guard.take();
@@ -12375,6 +12382,7 @@ async fn models_refresh_endpoint_updates_state_db_ws_ui_and_forwards_models() {
                 stdin: Box::new(client_in),
                 stdout: Box::new(client_out),
                 stderr: None,
+                pid: None,
                 shutdown: Box::new(move || {
                     let _ = in_shutdown.shutdown(std::net::Shutdown::Both);
                     let _ = out_shutdown.shutdown(std::net::Shutdown::Both);
@@ -12856,6 +12864,7 @@ impl AcpStarter for HandoffTestStarter {
             stdin: Box::new(HandoffPipeWriter(to_srv_shut.clone())),
             stdout: Box::new(HandoffPipeReader(to_cli_shut.clone())),
             stderr: None,
+            pid: None,
             shutdown: Box::new(move || {
                 to_srv_shut.close();
                 to_cli_shut.close();

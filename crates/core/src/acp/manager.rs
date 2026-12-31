@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -307,7 +307,17 @@ struct ManagerState {
     active_turns: HashMap<String, ActiveTurn>,
     startup_cancels: HashMap<u64, Arc<AtomicBool>>,
     pending_permissions: HashMap<String, PendingPermission>,
+    last_activity_at: Option<Instant>,
     worker_handles: Vec<JoinHandle<()>>,
+}
+
+fn is_state_idle(state: &ManagerState) -> bool {
+    state.proc.is_some()
+        && state.initializing_proc.is_none()
+        && state.active_turns.is_empty()
+        && state.pending_permissions.is_empty()
+        && state.closing_sessions.is_empty()
+        && state.startup_cancels.is_empty()
 }
 
 struct ManagerInner {
@@ -733,6 +743,7 @@ impl AcpManager {
                 cancel_flag: Arc::clone(&cancel_flag),
             },
         );
+        state.last_activity_at = Some(Instant::now());
         // Emit TurnStarted before spawning the worker so it always precedes TurnCompleted.
         self.inner.emit_event(AcpEvent::TurnStarted {
             session_id: sid.clone(),
@@ -1275,6 +1286,77 @@ impl AcpManager {
                 "Agent does not support model discovery".to_string(),
             )),
         }
+    }
+
+    /// Returns the OS PID of the currently running subprocess, if any.
+    pub fn process_pid(&self) -> Option<u32> {
+        lock_unpoisoned(&self.inner.state)
+            .proc
+            .as_ref()
+            .and_then(|mp| mp.proc.pid())
+    }
+
+    /// Returns whether a subprocess is running and completely idle.
+    pub fn is_process_idle(&self) -> bool {
+        let state = lock_unpoisoned(&self.inner.state);
+        !state.closed && !self.inner.shutting_down.load(Ordering::Acquire) && is_state_idle(&state)
+    }
+
+    /// Closes the backing subprocess if it is idle without closing the manager,
+    /// allowing the next turn to respawn lazily.
+    pub fn stop_idle_process(&self) -> Result<bool, CoreError> {
+        let proc = {
+            let mut state = lock_unpoisoned(&self.inner.state);
+            if state.closed
+                || self.inner.shutting_down.load(Ordering::Acquire)
+                || state.proc.is_none()
+            {
+                return Ok(false);
+            }
+            if !is_state_idle(&state) {
+                return Err(CoreError::Acp("agent subprocess is busy".to_string()));
+            }
+            self.take_proc_for_idle_stop(&mut state)
+        };
+        if let Some(proc) = proc {
+            proc.close();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Closes the backing subprocess if it has been continuously idle for at least `max_idle`.
+    pub fn reap_idle_process(&self, max_idle: Duration) -> bool {
+        let proc = {
+            let mut state = lock_unpoisoned(&self.inner.state);
+            if state.closed
+                || self.inner.shutting_down.load(Ordering::Acquire)
+                || !is_state_idle(&state)
+                || state
+                    .last_activity_at
+                    .is_none_or(|t| t.elapsed() < max_idle)
+            {
+                return false;
+            }
+            self.take_proc_for_idle_stop(&mut state)
+        };
+        if let Some(proc) = proc {
+            proc.close();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_proc_for_idle_stop(&self, state: &mut ManagerState) -> Option<Arc<AcpProcess>> {
+        state.loaded_sessions.clear();
+        state.session_models.clear();
+        state.session_model_catalogs.clear();
+        state.session_projects.clear();
+        state.last_activity_at = None;
+        self.inner.closing_cv.notify_all();
+        state.proc.take().map(|mp| mp.proc)
     }
 
     /// Idempotently cancels all active turns and pending permissions, terminates the `agy acp`
@@ -1901,6 +1983,7 @@ fn finish_turn(
         {
             state.active_turns.remove(session_id);
         }
+        state.last_activity_at = Some(Instant::now());
         drain_session_permissions(&mut state, session_id)
     };
 
@@ -2014,6 +2097,7 @@ fn ensure_process(
                 proc: Arc::clone(&proc),
             };
             state.proc = Some(managed.clone());
+            state.last_activity_at = Some(Instant::now());
             if cancel_flag.load(Ordering::Acquire) {
                 Err(CoreError::Acp("acp startup cancelled".to_string()))
             } else {
@@ -2300,6 +2384,7 @@ fn handle_process_exit(inner: &Arc<ManagerInner>, proc_seq: u64, reason: String)
         let mut state = lock_unpoisoned(&inner.state);
         if state.proc.as_ref().is_some_and(|p| p.seq == proc_seq) {
             state.proc = None;
+            state.last_activity_at = None;
             state.loaded_sessions.clear();
             state.session_models.clear();
             state.session_model_catalogs.clear();
@@ -2664,6 +2749,7 @@ mod tests {
                 stdin: Box::new(stdin_w),
                 stdout: Box::new(stdout_r),
                 stderr: None,
+                pid: None,
                 shutdown: Box::new(move || {
                     shutdowns.fetch_add(1, Ordering::AcqRel);
                     stdin_ctrl.force_close();
@@ -9056,6 +9142,156 @@ mod tests {
             "probe must not emit SessionCreated or any AcpEvent"
         );
         assert!(lock_unpoisoned(&mgr.inner.state).loaded_sessions.is_empty());
+        mgr.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn stop_idle_process_closes_idle_proc_and_respawns_on_next_turn() {
+        let starter = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                while let Some(msg) = read_json_line(&mut reader) {
+                    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                    match msg.get("method").and_then(Value::as_str) {
+                        Some("initialize") => {
+                            write_json_line(
+                                &mut writer,
+                                &json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 1 } }),
+                            );
+                        }
+                        Some("session/new") | Some("session/load") => {
+                            write_json_line(
+                                &mut writer,
+                                &json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "s-reap" } }),
+                            );
+                        }
+                        Some("session/prompt") => {
+                            write_json_line(
+                                &mut writer,
+                                &json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }))
+        });
+        let (mgr, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
+            binary_path: Some(PathBuf::from("/fake/opencode")),
+            app_data_dir: "opencode".to_string(),
+            disable_sandbox: true,
+            agent_type: AgentType::OpenCode,
+            starter: starter.clone(),
+        });
+        assert!(!mgr.is_process_idle());
+        assert!(!mgr.stop_idle_process().expect("stop without proc"));
+
+        mgr.send_prompt("s-reap".to_string(), "/ws".to_string(), "hi".to_string())
+            .expect("turn 1");
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(2)) {
+            if matches!(ev, AcpEvent::TurnCompleted { .. }) {
+                break;
+            }
+        }
+        assert_eq!(starter.start_count(), 1);
+        assert!(mgr.is_process_idle());
+        assert!(mgr.stop_idle_process().expect("stop idle proc"));
+        assert_eq!(mgr.process_pid(), None);
+        assert!(!mgr.is_process_idle());
+        assert_eq!(starter.shutdown_count(), 1);
+
+        mgr.send_prompt(
+            "s-reap".to_string(),
+            "/ws".to_string(),
+            "hi again".to_string(),
+        )
+        .expect("turn 2");
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(2)) {
+            if matches!(ev, AcpEvent::TurnCompleted { .. }) {
+                break;
+            }
+        }
+        assert_eq!(starter.start_count(), 2);
+        mgr.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn stop_idle_process_rejects_when_busy_and_reap_respects_timeout_and_guards() {
+        let starter = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                while let Some(msg) = read_json_line(&mut reader) {
+                    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                    if msg.get("method").and_then(Value::as_str) == Some("initialize") {
+                        write_json_line(
+                            &mut writer,
+                            &json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 1 } }),
+                        );
+                    }
+                }
+            }))
+        });
+        let (mgr, _rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
+            binary_path: Some(PathBuf::from("/fake/opencode")),
+            app_data_dir: "opencode".to_string(),
+            disable_sandbox: true,
+            agent_type: AgentType::OpenCode,
+            starter: starter.clone(),
+        });
+        let proc = ensure_process(&mgr.inner, &AtomicBool::new(false)).expect("spawn proc");
+
+        // Busy via active_turns.
+        {
+            let mut st = lock_unpoisoned(&mgr.inner.state);
+            st.active_turns.insert(
+                "s-busy".to_string(),
+                ActiveTurn {
+                    turn_id: 1,
+                    cancel_flag: Arc::new(AtomicBool::new(false)),
+                },
+            );
+        }
+        assert!(!mgr.is_process_idle());
+        assert!(mgr.stop_idle_process().is_err());
+        assert!(!mgr.reap_idle_process(Duration::ZERO));
+
+        // Clear active turn, verify closing_sessions blocks reap.
+        {
+            let mut st = lock_unpoisoned(&mgr.inner.state);
+            st.active_turns.clear();
+            st.closing_sessions.insert("s-closing".to_string());
+        }
+        assert!(!mgr.is_process_idle());
+        assert!(!mgr.reap_idle_process(Duration::ZERO));
+
+        // Clear closing_sessions, verify initializing_proc blocks reap.
+        {
+            let mut st = lock_unpoisoned(&mgr.inner.state);
+            st.closing_sessions.clear();
+            st.initializing_proc = Some(proc.clone());
+        }
+        assert!(!mgr.is_process_idle());
+        assert!(!mgr.reap_idle_process(Duration::ZERO));
+
+        // Now idle, but not past timeout.
+        {
+            let mut st = lock_unpoisoned(&mgr.inner.state);
+            st.initializing_proc = None;
+            st.last_activity_at = Some(Instant::now());
+        }
+        assert!(mgr.is_process_idle());
+        assert!(!mgr.reap_idle_process(Duration::from_secs(60)));
+
+        // Reap succeeds when idle past timeout.
+        {
+            let mut st = lock_unpoisoned(&mgr.inner.state);
+            st.last_activity_at = Some(Instant::now() - Duration::from_secs(120));
+        }
+        assert!(mgr.reap_idle_process(Duration::from_secs(60)));
+        assert!(!mgr.reap_idle_process(Duration::ZERO));
+        assert_eq!(starter.shutdown_count(), 1);
         mgr.shutdown();
         starter.join_servers();
     }

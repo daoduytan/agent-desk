@@ -49,7 +49,7 @@ use crate::workflow_state::{
     WorkflowStepEditorTarget, WorkflowTab, WorkflowTemplateEditorDraft, WorkflowUiState,
     resolve_step_effective_workspace, run_editor_save_plan, step_card_preview_texts,
     step_display_title, workflow_run_status_label, workflow_session_mode_label,
-    workflow_step_status_label,
+    workflow_step_status_label_for_run,
 };
 
 /// Offline notice shown when the embedded local server / `WorkflowEngine` failed to start.
@@ -5339,7 +5339,7 @@ impl AgentDeskView {
             let is_current = run.status.is_active()
                 && !run.waiting_current_turn
                 && isize::try_from(idx).ok() == Some(run.current_step_index);
-            let st_label = workflow_step_status_label(step.status);
+            let st_label = workflow_step_status_label_for_run(step.status, run.status);
             let st_tone = workflow_step_tone(step.status);
             let (_, _, st_ink) = wf_tone_colors(st_tone, p);
             let toggle_key = workflow_step_toggle_key(&run.id, &step.spec.id, idx);
@@ -7436,7 +7436,7 @@ impl AgentDeskView {
                                 ),
                         )
                         .child(workflow_badge(
-                            workflow_step_status_label(status),
+                            workflow_step_status_label_for_run(status, run.status),
                             workflow_step_status_color(status),
                             p,
                         )),

@@ -3,10 +3,38 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use agent_desk_core::acp::AgentProcessInfo;
 use agent_desk_core::system_metrics::{
     CpuSamplePoint, ProcessMetric, RawProcessSample, SystemMetricsSnapshot, collect_descendants,
     compute_cpu_percent, format_metrics_badge,
 };
+
+/// Action affordance for a descendant subprocess row in the System Metrics popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildProcessActionState {
+    None,
+    Idle { agent_type: String },
+    Busy { agent_type: String },
+}
+
+/// Resolves whether a subprocess PID belongs to a managed coding agent and can be stopped safely.
+pub fn resolve_child_action(
+    pid: u32,
+    agent_processes: &[AgentProcessInfo],
+) -> ChildProcessActionState {
+    let Some(info) = agent_processes.iter().find(|p| p.pid == pid) else {
+        return ChildProcessActionState::None;
+    };
+    if info.is_idle {
+        ChildProcessActionState::Idle {
+            agent_type: info.agent_type.clone(),
+        }
+    } else {
+        ChildProcessActionState::Busy {
+            agent_type: info.agent_type.clone(),
+        }
+    }
+}
 
 /// Default polling interval for sampling process CPU and memory metrics (2.5 seconds).
 pub const SYSTEM_METRICS_POLL_INTERVAL_MS: u64 = 2_500;
@@ -479,5 +507,38 @@ mod tests {
             .apply_sample(100, &backwards, 4_000)
             .expect("backwards");
         assert_eq!(snap_back.total_cpu_percent, None);
+    }
+
+    #[test]
+    fn resolve_child_action_matches_exact_pid_and_idle_state() {
+        let procs = vec![
+            AgentProcessInfo {
+                agent_type: "opencode".to_string(),
+                pid: 4200,
+                is_idle: true,
+            },
+            AgentProcessInfo {
+                agent_type: "codex".to_string(),
+                pid: 4300,
+                is_idle: false,
+            },
+        ];
+
+        assert_eq!(
+            resolve_child_action(9999, &procs),
+            ChildProcessActionState::None
+        );
+        assert_eq!(
+            resolve_child_action(4200, &procs),
+            ChildProcessActionState::Idle {
+                agent_type: "opencode".to_string(),
+            }
+        );
+        assert_eq!(
+            resolve_child_action(4300, &procs),
+            ChildProcessActionState::Busy {
+                agent_type: "codex".to_string(),
+            }
+        );
     }
 }
