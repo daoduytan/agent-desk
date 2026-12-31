@@ -1357,6 +1357,152 @@ impl FeatureManager {
         Ok(session_id)
     }
 
+    /// Launches an interactive agent session in the feature's workspace pre-filled
+    /// with the failing Evaluate Result details so the user can fix them directly.
+    pub fn start_evaluate_fix_session(
+        &self,
+        id: &str,
+        evaluation_report: &str,
+        now_ms: i64,
+    ) -> Result<String, FeatureError> {
+        let fid = id.trim().to_string();
+        let (feature, guard) = self.ensure_not_busy_and_reserve(&fid)?;
+        let ws = feature.workspace_path.trim().to_string();
+        let ws_path = Path::new(&ws);
+        if ws.is_empty() || !ws_path.is_dir() {
+            drop(guard);
+            return Err(FeatureError::InvalidInput {
+                code: "invalid_workspace",
+                message: "Workspace directory does not exist".to_string(),
+            });
+        }
+
+        let Some(launcher) = self.brainstorm_launcher() else {
+            drop(guard);
+            return Err(FeatureError::Conflict {
+                code: "resolver_unavailable",
+                message: "Agent session launcher is not configured".to_string(),
+            });
+        };
+
+        let group_id = self
+            .ensure_feature_group(&feature, now_ms)
+            .unwrap_or_else(|| feature.group_id.clone());
+        let report = if evaluation_report.trim().is_empty() {
+            feature.evaluation_report.as_str()
+        } else {
+            evaluation_report
+        };
+        let prompt = build_evaluate_fix_prompt(
+            &feature.title,
+            &feature.feature_branch,
+            &feature.base_branch,
+            report,
+        );
+        let session_title = truncate_chars(
+            &format!("Fix Evaluation: {}", feature.title.trim()),
+            MAX_WORKFLOW_NAME_CHARS,
+        )
+        .trim_end()
+        .to_string();
+
+        let session_id = match launcher.start_brainstorm_session(
+            &feature.workspace_path,
+            &session_title,
+            &group_id,
+            feature.default_agent.clone(),
+            &feature.default_model,
+            feature.auto_approve,
+            &prompt,
+            now_ms,
+        ) {
+            Ok(sid) if !sid.trim().is_empty() => sid.trim().to_string(),
+            Ok(_) => {
+                drop(guard);
+                return Err(FeatureError::Conflict {
+                    code: "resolver_failed",
+                    message: "Fix session launcher returned an empty session ID".to_string(),
+                });
+            }
+            Err(err) => {
+                drop(guard);
+                return Err(FeatureError::Conflict {
+                    code: "resolver_failed",
+                    message: err,
+                });
+            }
+        };
+
+        drop(guard);
+        self.notify_changed();
+        Ok(session_id)
+    }
+
+    /// Re-runs the feature's evaluate commands against its integration worktree (when
+    /// present) or workspace directory, persists the updated `evaluation_report`, and
+    /// returns the structured outcome.
+    pub fn re_evaluate_feature(
+        &self,
+        id: &str,
+        now_ms: i64,
+    ) -> Result<ReEvaluateOutcome, FeatureError> {
+        let fid = id.trim().to_string();
+        let (mut feature, guard) = self.ensure_not_busy_and_reserve(&fid)?;
+        let ws = feature.workspace_path.trim().to_string();
+        let ws_path = Path::new(&ws);
+        if ws.is_empty() || !ws_path.is_dir() {
+            drop(guard);
+            return Err(FeatureError::InvalidInput {
+                code: "invalid_workspace",
+                message: "Workspace directory does not exist".to_string(),
+            });
+        }
+
+        let mut commands: Vec<String> = feature
+            .execution_policy
+            .evaluate_commands
+            .iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect();
+        if commands.is_empty() {
+            commands = extract_evaluate_commands_from_report(&feature.evaluation_report);
+        }
+        if commands.is_empty() {
+            drop(guard);
+            return Err(FeatureError::InvalidInput {
+                code: "no_evaluate_commands",
+                message: "No evaluate commands configured for this feature".to_string(),
+            });
+        }
+
+        let run_id = feature.active_run_id.trim();
+        let eval_cwd = if !run_id.is_empty() {
+            crate::workflow::engine::integration_worktree_path(&ws, run_id)
+                .ok()
+                .filter(|p| p.exists())
+                .unwrap_or_else(|| PathBuf::from(&ws))
+        } else {
+            PathBuf::from(&ws)
+        };
+
+        let (passed, report) = run_feature_evaluate_commands(&eval_cwd, &commands);
+        feature.evaluation_report = report.clone();
+        feature.updated_at_ms = now_ms;
+        if let Err(err) = upsert_feature(&self.settings_store, &feature) {
+            drop(guard);
+            return Err(err);
+        }
+
+        drop(guard);
+        self.notify_changed();
+        Ok(ReEvaluateOutcome {
+            passed,
+            report,
+            commands,
+        })
+    }
+
     /// Deletes an idle [`Feature`] record from `state.db` while leaving all linked sessions
     /// and transcripts intact. Rejects with `Conflict("feature_busy")` while a planning or
     /// execution run is active.
@@ -3593,6 +3739,179 @@ fn feature_err_to_workflow(err: FeatureError) -> WorkflowError {
             WorkflowError::InvalidTransition { code, message }
         }
     }
+}
+
+/// Extracts `[FAIL]` command sections from an evaluation report before any `## AI Review`
+/// section, returning an empty string when no explicit `[FAIL]` section is present.
+pub fn extract_failed_evaluate_sections(report: &str) -> String {
+    let mut failed_sections: Vec<String> = Vec::new();
+    let mut current_failed: Option<Vec<String>> = None;
+
+    for line in report.lines() {
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("## AI Review") {
+            break;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("[FAIL]") {
+            if let Some(prev) = current_failed.take() {
+                failed_sections.push(prev.join("\n").trim_end().to_string());
+            }
+            current_failed = Some(vec![line.to_string()]);
+        } else if upper.starts_with("[PASS]") {
+            if let Some(prev) = current_failed.take() {
+                failed_sections.push(prev.join("\n").trim_end().to_string());
+            }
+        } else if let Some(ref mut buf) = current_failed {
+            buf.push(line.to_string());
+        }
+    }
+    if let Some(prev) = current_failed.take() {
+        failed_sections.push(prev.join("\n").trim_end().to_string());
+    }
+
+    failed_sections.join("\n\n")
+}
+
+/// Result returned by [`FeatureManager::re_evaluate_feature`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReEvaluateOutcome {
+    pub passed: bool,
+    pub report: String,
+    pub commands: Vec<String>,
+}
+
+/// Extracts command strings from `[PASS] \`cmd\`` / `[FAIL] \`cmd\`` marker lines
+/// before any `## AI Review` section.
+pub fn extract_evaluate_commands_from_report(report: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    for line in report.lines() {
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("## AI Review") {
+            break;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        let rest = if upper.starts_with("[PASS]") || upper.starts_with("[FAIL]") {
+            trimmed[6..].trim_start()
+        } else {
+            continue;
+        };
+        if let Some(after_open) = rest.strip_prefix('`')
+            && let Some(end_idx) = after_open.find('`')
+        {
+            let cmd = after_open[..end_idx].trim();
+            if !cmd.is_empty() {
+                commands.push(cmd.to_string());
+            }
+        }
+    }
+    commands
+}
+
+/// Runs evaluate shell commands inside `cwd` and formats `[PASS]` / `[FAIL]` sections
+/// matching the workflow engine format.
+fn run_feature_evaluate_commands(cwd: &Path, commands: &[String]) -> (bool, String) {
+    let mut sections = Vec::new();
+    let mut all_passed = true;
+
+    for raw in commands {
+        let cmd = raw.trim();
+        if cmd.is_empty() {
+            continue;
+        }
+        match std::process::Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .current_dir(cwd)
+            .output()
+        {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+                    (false, false) => format!("{}\n{}", stdout.trim(), stderr.trim()),
+                    (false, true) => stdout.trim().to_string(),
+                    (true, false) => stderr.trim().to_string(),
+                    (true, true) => String::new(),
+                };
+                let tail = tail_chars(&combined, 1500);
+                if out.status.success() {
+                    if tail.is_empty() {
+                        sections.push(format!("[PASS] `{cmd}`"));
+                    } else {
+                        sections.push(format!("[PASS] `{cmd}`\n{tail}"));
+                    }
+                } else {
+                    all_passed = false;
+                    let code = out
+                        .status
+                        .code()
+                        .map_or_else(|| "signal".to_string(), |c| c.to_string());
+                    if tail.is_empty() {
+                        sections.push(format!("[FAIL] `{cmd}` (exit {code})"));
+                    } else {
+                        sections.push(format!("[FAIL] `{cmd}` (exit {code})\n{tail}"));
+                    }
+                }
+            }
+            Err(err) => {
+                all_passed = false;
+                sections.push(format!("[FAIL] `{cmd}` (spawn error: {err})"));
+            }
+        }
+    }
+
+    (all_passed, sections.join("\n\n"))
+}
+
+/// Builds the kickoff prompt for an interactive agent session fixing Evaluate Result failures.
+pub fn build_evaluate_fix_prompt(
+    feature_title: &str,
+    feature_branch: &str,
+    base_branch: &str,
+    evaluation_report: &str,
+) -> String {
+    let title = feature_title.trim();
+    let feat_branch = feature_branch.trim();
+    let base = base_branch.trim();
+    let branch_note = match (!feat_branch.is_empty(), !base.is_empty()) {
+        (true, true) => format!(" on branch `{feat_branch}` (base `{base}`)"),
+        (true, false) => format!(" on branch `{feat_branch}`"),
+        (false, true) => format!(" on branch `{base}`"),
+        (false, false) => String::new(),
+    };
+
+    let failed_details = extract_failed_evaluate_sections(evaluation_report);
+    let details = if !failed_details.is_empty() {
+        failed_details
+    } else {
+        evaluation_report.trim().to_string()
+    };
+
+    let mut lines = vec![
+        format!(
+            "Help investigate and fix the failing Evaluate Result checks{}{}.",
+            if title.is_empty() {
+                String::new()
+            } else {
+                format!(" for feature \"{title}\"")
+            },
+            branch_note
+        ),
+        String::new(),
+        "Please:".to_string(),
+        "1. Review the failing check output below and locate the root cause.".to_string(),
+        "2. Make the minimal fix needed to resolve each failure.".to_string(),
+        "3. Re-run the failing command(s) to confirm they pass.".to_string(),
+    ];
+
+    if !details.is_empty() {
+        lines.push(String::new());
+        lines.push("Failing evaluation details:".to_string());
+        lines.push(details);
+    }
+
+    lines.join("\n")
 }
 
 /// Builds the kickoff prompt for an interactive agent session resolving merge conflicts
@@ -5924,6 +6243,134 @@ mod tests {
 
         let reloaded = env.manager.get_view(&fid).unwrap();
         assert_eq!(reloaded.feature.brainstorm_session_id, "existing-bs");
+    }
+
+    #[test]
+    fn start_evaluate_fix_session_launches_session_with_failed_sections() {
+        let env = TestEnv::new("eval-fix-session");
+        let ws = env.dir.join("repo");
+        init_git_repo(&ws);
+        let created = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: ws.to_string_lossy().to_string(),
+                    title: "Fix Eval Feature".to_string(),
+                    requirement: "Fix failing checks".to_string(),
+                    start_mode: Some(FeatureStartMode::Manual),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = created.feature.id.clone();
+        let mut feature = created.feature;
+        feature.base_branch = "main".to_string();
+        feature.feature_branch = "feat/eval-fix".to_string();
+        upsert_feature(&env.store, &feature).unwrap();
+
+        let launcher = MockBrainstormLauncher::ok("sess-fix-1");
+        env.manager.set_brainstorm_launcher(launcher.clone());
+
+        let report = "[PASS] `cargo fmt --check`\n\n[FAIL] `cargo test` (exit 101)\nassertion failed: expected 2 got 3\n\n## AI Review\nLooks risky.";
+        let sid = env
+            .manager
+            .start_evaluate_fix_session(&fid, report, BASE_TS + 20)
+            .unwrap();
+        assert_eq!(sid, "sess-fix-1");
+
+        let prompts = launcher.prompts();
+        assert_eq!(prompts.len(), 1);
+        let prompt = &prompts[0];
+        assert!(prompt.contains("Fix Eval Feature"));
+        assert!(prompt.contains("feat/eval-fix"));
+        assert!(prompt.contains("[FAIL] `cargo test` (exit 101)"));
+        assert!(prompt.contains("assertion failed: expected 2 got 3"));
+        assert!(!prompt.contains("[PASS] `cargo fmt --check`"));
+    }
+
+    #[test]
+    fn build_evaluate_fix_prompt_falls_back_to_report_when_no_fail_prefix() {
+        let prompt = build_evaluate_fix_prompt(
+            "My Feature",
+            "",
+            "main",
+            "Custom evaluation failure details.",
+        );
+        assert!(prompt.contains("My Feature"));
+        assert!(prompt.contains("main"));
+        assert!(prompt.contains("Custom evaluation failure details."));
+    }
+
+    #[test]
+    fn extract_evaluate_commands_from_report_parses_markers_and_stops_at_ai_review() {
+        let report = "[PASS] `echo ok`\noutput line\n\n[FAIL] `cargo test` (exit 101)\nfailed\n\n## AI Review\n[FAIL] `should-ignore`";
+        assert_eq!(
+            extract_evaluate_commands_from_report(report),
+            vec!["echo ok".to_string(), "cargo test".to_string()]
+        );
+    }
+
+    #[test]
+    fn re_evaluate_feature_runs_commands_and_persists_report() {
+        let env = TestEnv::new("re-evaluate-feature");
+        let ws = env.dir.join("repo");
+        init_git_repo(&ws);
+        let created = env
+            .manager
+            .create_feature(
+                CreateFeatureInput {
+                    workspace_path: ws.to_string_lossy().to_string(),
+                    title: "Re-eval Feature".to_string(),
+                    requirement: "Verify re-evaluation".to_string(),
+                    start_mode: Some(FeatureStartMode::Manual),
+                    ..Default::default()
+                },
+                BASE_TS,
+            )
+            .unwrap();
+        let fid = created.feature.id.clone();
+
+        // Missing commands returns InvalidInput("no_evaluate_commands").
+        let err = env
+            .manager
+            .re_evaluate_feature(&fid, BASE_TS + 1)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FeatureError::InvalidInput {
+                code: "no_evaluate_commands",
+                ..
+            }
+        ));
+
+        // Passing command updates evaluation_report and returns passed=true.
+        let mut feature = created.feature;
+        feature.execution_policy.evaluate_commands = vec!["echo hello-eval".to_string()];
+        feature.evaluation_report = "[FAIL] `old-cmd` (exit 1)".to_string();
+        upsert_feature(&env.store, &feature).unwrap();
+
+        let pass_outcome = env.manager.re_evaluate_feature(&fid, BASE_TS + 2).unwrap();
+        assert!(pass_outcome.passed);
+        assert!(pass_outcome.report.contains("[PASS] `echo hello-eval`"));
+        assert!(pass_outcome.report.contains("hello-eval"));
+
+        let reloaded = env.manager.get_view(&fid).unwrap();
+        assert_eq!(reloaded.feature.evaluation_report, pass_outcome.report);
+
+        // Failing command updates report and returns passed=false.
+        let mut failing_feature = reloaded.feature;
+        failing_feature.execution_policy.evaluate_commands =
+            vec!["echo bad-out && exit 2".to_string()];
+        upsert_feature(&env.store, &failing_feature).unwrap();
+
+        let fail_outcome = env.manager.re_evaluate_feature(&fid, BASE_TS + 3).unwrap();
+        assert!(!fail_outcome.passed);
+        assert!(
+            fail_outcome
+                .report
+                .contains("[FAIL] `echo bad-out && exit 2` (exit 2)")
+        );
     }
 
     #[test]

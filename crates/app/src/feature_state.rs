@@ -1691,6 +1691,41 @@ pub struct EvaluateResultSummary {
     pub template_name_default: String,
 }
 
+/// Classifies an evaluation report into `(passed, status_label)` by checking
+/// command marker prefixes (`[FAIL]` / `[PASS]`) at the start of lines before
+/// any `## AI Review` section, avoiding false positives from words like "failed"
+/// inside test output or review prose.
+pub fn classify_evaluation_report(report: &str) -> (Option<bool>, &'static str) {
+    let trimmed = report.trim();
+    if trimmed.is_empty() {
+        return (None, "Pending");
+    }
+
+    let mut has_pass = false;
+    let mut has_fail = false;
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.eq_ignore_ascii_case("## AI Review") {
+            break;
+        }
+        let upper = l.to_ascii_uppercase();
+        if upper.starts_with("[FAIL]") {
+            has_fail = true;
+            break;
+        } else if upper.starts_with("[PASS]") {
+            has_pass = true;
+        }
+    }
+
+    if has_fail {
+        (Some(false), "Failed")
+    } else if has_pass {
+        (Some(true), "Passed")
+    } else {
+        (None, "Report")
+    }
+}
+
 /// Builds the Evaluate Result summary card when a report, feature branch, or completed run exists.
 pub fn build_evaluate_result_summary(
     view: &FeatureView,
@@ -1711,16 +1746,7 @@ pub fn build_evaluate_result_summary(
         return None;
     }
 
-    let upper = report.to_ascii_uppercase();
-    let (passed, status_label) = if report.is_empty() {
-        (None, "Pending")
-    } else if upper.contains("[FAIL]") || upper.contains("FAILED") {
-        (Some(false), "Failed")
-    } else if upper.contains("[PASS]") || upper.contains("PASSED") {
-        (Some(true), "Passed")
-    } else {
-        (None, "Report")
-    };
+    let (passed, status_label) = classify_evaluation_report(report);
 
     let is_dirty = dirty_warning.is_some_and(|w| !w.trim().is_empty());
     let can_merge = !is_merged
@@ -2984,6 +3010,64 @@ mod tests {
         assert_eq!(deps, vec!["t1".to_string(), "t3".to_string()]);
         let deps = toggle_task_dependency(&deps, "t2", "t1");
         assert_eq!(deps, vec!["t3".to_string()]);
+    }
+
+    #[test]
+    fn build_evaluate_result_summary_avoids_false_positive_failed_in_logs_and_ai_review() {
+        let mut view = make_view(
+            "f-eval-status",
+            "agent-desk",
+            true,
+            vec![make_task(
+                "t1",
+                "Build",
+                FeatureTaskStatus::Done,
+                0,
+                "sess-1",
+            )],
+            "",
+            None,
+            100,
+        );
+        view.feature.title = "Eval Status".to_string();
+        view.feature.base_branch = "main".to_string();
+
+        // Output mentions "0 tests failed" after a [PASS] line.
+        let pass_with_failed_word = build_evaluate_result_summary(
+            &view,
+            "[PASS] `cargo test`\ntest result: ok. 12 passed; 0 failed; 0 ignored",
+            None,
+        )
+        .expect("summary");
+        assert_eq!(pass_with_failed_word.passed, Some(true));
+        assert_eq!(pass_with_failed_word.status_label, "Passed");
+
+        // AI Review section mentions "[FAIL]" / "failed" in prose after passing commands.
+        let pass_with_ai_review = build_evaluate_result_summary(
+            &view,
+            "[PASS] `cargo test`\n\n## AI Review\nNo failed checks; earlier [FAIL] was resolved.",
+            None,
+        )
+        .expect("summary");
+        assert_eq!(pass_with_ai_review.passed, Some(true));
+        assert_eq!(pass_with_ai_review.status_label, "Passed");
+
+        // Real [FAIL] line prefix still marks Failed even if another command passed.
+        let real_fail = build_evaluate_result_summary(
+            &view,
+            "[PASS] `cargo fmt --check`\n[FAIL] `cargo test` (exit 101)\nassertion failed",
+            None,
+        )
+        .expect("summary");
+        assert_eq!(real_fail.passed, Some(false));
+        assert_eq!(real_fail.status_label, "Failed");
+
+        // Prose containing "failed" without any [PASS]/[FAIL] line marker stays neutral Report.
+        let prose_only =
+            build_evaluate_result_summary(&view, "Previously failed build is now fixed.", None)
+                .expect("summary");
+        assert_eq!(prose_only.passed, None);
+        assert_eq!(prose_only.status_label, "Report");
     }
 
     #[test]

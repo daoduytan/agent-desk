@@ -1453,6 +1453,102 @@ impl AgentDeskView {
         .detach();
     }
 
+    fn handle_fix_evaluate_failure(
+        &mut self,
+        feature_id: String,
+        evaluation_report: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = self.server_handle.as_ref() else {
+            self.state.features.set_offline_unavailable(true);
+            self.state.features.action_error = Some(feature_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        };
+        let Some(fm) = handle.feature_manager() else {
+            self.state.features.set_offline_unavailable(true);
+            self.state.features.action_error = Some(feature_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        };
+        let now_ms = now_epoch_ms();
+        self.state.features.action_pending = true;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    fm.start_evaluate_fix_session(&feature_id, &evaluation_report, now_ms)
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.state.features.action_pending = false;
+                match result {
+                    Ok(session_id) => {
+                        view.state.features.action_error = None;
+                        view.state.features.action_notice =
+                            Some(format!("Started fix session ({session_id})."));
+                        view.handle_open_feature_session(&session_id, false, window, cx);
+                    }
+                    Err(err) => {
+                        view.state.features.action_error = Some(format_feature_error(&err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_re_evaluate_feature(&mut self, feature_id: String, cx: &mut Context<Self>) {
+        let Some(handle) = self.server_handle.as_ref() else {
+            self.state.features.set_offline_unavailable(true);
+            self.state.features.action_error = Some(feature_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        };
+        let Some(fm) = handle.feature_manager() else {
+            self.state.features.set_offline_unavailable(true);
+            self.state.features.action_error = Some(feature_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        };
+        let now_ms = now_epoch_ms();
+        self.state.features.action_pending = true;
+        self.state.features.action_error = None;
+        self.state.features.action_notice = Some("Running evaluate commands...".to_string());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { fm.re_evaluate_feature(&feature_id, now_ms) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.features.action_pending = false;
+                match result {
+                    Ok(outcome) => {
+                        view.state.features.action_error = None;
+                        view.state.features.action_notice = Some(if outcome.passed {
+                            "Re-evaluation passed.".to_string()
+                        } else {
+                            "Re-evaluation finished with failures.".to_string()
+                        });
+                        view.refresh_features_from_manager(cx);
+                    }
+                    Err(err) => {
+                        view.state.features.action_notice = None;
+                        view.state.features.action_error = Some(format_feature_error(&err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn handle_create_feature_pr(
         &mut self,
         feature_id: String,
@@ -5318,8 +5414,18 @@ impl AgentDeskView {
         let blocker_diff_sid = diff_sid.clone();
         let blocker_fid = fid.clone();
 
-        let tpl_fid = fid;
+        let tpl_fid = fid.clone();
         let tpl_name = summary.template_name_default.clone();
+        let eval_failed = summary.passed == Some(false);
+        let fix_fid = fid.clone();
+        let reeval_fid = fid;
+        let fix_report = summary.report.clone();
+        let fix_disabled = busy || is_run_busy;
+        let (eval_icon, eval_icon_color) = match summary.passed {
+            Some(true) => (IconName::CheckCircle, p.status_positive_ink),
+            Some(false) => (IconName::XCircle, p.status_negative_ink),
+            None => (IconName::CheckCircle, p.text_secondary),
+        };
 
         div()
             .p(px(12.0))
@@ -5347,7 +5453,7 @@ impl AgentDeskView {
                             .flex_wrap()
                             .items_center()
                             .gap(px(7.0))
-                            .child(icon(IconName::CheckCircle, p.text_secondary, px(13.5)))
+                            .child(icon(eval_icon, eval_icon_color, px(13.5)))
                             .child(
                                 div()
                                     .text_size(px(12.5))
@@ -5393,6 +5499,49 @@ impl AgentDeskView {
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.0))
+                    .when(eval_failed, |el| {
+                        let fix_fid = fix_fid.clone();
+                        let fix_report = fix_report.clone();
+                        el.child(ui_kit::with_tooltip(
+                            compact_button(
+                                "feat-eval-fix-btn",
+                                "Fix with Agent",
+                                true,
+                                false,
+                                fix_disabled,
+                                p,
+                            )
+                            .when(!fix_disabled, |btn| {
+                                btn.on_click(cx.listener(move |this, _, window, cx| {
+                                    this.handle_fix_evaluate_failure(
+                                        fix_fid.clone(),
+                                        fix_report.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                            }),
+                            "Open a new agent session with the failing evaluation output to fix it",
+                            p,
+                        ))
+                    })
+                    .child(ui_kit::with_tooltip(
+                        compact_button(
+                            "feat-eval-reeval-btn",
+                            "Re-evaluate",
+                            false,
+                            false,
+                            fix_disabled,
+                            p,
+                        )
+                        .when(!fix_disabled, |btn| {
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.handle_re_evaluate_feature(reeval_fid.clone(), cx);
+                            }))
+                        }),
+                        "Re-run the feature's evaluate commands and refresh the report",
+                        p,
+                    ))
                     .child(ui_kit::with_tooltip(
                         compact_button(
                             "feat-eval-diff-btn",
